@@ -782,19 +782,29 @@ impl Launcher {
             .border_b_1()
             .border_color(p.stroke)
             .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(p.muted)
-                    .child("Selected world"),
+                self.accessibility.text(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(p.muted)
+                        .child("Selected world"),
+                    "world-summary-eyebrow",
+                    "Selected world",
+                    Role::Label,
+                ),
             )
             .child(
-                div()
-                    .text_size(px(22.))
-                    .line_height(px(26.))
-                    .font_semibold()
-                    .truncate()
-                    .child(world.display_name.clone()),
+                self.accessibility.text(
+                    div()
+                        .text_size(px(22.))
+                        .line_height(px(26.))
+                        .font_semibold()
+                        .truncate()
+                        .child(world.display_name.clone()),
+                    "world-summary-title",
+                    world.display_name.clone(),
+                    Role::Label,
+                ),
             )
             .child(div().text_sm().text_color(p.muted).child(metadata))
             .child(detail_row("Save directory", world.id.directory.clone(), p))
