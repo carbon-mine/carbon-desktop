@@ -33,6 +33,11 @@ fn content_fade(body: AnyElement, opacity: f32) -> AnyElement {
         .child(body)
         .into_any_element()
 }
+/// Shown instead of the backing instance's Play control when an instance is
+/// embedded in a world detail. The staged foundation must never present the
+/// instance's launch action as a way to play the selected world.
+const WORLD_BACKING_ACTIONS: &str =
+    "Instance setup and launch stay in Instances mode; this screen does not launch a world.";
 fn command_row(p: Palette) -> gpui::Div {
     row()
         .w_full()
@@ -654,82 +659,84 @@ impl Launcher {
                 );
             }
         }
-        let pane =
-            if self.review {
-                let detail = self.accessibility.group(
-                    self.fixture_detail(p, detail_opacity, cx),
-                    format!("fixture-{:?}", self.fixture),
-                    self.selected_fixture()
-                        .map_or("Review fixture", |item| item.name),
-                    Role::Group,
+        let pane = if self.review {
+            let detail = self.accessibility.group(
+                self.fixture_detail(p, detail_opacity, cx),
+                format!("fixture-{:?}", self.fixture),
+                self.selected_fixture()
+                    .map_or("Review fixture", |item| item.name),
+                Role::Group,
+            );
+            pane.child(detail).into_any_element()
+        } else if self.library_mode == LibraryMode::Worlds {
+            if let Some(world) = self.selected_world().cloned() {
+                let profile = self
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == world.id.instance);
+                let detail = profile.map_or_else(
+                    || self.world_empty(p, cx),
+                    |profile| {
+                        col()
+                            .child(self.world_summary(&world, p, cx))
+                            .child(self.personal_detail(
+                                profile,
+                                p,
+                                narrow,
+                                stack_targets,
+                                detail_opacity,
+                                true,
+                                cx,
+                            ))
+                            .into_any_element()
+                    },
                 );
-                pane.child(detail).into_any_element()
-            } else if self.library_mode == LibraryMode::Worlds {
-                if let Some(world) = self.selected_world().cloned() {
-                    let profile = self
-                        .profiles
-                        .iter()
-                        .find(|profile| profile.id == world.id.instance);
-                    let detail = profile.map_or_else(
-                        || self.world_empty(p, cx),
-                        |profile| {
-                            col()
-                                .child(self.world_summary(&world, p, cx))
-                                .child(self.personal_detail(
-                                    profile,
-                                    p,
-                                    narrow,
-                                    stack_targets,
-                                    detail_opacity,
-                                    cx,
-                                ))
-                                .into_any_element()
-                        },
-                    );
-                    let detail = self.accessibility.group(
-                        detail,
-                        format!("world-{}", world.id.key()),
-                        &world.display_name,
-                        Role::Group,
-                    );
-                    pane.child(detail).into_any_element()
-                } else {
-                    pane.child(self.world_empty(p, cx)).into_any_element()
-                }
-            } else if let Some(profile) = self.selected_profile() {
                 let detail = self.accessibility.group(
-                    self.personal_detail(profile, p, narrow, stack_targets, detail_opacity, cx),
-                    format!("profile-{}", profile.id),
-                    &profile.name,
+                    detail,
+                    format!("world-{}", world.id.key()),
+                    &world.display_name,
                     Role::Group,
                 );
                 pane.child(detail).into_any_element()
             } else {
-                pane.child(
-                    col()
-                        .p_6()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_xl()
-                                .font_semibold()
-                                .child("Set up your first instance"),
-                        )
-                        .child(div().text_color(p.muted).child(
+                pane.child(self.world_empty(p, cx)).into_any_element()
+            }
+        } else if let Some(profile) = self.selected_profile() {
+            let detail = self.accessibility.group(
+                self.personal_detail(profile, p, narrow, stack_targets, detail_opacity, false, cx),
+                format!("profile-{}", profile.id),
+                &profile.name,
+                Role::Group,
+            );
+            pane.child(detail).into_any_element()
+        } else {
+            pane.child(
+                col()
+                    .p_6()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_semibold()
+                            .child("Set up your first instance"),
+                    )
+                    .child(
+                        div().text_color(p.muted).child(
                             "Create a vanilla profile, then review its Java and game files.",
-                        ))
-                        .child(self.command(
-                            p,
-                            "empty-new",
-                            "New vanilla instance",
-                            true,
-                            self.profile_issue.is_some(),
-                            cx,
-                            |this, window, cx| this.editor(popup::Mode::Create, window, cx),
-                        )),
-                )
-                .into_any_element()
-            };
+                        ),
+                    )
+                    .child(self.command(
+                        p,
+                        "empty-new",
+                        "New vanilla instance",
+                        true,
+                        self.profile_issue.is_some(),
+                        cx,
+                        |this, window, cx| this.editor(popup::Mode::Create, window, cx),
+                    )),
+            )
+            .into_any_element()
+        };
         self.accessibility
             .focus_group(
                 pane,
@@ -913,6 +920,10 @@ impl Launcher {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "A world detail embeds the backing instance without its launch chrome."
+    )]
     fn personal_detail(
         &self,
         profile: &Profile,
@@ -920,6 +931,7 @@ impl Launcher {
         narrow: bool,
         stack_targets: bool,
         detail_opacity: f32,
+        world_backing: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let setup = self.setup.get(&profile.id);
@@ -1125,7 +1137,7 @@ impl Launcher {
                 carbon_profiles::world_preview::WorldMap::Drawable { .. }
             )
         });
-        let show_world = self.tab == Tab::Overview;
+        let show_world = self.tab == Tab::Overview && !world_backing;
         let main = {
             let task = row()
                 .id("profile-task")
@@ -1464,6 +1476,20 @@ impl Launcher {
                                 col()
                                     .min_w_0()
                                     .flex_1()
+                                    .when(world_backing, |identity| {
+                                        identity.child(
+                                            self.accessibility.text(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(p.muted)
+                                                    .child("Backing instance"),
+                                                "world-backing-eyebrow",
+                                                "Backing instance",
+                                                Role::Label,
+                                            ),
+                                        )
+                                    })
                                     .child(
                                         self.accessibility.text(
                                             div()
@@ -1497,14 +1523,31 @@ impl Launcher {
                                     )),
                             ),
                     )
-                    .child(col().items_center().gap_1().flex_none().child(play).child(
-                        self.accessibility.text(
-                            div().text_xs().text_color(p.muted).child(play_status),
-                            "play-status",
-                            play_status,
-                            Role::Label,
-                        ),
-                    )),
+                    .when(world_backing, |header| {
+                        header.child(
+                            col().items_end().gap_1().flex_none().child(
+                                self.accessibility.text(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(WORLD_BACKING_ACTIONS),
+                                    "world-backing-actions",
+                                    WORLD_BACKING_ACTIONS,
+                                    Role::Label,
+                                ),
+                            ),
+                        )
+                    })
+                    .when(!world_backing, |header| {
+                        header.child(col().items_center().gap_1().flex_none().child(play).child(
+                            self.accessibility.text(
+                                div().text_xs().text_color(p.muted).child(play_status),
+                                "play-status",
+                                play_status,
+                                Role::Label,
+                            ),
+                        ))
+                    }),
             )
             .child(self.workspace_tabs(&[Tab::Overview, Tab::Settings], p, cx))
             .when(profile.server_address.is_none(), |detail| {
