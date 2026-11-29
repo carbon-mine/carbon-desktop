@@ -1,5 +1,6 @@
 //! Personal vanilla launch preferences. Profile display names never become paths.
 mod folder;
+mod folders;
 pub mod icons;
 mod library;
 mod server;
@@ -7,6 +8,10 @@ mod storage;
 mod targets;
 pub mod world_preview;
 pub use folder::open_game_folder;
+pub use folders::{
+    change_folders, folders, FolderAction, FolderEntry, FolderMember, FolderScope, FolderSnapshot,
+    FolderView, MemberResolution,
+};
 pub use library::{
     library_mode, set_library_mode, world_library, LibraryMode, LibraryWorld, WorldBacking,
     WorldId, WorldIssue, WorldLaunch, WorldLibrary,
