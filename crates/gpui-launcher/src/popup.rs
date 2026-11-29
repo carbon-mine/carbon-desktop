@@ -354,6 +354,9 @@ impl Popup {
                 launcher.popup = None;
                 if had_targets {
                     launcher.refresh_targets(cx);
+                    // The cached world projection copies target labels and the
+                    // selected flag at scan time; refresh it with the saved state.
+                    launcher.load_worlds(cx);
                 }
                 cx.notify();
             });

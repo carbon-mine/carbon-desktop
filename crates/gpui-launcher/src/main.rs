@@ -744,7 +744,10 @@ impl Launcher {
                                 .and_then(|worlds| worlds.get(id))
                                 .is_none()
                         }) {
-                            this.selected_world = None;
+                            // Keep the identity so a background reload cannot
+                            // silently replace it with another readable world
+                            // and backing instance.
+                            this.message = "The selected world is no longer available. Choose another world or reload the library.".to_owned();
                         }
                         this.ensure_world_selection(cx);
                     }
@@ -760,10 +763,10 @@ impl Launcher {
     /// Worlds is the initial presentation. Prefer a real readable world and
     /// select its backing instance without changing any saved data.
     fn ensure_world_selection(&mut self, cx: &mut Context<Self>) {
-        if self.library_mode != LibraryMode::Worlds {
+        if self.library_mode != LibraryMode::Worlds || self.review {
             return;
         }
-        if self.selected_world().is_none() {
+        if self.selected_world.is_none() {
             let recommended = self
                 .worlds
                 .as_ref()
@@ -847,6 +850,11 @@ impl Launcher {
         self.search_back_to_detail = false;
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
+        if !review {
+            // A world load that finished while Review tools was open skipped
+            // automatic selection; reconcile once the personal library is back.
+            self.ensure_world_selection(cx);
+        }
     }
     fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_library(window, cx, false);

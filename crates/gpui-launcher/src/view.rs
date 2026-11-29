@@ -608,7 +608,10 @@ impl Launcher {
                         Role::Alert,
                     ))
                     .child(div().text_sm().text_color(p.muted).child(
-                        "Carbon is using Worlds for this run. Existing profiles and saves are unchanged; restore the preference file or choose a mode in Settings.",
+                        match self.library_mode {
+                            LibraryMode::Worlds => "Carbon is using Worlds for this run. Existing profiles and saves are unchanged; the mode preference could not be saved or restored. Choose a mode in Settings or restore the preference file.",
+                            LibraryMode::Instances => "Carbon is using Instances for this run. Existing profiles and saves are unchanged; the mode preference could not be saved or restored. Choose a mode in Settings or restore the preference file.",
+                        },
                     )),
             );
         }

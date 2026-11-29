@@ -1189,7 +1189,21 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         self.show_surface_from(Surface::Library, Some(origin), window, cx);
+        // A Home instance card is an instance destination. In Worlds mode the
+        // Library renders worlds, so an instance selection there has no world
+        // to show and would fall back to the empty state. Switch explicitly and
+        // say so; the mode preference is saved like the other mode controls.
+        let switched = self.library_mode == LibraryMode::Worlds;
+        if switched {
+            self.apply_library_mode(LibraryMode::Instances, cx);
+        }
         self.select_personal(id, cx);
+        if switched && let Some(name) = self.selected_profile().map(|profile| profile.name.clone())
+        {
+            self.message = format!(
+                "Opened {name}. Library switched to Instances mode; change it in Settings."
+            );
+        }
         self.tab = Tab::Overview;
         self.show_detail = true;
         self.focus_detail(window);
