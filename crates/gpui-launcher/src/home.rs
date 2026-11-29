@@ -613,6 +613,17 @@ impl Launcher {
         glass: ShelfGlass,
         cx: &Context<Self>,
     ) -> gpui::Div {
+        if self.library_mode == LibraryMode::Worlds {
+            let world = self.selected_world().cloned().or_else(|| {
+                self.worlds
+                    .as_ref()
+                    .and_then(WorldLibrary::recommended)
+                    .cloned()
+            });
+            if let Some(world) = world {
+                return self.home_world_launchbox(world, p, glass, cx);
+            }
+        }
         let Some(profile) = self.selected_profile().cloned() else {
             return col()
                 .gap(px(10.))
@@ -822,6 +833,136 @@ impl Launcher {
             )
     }
 
+    fn home_world_launchbox(
+        &self,
+        world: LibraryWorld,
+        p: Palette,
+        glass: ShelfGlass,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let source = match world.backing {
+            carbon_profiles::WorldBacking::Local => "Local",
+            carbon_profiles::WorldBacking::Imported => "Imported",
+            carbon_profiles::WorldBacking::ServerBound => "Server-bound",
+            carbon_profiles::WorldBacking::Managed => "Managed",
+        };
+        let selected = self.selected_world.as_ref() == Some(&world.id);
+        let eyebrow = if selected {
+            "Selected world"
+        } else {
+            "Recommended world"
+        };
+        let metadata = format!(
+            "{} · {} · Minecraft {}{}",
+            world.instance_name,
+            source,
+            world.version,
+            world
+                .loader
+                .as_ref()
+                .map_or_else(String::new, |loader| format!(" · {loader}"))
+        );
+        let icon = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == world.id.instance)
+            .map_or(Icon::Instance, |profile| {
+                Icon::Builtin(carbon_profiles::icons::displayed(profile))
+            });
+        let busy = self.popup.is_some() || self.picker_open;
+        let readiness = world.issue.as_ref().map_or(
+            "Direct world launch is unavailable until protected launch is qualified.".to_owned(),
+            |issue| {
+                format!(
+                    "Save scan needs attention. {issue} Direct world launch is unavailable until protected launch is qualified."
+                )
+            },
+        );
+        col()
+            .gap(px(10.))
+            .child(
+                col()
+                    .gap(px(6.))
+                    .child(
+                        self.accessibility.text(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(glass.eyebrow)
+                                .child(eyebrow),
+                            "home-world-eyebrow",
+                            eyebrow,
+                            Role::Label,
+                        ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .child(icon.render(px(22.), p.ink))
+                            .child(
+                                self.accessibility.text(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(18.))
+                                        .font_semibold()
+                                        .truncate()
+                                        .child(world.display_name.clone()),
+                                    "home-world-title",
+                                    world.display_name.clone(),
+                                    Role::Label,
+                                ),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(glass.meta).child(metadata)),
+            )
+            .child(div().h(px(1.)).w_full().bg(glass.divider))
+            .child(
+                row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_none().size(px(6.)).bg(glass.status_muted))
+                    .child(
+                        self.accessibility.text(
+                            div()
+                                .text_xs()
+                                .text_color(glass.meta)
+                                .child(readiness.clone()),
+                            "home-world-readiness",
+                            readiness,
+                            Role::Label,
+                        ),
+                    ),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.home_launchbox_command(
+                        p,
+                        glass,
+                        "home-world-open",
+                        "Open world",
+                        true,
+                        busy,
+                        cx,
+                        |this, window, cx| this.open_selected_world_from_home(window, cx),
+                    ))
+                    .child(self.home_launchbox_command(
+                        p,
+                        glass,
+                        "home-world-library",
+                        "All worlds",
+                        false,
+                        busy,
+                        cx,
+                        |this, window, cx| this.open_library(window, cx),
+                    )),
+            )
+    }
+
     fn home_shelf(
         &self,
         p: Palette,
@@ -1022,6 +1163,24 @@ impl Launcher {
         }
     }
 
+    fn open_selected_world_from_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(world) = self.selected_world().cloned().or_else(|| {
+            self.worlds
+                .as_ref()
+                .and_then(WorldLibrary::recommended)
+                .cloned()
+        }) else {
+            self.open_library(window, cx);
+            return;
+        };
+        let id = world.id.clone();
+        self.show_surface_from(Surface::Library, Some("home-world-open".into()), window, cx);
+        self.select_world(id, cx);
+        self.show_detail = true;
+        self.focus_detail(window);
+        cx.notify();
+    }
+
     fn open_profile_from_home(
         &mut self,
         id: Uuid,
@@ -1030,7 +1189,21 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         self.show_surface_from(Surface::Library, Some(origin), window, cx);
+        // A Home instance card is an instance destination. In Worlds mode the
+        // Library renders worlds, so an instance selection there has no world
+        // to show and would fall back to the empty state. Switch explicitly and
+        // say so; the mode preference is saved like the other mode controls.
+        let switched = self.library_mode == LibraryMode::Worlds;
+        if switched {
+            self.apply_library_mode(LibraryMode::Instances, cx);
+        }
         self.select_personal(id, cx);
+        if switched && let Some(name) = self.selected_profile().map(|profile| profile.name.clone())
+        {
+            self.message = format!(
+                "Opened {name}. Library switched to Instances mode; change it in Settings."
+            );
+        }
         self.tab = Tab::Overview;
         self.show_detail = true;
         self.focus_detail(window);

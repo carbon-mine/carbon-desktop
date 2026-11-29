@@ -2,6 +2,7 @@
 mod folder;
 mod folders;
 pub mod icons;
+mod library;
 mod server;
 mod storage;
 mod targets;
@@ -10,6 +11,10 @@ pub use folder::open_game_folder;
 pub use folders::{
     change_folders, folders, FolderAction, FolderEntry, FolderMember, FolderScope, FolderSnapshot,
     FolderView, MemberResolution,
+};
+pub use library::{
+    library_mode, set_library_mode, world_library, LibraryMode, LibraryWorld, WorldBacking,
+    WorldId, WorldIssue, WorldLaunch, WorldLibrary,
 };
 pub use server::{
     server_profile, set_server_address, ServerAddress, ServerBindingUpdate, ServerJoinReadiness,
