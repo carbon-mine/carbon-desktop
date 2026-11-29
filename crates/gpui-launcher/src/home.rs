@@ -884,11 +884,16 @@ impl Launcher {
                 col()
                     .gap(px(6.))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(glass.eyebrow)
-                            .child(eyebrow),
+                        self.accessibility.text(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(glass.eyebrow)
+                                .child(eyebrow),
+                            "home-world-eyebrow",
+                            eyebrow,
+                            Role::Label,
+                        ),
                     )
                     .child(
                         row()
@@ -897,13 +902,18 @@ impl Launcher {
                             .gap_2()
                             .child(icon.render(px(22.), p.ink))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(18.))
-                                    .font_semibold()
-                                    .truncate()
-                                    .child(world.display_name.clone()),
+                                self.accessibility.text(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(18.))
+                                        .font_semibold()
+                                        .truncate()
+                                        .child(world.display_name.clone()),
+                                    "home-world-title",
+                                    world.display_name.clone(),
+                                    Role::Label,
+                                ),
                             ),
                     )
                     .child(div().text_xs().text_color(glass.meta).child(metadata)),
