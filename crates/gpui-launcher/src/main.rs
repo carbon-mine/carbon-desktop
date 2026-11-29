@@ -775,7 +775,11 @@ impl Launcher {
             return;
         };
         if self.personal != Some(instance) {
+            // Selecting the recommended backing instance must not force a
+            // narrow workspace onto the detail pane at first paint.
+            let showing_detail = self.show_detail;
             self.choose_personal(instance, cx);
+            self.show_detail = showing_detail;
         }
     }
 
@@ -805,7 +809,11 @@ impl Launcher {
 
     fn apply_library_mode(&mut self, mode: LibraryMode, cx: &mut Context<Self>) {
         self.library_mode = mode;
-        self.library_mode_issue = None;
+        // A switch from the workspace or empty state is the same preference as
+        // the App settings radio, so persist it and survive the next start.
+        // If the preference cannot be written, apply it for this session and
+        // report the failed save instead of silently reverting on restart.
+        self.library_mode_issue = carbon_profiles::set_library_mode(&self.root.path, mode).err();
         if mode == LibraryMode::Worlds {
             self.ensure_world_selection(cx);
         }

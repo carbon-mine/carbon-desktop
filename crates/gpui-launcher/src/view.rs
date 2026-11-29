@@ -767,14 +767,12 @@ impl Launcher {
         } else {
             String::new()
         };
-        match &world.issue {
-            Some(issue) => {
-                status.push_str(&format!("Save scan needs attention. {issue}"));
-            }
-            None => status.push_str(
-                "Direct world launch is unavailable until protected launch and confirmed entry are qualified.",
-            ),
+        if let Some(issue) = &world.issue {
+            status.push_str(&format!("Save scan needs attention. {issue} "));
         }
+        status.push_str(
+            "Direct world launch is unavailable until protected launch and confirmed entry are qualified.",
+        );
         let id = world.id.clone();
         col()
             .px_5()

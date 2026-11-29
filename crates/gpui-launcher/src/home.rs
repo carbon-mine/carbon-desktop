@@ -872,7 +872,11 @@ impl Launcher {
         let busy = self.popup.is_some() || self.picker_open;
         let readiness = world.issue.as_ref().map_or(
             "Direct world launch is unavailable until protected launch is qualified.".to_owned(),
-            |issue| format!("Save scan needs attention. {issue}"),
+            |issue| {
+                format!(
+                    "Save scan needs attention. {issue} Direct world launch is unavailable until protected launch is qualified."
+                )
+            },
         );
         col()
             .gap(px(10.))
