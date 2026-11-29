@@ -37,7 +37,7 @@ fn content_fade(body: AnyElement, opacity: f32) -> AnyElement {
 /// embedded in a world detail. The staged foundation must never present the
 /// instance's launch action as a way to play the selected world.
 const WORLD_BACKING_ACTIONS: &str =
-    "Instance setup and launch stay in Instances mode; this screen does not launch a world.";
+    "This screen does not launch a world. Launch the backing instance from Instances mode.";
 fn command_row(p: Palette) -> gpui::Div {
     row()
         .w_full()
