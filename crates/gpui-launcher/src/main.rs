@@ -2385,7 +2385,12 @@ fn main() -> anyhow::Result<()> {
                 window_bounds: Some(initial),
                 display_id,
                 is_resizable: screenshot_mode,
-                window_min_size: if screenshot_mode {
+                // A fixed window cannot be resized by its user, and the Windows
+                // minimum-track hint is applied while WM_DPICHANGED still reports
+                // the previous monitor's non-client metrics. That grew the window
+                // by the old frame depth after a mixed-DPI move. Linux keeps the
+                // hint because compositors may otherwise ignore the fixed size.
+                window_min_size: if screenshot_mode || cfg!(windows) {
                     None
                 } else {
                     Some(initial.get_bounds().size)
