@@ -2914,6 +2914,7 @@ impl Render for Launcher {
             .on_action(
                 cx.listener(|this, _: &FocusActivity, win, _| this.activity_focus.focus(win)),
             )
+            .child(self.caption(p, window, cx))
             .when(self.surface == Surface::Library, |shell| {
                 shell.child(
                     row()
