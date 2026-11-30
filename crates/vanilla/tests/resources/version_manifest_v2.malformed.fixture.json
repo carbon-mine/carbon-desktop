@@ -1,0 +1,71 @@
+{
+  "latest": {
+    "release": "fixture-ok",
+    "snapshot": "fixture-unknown"
+  },
+  "versions": [
+    {
+      "id": "fixture-ok",
+      "type": "release",
+      "url": "https://piston-meta.mojang.com/v1/packages/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/fixture-ok.json",
+      "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "releaseTime": "2025-02-02T00:00:00+00:00",
+      "time": "2025-02-03T00:00:00+00:00"
+    },
+    {
+      "id": "fixture-unknown",
+      "type": "ancient_experimental",
+      "url": "https://piston-meta.mojang.com/v1/packages/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/fixture-unknown.json",
+      "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "releaseTime": "2025-03-03T00:00:00+00:00",
+      "time": "2025-03-04T00:00:00+00:00"
+    },
+    {
+      "id": "fixture-bad-digest",
+      "type": "release",
+      "url": "https://piston-meta.mojang.com/v1/packages/0123456789abcdef0123456789abcdef0123456/fixture-bad-digest.json",
+      "sha1": "0123456789abcdef0123456789abcdef0123456",
+      "releaseTime": "2025-04-04T00:00:00+00:00"
+    },
+    {
+      "id": "fixture-bad-host",
+      "type": "release",
+      "url": "https://example.org/v1/packages/cccccccccccccccccccccccccccccccccccccccc/fixture-bad-host.json",
+      "sha1": "cccccccccccccccccccccccccccccccccccccccc",
+      "releaseTime": "2025-05-05T00:00:00+00:00"
+    },
+    {
+      "id": "fixture-bad-path",
+      "type": "release",
+      "url": "https://piston-meta.mojang.com/v1/packages/dddddddddddddddddddddddddddddddddddddddd/somewhere-else.json",
+      "sha1": "dddddddddddddddddddddddddddddddddddddddd",
+      "releaseTime": "2025-06-06T00:00:00+00:00"
+    },
+    {
+      "id": "fixture-duplicate",
+      "type": "release",
+      "url": "https://piston-meta.mojang.com/v1/packages/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/fixture-duplicate.json",
+      "sha1": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "releaseTime": "2025-07-07T00:00:00+00:00"
+    },
+    {
+      "id": "fixture-duplicate",
+      "type": "release",
+      "url": "https://piston-meta.mojang.com/v1/packages/ffffffffffffffffffffffffffffffffffffffff/fixture-duplicate.json",
+      "sha1": "ffffffffffffffffffffffffffffffffffffffff",
+      "releaseTime": "2025-07-08T00:00:00+00:00"
+    },
+    {
+      "id": "fixture-beta-unlisted",
+      "type": "old_beta",
+      "releaseTime": "2011-02-01T00:00:00+00:00"
+    },
+    {
+      "id": "",
+      "type": "release",
+      "url": "https://piston-meta.mojang.com/v1/packages/1111111111111111111111111111111111111111/.json",
+      "sha1": "1111111111111111111111111111111111111111",
+      "releaseTime": "2025-01-01T00:00:00+00:00"
+    }
+  ]
+}

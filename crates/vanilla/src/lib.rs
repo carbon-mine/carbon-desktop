@@ -1,8 +1,13 @@
 //! Fetch and verify public Minecraft vanilla version metadata for a saved profile.
 mod cache;
+mod catalog;
 mod client;
 mod game;
 mod provider;
+pub use catalog::{
+    catalog, version_catalog, CatalogSource, CatalogVersion, GapReason, KnownGap, VersionCatalog,
+    VersionKind,
+};
 pub use client::{client_status, import_client, open_client_file, ClientState, ClientStatus};
 pub use game::launch;
 pub use game::{
@@ -66,11 +71,14 @@ impl Pin {
     fn path(&self) -> String {
         format!("/v1/packages/{}/{}.json", self.sha1, self.id)
     }
-    fn valid_for(&self, id: &str, kind: &str) -> bool {
-        self.id == id
-            && self.kind == kind
+    /// The entry names one exact approved HTTPS metadata document.
+    fn valid(&self) -> bool {
+        !self.id.is_empty()
             && valid_digest(&self.sha1)
             && provider::allowed(&self.url, &self.path())
+    }
+    fn valid_for(&self, id: &str, kind: &str) -> bool {
+        self.id == id && self.kind == kind && self.valid()
     }
 }
 

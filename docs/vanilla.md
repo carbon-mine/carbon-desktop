@@ -21,6 +21,27 @@ The HTTPS listing supplies the expected SHA-1 on first retrieval. Offline verifi
 
 The result reports `profileId`, `version`, `releaseType`, `javaMajor`, `clientBytes`, `assetIndexBytes`, `libraryCount`, `metadataSha1` and `origin` (`network` or `cache`). This step downloads only the public version JSON documents. Account entitlement, a compatible runtime, installation and a qualified runner have separate acceptance gates.
 
+## Version catalog
+
+`carbon_vanilla::catalog(root, offline)` returns the complete advertised version list. `version_catalog(root, offline, fetch)` performs the same read with an injected metadata source. Neither call changes preparation or the selected version of any profile.
+
+The list prefers, in order, a verified local catalog, the public listing while online, and the bundled synthetic fixture while offline. The fixture keeps offline and CI runs deterministic; its ids are not real Minecraft versions and its source is reported as `fixture`. A cached catalog is trusted only when its sidecar record matches the stored body's exact byte length and SHA-256 digest. A damaged or relabelled record is ignored and the next source is used instead, so a partial document is never returned as the catalog.
+
+The catalog lives under the existing `vanilla-metadata-v1` root.
+
+| Path | Contents |
+| --- | --- |
+| `catalog/version_manifest_v2.json` | The accepted listing bytes, unchanged. |
+| `catalog/version_manifest_v2.meta.json` | `sha256`, `fetchedAt`, `source` and `bytes` for that body. |
+
+The body is published before its sidecar with the same lock, staging and atomic replace as the version cache. The catalog shares that lock with preparation, so a call waits for an in-flight preparation and holds the lock during its own request. A catalog write never reads, rewrites or removes a version pin under `versions/` or `objects/`. A failed write leaves the previous catalog active and still returns the list that was just verified.
+
+Every entry carries the advertised id, category, metadata URL, SHA-1, release time and last-modified time. The category is a `release`, `snapshot`, `oldBeta`, `oldAlpha` or `unknown` value that retains unrecognised text. Validation is the same check preparation applies to a version pin: a non-empty id, a 40-character lowercase hexadecimal digest, the exact `/v1/packages/<sha1>/<id>.json` path on `piston-meta.mojang.com` or `launchermeta.mojang.com` over HTTPS, and no second entry with the same id. An entry that fails is dropped from the selectable list and reported as a typed `knownGaps` record instead. Beta and alpha categories are catalogued only; private game-file preparation still refuses their launch formats.
+
+Versions are ordered newest first by `releaseTime`. Entries the listing does not date keep manifest order after the dated ones, so repeated parses of the same bytes produce the same catalog. Each gap records its id, advertised category, a `reason` and whether the listing advertised official metadata for it. The reasons are `missingMetadata`, `invalidDigest`, `unapprovedSource` for a host or path mismatch, `duplicateId` and `pinnedVersionMissing`. The last one is recorded through `record_missing_pin(id)` for a profile pin the catalog does not list, so an unavailable pin is reported instead of being silently remapped. Reading the catalog does not read or create personal profile files.
+
+Only the public listing is requested, under the existing 2 MiB cap. The catalog reports `latestRelease`, `latestSnapshot`, `versions`, `knownGaps`, `fetchedAt` and `source` (`network`, `cache` or `fixture`). Both latest values are the listing's own strings, so an advertised latest that failed validation stays visible there while being absent from `versions` and present in `knownGaps`.
+
 ## Import an existing vanilla client JAR
 
 After preparing a profile, select its exact vanilla client JAR in the native file dialog. The Rust side opens the chosen regular file and passes a read-only handle to the importer. The importer compares its actual size and SHA-1 with the client descriptor in the reverified version metadata. It stages matching bytes under `vanilla-metadata-v1/clients/`, syncs and atomically publishes the file under its digest, then reads and verifies the published object. An existing healthy cache entry can satisfy multiple profiles. On repeat import, both the selected file and that cached object must verify. An invalid selection leaves the existing copy untouched.
@@ -69,11 +90,12 @@ The cache operation covers file acquisition and verification. The private prepar
 ```sh
 cargo test --locked -p carbon-vanilla
 cargo test --locked -p carbon-vanilla live_mojang_metadata_and_offline_reopen -- --ignored --nocapture
+cargo test --locked -p carbon-vanilla live_mojang_version_catalog_and_offline_reopen -- --ignored --nocapture
 cargo test --locked -p carbon-vanilla live_public_game_plans -- --ignored --nocapture
 cargo clippy --locked -p carbon-vanilla --all-targets -- -D warnings
 ```
 
-The deterministic tests use a disposable library and an injected metadata source. The import tests use inert locally generated bytes with a test pin. They cover same-length corruption, size mismatch, repeated verification, shared reuse, repair, preservation of existing bytes on a rejected import and refusal to replace a special cache entry. The opt-in live check creates three temporary profiles, prepares their public metadata through the native library, then reopens each offline and compares its digest. It uses no account or credentials. The separate live plan check retrieves the asset index for every offered version and reconstructs each plan offline. Game preparation fixtures exercise aliases, platform rules, native classifiers, stale reviewed pins, source and size rejection, cancellation, interrupted staging, corruption, selective repair and profile changes before activation.
+The deterministic tests use a disposable library and an injected metadata source. The catalog tests parse a synthetic manifest fixture, including deliberately invalid entries, and reopen a published catalog offline. The import tests use inert locally generated bytes with a test pin. They cover same-length corruption, size mismatch, repeated verification, shared reuse, repair, preservation of existing bytes on a rejected import and refusal to replace a special cache entry. The opt-in live check creates three temporary profiles, prepares their public metadata through the native library, then reopens each offline and compares its digest. It uses no account or credentials. The separate live plan check retrieves the asset index for every offered version and reconstructs each plan offline. Game preparation fixtures exercise aliases, platform rules, native classifiers, stale reviewed pins, source and size rejection, cancellation, interrupted staging, corruption, selective repair and profile changes before activation. The opt-in catalog check fetches the public listing, then reopens the same catalog offline.
 
 ## Native Windows live check
 

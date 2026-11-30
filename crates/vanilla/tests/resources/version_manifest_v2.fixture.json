@@ -1,0 +1,39 @@
+{
+  "latest": {
+    "release": "fixture-release-1.0",
+    "snapshot": "fixture-snapshot-1"
+  },
+  "versions": [
+    {
+      "id": "fixture-release-1.0",
+      "type": "release",
+      "url": "https://piston-meta.mojang.com/v1/packages/1f2e3d4c5b6a7988776655443322110000aabbcc/fixture-release-1.0.json",
+      "sha1": "1f2e3d4c5b6a7988776655443322110000aabbcc",
+      "releaseTime": "2025-06-17T09:00:00+00:00",
+      "time": "2025-06-18T10:00:00+00:00"
+    },
+    {
+      "id": "fixture-snapshot-1",
+      "type": "snapshot",
+      "url": "https://piston-meta.mojang.com/v1/packages/2f3e4d5c6b7a89887766554433221100aabbccdd/fixture-snapshot-1.json",
+      "sha1": "2f3e4d5c6b7a89887766554433221100aabbccdd",
+      "releaseTime": "2026-01-08T12:00:00+00:00",
+      "time": "2026-01-08T12:05:00+00:00"
+    },
+    {
+      "id": "fixture-beta-1",
+      "type": "old_beta",
+      "url": "https://piston-meta.mojang.com/v1/packages/3f4e5d6c7b8a99987766554433221100bbccddee/fixture-beta-1.json",
+      "sha1": "3f4e5d6c7b8a99987766554433221100bbccddee",
+      "releaseTime": "2011-02-01T00:00:00+00:00",
+      "time": "2011-02-01T00:00:00+00:00"
+    },
+    {
+      "id": "fixture-alpha-1",
+      "type": "old_alpha",
+      "url": "https://piston-meta.mojang.com/v1/packages/4f5e6d7c8b9a0a9a8776655443322110ccddeeff/fixture-alpha-1.json",
+      "sha1": "4f5e6d7c8b9a0a9a8776655443322110ccddeeff",
+      "time": "2010-06-01T00:00:00+00:00"
+    }
+  ]
+}
