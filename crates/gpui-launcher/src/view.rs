@@ -435,6 +435,7 @@ impl Launcher {
                 this.focus_detail(win);
             },
         )
+        .within_scroller(&self.library_scroll)
         .into_any_element()
     }
 
