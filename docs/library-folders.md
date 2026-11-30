@@ -86,7 +86,14 @@ Every write reports the revision the window observed. A stale revision shows "Fo
 
 A **Missing** reference paints a recovery row with **Remove from folder**. That action removes only the stored reference and never the referenced profile, world directory or save. **Unknown** paints the same row disabled with a "Refresh to check" hint. The manager's explicit prune sends only references that a complete scan confirmed missing, at the observed revision.
 
-## Native verification
+## Manual verification checklist
+
+The 30 November native run on Windows x64 covered items 1-6 below in both modes
+with synthetic worlds/instances: flat start, create/file, collapse and expand,
+global search through a collapsed folder, and folder removal. Appearance,
+screen-reader speech, the two-window stale retry and the Missing/Unknown rows
+remain manual checks; their evidence is tracked on CDESK-110 rather than claimed
+here.
 
 Windows x64, synthetic data root only:
 

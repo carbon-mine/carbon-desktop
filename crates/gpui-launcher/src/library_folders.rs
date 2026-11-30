@@ -207,7 +207,11 @@ pub(super) fn group(
         let mut positions = Vec::new();
         let mut references = Vec::new();
         for entry in &folder.members {
-            filed.insert(entry.member.clone());
+            // A well-formed snapshot files an item at most once. Keep the first
+            // occurrence so an unexpected duplicate cannot paint two rows.
+            if !filed.insert(entry.member.clone()) {
+                continue;
+            }
             match index.get(&entry.member) {
                 Some(position) => positions.push(*position),
                 // A resolved reference without a painted row is a transient
@@ -361,10 +365,12 @@ impl Launcher {
 
     /// Read the folder snapshot off the UI thread. A missing file is no
     /// folders; a corrupt file keeps the flat list and reports the service's
-    /// preserve message.
+    /// preserve message. A read that started before a newer snapshot was
+    /// adopted is discarded so it cannot repaint older state.
     pub(super) fn load_folders(&mut self, cx: &mut Context<Self>) {
         let request = Uuid::new_v4();
         self.folders_request = Some(request);
+        let epoch = self.folders_epoch;
         let path = self.root.path.clone();
         let work = cx
             .background_executor()
@@ -372,7 +378,7 @@ impl Launcher {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
-                if this.folders_request != Some(request) {
+                if this.folders_request != Some(request) || this.folders_epoch != epoch {
                     return;
                 }
                 match result {
@@ -389,10 +395,18 @@ impl Launcher {
     }
 
     /// Adopt one authoritative service snapshot. Reads leave the revision
-    /// unchanged, so this never guesses the next one.
+    /// unchanged, so this never guesses the next one. Every adopted snapshot
+    /// advances the epoch so an older in-flight read is discarded.
     pub(super) fn apply_folders(&mut self, snapshot: FolderSnapshot, cx: &mut Context<Self>) {
         self.folders_issue = None;
+        self.folders_epoch = self.folders_epoch.wrapping_add(1);
         retain_collapsed(&mut self.collapsed_folders, &snapshot.folders);
+        self.folder_focus
+            .borrow_mut()
+            .retain(|key, _| match key.folder_id() {
+                None => true,
+                Some(id) => snapshot.folders.iter().any(|folder| folder.id == id),
+            });
         self.folders = Some(snapshot);
         cx.notify();
     }
@@ -438,26 +452,34 @@ impl Launcher {
 
     /// Send one folder change at the revision this window observed. A stale
     /// write reports the service's message verbatim and refreshes so the user
-    /// can retry; a revision is never guessed.
+    /// can retry; a revision is never guessed. Only one rail change is in
+    /// flight at a time, and a corrupt or unreadable file disables writes.
     fn change_folders(&mut self, action: FolderAction, cx: &mut Context<Self>) {
+        if self.folders_write || self.folders_issue.is_some() {
+            return;
+        }
         let Some(revision) = self.folders.as_ref().map(|snapshot| snapshot.revision) else {
             return;
         };
+        self.folders_write = true;
         let path = self.root.path.clone();
         let work = cx
             .background_executor()
             .spawn(async move { change_folders(&path, revision, action) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            this.update(cx, |this, cx| match result {
-                Ok(snapshot) => this.apply_folders(snapshot, cx),
-                Err(error) => {
-                    let stale = stale_revision(&error);
-                    this.message = error;
-                    if stale {
-                        this.load_folders(cx);
+            this.update(cx, |this, cx| {
+                this.folders_write = false;
+                match result {
+                    Ok(snapshot) => this.apply_folders(snapshot, cx),
+                    Err(error) => {
+                        let stale = stale_revision(&error);
+                        this.message = error;
+                        if stale {
+                            this.load_folders(cx);
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             })
             .ok();
@@ -595,6 +617,32 @@ mod tests {
             grouped.heading(&grouped.sections[0]),
             "Survival folder, Instances"
         );
+    }
+
+    #[test]
+    fn a_duplicate_stored_member_paints_once() {
+        let id = Uuid::new_v4();
+        let items = instance_items(&[profile(id, "One")]);
+        let member = FolderMember::Instance { id };
+        let folders = [
+            folder(
+                Uuid::new_v4(),
+                "First",
+                FolderScope::Instances,
+                vec![entry(member.clone(), MemberResolution::Resolved)],
+            ),
+            folder(
+                Uuid::new_v4(),
+                "Second",
+                FolderScope::Instances,
+                vec![entry(member, MemberResolution::Resolved)],
+            ),
+        ];
+        let grouped = group(&items, &folders, FolderScope::Instances, &none(), "");
+        assert_eq!(grouped.matches(), 1);
+        assert_eq!(grouped.sections[0].items, vec![0]);
+        assert!(grouped.sections[1].items.is_empty());
+        assert!(grouped.sections[2].items.is_empty());
     }
 
     #[test]
