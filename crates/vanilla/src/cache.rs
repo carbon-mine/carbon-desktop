@@ -121,6 +121,15 @@ impl Cache {
     fn object(&self, digest: &str) -> PathBuf {
         self.dir.join("objects").join(digest)
     }
+    /// Catalog body and its digest sidecar, beside the version pins under the same root.
+    pub(super) fn catalog(&self) -> Result<(PathBuf, PathBuf), String> {
+        let dir = self.dir.join("catalog");
+        directory(&dir)?;
+        Ok((
+            dir.join("version_manifest_v2.json"),
+            dir.join("version_manifest_v2.meta.json"),
+        ))
+    }
 
     pub(super) fn pin(&self, id: &str, kind: &str) -> Result<Option<Pin>, String> {
         let Some(raw) = read(&self.pointer(id), 4096)? else {
