@@ -335,19 +335,25 @@ mod tests {
         );
     }
 
+    /// Each case uses its own profile directory. A lease is held on an open
+    /// file description, which a `fork` duplicates, so re-acquiring the same
+    /// lease in one test can briefly observe a spurious `Busy` while another
+    /// test in this binary spawns a child process. Both records must still be
+    /// refused and the damaged record must still be left in place.
     #[test]
     fn legacy_and_damaged_records_stay_fenced() {
-        let owned = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
         fs::write(
-            owned.path().join(LEGACY_PENDING),
+            legacy.path().join(LEGACY_PENDING),
             format!("carbon-desktop-sample-run-v1\n{}\n", Uuid::new_v4()),
         )
         .unwrap();
-        assert_fenced(reserve(owned.path()));
-        fs::remove_file(owned.path().join(LEGACY_PENDING)).unwrap();
-        fs::write(owned.path().join(PENDING), b"not owned").unwrap();
-        assert_fenced(reserve(owned.path()));
-        assert!(owned.path().join(PENDING).exists());
+        assert_fenced(reserve(legacy.path()));
+
+        let damaged = tempfile::tempdir().unwrap();
+        fs::write(damaged.path().join(PENDING), b"not owned").unwrap();
+        assert_fenced(reserve(damaged.path()));
+        assert!(damaged.path().join(PENDING).exists());
     }
 
     #[test]
