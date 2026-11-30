@@ -18,7 +18,7 @@
     <td><img src="https://carbon-mine.github.io/carbon-desktop/library-wide.png" width="480" alt="Carbon Desktop library showing local instances in a wide window"></td>
   </tr>
   <tr>
-    <td align="center"><em>Current Home in the GPUI edition, captured from the actual <code>main</code> build with seeded data.</em></td>
+    <td align="center"><em>Current Home in the GPUI edition, captured from the seeded native GPUI build.</em></td>
     <td align="center"><em>A wide library view in the GPUI edition, captured automatically from the latest protected <code>main</code> build. See <a href="docs/readme-screenshots/README.md">README screenshots</a> for the pipeline, and the published <code>manifest.json</code> for the capture commit it came from.</em></td>
   </tr>
 </table>

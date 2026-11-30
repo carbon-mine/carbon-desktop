@@ -2,8 +2,8 @@
   "id": "extra-scenic",
   "family": "extra",
   "name": "Additional scenic fixture",
-  "attribution": "Test fixture using the bundled Carbon scene.",
-  "poster": "riverside.jpg",
-  "frames": "riverside.frames",
+  "attribution": "Test fixture using a bundled Home scene.",
+  "poster": "tuscany-villas.jpg",
+  "frames": "tuscany-villas.frames",
   "fps": 8
 }
