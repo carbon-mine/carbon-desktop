@@ -773,7 +773,17 @@ impl Launcher {
                                     )),
                             ),
                     )
-                    .child(div().text_xs().text_color(glass.meta).child(metadata)),
+                    .child(
+                        self.accessibility.text(
+                            div()
+                                .text_xs()
+                                .text_color(glass.meta)
+                                .child(metadata.clone()),
+                            "home-instance-metadata",
+                            metadata,
+                            Role::Label,
+                        ),
+                    ),
             )
             .child(div().h(px(1.)).w_full().bg(glass.divider))
             .child(
@@ -912,11 +922,21 @@ impl Launcher {
                                         .child(world.display_name.clone()),
                                     "home-world-title",
                                     world.display_name.clone(),
-                                    Role::Label,
+                                    Role::Heading,
                                 ),
                             ),
                     )
-                    .child(div().text_xs().text_color(glass.meta).child(metadata)),
+                    .child(
+                        self.accessibility.text(
+                            div()
+                                .text_xs()
+                                .text_color(glass.meta)
+                                .child(metadata.clone()),
+                            "home-world-metadata",
+                            metadata,
+                            Role::Label,
+                        ),
+                    ),
             )
             .child(div().h(px(1.)).w_full().bg(glass.divider))
             .child(
