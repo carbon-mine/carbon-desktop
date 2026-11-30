@@ -519,6 +519,16 @@ impl Launcher {
             .iter()
             .map(|section| self.heading_focus(section.key, cx))
             .collect();
+        let icons: std::collections::HashMap<Uuid, Icon> = self
+            .profiles
+            .iter()
+            .map(|profile| {
+                (
+                    profile.id,
+                    Icon::Builtin(carbon_profiles::icons::displayed(profile)),
+                )
+            })
+            .collect();
         let mut entries = Vec::new();
         if let Some(issue) = &self.folders_issue {
             entries.push(
@@ -566,7 +576,7 @@ impl Launcher {
                 continue;
             }
             for index in &section.items {
-                entries.push(self.library_row(&items[*index], p, cx));
+                entries.push(self.library_row(&items[*index], &icons, p, cx));
             }
             for reference in &section.references {
                 entries.push(self.recovery_row(section, reference, p, cx));
@@ -586,7 +596,13 @@ impl Launcher {
         (entries, empty_label, false)
     }
 
-    fn library_row(&self, item: &LibraryItem, p: Palette, cx: &Context<Self>) -> AnyElement {
+    fn library_row(
+        &self,
+        item: &LibraryItem,
+        icons: &std::collections::HashMap<Uuid, Icon>,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         match &item.member {
             FolderMember::World {
                 instance,
@@ -596,12 +612,7 @@ impl Launcher {
                     .selected_world
                     .as_ref()
                     .is_some_and(|id| id.instance == *instance && id.directory == *directory);
-                let icon = self
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.id == *instance)
-                    .map(|profile| Icon::Builtin(carbon_profiles::icons::displayed(profile)))
-                    .unwrap_or(Icon::Instance);
+                let icon = icons.get(instance).copied().unwrap_or(Icon::Instance);
                 let world_id = WorldId::new(*instance, directory.clone());
                 let element_id = format!("world-{}", world_id.key());
                 self.entry(
@@ -617,12 +628,7 @@ impl Launcher {
             }
             FolderMember::Instance { id } => {
                 let id = *id;
-                let icon = self
-                    .profiles
-                    .iter()
-                    .find(|profile| profile.id == id)
-                    .map(|profile| Icon::Builtin(carbon_profiles::icons::displayed(profile)))
-                    .unwrap_or(Icon::Instance);
+                let icon = icons.get(&id).copied().unwrap_or(Icon::Instance);
                 self.entry(
                     format!("profile-{id}"),
                     item.name.clone(),
@@ -833,7 +839,7 @@ impl Launcher {
                 !missing,
                 None,
                 cx,
-                move |this, _, cx| this.unfile_member(folder, member.clone(), cx),
+                move |this, _, cx| this.prune_member(folder, member.clone(), cx),
             ));
         self.accessibility
             .group(

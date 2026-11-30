@@ -193,7 +193,25 @@ impl FolderDialog {
         if self.snapshot == next {
             return false;
         }
+        // A rename in another window must not be overwritten by a draft that
+        // opened with the old label. Return to the list and let the user
+        // choose Rename again, which re-reads the current name.
+        let renamed = match &self.stage {
+            Stage::Name { id: Some(id), .. } => {
+                let before = self.snapshot.folder(*id).map(|folder| folder.label.clone());
+                let after = next.folder(*id).map(|folder| folder.label.clone());
+                before.is_some() && after.is_some() && before != after
+            }
+            _ => false,
+        };
         self.snapshot = next;
+        if renamed {
+            self.stage = Stage::Browse;
+            self.error = Some(
+                "This folder was renamed in another window. Choose Rename to edit its current name."
+                    .to_owned(),
+            );
+        }
         if self
             .selected
             .is_some_and(|id| self.snapshot.folder(id).is_none())
@@ -285,6 +303,14 @@ impl Popup {
             return;
         };
         if dialog.pending {
+            return;
+        }
+        if dialog.snapshot.issue.is_some() {
+            dialog.error = Some(
+                "Refresh the library before changing folders. The saved folder file needs attention."
+                    .to_owned(),
+            );
+            cx.notify();
             return;
         }
         let Some(revision) = dialog
@@ -406,12 +432,26 @@ impl Popup {
     }
 
     /// Remove only references a complete scan confirmed missing, at the
-    /// observed revision. Unknown references are never guessed at.
+    /// observed revision. Unknown references are never guessed at. The service
+    /// rechecks each reference, so one that became valid again is kept.
     fn prune_missing(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.folders.as_ref() else {
             return;
         };
         let members = dialog.missing_members(id);
+        self.prune_missing_members(id, members, window, cx);
+    }
+
+    fn prune_missing_members(
+        &mut self,
+        id: Uuid,
+        members: Vec<FolderMember>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if members.is_empty() {
+            return;
+        }
         self.change_folders(
             FolderAction::PruneMissing { id, members },
             "Missing references removed from the folder.",
@@ -488,7 +528,7 @@ impl Popup {
 
     fn folder_browse(&self, dialog: &FolderDialog, p: Palette, cx: &Context<Self>) -> AnyElement {
         let mode = dialog.snapshot.mode_label();
-        let disabled = dialog.pending;
+        let disabled = dialog.pending || dialog.snapshot.issue.is_some();
         let mut content = col().gap_2().child(row().gap_2().child(self.control(
             label(
                 compact_action("folders-new", p, Partition::Neutral, disabled, cx),
@@ -770,7 +810,8 @@ impl Popup {
             .child(div().text_xs().text_color(p.muted).child(note));
         let member = entry.member.clone();
         let action_label = format!("{action} {name}");
-        let action_id = SharedString::from(format!("folder-member-{id}-{action_label}"));
+        let member_id = member_key(&entry.member);
+        let action_id = SharedString::from(format!("folder-member-{id}-{member_id}"));
         body = body.child(self.control(
             label(
                 compact_action(action_id.clone(), p, Partition::Neutral, !enabled, cx),
@@ -785,12 +826,18 @@ impl Popup {
             !enabled,
             None,
             cx,
-            move |this, window, cx| this.unfile(id, member.clone(), notice, window, cx),
+            move |this, window, cx| {
+                if missing {
+                    this.prune_missing_members(id, vec![member.clone()], window, cx);
+                } else {
+                    this.unfile(id, member.clone(), notice, window, cx);
+                }
+            },
         ));
         self.accessibility
             .group(
                 body,
-                format!("folder-member-{id}-{action_label}"),
+                format!("folder-member-{id}-{member_id}"),
                 name,
                 Role::Group,
             )
@@ -805,7 +852,7 @@ impl Popup {
         p: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let disabled = dialog.pending;
+        let disabled = dialog.pending || dialog.snapshot.issue.is_some();
         let primary = if id.is_some() {
             "Rename folder"
         } else {
@@ -878,7 +925,7 @@ impl Popup {
         p: Palette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let disabled = dialog.pending;
+        let disabled = dialog.pending || dialog.snapshot.issue.is_some();
         let target = dialog
             .snapshot
             .folder(id)

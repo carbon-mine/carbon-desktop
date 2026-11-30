@@ -51,12 +51,13 @@ pub(super) struct LibraryItem {
     pub member: FolderMember,
     pub name: String,
     pub detail: String,
-    search: String,
+    /// Lowercased fields searched independently, matching the Enter handler.
+    search: Vec<String>,
 }
 
 impl LibraryItem {
     pub(super) fn matches(&self, query: &str) -> bool {
-        query.is_empty() || self.search.contains(query)
+        query.is_empty() || self.search.iter().any(|field| field.contains(query))
     }
 }
 
@@ -76,7 +77,10 @@ pub(super) fn instance_items(profiles: &[Profile]) -> Vec<LibraryItem> {
                 },
                 profile.version.id()
             ),
-            search: format!("{} {}", profile.name, profile.version.id()).to_lowercase(),
+            search: vec![
+                profile.name.to_lowercase(),
+                profile.version.id().to_lowercase(),
+            ],
         })
         .collect()
 }
@@ -113,7 +117,10 @@ pub(super) fn world_items(worlds: &[LibraryWorld]) -> Vec<LibraryItem> {
                 },
                 name: world.display_name.clone(),
                 detail,
-                search: format!("{} {}", world.display_name, world.instance_name).to_lowercase(),
+                search: vec![
+                    world.display_name.to_lowercase(),
+                    world.instance_name.to_lowercase(),
+                ],
             }
         })
         .collect()
@@ -487,16 +494,17 @@ impl Launcher {
         .detach();
     }
 
-    /// Return one stored reference to the ungrouped list. This never deletes
-    /// the referenced profile, world directory or save.
-    pub(super) fn unfile_member(
+    /// Remove one reference a complete scan confirmed missing. The service
+    /// rechecks that it is still missing at the observed revision, so a
+    /// reference that became valid again is kept.
+    pub(super) fn prune_member(
         &mut self,
         folder: Uuid,
         member: FolderMember,
         cx: &mut Context<Self>,
     ) {
         self.change_folders(
-            FolderAction::Unfile {
+            FolderAction::PruneMissing {
                 id: folder,
                 members: vec![member],
             },
