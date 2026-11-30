@@ -732,8 +732,8 @@ impl Launcher {
         let weak = cx.weak_entity();
         let toggle = {
             let focus = focus.clone();
-            move |window: &mut Window, cx: &mut gpui::App| {
-                let _ = weak.update(cx, |this, cx| this.expand_folder(key, !expanded, cx));
+            move |expand: bool, window: &mut Window, cx: &mut gpui::App| {
+                let _ = weak.update(cx, |this, cx| this.expand_folder(key, expand, cx));
                 focus.focus(window);
             }
         };
