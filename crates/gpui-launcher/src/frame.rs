@@ -544,16 +544,19 @@ impl Launcher {
         let selected = self.surface == surface;
         let busy = self.popup.is_some() || self.picker_open;
         let id = SharedString::from(format!("surface-{name}"));
-        let ink = chrome.ink(busy);
+        // The Home pill sets its own foreground per state (selected chips are
+        // dark ink on a light chip); overriding it here painted a near-white
+        // glyph on the selected chip. Library's compact_action relies on the
+        // palette ink, so only that surface sets the label colour.
+        let mut label = div().child(if show_label { name } else { mark });
+        if !chrome.glass {
+            label = label.text_color(chrome.ink(busy));
+        }
         let button = chrome
             .button(p, id.clone(), selected, busy, cx)
             .min_w(px(if show_label { 72. } else { 32. }))
             .justify_center()
-            .child(
-                div()
-                    .text_color(ink)
-                    .child(if show_label { name } else { mark }),
-            );
+            .child(label);
         self.control(
             button,
             id,
