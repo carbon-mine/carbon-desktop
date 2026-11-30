@@ -12,16 +12,10 @@
   </p>
 </div>
 
-<table>
-  <tr>
-    <td><img src="docs/images/gpui-home.png" width="480" alt="Carbon Desktop Home showing recent instances and the selected instance in a wide window"></td>
-    <td><img src="https://carbon-mine.github.io/carbon-desktop/library-wide.png" width="480" alt="Carbon Desktop library showing local instances in a wide window"></td>
-  </tr>
-  <tr>
-    <td align="center"><em>Current Home in the GPUI edition, captured from the seeded native GPUI build.</em></td>
-    <td align="center"><em>A wide library view in the GPUI edition, captured automatically from the latest protected <code>main</code> build. See <a href="docs/readme-screenshots/README.md">README screenshots</a> for the pipeline, and the published <code>manifest.json</code> for the capture commit it came from.</em></td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/images/gpui-home.png" width="880" alt="Carbon Desktop Home showing recent instances and the selected instance in a wide window">
+</p>
+<p align="center"><em>Current Home in the GPUI edition, captured from the seeded native GPUI build.</em></p>
 
 ## What you can do
 
@@ -30,16 +24,22 @@
 - **Import a local modpack.** Review a Modrinth `.mrpack` before creating its own instance. Carbon copies the reviewed overrides and records any loader or dependencies still required.
 - **Use a desktop workspace.** The library and selected instance sit side by side in wide windows. At narrow widths, Back to library and Escape return to the instance list. The GPUI edition has native file pickers, keyboard navigation, and System, Light, and Dark appearance settings.
 
-<table>
-  <tr>
-    <td><img src="https://carbon-mine.github.io/carbon-desktop/library-compact.png" width="390" alt="Carbon Desktop library list in a compact window"></td>
-    <td><img src="https://carbon-mine.github.io/carbon-desktop/instance-compact.png" width="390" alt="Carbon Desktop selected instance details in a compact window"></td>
-  </tr>
-  <tr>
-    <td align="center">Search and select an instance.</td>
-    <td align="center">Review setup in the selected instance.</td>
-  </tr>
-</table>
+### Library workspace
+
+<p align="center">
+  <img src="https://carbon-mine.github.io/carbon-desktop/library-wide.png" width="860" alt="Carbon Desktop library showing local instances in a wide window">
+</p>
+<p align="center"><em>A wide library view in the GPUI edition, captured automatically from the latest protected <code>main</code> build. See <a href="docs/readme-screenshots/README.md">README screenshots</a> for the pipeline, and the published <code>manifest.json</code> for the capture commit it came from.</em></p>
+
+<p align="center">
+  <img src="https://carbon-mine.github.io/carbon-desktop/library-compact.png" width="506" alt="Carbon Desktop library list in a compact window">
+</p>
+<p align="center"><em>Search and select an instance in a narrow window.</em></p>
+
+<p align="center">
+  <img src="https://carbon-mine.github.io/carbon-desktop/instance-compact.png" width="506" alt="Carbon Desktop selected instance details in a compact window">
+</p>
+<p align="center"><em>Review setup for the selected instance in a narrow window.</em></p>
 
 *Compact screenshots are captured from the same protected `main` build, with the previously bundled `docs/images/gpui-*.png` screenshots kept in the repository if the published images are unavailable.*
 
