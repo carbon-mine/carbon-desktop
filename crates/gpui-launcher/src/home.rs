@@ -181,50 +181,14 @@ impl Launcher {
         )
     }
 
-    pub(super) fn surface_tabs(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
-        row()
-            .gap_1()
-            .child(self.surface_tab(p, Surface::Home, "Home", cx))
-            .child(self.surface_tab(p, Surface::Library, "Library", cx))
-            .into_any_element()
-    }
-
-    fn surface_tab(
-        &self,
-        _p: Palette,
-        surface: Surface,
-        name: &'static str,
-        cx: &Context<Self>,
-    ) -> accessibility::Semantic {
-        let selected = self.surface == surface;
-        let busy = self.popup.is_some() || self.picker_open;
-        let id = SharedString::from(format!("surface-{name}"));
-        let button = home_pill_button(id.clone(), selected, false, cx)
-            .min_w(px(72.))
-            .justify_center()
-            .when(busy, |button| button.cursor_default())
-            .child(name);
-        self.control(
-            button,
-            id,
-            name,
-            Role::Tab,
-            busy,
-            Some(selected),
-            cx,
-            move |this, window, cx| {
-                let origin = SharedString::from(format!("surface-{name}"));
-                this.show_surface_from(surface, Some(origin.clone().into()), window, cx);
-                this.accessibility.focus_button_after_paint(origin);
-            },
-        )
-    }
-
     /// Home is the ordinary first screen. It uses the selected personal
     /// profile, the real saved destination index and the shared account state.
+    /// The global chrome (brand, switcher, Back, account) lives in the shared
+    /// top frame, so Home paints only its scenery row here.
     pub(super) fn home_view(
         &self,
         p: Palette,
+        frame_height: f32,
         window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -273,13 +237,7 @@ impl Launcher {
                     .right_0()
                     .child(background),
             )
-            .child(self.home_hero(
-                p,
-                compact,
-                window.viewport_size().width < px(620.),
-                backdrop.clone(),
-                cx,
-            ))
+            .child(self.home_hero(p, compact, frame_height, backdrop.clone(), cx))
             .child(self.home_shelf(p, compact, shelf_height, backdrop, cx));
         self.accessibility
             .focus_group(home, "home", "Home", Role::Main, &self.home_focus)
@@ -290,36 +248,12 @@ impl Launcher {
         &self,
         p: Palette,
         compact: bool,
-        narrow_header: bool,
+        frame_height: f32,
         backdrop: BlurBackdrop,
         cx: &Context<Self>,
     ) -> AnyElement {
         let ink = Palette::read(Preference::Dark, gpui::WindowAppearance::Dark);
-        let identity = row().gap_2().child(icons::brand_mark(true, px(28.))).child(
-            div()
-                .text_size(px(19.))
-                .font_semibold()
-                .text_color(gpui::rgb(0xf4f4f4))
-                .child("Carbon Desktop"),
-        );
         let busy = self.popup.is_some() || self.picker_open;
-        let navigation =
-            row()
-                .gap_1()
-                .child(self.surface_tabs(ink, cx))
-                .when(!self.history.is_empty(), |bar| {
-                    bar.child(self.home_command(
-                        ink,
-                        "home-back",
-                        "Back",
-                        false,
-                        busy,
-                        cx,
-                        |this, window, cx| {
-                            this.history_back(window, cx);
-                        },
-                    ))
-                });
         let paused = self.artwork.playback.paused;
         let scenery_button = self.home_command(
             ink,
@@ -362,49 +296,13 @@ impl Launcher {
                     cx.notify();
                 },
             ));
-        let account = self.home_command(
-            ink,
-            "home-account",
-            self.account.read(cx).toolbar_label(),
-            false,
-            busy,
-            cx,
-            |launcher, window, cx| launcher.open_account(window, cx),
-        );
         let inset = home_inset(compact);
-        let mut scenery_button = Some(scenery_button);
-        let utilities = row()
-            .gap_1()
-            .children(if narrow_header {
-                None
-            } else {
-                scenery_button.take()
-            })
-            .when(!narrow_header, |r| r.child(playback_controls))
-            .child(
-                div()
-                    .pl(if narrow_header { px(0.) } else { px(8.) })
-                    .child(account),
-            );
         let heading = col()
             .flex_none()
-            .mt(px(if compact { 12. } else { 26. }))
+            .mt(px(home_heading_top(compact)))
             .mx(inset)
-            .gap(px(if compact { 16. } else { 20. }))
-            .child(
-                row()
-                    .justify_between()
-                    .gap_2()
-                    .child(identity)
-                    .child(utilities),
-            )
-            .child(
-                row()
-                    .justify_between()
-                    .child(navigation)
-                    .children(scenery_button),
-            );
-        let shade_height: f32 = if compact { 124. } else { 146. };
+            .child(row().gap_1().child(scenery_button).child(playback_controls));
+        let shade_height = home_shade_height(frame_height, compact);
         let header_shade = [
             (shade_height, rgba(0x0d11146e)),
             ((shade_height * 0.68).round(), rgba(0x0d111473)),
@@ -1295,7 +1193,7 @@ impl Launcher {
         self.show_surface_from(surface, None, window, cx)
     }
 
-    fn show_surface_from(
+    pub(super) fn show_surface_from(
         &mut self,
         surface: Surface,
         origin: Option<gpui::ElementId>,
@@ -1451,6 +1349,17 @@ impl Launcher {
 
 fn home_inset(compact: bool) -> gpui::Pixels {
     px(if compact { 12. } else { 30. })
+}
+
+/// Top margin of the single Home scenery-controls row under the shared frame.
+fn home_heading_top(compact: bool) -> f32 {
+    if compact { 8. } else { 14. }
+}
+
+/// Home's shade continues the shared frame band and covers the one scenery row
+/// that replaced the old identity and navigation rows.
+fn home_shade_height(frame_height: f32, compact: bool) -> f32 {
+    frame_height + home_heading_top(compact) + 32. + if compact { 16. } else { 24. }
 }
 
 fn home_shelf_height(window: &Window) -> f32 {
@@ -1648,6 +1557,25 @@ fn recents_row_colors(glass: ShelfGlass, selected: bool) -> [Rgba; 3] {
     }
 }
 
+/// The shared frame's Home band reuses the hero glass tint, rim and divider so
+/// Home keeps one surface treatment (CDESK-113 Slice 1).
+pub(super) fn frame_glass() -> (Rgba, Rgba, Rgba) {
+    let glass = ShelfGlass::for_palette(Palette::read(
+        Preference::Dark,
+        gpui::WindowAppearance::Dark,
+    ));
+    (glass.tint, glass.top_border, glass.divider)
+}
+
+/// Ink for controls on the Home glass band; the hero pills use the same values.
+pub(super) fn glass_ink() -> Rgba {
+    rgba(0xf6f7f9ff)
+}
+
+pub(super) fn glass_ink_disabled() -> Rgba {
+    rgba(0x9ca3afff)
+}
+
 fn home_recents_button(
     id: impl Into<gpui::ElementId>,
     selected: bool,
@@ -1676,7 +1604,7 @@ fn home_recents_button(
         .when(!disabled, |button| button.cursor_pointer())
 }
 
-fn home_pill_button(
+pub(super) fn home_pill_button(
     id: impl Into<gpui::ElementId>,
     selected: bool,
     disabled: bool,
@@ -1700,7 +1628,7 @@ fn home_pill_button(
             rgba(0x10131880),
             rgba(0x10131880),
             rgba(0xffffff22),
-            rgba(0x9ca3afff),
+            glass_ink_disabled(),
         )
     } else {
         (
@@ -1708,7 +1636,7 @@ fn home_pill_button(
             rgba(0x1b2028db),
             rgba(0x272d38eb),
             rgba(0xffffff42),
-            rgba(0xf6f7f9ff),
+            glass_ink(),
         )
     };
     let variant = ButtonCustomVariant::new(cx)
@@ -1807,6 +1735,13 @@ mod tests {
         assert_eq!(home_shelf_height_for(400.), 96.);
         assert_eq!(home_shelf_height_for(720.), 158.4);
         assert_eq!(home_shelf_height_for(2000.), 166.);
+    }
+
+    #[test]
+    fn the_hero_shade_covers_the_shared_frame_and_the_one_controls_row() {
+        assert_eq!(home_shade_height(40., false), 110.);
+        assert_eq!(home_shade_height(40., true), 96.);
+        assert_eq!(home_shade_height(36., true), 92.);
     }
 
     #[test]

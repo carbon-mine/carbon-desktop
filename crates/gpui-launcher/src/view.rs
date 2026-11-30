@@ -98,31 +98,6 @@ impl Launcher {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The toolbar binds its independent icon, text, and command state in one call."
-    )]
-    pub(super) fn toolbar_command(
-        &self,
-        p: Palette,
-        id: &'static str,
-        text: &'static str,
-        icon: Icon,
-        disabled: bool,
-        cx: &Context<Self>,
-        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> accessibility::Semantic {
-        let ink = if disabled { p.muted } else { p.ink };
-        let button = compact_action(id, p, Partition::Neutral, disabled, cx).child(
-            row()
-                .gap_2()
-                .text_color(ink)
-                .child(icon.render(px(14.), ink))
-                .child(text),
-        );
-        self.control(button, id, text, Role::Button, disabled, None, cx, action)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn control<F>(
         &self,
@@ -2728,8 +2703,6 @@ impl Render for Launcher {
         }
         self.frame_ready(window);
         let narrow = is_narrow(window);
-        let account = self.account.read(cx);
-        let account_name = account.active_account().map(|active| active.name.clone());
         let have_detail = if self.review {
             self.selected_fixture().is_some()
         } else {
@@ -2773,6 +2746,10 @@ impl Render for Launcher {
             Some(name) if !inline_activity => format!("{name} · {activity}"),
             _ => activity,
         };
+        // The frame pill is additive: it shows live status where the row has
+        // room, and the Activity footer keeps the full status at every width.
+        let frame_activity = (self.task.is_some() || self.fixture_task.is_some())
+            .then(|| SharedString::from(activity.clone()));
         let footer_meter = self
             .task
             .as_ref()
@@ -2780,7 +2757,10 @@ impl Render for Launcher {
             .filter(|task| !inline_activity && !task.activity.cancel.load(Ordering::Acquire));
         let stack_activity = narrow && footer_meter.is_some();
         let body: AnyElement = if self.surface == Surface::Home {
-            self.home_view(p, window, cx)
+            let frame_height = frame::frame_height(frame::FrameBreakpoint::from_width(f32::from(
+                window.viewport_size().width,
+            )));
+            self.home_view(p, frame_height, window, cx)
         } else {
             div()
                 .flex()
@@ -2914,106 +2894,7 @@ impl Render for Launcher {
             .on_action(
                 cx.listener(|this, _: &FocusActivity, win, _| this.activity_focus.focus(win)),
             )
-            .when(self.surface == Surface::Library, |shell| {
-                shell.child(
-                    row()
-                        .flex_wrap()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(p.stroke)
-                        .child(
-                            row()
-                                .gap_2()
-                                .pr_1()
-                                .child(icons::brand_mark(p.dark, px(24.)))
-                                .when(!narrow, |brand| {
-                                    brand.child(div().font_semibold().child("Carbon Desktop"))
-                                }),
-                        )
-                        .child(self.surface_tabs(p, cx))
-                        .when(!self.history.is_empty(), |bar| {
-                            bar.child(self.command(
-                                p,
-                                "history-back",
-                                "Back",
-                                false,
-                                self.popup.is_some(),
-                                cx,
-                                |this, window, cx| {
-                                    if !this.history_back(window, cx) {
-                                        this.root_focus.focus(window);
-                                    }
-                                },
-                            ))
-                        })
-                        .child(div().flex_none().w(px(1.)).h(px(20.)).bg(p.stroke))
-                        .child(self.toolbar_command(
-                            p,
-                            "new",
-                            "New instance",
-                            Icon::Add,
-                            self.busy(),
-                            cx,
-                            |this, win, cx| this.editor(popup::Mode::Create, win, cx),
-                        ))
-                        .child(self.command(
-                            p,
-                            "app-settings",
-                            "App settings",
-                            false,
-                            self.popup.is_some() || self.picker_open,
-                            cx,
-                            |this, window, cx| this.open_settings(window, cx),
-                        ))
-                        .when(cfg!(target_os = "linux"), |bar| {
-                            bar.child(self.command(
-                                p,
-                                "file-menu",
-                                "File",
-                                false,
-                                self.popup.is_some(),
-                                cx,
-                                |this, win, cx| this.open_shell_menu(shell::Page::File, win, cx),
-                            ))
-                            .child(self.command(
-                                p,
-                                "view-menu",
-                                "View",
-                                false,
-                                self.popup.is_some(),
-                                cx,
-                                |this, win, cx| this.open_shell_menu(shell::Page::View, win, cx),
-                            ))
-                        })
-                        .child(div().flex_1())
-                        .when_some(account_name.filter(|_| !narrow), |bar, name| {
-                            bar.child(
-                                self.accessibility.text(
-                                    div()
-                                        .max_w(px(155.))
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(p.muted)
-                                        .child(name.clone()),
-                                    "active-account-name",
-                                    name,
-                                    Role::Label,
-                                ),
-                            )
-                        })
-                        .child(self.toolbar_command(
-                            p,
-                            "microsoft-account",
-                            account.toolbar_label(),
-                            Icon::Account,
-                            self.popup.is_some() || self.picker_open,
-                            cx,
-                            |this, window, cx| this.open_account(window, cx),
-                        )),
-                )
-            })
+            .child(self.top_frame(p, frame_activity, window, cx))
             .child(body)
             .child(
                 self.accessibility.focus_group(

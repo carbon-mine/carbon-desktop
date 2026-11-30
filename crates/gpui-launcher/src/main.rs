@@ -9,6 +9,9 @@ mod data;
 #[cfg(feature = "dev-account-simulation")]
 mod dev_account_simulation;
 mod dev_fixtures;
+/// One shared top frame row for Home and Library (CDESK-113 Slice 1). Window
+/// options, sizing and DPI policy stay in this file and are not affected.
+mod frame;
 mod home_playback;
 #[cfg(windows)]
 mod official_launcher;
