@@ -2,101 +2,103 @@
   "version": 1,
   "views": [
     {
-      "id": "riverside",
-      "family": "riverside",
-      "name": "Riverside Mill",
-      "poster": "riverside.jpg",
-      "frames": "riverside.frames",
-      "fps": 30,
-      "attribution": "Carbon original scene. Sky: Greg Zaal and Jarod Guest, Poly Haven (CC0). Wood grain: Dimitrios Savva, Poly Haven (CC0).",
-      "bake": {
-        "source": "riverside",
-        "camera": "scenic"
-      },
+      "id": "tuscany-villas",
+      "family": "tuscany-hills",
+      "name": "Tuscany Villas",
+      "poster": "tuscany-villas.jpg",
+      "frames": "tuscany-villas.frames",
+      "fps": 10,
+      "attribution": "Tuscany Hills by Zynnphony (XML by zzuf), CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Photon Shader preset, Falling Leaves, Subtle Effects, Particular, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
       "playback": "loop"
     },
     {
-      "id": "farmland",
-      "family": "farmland",
-      "name": "Dewfall Farm",
-      "poster": "farmland.jpg",
-      "frames": "farmland.frames",
-      "fps": 30,
-      "attribution": "Carbon original scene. Sky: Greg Zaal and Jarod Guest, Poly Haven (CC0). Wood grain: Dimitrios Savva, Poly Haven (CC0).",
-      "bake": {
-        "source": "farmland",
-        "camera": "scenic"
-      },
+      "id": "tuscany-hills",
+      "family": "tuscany-hills",
+      "name": "Tuscany Vineyards",
+      "poster": "tuscany-hills.jpg",
+      "frames": "tuscany-hills.frames",
+      "fps": 10,
+      "attribution": "Tuscany Hills by Zynnphony (XML by zzuf), CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Complementary Unbound + Euphoria Patches preset, Falling Leaves, Subtle Effects, Particular, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
       "playback": "loop"
     },
     {
-      "id": "alpine",
-      "family": "alpine",
-      "name": "Alpine Lake",
-      "poster": "alpine.jpg",
-      "frames": "alpine.frames",
-      "fps": 30,
-      "attribution": "Carbon original scene. Sky: Greg Zaal and Jarod Guest, Poly Haven (CC0). Wood grain: Dimitrios Savva, Poly Haven (CC0).",
-      "bake": {
-        "source": "alpine",
-        "camera": "scenic"
-      },
+      "id": "cherry-plaza",
+      "family": "cherry-city",
+      "name": "Cherry Blossom Plaza",
+      "poster": "cherry-plaza.jpg",
+      "frames": "cherry-plaza.frames",
+      "fps": 10,
+      "attribution": "Cherry City by minuyo and Alphaboy98yt (XML by Eliminate), CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Complementary Unbound + Euphoria Patches preset, Falling Leaves, Subtle Effects, Particular, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
       "playback": "loop"
     },
     {
-      "id": "marsh",
-      "family": "marsh",
-      "name": "Willow Marsh",
-      "poster": "marsh.jpg",
-      "frames": "marsh.frames",
-      "fps": 30,
-      "attribution": "Carbon original scene. Sky: Greg Zaal and Jarod Guest, Poly Haven (CC0). Wood grain: Dimitrios Savva, Poly Haven (CC0).",
-      "bake": {
-        "source": "marsh",
-        "camera": "scenic"
-      },
+      "id": "cherry-avenue",
+      "family": "cherry-city",
+      "name": "Cherry Blossom Avenue",
+      "poster": "cherry-avenue.jpg",
+      "frames": "cherry-avenue.frames",
+      "fps": 10,
+      "attribution": "Cherry City by minuyo and Alphaboy98yt (XML by Eliminate), CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Photon Shader preset, Falling Leaves, Subtle Effects, Particular, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
       "playback": "loop"
     },
     {
-      "id": "orchard",
-      "family": "orchard",
-      "name": "Cider Orchard",
-      "poster": "orchard.jpg",
-      "frames": "orchard.frames",
-      "fps": 30,
-      "attribution": "Carbon original scene. Sky: Greg Zaal and Jarod Guest, Poly Haven (CC0). Wood grain: Dimitrios Savva, Poly Haven (CC0).",
-      "bake": {
-        "source": "orchard",
-        "camera": "scenic"
-      },
+      "id": "kingdom-keep",
+      "family": "kingdom",
+      "name": "Kingdom North Keep",
+      "poster": "kingdom-keep.jpg",
+      "frames": "kingdom-keep.frames",
+      "fps": 10,
+      "attribution": "Kingdom by MCFilms and dennisbuilds, CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Photon Shader preset, Falling Leaves, Subtle Effects, Particular, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
       "playback": "loop"
     },
     {
-      "id": "riverside-overhead",
-      "family": "riverside",
-      "name": "Riverside Mill · Overhead",
-      "poster": "riverside-overhead.jpg",
-      "frames": "riverside-overhead.frames",
-      "fps": 30,
-      "attribution": "Carbon original scene. Sky: Greg Zaal and Jarod Guest, Poly Haven (CC0). Wood grain: Dimitrios Savva, Poly Haven (CC0).",
-      "bake": {
-        "source": "riverside",
-        "camera": "overhead"
-      },
+      "id": "kingdom-courtyard",
+      "family": "kingdom",
+      "name": "Kingdom Twilight Keep",
+      "poster": "kingdom-courtyard.jpg",
+      "frames": "kingdom-courtyard.frames",
+      "fps": 10,
+      "attribution": "Kingdom by MCFilms and dennisbuilds, CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Complementary Unbound + Euphoria Patches preset, Falling Leaves, Subtle Effects, Particular, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
       "playback": "loop"
     },
     {
-      "id": "farmland-overhead",
-      "family": "farmland",
-      "name": "Dewfall Farm · Overhead",
-      "poster": "farmland-overhead.jpg",
-      "frames": "farmland-overhead.frames",
-      "fps": 30,
-      "attribution": "Carbon original scene. Sky: Greg Zaal and Jarod Guest, Poly Haven (CC0). Wood grain: Dimitrios Savva, Poly Haven (CC0).",
-      "bake": {
-        "source": "farmland",
-        "camera": "overhead"
-      },
+      "id": "mistral-canyon",
+      "family": "mistral-bay",
+      "name": "Mistral Bay Canyon",
+      "poster": "mistral-canyon.jpg",
+      "frames": "mistral-canyon.frames",
+      "fps": 10,
+      "attribution": "Mistral Bay by Juiceswl (XML by _Pear), CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Complementary Unbound + Euphoria Patches preset, Falling Leaves, Subtle Effects, Particular, Wakes, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
+      "playback": "loop"
+    },
+    {
+      "id": "mistral-lagoon",
+      "family": "mistral-bay",
+      "name": "Mistral Lagoon Overlook",
+      "poster": "mistral-lagoon.jpg",
+      "frames": "mistral-lagoon.frames",
+      "fps": 10,
+      "attribution": "Mistral Bay by Juiceswl (XML by _Pear), CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Photon Shader preset, Falling Leaves, Subtle Effects, Particular, Wakes, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
+      "playback": "loop"
+    },
+    {
+      "id": "nordic-fjord",
+      "family": "nordic-village",
+      "name": "Nordic Fjord Harbor",
+      "poster": "nordic-fjord.jpg",
+      "frames": "nordic-fjord.frames",
+      "fps": 10,
+      "attribution": "Nordic Village by killtrixy, k6ren, and Tundren (XML by Javg_), CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Photon Shader preset, Falling Leaves, Subtle Effects, Particular, Wakes, and Better Leaves; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
+      "playback": "loop"
+    },
+    {
+      "id": "hobbit-gorge",
+      "family": "hobbit-hill",
+      "name": "Hobbit Hill Gorge",
+      "poster": "hobbit-gorge.jpg",
+      "frames": "hobbit-gorge.frames",
+      "fps": 10,
+      "attribution": "Hobbit Hill by Kurbi_ (with samschaap, Cazadorian, and Technodono), CC BY-SA 4.0 via OvercastCommunity/CommunityMaps. Rendered in Fabric 1.21.1 with Sodium, Iris, the Complementary Unbound + Euphoria Patches preset, Falling Leaves, Subtle Effects, Particular, and Better Leaves; the world's default Bliss v2.1.2 shader is credited as a possible fallback; captured at 3840x2160, adapted to the 2560x1440 package and 960x540 bundled frames. Source: https://github.com/OvercastCommunity/CommunityMaps. Licence: https://creativecommons.org/licenses/by-sa/4.0/. See NOTICE.md.",
       "playback": "loop"
     }
   ]
