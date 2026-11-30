@@ -173,6 +173,27 @@ jobs:
         if: matrix.platform == 'Windows x64'
         run: '"$PYTHON" scripts/check-gpui-startup.py "target/$CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"'
 
+      - name: Verify the native accessibility tree
+        if: matrix.platform == 'Windows x64'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          GPUI_DISABLE_DIRECT_COMPOSITION: '1'
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP 'a11y-windows'
+          ./scripts/check-gpui-uia.ps1 -Executable "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe" -EvidenceDirectory $evidence
+          Get-ChildItem -LiteralPath $evidence -File | Select-Object -ExpandProperty Name
+
+      - name: Upload the native accessibility evidence
+        if: failure() && matrix.platform == 'Windows x64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: a11y-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/a11y-windows
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+
       - name: Test the locked Rust workspace
         run: cargo test --locked --workspace
 

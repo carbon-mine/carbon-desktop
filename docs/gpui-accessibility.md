@@ -17,6 +17,8 @@ cargo build --locked -p carbon-desktop-gpui
 ./scripts/check-gpui-uia.ps1 -Executable ./target/debug/carbon-desktop-gpui.exe -EvidenceDirectory ./.artifacts/a11y-windows
 ```
 
+The Windows x64 `Desktop CI` job runs the same script on every pull request, merge group and main push against the disposable comparison library, with `GPUI_DISABLE_DIRECT_COMPOSITION=1` set as in the startup smoke. The tree dumps are uploaded as a seven-day artifact only when the step fails. The Linux AT-SPI script stays a manual check because hosted runners have no AT-SPI graphical session.
+
 The Windows smoke pass on the integrated native shell exposed 122 descendants in the initial launcher UIA tree and 11 in the separate editor. The external test observed actual search focus and value changes, filtered and selected instance 099, invoked the editor, observed a validation alert and saved one disposable profile. Exact node counts can change as the visible controls change.
 
 The Linux integration script requires a graphical desktop session and its AT-SPI bus, plus Python 3 with GObject introspection bindings for Atspi.
