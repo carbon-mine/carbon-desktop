@@ -150,7 +150,21 @@ jobs:
 
       - name: Install the Rust toolchain
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          # static.rust-lang.org has intermittently failed DNS/connect lookups on
+          # hosted runners, which failed a whole matrix job before any project
+          # code ran. Retry the pinned install only; verification below still
+          # fails the job if the toolchain is wrong.
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::rustup toolchain install failed after $attempt attempts"
+              exit 1
+            fi
+            echo "rustup toolchain install failed (attempt $attempt); retrying in $((attempt * 15))s" >&2
+            sleep $((attempt * 15))
+          done
           rustc --version --verbose
           cargo --version
           echo "GitHub runner architecture: $RUNNER_ARCH"
