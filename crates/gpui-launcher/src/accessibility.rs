@@ -7,8 +7,8 @@ use accesskit::{
 use accesskit::{ActionHandler, ActivationHandler};
 use gpui::{
     AnyElement, App, Bounds, Context, Element, ElementId, Entity, EntityInputHandler, FocusHandle,
-    Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render, Window,
-    px,
+    Focusable, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Point, Render,
+    Window, px,
 };
 use gpui_component::input::InputState;
 use std::{
@@ -586,6 +586,9 @@ impl Element for Semantic {
                 };
                 let focus = focus.clone();
                 let scroll = self.scroll_on_focus.clone();
+                // Requests may be queued before the next paint. Track how far the scroller has
+                // moved since these bounds were painted so a repeat request is a no-op.
+                let painted_offset = scroll.as_ref().map(|scroll| scroll.offset().y);
                 frame.routes.insert(
                     id,
                     Rc::new(move |request, window, cx| {
@@ -597,10 +600,18 @@ impl Element for Semantic {
                                 focus.focus(window);
                             }
                         } else if request.action == Action::ScrollIntoView {
-                            if let Some(scroll) = &scroll {
-                                let dy = reveal_delta(bounds, scroll.bounds());
+                            if let (Some(scroll), Some(painted)) = (&scroll, painted_offset) {
+                                let offset = scroll.offset();
+                                let target = Bounds::new(
+                                    Point::new(
+                                        bounds.origin.x,
+                                        bounds.origin.y + offset.y - painted,
+                                    ),
+                                    bounds.size,
+                                );
+                                let dy = reveal_delta(target, scroll.bounds());
                                 if dy != px(0.) {
-                                    let mut offset = scroll.offset();
+                                    let mut offset = offset;
                                     offset.y += dy;
                                     scroll.set_offset(offset);
                                     window.refresh();
@@ -780,6 +791,11 @@ fn scalar_index(text: &str, utf16_offset: usize) -> usize {
 
 /// Minimal vertical scroll that brings a row fully inside the scroller viewport.
 fn reveal_delta(target: Bounds<Pixels>, viewport: Bounds<Pixels>) -> Pixels {
+    // A row taller than the viewport cannot fit. Align its top so a repeated
+    // request is a no-op instead of alternating between the two edges.
+    if target.size.height >= viewport.size.height {
+        return viewport.top() - target.top();
+    }
     if target.top() < viewport.top() {
         viewport.top() - target.top()
     } else if target.bottom() > viewport.bottom() {
@@ -836,5 +852,8 @@ mod tests {
     #[test]
     fn a_tall_row_aligns_its_top_when_it_cannot_fit() {
         assert_eq!(reveal_delta(band(-10., 400.), band(0., 200.)), px(10.));
+        assert_eq!(reveal_delta(band(500., 400.), band(0., 200.)), px(-500.));
+        // A row already covering the viewport is already as visible as it can be.
+        assert_eq!(reveal_delta(band(0., 400.), band(0., 200.)), px(0.));
     }
 }
