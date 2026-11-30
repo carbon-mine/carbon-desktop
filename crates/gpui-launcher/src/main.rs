@@ -15,6 +15,7 @@ mod official_launcher;
 use carbon_desktop_gpui::scenery;
 mod home;
 mod icons;
+mod layout;
 mod library_folders;
 mod motion;
 mod popup;
