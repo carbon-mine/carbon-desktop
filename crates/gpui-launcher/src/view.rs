@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 use super::*;
 use accesskit::Role;
+use carbon_profiles::{FolderMember, MemberResolution};
 use carbon_runtime::RuntimeStatus;
 use carbon_store::{Generation, Phase};
 use gpui::{AnyElement, SharedString, div};
@@ -10,6 +11,10 @@ use gpui_component::{
     input::Input,
 };
 use icons::Icon;
+use library_folders::{
+    FolderKey, FolderRequest, GroupedLibrary, LibraryItem, RecoveryRef, Section, reorder_target,
+    scope_label,
+};
 use std::rc::Rc;
 use theme::{
     Palette, Partition, compact_action, label as control_label, partition, partition_strip,
@@ -158,8 +163,9 @@ impl Launcher {
 
     fn sidebar(&self, p: Palette, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let entries: Vec<AnyElement> = if self.review {
-            self.fixtures
+        let (entries, empty_label, empty) = if self.review {
+            let entries: Vec<AnyElement> = self
+                .fixtures
                 .iter()
                 .flat_map(|store| &store.instances)
                 .filter(|profile| profile.name.to_lowercase().contains(&query))
@@ -180,92 +186,12 @@ impl Launcher {
                         move |this, _, _| this.choose_fixture(id),
                     )
                 })
-                .collect()
-        } else if self.library_mode == LibraryMode::Worlds {
-            self.worlds
-                .as_ref()
-                .map(|worlds| {
-                    worlds
-                        .worlds
-                        .iter()
-                        .filter(|world| {
-                            query.is_empty()
-                                || world.display_name.to_lowercase().contains(&query)
-                                || world.instance_name.to_lowercase().contains(&query)
-                        })
-                        .map(|world| {
-                            let world_id = world.id.clone();
-                            let element_id = format!("world-{}", world.id.key());
-                            let selected = self.selected_world.as_ref() == Some(&world.id);
-                            let icon = self
-                                .profiles
-                                .iter()
-                                .find(|profile| profile.id == world.id.instance)
-                                .map(|profile| {
-                                    Icon::Builtin(carbon_profiles::icons::displayed(profile))
-                                })
-                                .unwrap_or(Icon::Instance);
-                            let source = match world.backing {
-                                carbon_profiles::WorldBacking::Local => "Local",
-                                carbon_profiles::WorldBacking::Imported => "Imported",
-                                carbon_profiles::WorldBacking::ServerBound => "Server-bound",
-                                carbon_profiles::WorldBacking::Managed => "Managed",
-                            };
-                            let mut subtitle = format!(
-                                "{} · {} · Minecraft {}{}",
-                                world.instance_name,
-                                source,
-                                world.version,
-                                world
-                                    .loader
-                                    .as_ref()
-                                    .map_or_else(String::new, |loader| { format!(" · {loader}") })
-                            );
-                            if world.issue.is_some() {
-                                subtitle.push_str(" · Save scan needs attention");
-                            }
-                            self.entry(
-                                element_id,
-                                world.display_name.clone(),
-                                subtitle,
-                                selected,
-                                icon,
-                                p,
-                                cx,
-                                move |this, _, cx| this.select_world(world_id.clone(), cx),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+                .collect();
+            let empty = entries.is_empty();
+            (entries, "No fixtures", empty)
         } else {
-            self.profiles
-                .iter()
-                .filter(|profile| matches_profile_query(profile, &query))
-                .map(|profile| {
-                    let id = profile.id;
-                    self.entry(
-                        format!("profile-{id}"),
-                        profile.name.clone(),
-                        format!(
-                            "{} {}",
-                            if profile.imported_pack.is_some() {
-                                "Modpack · Minecraft"
-                            } else {
-                                "Vanilla"
-                            },
-                            profile.version.id()
-                        ),
-                        Some(id) == self.personal,
-                        Icon::Builtin(carbon_profiles::icons::displayed(profile)),
-                        p,
-                        cx,
-                        move |this, _, cx| this.select_personal(id, cx),
-                    )
-                })
-                .collect()
+            self.library_rail(&query, p, cx)
         };
-        let empty = entries.is_empty();
         let count = if self.review {
             self.fixtures
                 .as_ref()
@@ -281,21 +207,6 @@ impl Launcher {
             "Local worlds"
         } else {
             "Local instances"
-        };
-        let empty_label = if self.review {
-            "No fixtures"
-        } else if self.library_mode == LibraryMode::Worlds && self.worlds_loading {
-            "Reading local worlds…"
-        } else if self.library_mode == LibraryMode::Worlds {
-            if query.is_empty() {
-                "No local worlds"
-            } else {
-                "No matching worlds"
-            }
-        } else if query.is_empty() {
-            "No instances"
-        } else {
-            "No matching instances"
         };
         let sidebar = col()
             .relative()
@@ -331,6 +242,7 @@ impl Launcher {
                 false,
                 cx,
             )))
+            .when(!self.review, |rail| rail.child(self.folders_command(p, cx)))
             .child(
                 self.accessibility.group(
                     col()
@@ -524,6 +436,440 @@ impl Launcher {
             },
         )
         .into_any_element()
+    }
+
+    /// Create and manage controls above the library list. A corrupt folder
+    /// file keeps the flat list and disables writes that could not preserve it.
+    fn folders_command(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
+        let available = self.folders.is_some() && self.folders_issue.is_none();
+        let any = self
+            .folders
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.folders.is_empty());
+        row()
+            .w_full()
+            .flex_wrap()
+            .gap_2()
+            .px_3()
+            .pb_2()
+            .child(self.control(
+                control_label(
+                    compact_action("new-folder", p, Partition::Neutral, !available, cx),
+                    "New folder",
+                    p,
+                    Partition::Neutral,
+                    !available,
+                ),
+                "new-folder",
+                "New folder",
+                Role::Button,
+                !available,
+                None,
+                cx,
+                |this, window, cx| this.open_folder_dialog(FolderRequest::Create, window, cx),
+            ))
+            .when(any, |rail| {
+                rail.child(self.control(
+                    control_label(
+                        compact_action("manage-folders", p, Partition::Neutral, !available, cx),
+                        "Folders…",
+                        p,
+                        Partition::Neutral,
+                        !available,
+                    ),
+                    "manage-folders",
+                    "Manage folders",
+                    Role::Button,
+                    !available,
+                    None,
+                    cx,
+                    |this, window, cx| {
+                        this.open_folder_dialog(FolderRequest::Manage(None), window, cx)
+                    },
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// The grouped library rail. Folder headings always paint, the ungrouped
+    /// section is always last, and every stored reference stays reachable.
+    fn library_rail(
+        &self,
+        query: &str,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> (Vec<AnyElement>, &'static str, bool) {
+        let worlds = self.library_mode == LibraryMode::Worlds;
+        let empty_label = if worlds && self.worlds_loading {
+            "Reading local worlds…"
+        } else if worlds && query.is_empty() {
+            "No local worlds"
+        } else if worlds {
+            "No matching worlds"
+        } else if query.is_empty() {
+            "No instances"
+        } else {
+            "No matching instances"
+        };
+        let Some((items, grouped)) = self.grouped_library(query) else {
+            return (Vec::new(), empty_label, true);
+        };
+        let heads: Vec<FocusHandle> = grouped
+            .sections
+            .iter()
+            .map(|section| self.heading_focus(section.key, cx))
+            .collect();
+        let icons: std::collections::HashMap<Uuid, Icon> = self
+            .profiles
+            .iter()
+            .map(|profile| {
+                (
+                    profile.id,
+                    Icon::Builtin(carbon_profiles::icons::displayed(profile)),
+                )
+            })
+            .collect();
+        let mut entries = Vec::new();
+        if let Some(issue) = &self.folders_issue {
+            entries.push(
+                self.accessibility
+                    .text(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(p.warning)
+                            .child(issue.clone()),
+                        "folders-issue",
+                        issue.clone(),
+                        Role::Alert,
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (position, section) in grouped.sections.iter().enumerate() {
+            entries.push(self.folder_heading(&grouped, section, &heads, position, p, cx));
+            if !section.expanded {
+                continue;
+            }
+            if section.members == 0 {
+                let label = if section.is_ungrouped() {
+                    empty_label
+                } else {
+                    "Empty folder"
+                };
+                entries.push(
+                    self.accessibility
+                        .text(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(label),
+                            format!("folder-empty-{}", folder_key_id(section.key)),
+                            label,
+                            Role::Label,
+                        )
+                        .into_any_element(),
+                );
+                continue;
+            }
+            for index in &section.items {
+                entries.push(self.library_row(&items[*index], &icons, p, cx));
+            }
+            for reference in &section.references {
+                entries.push(self.recovery_row(section, reference, p, cx));
+            }
+        }
+        if !query.is_empty() && grouped.matches() == 0 {
+            entries.push(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_color(p.muted)
+                    .child(empty_label)
+                    .into_any_element(),
+            );
+        }
+        // Headings always paint, so the flat empty placeholder is not repeated.
+        (entries, empty_label, false)
+    }
+
+    fn library_row(
+        &self,
+        item: &LibraryItem,
+        icons: &std::collections::HashMap<Uuid, Icon>,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        match &item.member {
+            FolderMember::World {
+                instance,
+                directory,
+            } => {
+                let selected = self
+                    .selected_world
+                    .as_ref()
+                    .is_some_and(|id| id.instance == *instance && id.directory == *directory);
+                let icon = icons.get(instance).copied().unwrap_or(Icon::Instance);
+                let world_id = WorldId::new(*instance, directory.clone());
+                let element_id = format!("world-{}", world_id.key());
+                self.entry(
+                    element_id,
+                    item.name.clone(),
+                    item.detail.clone(),
+                    selected,
+                    icon,
+                    p,
+                    cx,
+                    move |this, _, cx| this.select_world(world_id.clone(), cx),
+                )
+            }
+            FolderMember::Instance { id } => {
+                let id = *id;
+                let icon = icons.get(&id).copied().unwrap_or(Icon::Instance);
+                self.entry(
+                    format!("profile-{id}"),
+                    item.name.clone(),
+                    item.detail.clone(),
+                    Some(id) == self.personal,
+                    icon,
+                    p,
+                    cx,
+                    move |this, _, cx| this.select_personal(id, cx),
+                )
+            }
+        }
+    }
+
+    /// A disclosure heading. Enter or Space toggles, Left collapses, Right
+    /// expands, Home/End move within the folder list, F2 renames, and
+    /// Ctrl+Up/Ctrl+Down reorder. Focus never leaves the heading.
+    fn folder_heading(
+        &self,
+        grouped: &GroupedLibrary,
+        section: &Section,
+        heads: &[FocusHandle],
+        position: usize,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let key = section.key;
+        let expanded = section.expanded;
+        let label = grouped.heading(section);
+        let count = section.items.len() + section.references.len();
+        let available = self.folders.is_some() && self.folders_issue.is_none();
+        let focus = heads[position].clone();
+        let first = heads.first().cloned();
+        let last = heads.last().cloned();
+        let folder = key.folder_id();
+        let order = self.scope_order(key);
+        let caret = if expanded { "▾" } else { "▸" };
+        let head = row()
+            .id(SharedString::from(format!(
+                "folder-head-{}",
+                folder_key_id(key)
+            )))
+            .flex_1()
+            .min_w_0()
+            .h(px(30.))
+            .gap_2()
+            .px_2()
+            .cursor_pointer()
+            .track_focus(&focus)
+            .hover(|style| style.bg(p.layer))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus(|style| style.border_color(p.accent))
+            .on_click(cx.listener({
+                let focus = focus.clone();
+                move |this, _, window, cx| {
+                    this.expand_folder(key, !expanded, cx);
+                    focus.focus(window);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" | "space" => this.expand_folder(key, !expanded, cx),
+                        "left" => this.expand_folder(key, false, cx),
+                        "right" => this.expand_folder(key, true, cx),
+                        "home" => {
+                            if let Some(target) = &first {
+                                target.focus(window);
+                            }
+                        }
+                        "end" => {
+                            if let Some(target) = &last {
+                                target.focus(window);
+                            }
+                        }
+                        "f2" => {
+                            if let Some(id) = folder {
+                                this.open_folder_dialog(FolderRequest::Rename(id), window, cx);
+                            }
+                        }
+                        "up" | "down" if event.keystroke.modifiers.control => {
+                            let Some(id) = folder else { return };
+                            let Some((index, len)) = order else { return };
+                            let delta = if event.keystroke.key == "up" { -1 } else { 1 };
+                            if let Some(target) = reorder_target(index, len, delta) {
+                                this.reorder_folder(id, target, cx);
+                            }
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(div().w(px(10.)).text_color(p.muted).child(caret))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_semibold()
+                    .child(section.label.clone()),
+            )
+            .child(div().text_xs().text_color(p.muted).child(count.to_string()));
+        let weak = cx.weak_entity();
+        let toggle = {
+            let focus = focus.clone();
+            move |expand: bool, window: &mut Window, cx: &mut gpui::App| {
+                let _ = weak.update(cx, |this, cx| this.expand_folder(key, expand, cx));
+                focus.focus(window);
+            }
+        };
+        let heading = self.accessibility.disclosure(
+            head,
+            gpui::ElementId::Name(SharedString::from(format!(
+                "folder-head-{}",
+                folder_key_id(key)
+            ))),
+            label,
+            expanded,
+            focus,
+            toggle,
+        );
+        row()
+            .w_full()
+            .gap_1()
+            .pt_2()
+            .child(heading)
+            .when_some(folder, |heading, id| {
+                let menu_id = SharedString::from(format!("folder-menu-{id}"));
+                let menu_label = format!(
+                    "{} folder menu, {}",
+                    section.label,
+                    scope_label(grouped.scope)
+                );
+                heading.child(self.control(
+                    control_label(
+                        compact_action(menu_id.clone(), p, Partition::Neutral, !available, cx),
+                        "⋯",
+                        p,
+                        Partition::Neutral,
+                        !available,
+                    ),
+                    menu_id,
+                    &menu_label,
+                    Role::Button,
+                    !available,
+                    None,
+                    cx,
+                    move |this, window, cx| {
+                        this.open_folder_dialog(FolderRequest::Manage(Some(id)), window, cx)
+                    },
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// A stored reference that could not be painted as an ordinary row. A
+    /// missing reference can be removed from the folder; an unknown one waits
+    /// for a complete refresh instead of guessing.
+    fn recovery_row(
+        &self,
+        section: &Section,
+        reference: &RecoveryRef,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let missing = reference.resolution == MemberResolution::Missing;
+        let Some(folder) = section.key.folder_id() else {
+            return div().into_any_element();
+        };
+        let note = if missing {
+            "Missing"
+        } else {
+            "Unknown · Refresh to check"
+        };
+        let action_label = format!("Remove {} from folder", reference.label);
+        let id = SharedString::from(format!(
+            "folder-reference-{}-{}",
+            folder_key_id(section.key),
+            member_key_id(&reference.member)
+        ));
+        let member = reference.member.clone();
+        let button = control_label(
+            compact_action(id.clone(), p, Partition::Neutral, !missing, cx),
+            "Remove from folder",
+            p,
+            Partition::Neutral,
+            !missing,
+        );
+        let body = col()
+            .w_full()
+            .gap_1()
+            .child(div().truncate().text_sm().child(reference.label.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if missing { p.warning } else { p.muted })
+                    .child(note),
+            )
+            .child(self.control(
+                button,
+                id.clone(),
+                &action_label,
+                Role::Button,
+                !missing,
+                None,
+                cx,
+                move |this, _, cx| this.prune_member(folder, member.clone(), cx),
+            ));
+        self.accessibility
+            .group(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(if missing { p.warning } else { p.stroke })
+                    .child(body),
+                format!("folder-recovery-{id}"),
+                format!("{}: {note}", reference.label),
+                Role::Group,
+            )
+            .into_any_element()
+    }
+
+    /// The position of a folder within its own scope, for one-step reorder.
+    fn scope_order(&self, key: FolderKey) -> Option<(usize, usize)> {
+        let id = key.folder_id()?;
+        let scope = self.folder_scope()?;
+        let snapshot = self.folders.as_ref()?;
+        let ids: Vec<Uuid> = snapshot
+            .folders
+            .iter()
+            .filter(|folder| folder.scope == scope)
+            .map(|folder| folder.id)
+            .collect();
+        let index = ids.iter().position(|candidate| *candidate == id)?;
+        Some((index, ids.len()))
     }
 
     fn workspace(
@@ -2756,6 +3102,21 @@ impl Render for Launcher {
             );
         self.accessibility
             .frame(frame, self.popup.is_some() || self.picker_open)
+    }
+}
+
+fn folder_key_id(key: FolderKey) -> String {
+    key.folder_id()
+        .map_or_else(|| "ungrouped".to_owned(), |id| id.to_string())
+}
+
+fn member_key_id(member: &FolderMember) -> String {
+    match member {
+        FolderMember::Instance { id } => format!("instance-{id}"),
+        FolderMember::World {
+            instance,
+            directory,
+        } => format!("world-{instance}-{directory}"),
     }
 }
 

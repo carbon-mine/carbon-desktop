@@ -1,16 +1,20 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 mod account;
+mod folders;
 mod home_targets;
 mod scenery;
+pub(crate) use folders::FoldersSnapshot;
 pub(crate) use scenery::ScenePicker;
 mod icon;
 
 use super::theme::{Partition, compact_action, label};
 use super::{Launcher, account_panel::AccountPanel};
+use crate::library_folders::FolderRequest;
 use accesskit::Role;
 use account::AccountDialog;
 use carbon_pack::PackReview;
 use carbon_profiles::{LibraryMode, Profile, ProfileAction, ServerAddress, VanillaVersion};
+use folders::FolderDialog;
 use gpui::{
     AnyWindowHandle, Bounds, Context, Entity, FocusHandle, TitlebarOptions, WeakEntity, Window,
     WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, size,
@@ -39,7 +43,7 @@ pub(super) fn home_picker(launcher: &Launcher) -> Kind {
     Kind::HomeTargets(home_targets::HomeSnapshot::read(launcher))
 }
 
-pub enum Kind {
+pub(crate) enum Kind {
     Profile(Mode, Option<Profile>),
     Icon(Profile),
     Server(Profile),
@@ -49,6 +53,7 @@ pub enum Kind {
     ImportPack(PathBuf, PackReview),
     Account(Entity<AccountPanel>),
     Settings(LibraryMode),
+    Folders(FoldersSnapshot, FolderRequest),
     CloseGuard,
 }
 
@@ -82,6 +87,7 @@ struct Popup {
     scene: Option<ScenePicker>,
     pack: Option<(PathBuf, PackReview)>,
     settings: Option<LibraryMode>,
+    folders: Option<FolderDialog>,
     notice: Option<&'static str>,
     close_guard: bool,
     stop_requested: bool,
@@ -104,11 +110,17 @@ fn title(kind: &Kind) -> &'static str {
         Kind::Icon(_) => "Choose instance icon",
         Kind::Account(_) => "Minecraft account",
         Kind::Settings(_) => "App settings",
+        Kind::Folders(..) => "Library folders",
         Kind::CloseGuard => "Protected sample is running",
     }
 }
 
-pub fn open(launcher: &mut Launcher, kind: Kind, window: &mut Window, cx: &mut Context<Launcher>) {
+pub(crate) fn open(
+    launcher: &mut Launcher,
+    kind: Kind,
+    window: &mut Window,
+    cx: &mut Context<Launcher>,
+) {
     let label = title(&kind);
     let parent = window.window_handle();
     let owner = cx.weak_entity();
@@ -129,6 +141,7 @@ pub fn open(launcher: &mut Launcher, kind: Kind, window: &mut Window, cx: &mut C
         Kind::ImportPack(..) => (425., 340.),
         Kind::Account(_) => (470., 360.),
         Kind::Settings(_) => (470., 330.),
+        Kind::Folders(..) => (520., 430.),
         Kind::CloseGuard => (360., 186.),
     };
     let bounds = Bounds::centered_at(window.bounds().center(), size(width, px(height)));
@@ -216,6 +229,7 @@ impl Popup {
         let mut home = None;
         let mut scene = None;
         let mut settings = None;
+        let mut folders = None;
         let mut close_guard = false;
         let (form, pack, notice, account) = match kind {
             Kind::Icon(profile) => {
@@ -329,6 +343,20 @@ impl Popup {
                 settings = Some(mode);
                 (None, None, None, None)
             }
+            Kind::Folders(snapshot, request) => {
+                let browse = matches!(request, FolderRequest::Manage(_));
+                folders = Some(FolderDialog::new(
+                    snapshot,
+                    request,
+                    owner.upgrade(),
+                    window,
+                    cx,
+                ));
+                if browse {
+                    focus.focus(window);
+                }
+                (None, None, None, None)
+            }
             Kind::CloseGuard => {
                 focus.focus(window);
                 close_guard = true;
@@ -386,6 +414,7 @@ impl Popup {
             scene,
             pack,
             settings,
+            folders,
             notice,
             close_guard,
             stop_requested: false,
@@ -447,6 +476,15 @@ impl Popup {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .folders
+            .as_mut()
+            .is_some_and(FolderDialog::cancel_stage)
+        {
+            self.focus.focus(window);
+            cx.notify();
+            return;
+        }
         if let Some(targets) = self.targets.as_mut()
             && targets.cancel_edit()
         {
@@ -641,6 +679,8 @@ impl Render for Popup {
                     this.commit(window, cx);
                 } else if this.targets.as_ref().is_some_and(TargetDialog::editing) {
                     this.save_target(window, cx);
+                } else if this.folders.is_some() {
+                    this.submit_folder_name(window, cx);
                 } else if this.notice.is_some() {
                     window.remove_window();
                 } else {
@@ -869,6 +909,9 @@ impl Render for Popup {
                 content = content.child(div().text_sm().text_color(p.muted).child(description));
             }
         }
+        if let Some(dialog) = &self.folders {
+            content = content.child(self.folder_content(dialog, cx));
+        }
         if let Some(error) = &self.error {
             let reason = if self.pack.is_some() {
                 format!("Could not import this pack. {error}")
@@ -906,6 +949,7 @@ impl Render for Popup {
         } else if self.scene.is_some()
             || self.home.is_some()
             || self.settings.is_some()
+            || self.folders.is_some()
             || self
                 .targets
                 .as_ref()

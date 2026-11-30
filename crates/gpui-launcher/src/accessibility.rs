@@ -229,6 +229,41 @@ impl Accessibility {
         self.wrap(element, format!("{id:?}"), node, kind)
     }
 
+    /// A folder heading that discloses its members. The element owns its focus
+    /// handle and toggle key handling; this node reports the expanded state and
+    /// accepts the same expand/collapse actions assistive technology invokes.
+    pub fn disclosure(
+        &self,
+        element: impl IntoElement,
+        id: ElementId,
+        label: impl Into<String>,
+        expanded: bool,
+        focus: FocusHandle,
+        action: impl Fn(bool, &mut Window, &mut App) + 'static,
+    ) -> Semantic {
+        let mut node = Node::new(Role::ListItem);
+        node.set_label(label.into());
+        node.set_expanded(expanded);
+        node.add_action(Action::Focus);
+        node.add_action(Action::Click);
+        node.add_action(Action::Expand);
+        node.add_action(Action::Collapse);
+        self.wrap(
+            element,
+            format!("{id:?}"),
+            node,
+            Binding::TrackedControl(
+                focus,
+                Rc::new(move |request, window, cx| match request.action {
+                    Action::Click => action(!expanded, window, cx),
+                    Action::Expand => action(true, window, cx),
+                    Action::Collapse => action(false, window, cx),
+                    _ => {}
+                }),
+            ),
+        )
+    }
+
     pub fn input(
         &self,
         element: impl IntoElement,

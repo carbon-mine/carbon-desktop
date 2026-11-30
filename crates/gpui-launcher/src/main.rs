@@ -15,6 +15,7 @@ mod official_launcher;
 use carbon_desktop_gpui::scenery;
 mod home;
 mod icons;
+mod library_folders;
 mod motion;
 mod popup;
 mod progress;
@@ -436,6 +437,13 @@ struct Launcher {
     worlds_loading: bool,
     worlds_request: Option<Uuid>,
     selected_world: Option<WorldId>,
+    folders: Option<carbon_profiles::FolderSnapshot>,
+    folders_issue: Option<String>,
+    folders_request: Option<Uuid>,
+    folders_epoch: u64,
+    folders_write: bool,
+    collapsed_folders: std::collections::HashSet<library_folders::FolderKey>,
+    folder_focus: std::cell::RefCell<HashMap<library_folders::FolderKey, FocusHandle>>,
     fixtures: Option<Snapshot>,
     fixture_issue: Option<String>,
     search: Entity<InputState>,
@@ -622,6 +630,13 @@ impl Launcher {
             worlds_loading: false,
             worlds_request: None,
             selected_world: None,
+            folders: None,
+            folders_issue: None,
+            folders_request: None,
+            folders_epoch: 0,
+            folders_write: false,
+            collapsed_folders: std::collections::HashSet::new(),
+            folder_focus: Default::default(),
             fixtures: fixtures.ok(),
             fixture_issue,
             search,
@@ -677,6 +692,9 @@ impl Launcher {
             launcher.show_detail = false;
         }
         launcher.load_worlds(cx);
+        // The flat list stays usable while this read is in flight; a missing
+        // file simply means no folders.
+        launcher.load_folders(cx);
         // The first populated frame is content immediacy, not a transition.
         launcher.motion_live = true;
         launcher.show_detail = false;
@@ -750,6 +768,9 @@ impl Launcher {
                             this.message = "The selected world is no longer available. Choose another world or reload the library.".to_owned();
                         }
                         this.ensure_world_selection(cx);
+                        // World references are resolved against the same save
+                        // inventory, so refresh the folder read with it.
+                        this.load_folders(cx);
                     }
                     Err(error) => this.worlds_issue = Some(error),
                 }
