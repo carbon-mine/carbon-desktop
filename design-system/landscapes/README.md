@@ -14,14 +14,14 @@ quality. Windows decodes that package in-process through Media Foundation; Linux
 and macOS keep the bundled JPEG motion until an in-process decoder is qualified
 there.
 
-Attribution, the source worlds and their CC BY-SA 4.0 terms, the actual shader
-for each view, the change notice and the ShareAlike position are in
+Attribution, the source worlds and their CC BY-SA 4.0 terms, the preset shader
+selection for each view, the change notice and the ShareAlike position are in
 [NOTICE.md](NOTICE.md). The credit pill on Home shows the world line from each
 manifest entry; the build rejects an entry without attribution.
 
 ## Views
 
-| View | Family | World | Rendering |
+| View | Family | World | Preset shader |
 | --- | --- | --- | --- |
 | Tuscany Villas | Tuscany Hills | Tuscany Hills | Photon v1.4 |
 | Tuscany Vineyards | Tuscany Hills | Tuscany Hills | Complementary r5.10 + Euphoria |
@@ -32,7 +32,7 @@ manifest entry; the build rejects an entry without attribution.
 | Mistral Bay Canyon | Mistral Bay | Mistral Bay | Complementary r5.10 + Euphoria |
 | Mistral Lagoon Overlook | Mistral Bay | Mistral Bay | Photon v1.4 |
 | Nordic Fjord Harbor | Nordic Village | Nordic Village | Photon v1.4 |
-| Hobbit Hill Gorge | Hobbit Hill | Hobbit Hill | Complementary r5.10 + Euphoria |
+| Hobbit Hill Gorge | Hobbit Hill | Hobbit Hill | Complementary r5.10 + Euphoria (Bliss is the world default) |
 
 The catalog order is the chooser order. `Landscape::ALL` is generated from
 [manifest.json](manifest.json) at compile time, so the selector, shuffle,
