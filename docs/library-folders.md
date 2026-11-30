@@ -2,7 +2,7 @@
 
 Folders organize the native library into named groups. They apply separately to **Instances** and **Worlds**. A folder is app-owned metadata: filing, renaming, moving or removing one never renames a world directory, moves a save, copies world data or changes launch preferences.
 
-The Rust service below is implemented. The native list presentation is staged behind the library-mode work; until it lands, existing libraries stay flat and no folder is created automatically.
+The Rust service and the native presentation both ship. The Library rail groups Instances and Worlds by their own scope. A library with no `personal/folders.json` stays a flat list and no folder is created automatically.
 
 ## Storage contract
 
@@ -63,9 +63,42 @@ Missing and unknown references stay in the folder. The UI can show a recovery ro
 - Duplicate labels in one scope are refused without writing the file, compared case-insensitively by Unicode lowercase. Labels are trimmed and may not contain control or bidirectional formatting characters; the original spelling is kept for display.
 - Search is global: matching items appear even when their folder is collapsed.
 
-## Planned presentation and keyboard
+## Native presentation and keyboard
 
-The folder list will reuse the existing selection, search, scroll and Escape behaviour. Folder headings are disclosure controls: Enter or Space toggles, Left collapses and keeps focus on the heading, Right expands, Home/End jump within the folder list, and F2 or the item menu renames. Focus never moves into a hidden member, and there is no second navigation stack or focus trap. Folder headings show the label and mode in their accessible names; the ungrouped heading is announced as such. None of this is claimed before the presentation lands in GPUI with native verification.
+The Library rail groups the current mode's existing rows. Instances folders group `profiles` entries; Worlds folders group the projected worlds by the shared composite identity. Folders keep their stored order, a folder with no members still renders and says it is empty, and the **Ungrouped** section always renders last, including when every item is filed. A corrupt file keeps the flat list usable and shows the service's preserve message instead of offering a write.
+
+Search stays global: a query lists every matching row even inside a collapsed folder, and a collapsed folder holding a match opens for that result without discarding the collapsed choice. Recovery rows return when the query is cleared.
+
+Each heading is a disclosure control with the accessible name `<label> folder, <Worlds|Instances>`; the ungrouped heading is announced as `Ungrouped folder, <mode>`.
+
+| Key | Effect |
+| --- | --- |
+| Enter or Space | Toggle the section |
+| Left | Collapse and keep focus on the heading |
+| Right | Expand |
+| Home / End | Move focus to the first or last heading |
+| F2 | Rename this folder |
+| Ctrl+Up / Ctrl+Down | Move this folder one position within its scope |
+
+The `⋯` heading control opens the folder manager with that folder selected, and **New folder** above the list creates one in the current mode. The manager reuses the existing owned popup window and offers rename, reorder, one filing picker, unfile, folder removal and **Remove missing references**. Filing lists only items that resolve now, and filing an item moves it out of its previous folder. Focus is never moved into a hidden member, and there is no second navigation stack or focus trap.
+
+Every write reports the revision the window observed. A stale revision shows "Folders changed in another window. Refresh the library and try again." verbatim and refreshes the snapshot before the next attempt; the launcher never guesses a revision.
+
+A **Missing** reference paints a recovery row with **Remove from folder**. That action removes only the stored reference and never the referenced profile, world directory or save. **Unknown** paints the same row disabled with a "Refresh to check" hint. The manager's explicit prune sends only references that a complete scan confirmed missing, at the observed revision.
+
+## Native verification
+
+Windows x64, synthetic data root only:
+
+1. Start with no `personal/folders.json`: the rail is flat and Ungrouped is the only heading.
+2. **New folder** in each mode; the same label in the other mode succeeds and a duplicate in one mode shows the service message.
+3. File two instances with identical display names and one world. Each row appears under its folder and is not repeated in Ungrouped.
+4. Collapse a folder and search for an item inside it: the row appears. Clear the search: the folder returns to its collapsed state.
+5. With a heading focused, try Enter, Space, Left, Right, Home, End, F2 and Ctrl+Up/Ctrl+Down. Focus stays on a heading or moves to the first or last heading.
+6. Rename, reorder, file, unfile and remove a folder. Only `personal/folders.json` changes; `profiles.json`, instance directories and `game/saves` stay byte-identical.
+7. Rename a world save directory outside Carbon and reload: the member becomes Missing with **Remove from folder**. Force an incomplete save scan: the member becomes Unknown and its remove control is disabled.
+8. Open two windows, change a folder in one, then rename in the other. The second shows the stale message, refreshes and succeeds on retry.
+9. Repeat in light and dark appearance with the Windows screen reader: headings announce `<label> folder, <mode>`, and Ungrouped announces that it is ungrouped.
 
 ## Safety and verification
 
@@ -79,4 +112,10 @@ cargo test --locked -p carbon-profiles
 
 It covers the empty state, duplicate instance names, scoped typing, move/unfile, folder removal, byte-preserved profiles and saves, missing instances, renamed and restored world directories, partial scans, stale revisions, corrupt/oversized/unsupported files, wrong scopes, duplicate labels and a 100-instance library with 1000 world references.
 
-The folder presentation is staged behind the library-mode work. The backend is additive and does not change an existing flat library.
+The rail helpers have their own synthetic unit tests:
+
+```text
+cargo test --locked -p carbon-desktop-gpui
+```
+
+They cover the empty state, duplicate display names, scope separation, collapsed versus searched sections, missing and unknown recovery rows, an empty folder, filing ownership and one-step reorder bounds. The folder presentation is additive: an existing flat library keeps its rows and no folder is created without an explicit command.
