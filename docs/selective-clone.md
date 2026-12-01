@@ -128,8 +128,9 @@ Recovery happens on the next `storage::open` (`storage.rs:121`), using the
 clone journal and the existing `recover_import` decision pattern
 (`storage.rs:263-324`):
 
-- **Complete destination plus valid marker and matching index:** publish the
-  index entry if missing, confirm durability, then clear the journal.
+- **Complete destination plus valid marker and consistent index** (this clone's
+  own entry may be absent): publish the index entry if missing, confirm
+  durability, then clear the journal.
 - **Stage only, no published destination:** discard the recorded stage, publish
   no profile, clear the journal.
 - **Ambiguous state** (stage plus destination, index mismatch, missing or invalid
