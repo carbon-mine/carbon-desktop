@@ -72,7 +72,12 @@ fn device_name(part: &str) -> bool {
     })
 }
 
-fn valid_path(name: &str) -> bool {
+/// The single archive-member path policy: what Carbon can store and extract.
+///
+/// Import and export both call this so an archive this crate produces is always
+/// one it accepts. ASCII-only, a narrow character set, no device stems and no
+/// trailing dot or space per segment.
+pub(crate) fn valid_path(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
         && name.is_ascii()

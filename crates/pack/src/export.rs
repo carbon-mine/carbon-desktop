@@ -7,7 +7,7 @@
 //! content is included, personal data requires an explicit opt-in, and anything
 //! unknown is omitted. The writer re-verifies every planned byte and publishes a
 //! complete archive through a same-directory temporary file and rename.
-use crate::{device_name, MAX_ARCHIVE, MAX_ENTRIES, MAX_INDEX};
+use crate::{valid_path, MAX_ARCHIVE, MAX_ENTRIES, MAX_INDEX};
 use carbon_profiles::Profile;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -170,7 +170,7 @@ impl Reason {
             Self::UnknownContent => "Unknown instance content is omitted by default.".into(),
             Self::LinkedEntry => "Links and special files are never followed.".into(),
             Self::UnsafeName => {
-                "The file name cannot be stored safely in a portable archive.".into()
+                "The file name cannot be stored in an archive Carbon can import.".into()
             }
             Self::CaseCollision => {
                 "The path collides with another entry on a case-insensitive system.".into()
@@ -357,7 +357,7 @@ impl Scan<'_> {
                     sha256: None,
                 };
                 if decision == Decision::Included {
-                    if safe_path(&entry.path) {
+                    if valid_path(&entry.path) {
                         entry.size = meta.len();
                     } else {
                         entry.decision = Decision::Omitted;
@@ -450,27 +450,6 @@ fn classify(path: &str, personal: PersonalData) -> (Decision, Reason) {
         | "realms_persistence.json" => (Decision::Excluded, Reason::LauncherRuntime),
         _ => (Decision::Omitted, Reason::UnknownContent),
     }
-}
-
-/// Archive-safe relative path: no traversal, absolute path, drive/UNC prefix,
-/// device name, control or bidirectional character, or trailing dot/space.
-fn safe_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 240
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && !path.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        && path.split('/').all(|part| {
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && !part.contains([':', '<', '>', '"', '|', '?', '*'])
-                && !part.ends_with(['.', ' '])
-                && !device_name(part)
-        })
 }
 
 fn ordinary(meta: &Metadata) -> bool {
@@ -819,7 +798,7 @@ pub fn write_export(
     let mut seen = BTreeSet::new();
     let mut total = 0u64;
     for entry in plan.included() {
-        if !safe_path(&entry.path) || entry.sha256.as_deref().is_none_or(str::is_empty) {
+        if !valid_path(&entry.path) || entry.sha256.as_deref().is_none_or(str::is_empty) {
             return Err(
                 "The export plan contains an unsafe or incomplete entry. Preview again.".into(),
             );
@@ -956,7 +935,7 @@ pub fn review_export(bytes: &[u8]) -> Result<ExportReview, String> {
         let raw = std::str::from_utf8(entry.name_raw()).map_err(|_| "Unsupported export name.")?;
         let name = raw.strip_suffix('/').unwrap_or(raw);
         let mode = entry.unix_mode().unwrap_or_default() & 0o170000;
-        if !safe_path(name)
+        if !valid_path(name)
             || !names.insert(name.to_lowercase())
             || entry.encrypted()
             || !matches!(mode, 0 | 0o100000)
@@ -985,14 +964,39 @@ pub fn review_export(bytes: &[u8]) -> Result<ExportReview, String> {
     }
     let mut expected = BTreeSet::new();
     for file in &manifest.files {
-        if !safe_path(&file.path) || !expected.insert(file.path.clone()) {
+        if !valid_path(&file.path) || !expected.insert(file.path.clone()) {
             return Err("Invalid or duplicate file descriptor in the export manifest.".into());
         }
-        let entry = zip
+        let mut entry = zip
             .by_name(&file.path)
             .map_err(|_| "Export manifest lists a missing file.")?;
         if entry.size() != file.size {
             return Err("Export file size does not match its manifest.".into());
+        }
+        // Hash the member bytes so an archive altered in place, at an unchanged
+        // size, cannot pass review. The archive and every member are already
+        // capped by the 16 MiB / 256 KiB / entry limits.
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let read = entry
+                .read(&mut buffer)
+                .map_err(|_| "Could not read the complete export file.")?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > file.size {
+                return Err("Export file size does not match its manifest.".into());
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if total != file.size {
+            return Err("Export file size does not match its manifest.".into());
+        }
+        if hex::encode(hasher.finalize()) != file.sha256 {
+            return Err("Export file content does not match its manifest.".into());
         }
     }
     if names.len() != expected.len() + 1 {
@@ -1341,15 +1345,54 @@ mod tests {
             "game/mods/star*.jar",
             "game/mods/pipe|.jar",
             "game/mods/bidi\u{202e}txt",
+            "game/mods/ünïcode (1).jar",
         ] {
-            assert!(!safe_path(path), "{path}");
+            assert!(!crate::valid_path(path), "{path}");
         }
         for path in [
             "game/mods/alpha.jar",
             "game/config/settings.json",
-            "game/mods/ünïcode (1).jar",
+            "game/mods/Alpha (1) [x].jar",
         ] {
-            assert!(safe_path(path), "{path}");
+            assert!(crate::valid_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn exported_names_always_satisfy_the_import_policy() {
+        let temp = instance();
+        let root = temp.path().join("instance");
+        write(&root, "game/mods/ünïcode.jar", b"unicode");
+        write(&root, "game/mods/Büxi (1).jar", b"unicode");
+        let profile = profile();
+        let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+        // Names the importer rejects are omitted with an explicit reason, never written.
+        for path in ["game/mods/ünïcode.jar", "game/mods/Büxi (1).jar"] {
+            let entry = plan
+                .entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap();
+            assert_eq!(entry.decision, Decision::Omitted);
+            assert_eq!(entry.reason, Reason::UnsafeName);
+        }
+        let destination = temp.path().join("export.zip");
+        write_export(&plan, &profile, &root, &destination, false).unwrap();
+        let bytes = fs::read(&destination).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        assert!(!zip.is_empty());
+        for index in 0..zip.len() {
+            let entry = zip.by_index_raw(index).unwrap();
+            let raw = std::str::from_utf8(entry.name_raw()).unwrap();
+            let name = raw.strip_suffix('/').unwrap_or(raw);
+            assert!(crate::valid_path(name), "member {name} is not importable");
+        }
+        for entry in plan.included() {
+            assert!(
+                crate::valid_path(&entry.path),
+                "planned {} is not importable",
+                entry.path
+            );
         }
     }
 
@@ -1507,6 +1550,38 @@ mod tests {
         write_export(&plan, &profile, &root, &destination, false).unwrap();
         let bytes = fs::read(&destination).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("CANARY-LINK"));
+    }
+
+    #[test]
+    fn review_rejects_a_member_altered_at_the_same_size() {
+        let manifest = Manifest {
+            format: EXPORT_FORMAT.to_owned(),
+            profile: plan_profile(),
+            personal_data: PersonalData::default(),
+            files: vec![ManifestFile {
+                path: "game/mods/alpha.jar".into(),
+                size: 5,
+                sha256: hex::encode(Sha256::digest(b"alpha")),
+            }],
+            excluded: 0,
+            omitted: 0,
+        };
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let build = |content: &[u8]| {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(EXPORT_MANIFEST, SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&manifest).unwrap();
+            zip.start_file("game/mods/alpha.jar", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(content).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        assert!(review_export(&build(b"alpha")).is_ok());
+        // Same declared and stored size, different bytes.
+        assert_eq!(b"alphb".len(), 5);
+        let error = review_export(&build(b"alphb")).unwrap_err();
+        assert!(error.contains("content"), "{error}");
     }
 
     #[test]
