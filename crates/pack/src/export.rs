@@ -257,6 +257,10 @@ pub struct ExportPlan {
     pub digest: String,
     /// Limit breaches that block publication. Empty when the plan is writable.
     pub problems: Vec<String>,
+    /// OS identity of the instance root the preview opened. The writer refuses
+    /// a root with a different identity, so a pathname moved or reused between
+    /// the preview and the write cannot substitute another directory.
+    root: RootIdentity,
 }
 
 impl ExportPlan {
@@ -315,6 +319,95 @@ enum Child {
     File {
         len: u64,
     },
+    /// The name was listed a moment ago and its own metadata now reports that
+    /// it is gone. Only the Unix walk classifies a name with a second lookup,
+    /// so only Unix can observe this between the listing and the lookup.
+    #[cfg(unix)]
+    Vanished,
+}
+
+/// Stable OS identity of an opened object.
+///
+/// A pathname is never part of the comparison: the volume (device) and the file
+/// index (inode) together identify the object itself, so a name that was moved,
+/// recreated or reused no longer matches. The writer uses this to prove the root
+/// it opened is the root the preview opened, and staging cleanup uses it to
+/// prove the name still refers to the file this call created.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RootIdentity {
+    /// Volume serial (Windows) or device number (Unix).
+    volume: u64,
+    /// File index (Windows) or inode number (Unix).
+    index: u64,
+}
+
+/// Identity of an open file or directory handle.
+#[cfg(unix)]
+fn handle_identity(file: &File) -> Result<RootIdentity, Reason> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().map_err(|_| Reason::UnreadableEntry)?;
+    Ok(RootIdentity {
+        volume: meta.dev(),
+        index: meta.ino(),
+    })
+}
+
+/// Identity of an open file or directory handle.
+#[cfg(windows)]
+fn handle_identity(file: &File) -> Result<RootIdentity, Reason> {
+    use std::os::windows::io::AsRawHandle;
+    let (volume, index) = windows::identity(file.as_raw_handle())?;
+    Ok(RootIdentity { volume, index })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn handle_identity(_: &File) -> Result<RootIdentity, Reason> {
+    Err(Reason::UnreadableEntry)
+}
+
+/// Identity of the object a pathname currently resolves to.
+///
+/// The last component is opened without following it, so a link that replaced
+/// the name is inspected as a link and cannot redirect this lookup. Cleanup
+/// compares the result with the identity of the file it created before it
+/// unlinks the name.
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Result<RootIdentity, Reason> {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, io::FromRawFd},
+    };
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
+    // SAFETY: `name` is NUL-terminated. `O_NOFOLLOW` opens a link itself instead
+    // of its target, and `O_NONBLOCK` keeps a replaced FIFO from blocking.
+    let fd = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(Reason::UnreadableEntry);
+    }
+    // SAFETY: `fd` is a new descriptor owned by this function only.
+    let file = unsafe { File::from_raw_fd(fd) };
+    handle_identity(&file)
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Result<RootIdentity, Reason> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(path).map_err(|_| Reason::UnreadableEntry)?;
+    handle_identity(&file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_identity(_: &Path) -> Result<RootIdentity, Reason> {
+    Err(Reason::UnreadableEntry)
 }
 
 /// A directory opened as a handle, and the only way a source is resolved.
@@ -373,12 +466,12 @@ impl SourceDir {
     ///
     /// Reading stops at the first name beyond the allowance, so a directory with
     /// many entries cannot cost memory or CPU in proportion to its full size
-    /// before the scan limit is reported.
+    /// before the scan limit is reported. A name that disappears between the
+    /// listing and its metadata lookup is returned as [`Child::Vanished`] rather
+    /// than dropped here, so the caller can decide whether policy already
+    /// excludes it.
     fn read_entries(&self, allowance: usize) -> Result<(Vec<(OsString, Child)>, bool), Reason> {
-        use std::{
-            ffi::CStr,
-            os::unix::{ffi::OsStrExt, io::AsRawFd},
-        };
+        use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
 
         // A fresh open of the directory itself provides a stream that starts at
         // the beginning and does not disturb another stream's position (`dup`
@@ -406,26 +499,42 @@ impl SourceDir {
         }
         let listed = (|| -> Result<(Vec<(OsString, Child)>, bool), Reason> {
             let mut entries = Vec::new();
+            // `readdir` reports a read error the same way as the end of the
+            // listing and signals it only through `errno`. The slot is therefore
+            // cleared before every call and inspected only when the call returns
+            // null, so a listing that failed halfway is never mistaken for a
+            // complete one. Where no errno accessor is known, enumeration fails
+            // closed instead of trusting an unverifiable end.
+            let errno = errno_slot();
+            if errno.is_null() {
+                return Err(Reason::UnreadableEntry);
+            }
             loop {
-                // `readdir` reports a read error the same way as the end of the
-                // listing and signals it only through `errno`; `readdir_r`
-                // returns the error itself, so a listing that failed halfway is
-                // never mistaken for a complete one.
-                // SAFETY: `dirent` is plain data that `readdir_r` fills
-                // completely, and `found` receives the trailing pointer.
-                let mut dirent: libc::dirent = unsafe { std::mem::zeroed() };
-                let mut found: *mut libc::dirent = std::ptr::null_mut();
+                // SAFETY: `errno` is this thread's errno slot, which stays valid
+                // for the life of the thread.
+                unsafe { *errno = 0 };
                 // SAFETY: `stream` is an open directory stream owned by this
-                // call, `dirent` is writable storage and `found` is writable.
-                let status = unsafe { libc::readdir_r(stream, &mut dirent, &mut found) };
-                if status != 0 {
-                    return Err(Reason::UnreadableEntry);
-                }
+                // call. The result points into the stream's own buffer, so the
+                // name is copied before the next call and the pointer is never
+                // kept.
+                let found = unsafe { libc::readdir(stream) };
                 if found.is_null() {
+                    // SAFETY: `errno` is this thread's slot and was cleared
+                    // immediately before the call, so a nonzero value belongs to
+                    // this call rather than to an earlier syscall.
+                    if unsafe { *errno } != 0 {
+                        return Err(Reason::UnreadableEntry);
+                    }
                     return Ok((entries, false));
                 }
-                // SAFETY: `d_name` is the NUL-terminated name inside `dirent`.
-                let name = unsafe { CStr::from_ptr(dirent.d_name.as_ptr()) }.to_bytes();
+                // SAFETY: `found` is a valid `dirent` owned by the stream until
+                // its next call, and `d_name` is a fixed array inside it.
+                let dirent = unsafe { &*found };
+                // Bounded by the record's own array, so a name that were ever
+                // unterminated could not read past the dirent either.
+                let Some(name) = dirent_name(&dirent.d_name) else {
+                    return Err(Reason::UnreadableEntry);
+                };
                 if name == b"." || name == b".." {
                     continue;
                 }
@@ -433,13 +542,13 @@ impl SourceDir {
                     return Ok((entries, true));
                 }
                 let name = OsStr::from_bytes(name);
-                let Some(child) = self.child(name)? else {
-                    // The name was listed a moment ago and is gone now. A
-                    // rotated log leaves nothing to classify and must not fail
-                    // the rest of the preview.
-                    continue;
-                };
-                entries.push((name.to_owned(), child));
+                match self.child(name)? {
+                    Some(child) => entries.push((name.to_owned(), child)),
+                    // Vanished: never dropped here. The caller decides whether
+                    // the export policy already excludes the path, and reports
+                    // every other disappearance as an omission.
+                    None => entries.push((name.to_owned(), Child::Vanished)),
+                }
             }
         })();
         // SAFETY: the stream is open, owned by this call and not used again.
@@ -449,9 +558,9 @@ impl SourceDir {
 
     /// Classify one child from this directory handle without following it.
     ///
-    /// `Ok(None)` means the name was listed but has since been removed: a log
-    /// can be rotated away between the listing and this lookup, and the rest of
-    /// the listing is still valid. Every other inspection failure is reported.
+    /// `Ok(None)` means the name was listed but has since been removed. The
+    /// enumeration reports that as [`Child::Vanished`] instead of dropping it;
+    /// every other inspection failure is an error.
     fn child(&self, name: &OsStr) -> Result<Option<Child>, Reason> {
         use std::{
             ffi::CString,
@@ -567,6 +676,77 @@ fn open_reason(error: std::io::Error) -> Reason {
     }
 }
 
+/// This thread's `errno` slot, or null where no accessor is known.
+///
+/// `readdir` reports a failed enumeration only through `errno`, so the slot has
+/// to be cleared before a call and read after a null result. A platform without
+/// an accessor yields null, and the caller fails closed rather than treating an
+/// unverifiable end as a complete listing.
+#[cfg(unix)]
+fn errno_slot() -> *mut libc::c_int {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "l4re"
+    ))]
+    {
+        // SAFETY: the platform's errno accessor returns the calling thread's
+        // slot, which stays valid until that thread exits.
+        unsafe { libc::__errno_location() }
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // SAFETY: as above: this is the platform's errno accessor.
+        unsafe { libc::__error() }
+    }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    {
+        // SAFETY: as above: this is the platform's errno accessor.
+        unsafe { libc::__errno() }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "l4re",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        std::ptr::null_mut()
+    }
+}
+
+/// The NUL-terminated name inside a `dirent`, bounded by its own array.
+///
+/// `readdir` returns the record itself, unlike the deprecated `readdir_r`'s
+/// caller-supplied buffer, but the scan still stops at the end of `d_name` so a
+/// record without a terminator is refused instead of read past.
+#[cfg(unix)]
+fn dirent_name(name: &[libc::c_char]) -> Option<&[u8]> {
+    // SAFETY: `c_char` and `u8` are one byte each and every bit pattern of a
+    // byte array is a valid `u8` slice.
+    let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr().cast::<u8>(), name.len()) };
+    let end = bytes.iter().position(|byte| *byte == 0)?;
+    Some(&bytes[..end])
+}
+
 #[cfg(windows)]
 mod windows {
     //! Windows primitives for handle-verified source reads.
@@ -608,15 +788,58 @@ mod windows {
             info: *mut c_void,
             size: u32,
         ) -> i32;
+        fn GetFileInformationByHandle(handle: HANDLE, info: *mut ByHandleFileInformation) -> i32;
         fn GetFinalPathNameByHandleW(handle: HANDLE, path: *mut u16, len: u32, flags: u32) -> u32;
+    }
+
+    /// `BY_HANDLE_FILE_INFORMATION`, whose `FILETIME` fields stay two `u32`s so
+    /// the C layout is reproduced exactly.
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    /// Volume serial and file index of an open object.
+    pub(super) fn identity(handle: HANDLE) -> Result<(u64, u64), Reason> {
+        // SAFETY: `info` is plain data that the call fills completely.
+        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is an open object handle owned by the caller and
+        // `info` is writable storage of the declared size.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        if ok == 0 {
+            return Err(Reason::UnreadableEntry);
+        }
+        let index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+        Ok((u64::from(info.volume_serial_number), index))
+    }
+
+    /// One successful listing call, decoded.
+    pub(super) struct Batch {
+        /// Named entries, with `.` and `..` already removed.
+        pub(super) entries: Vec<(OsString, Child)>,
+        /// The allowance was reached before another name.
+        pub(super) exceeded: bool,
+        /// `ERROR_NO_MORE_FILES` was reported, so the enumeration ended.
+        ///
+        /// An empty `entries` list cannot stand in for this: `.` and `..` are
+        /// filtered out above, so a batch that named only them is empty while
+        /// later batches may still exist.
+        pub(super) done: bool,
     }
 
     /// Outcome of one directory listing call.
     pub(super) enum Listing {
         /// One batch of directory information.
-        Entries(Vec<u8>),
-        /// The end of the enumeration was reported instead of another batch.
-        Empty,
+        Batch(Batch),
         /// The buffer cannot hold the next part of the listing.
         TooSmall,
     }
@@ -648,8 +871,13 @@ mod windows {
     /// never depends on a previous call's position. Otherwise the call continues
     /// from where this handle's last successful batch stopped. One successful
     /// call can return only part of a directory, so the caller keeps asking until
-    /// the end of the enumeration is reported.
-    pub(super) fn list(handle: HANDLE, restart: bool, size: usize) -> Result<Listing, Reason> {
+    /// `ERROR_NO_MORE_FILES` is reported; that error is the only end marker.
+    pub(super) fn list(
+        handle: HANDLE,
+        restart: bool,
+        size: usize,
+        allowance: usize,
+    ) -> Result<Listing, Reason> {
         let class = if restart {
             FILE_FULL_DIR_RESTART_INFO
         } else {
@@ -661,14 +889,23 @@ mod windows {
         let ok = unsafe {
             GetFileInformationByHandleEx(handle, class, buffer.as_mut_ptr().cast(), size as u32)
         };
-        if ok != 0 {
-            return Ok(Listing::Entries(buffer));
+        if ok == 0 {
+            return match io::Error::last_os_error().raw_os_error().unwrap_or(0) {
+                ERROR_NO_MORE_FILES => Ok(Listing::Batch(Batch {
+                    entries: Vec::new(),
+                    exceeded: false,
+                    done: true,
+                })),
+                ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA => Ok(Listing::TooSmall),
+                _ => Err(Reason::UnreadableEntry),
+            };
         }
-        match io::Error::last_os_error().raw_os_error().unwrap_or(0) {
-            ERROR_NO_MORE_FILES => Ok(Listing::Empty),
-            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA => Ok(Listing::TooSmall),
-            _ => Err(Reason::UnreadableEntry),
-        }
+        let (entries, exceeded) = entries(&buffer, allowance)?;
+        Ok(Listing::Batch(Batch {
+            entries,
+            exceeded,
+            done: false,
+        }))
     }
 
     /// Names and kinds from one listing, stopping at `allowance` and reporting
@@ -889,6 +1126,23 @@ impl SourceDir {
 
     fn read_entries(&self, allowance: usize) -> Result<(Vec<(OsString, Child)>, bool), Reason> {
         use std::os::windows::io::AsRawHandle;
+        self.read_entries_with(allowance, |restart, size, remaining| {
+            // SAFETY: `self.dir` is an open directory handle owned by this value.
+            windows::list(self.dir.as_raw_handle(), restart, size, remaining)
+        })
+    }
+
+    /// Enumerate through `list` until the API reports `ERROR_NO_MORE_FILES`.
+    ///
+    /// A successful batch that named only `.` and `..` has an empty entry list
+    /// but is not the end of the enumeration, so only the batch's `done` marker
+    /// ends the walk. Splitting the loop from the API call keeps that rule
+    /// testable without a directory that produces such a batch.
+    fn read_entries_with(
+        &self,
+        allowance: usize,
+        mut list: impl FnMut(bool, usize, usize) -> Result<windows::Listing, Reason>,
+    ) -> Result<(Vec<(OsString, Child)>, bool), Reason> {
         // Directories in a game instance are small. The buffer is doubled until
         // one entry fits and never past this cap; a batch larger than the cap is
         // reported as an overflow, so the preview blocks instead of deciding on
@@ -900,29 +1154,31 @@ impl SourceDir {
         // handle continues it where the previous batch stopped.
         let mut restart = true;
         loop {
-            let buffer = loop {
-                // SAFETY: `self.dir` is an open directory handle owned by this value.
-                match windows::list(self.dir.as_raw_handle(), restart, size)? {
-                    windows::Listing::Empty => return Ok((names, false)),
-                    windows::Listing::Entries(buffer) => break buffer,
+            // The allowance carries across batches: a listing that needs one more
+            // name than the remaining allowance stops the whole walk.
+            let remaining = allowance.saturating_sub(names.len());
+            let batch = loop {
+                match list(restart, size, remaining)? {
+                    windows::Listing::Batch(batch) => break batch,
                     windows::Listing::TooSmall if size < MAX_LISTING => size *= 2,
                     windows::Listing::TooSmall => return Ok((names, true)),
                 }
             };
             restart = false;
-            // The allowance carries across batches: a listing that needs one more
-            // name than the remaining allowance stops the whole walk.
-            let remaining = allowance.saturating_sub(names.len());
-            let (mut batch, exceeded) = windows::entries(&buffer, remaining)?;
-            let complete = batch.is_empty();
-            names.append(&mut batch);
+            let windows::Batch {
+                entries: batch,
+                exceeded,
+                done,
+            } = batch;
+            names.extend(batch);
             if exceeded {
                 return Ok((names, true));
             }
-            if complete {
-                // A successful call that named nothing has reached the end.
+            if done {
                 return Ok((names, false));
             }
+            // Not `done`: the batch ended at the buffer's last record, or held
+            // only `.` and `..`. Another batch may follow, so ask for it.
         }
     }
 
@@ -973,6 +1229,21 @@ impl SourceDir {
     }
 }
 
+#[cfg(any(unix, windows))]
+impl SourceDir {
+    /// OS identity of the directory this handle refers to.
+    fn identity(&self) -> Result<RootIdentity, Reason> {
+        handle_identity(&self.dir)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl SourceDir {
+    fn identity(&self) -> Result<RootIdentity, Reason> {
+        Err(Reason::UnreadableEntry)
+    }
+}
+
 struct Scan {
     personal: PersonalData,
     entries: Vec<ExportEntry>,
@@ -1007,6 +1278,12 @@ impl Scan {
             let path = child_path(rel, display);
             match child {
                 Child::Link => self.entries.push(omitted(path, Reason::LinkedEntry)),
+                #[cfg(unix)]
+                Child::Vanished => {
+                    if let Some(entry) = vanished_entry(path, self.personal) {
+                        self.entries.push(entry);
+                    }
+                }
                 Child::Dir => {
                     if depth >= MAX_DEPTH {
                         self.entries.push(omitted(path, Reason::TooDeep));
@@ -1064,6 +1341,20 @@ fn omitted(path: String, reason: Reason) -> ExportEntry {
         size: 0,
         sha256: None,
     }
+}
+
+/// How a name that vanished between the listing and its metadata lookup is
+/// reported.
+///
+/// A rotated log can disappear without changing what the export would contain,
+/// so a path the policy already excludes is skipped. Anything else — included
+/// content and unknown content alike — could have been exported, so its
+/// disappearance is reported as an omission instead of silently shrinking the
+/// preview.
+#[cfg(unix)]
+fn vanished_entry(path: String, personal: PersonalData) -> Option<ExportEntry> {
+    (classify(&path, personal).0 != Decision::Excluded)
+        .then(|| omitted(path, Reason::UnreadableEntry))
 }
 
 fn project(profile: &Profile) -> PlanProfile {
@@ -1308,12 +1599,18 @@ fn hash_source(
 fn compute_digest(
     profile: &PlanProfile,
     personal: PersonalData,
+    root: RootIdentity,
     entries: &[ExportEntry],
     manifest: &[u8],
     problems: &[String],
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(EXPORT_FORMAT.as_bytes());
+    hasher.update([0]);
+    // Bind the exact instance object the preview read, so a plan cannot be
+    // paired with a different directory that answers to the same pathname.
+    hasher.update(root.volume.to_le_bytes());
+    hasher.update(root.index.to_le_bytes());
     hasher.update([0]);
     hasher.update(profile.name.as_bytes());
     hasher.update([0]);
@@ -1367,6 +1664,11 @@ pub fn plan_export(
         Reason::LinkedEntry => "The selected instance is not an ordinary folder.",
         _ => "The selected instance folder is unavailable.",
     })?;
+    // The identity of the object this handle names, not of the pathname: the
+    // writer compares it before it reads a single planned file.
+    let identity = root
+        .identity()
+        .map_err(|_| "The selected instance folder is unavailable.")?;
     let mut scan = Scan {
         personal,
         entries: Vec::new(),
@@ -1463,7 +1765,7 @@ pub fn plan_export(
     if included_bytes.saturating_add(manifest.len() as u64) > MAX_ARCHIVE {
         problems.push("The selected files exceed the 16 MiB export limit.".into());
     }
-    let digest = compute_digest(&profile, personal, &entries, &manifest, &problems);
+    let digest = compute_digest(&profile, personal, identity, &entries, &manifest, &problems);
     Ok(ExportPlan {
         profile,
         personal_data: personal,
@@ -1472,6 +1774,7 @@ pub fn plan_export(
         included_bytes,
         digest,
         problems,
+        root: identity,
     })
 }
 
@@ -1495,6 +1798,7 @@ pub fn write_export(
     let expected = compute_digest(
         &plan.profile,
         plan.personal_data,
+        plan.root,
         &plan.entries,
         &plan.manifest,
         &plan.problems,
@@ -1581,33 +1885,41 @@ pub fn write_export(
         Reason::LinkedEntry => "The selected instance is not an ordinary folder.",
         _ => "The selected instance folder is unavailable.",
     })?;
+    // The preview and the write must read the same object, not merely the same
+    // pathname. The plan carries the identity of the root the preview opened;
+    // a pathname that now names a different directory is refused before any
+    // planned file is read or any output is created.
+    let opened = root
+        .identity()
+        .map_err(|_| "The selected instance folder is unavailable.".to_string())?;
+    if opened != plan.root {
+        return Err("The instance folder changed after the preview. Preview again.".into());
+    }
     let (temp, file) = reserve_temp(parent, destination)?;
+    let staging = Staging {
+        path: temp,
+        identity: handle_identity(&file)
+            .map_err(|_| "Could not start the export file.".to_string())?,
+    };
     if let Err(error) = write_archive(plan, &root, file) {
-        // The writer dropped its handle before returning, so this cleanup is
-        // path-based: only the entry this call created at reservation is meant
-        // to be removed. A same-directory writer could have swapped that
-        // entry in the meantime. Portable identity-checked unlinking does not
-        // exist, so the window is documented rather than claimed closed.
-        let _ = fs::remove_file(&temp);
+        staging.remove();
         return Err(error);
     }
-    let published = publish_export(&temp, destination, replace);
+    let published = publish_export(&staging.path, destination, replace);
     // Test-only seam: let a deterministic peer recreate the staging pathname
     // after publication, before this call decides whether to clean it up.
     #[cfg(test)]
     STAGING_PEER_HOOK.with(|hook| {
         if let Some(hook) = hook.borrow().as_ref() {
-            hook(&temp);
+            hook(&staging.path);
         }
     });
     // A replacement rename moves the reserved entry onto the destination, so
     // the staging pathname is free again and may already name a file another
-    // writer created. Only unlink the entry while this call still owns it.
-    // Rename itself is path-based, so publication remains subject to a
-    // same-directory swap; closing that needs handle-relative rename, which
-    // Rust does not expose portably.
+    // writer created. Otherwise remove the staging entry only while the name
+    // still resolves to the exact file this call reserved.
     if !matches!(&published, Ok(StagingOwnership::Released)) {
-        let _ = fs::remove_file(&temp);
+        staging.remove();
     }
     published?;
     sync_directory(parent)
@@ -1617,6 +1929,32 @@ pub fn write_export(
         bytes: logical,
         digest: plan.digest.clone(),
     })
+}
+
+/// A staging entry this call reserved, with the identity of the file it created.
+///
+/// Cleanup is path-based because no portable handle-relative unlink exists, so
+/// the identity is what separates the entry this call owns from a file a peer
+/// substituted at the same name.
+struct Staging {
+    path: PathBuf,
+    identity: RootIdentity,
+}
+
+impl Staging {
+    /// Remove the staging entry only while the name still resolves to the file
+    /// this call created.
+    ///
+    /// The pathname is opened without following a link and its identity is
+    /// compared with the reservation, so a peer that recreated or replaced the
+    /// name cannot make this cleanup delete its file. When identity cannot be
+    /// established, nothing is unlinked and the entry is left behind.
+    fn remove(&self) {
+        if path_identity(&self.path) != Ok(self.identity) {
+            return;
+        }
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Reserve a uniquely named sibling file this call exclusively owns.
@@ -2243,18 +2581,20 @@ mod tests {
         let personal = PersonalData::default();
         let manifest = b"{}".to_vec();
         let projected = project(&profile);
+        let temp = tempfile::tempdir().unwrap();
+        let instance = temp.path().join("instance");
+        fs::create_dir(&instance).unwrap();
+        let root = SourceDir::open_root(&instance).unwrap().identity().unwrap();
         let plan = ExportPlan {
             profile: projected.clone(),
             personal_data: personal,
-            digest: compute_digest(&projected, personal, &entries, &manifest, &[]),
+            digest: compute_digest(&projected, personal, root, &entries, &manifest, &[]),
             entries,
             manifest,
             included_bytes: 1,
             problems: Vec::new(),
+            root,
         };
-        let temp = tempfile::tempdir().unwrap();
-        let instance = temp.path().join("instance");
-        fs::create_dir(&instance).unwrap();
         let error = write_export(
             &plan,
             &profile,
@@ -2422,12 +2762,14 @@ mod tests {
             })
             .collect();
         let manifest = b"{}".to_vec();
+        let identity = SourceDir::open_root(&root).unwrap().identity().unwrap();
         let plan = ExportPlan {
             profile: plan_profile(),
             personal_data: PersonalData::default(),
             digest: compute_digest(
                 &plan_profile(),
                 PersonalData::default(),
+                identity,
                 &entries,
                 &manifest,
                 &[],
@@ -2436,6 +2778,7 @@ mod tests {
             manifest,
             included_bytes: 1,
             problems: Vec::new(),
+            root: identity,
         };
         let mut plain = profile.clone();
         plain.imported_pack = None;
@@ -2514,6 +2857,34 @@ mod tests {
         let destination = temp.path().join("export.zip");
         let error = write_export(&plan, &profile, &root, &destination, false).unwrap_err();
         assert!(error.contains("Preview again"), "{error}");
+        assert!(!destination.exists());
+    }
+
+    // The writer opens its own root after the preview, so the pathname could
+    // now answer to a different directory object. The plan carries the
+    // previewed root's identity, and a different object is refused even when
+    // every planned file exists with byte-identical content.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn writer_refuses_a_root_replaced_at_the_same_path() {
+        let temp = instance();
+        let root = temp.path().join("instance");
+        let profile = profile();
+        let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+
+        fs::rename(&root, temp.path().join("instance-moved")).unwrap();
+        for (path, bytes) in [
+            ("game/mods/Beta.jar", b"beta".as_slice()),
+            ("game/mods/alpha.jar", b"alpha".as_slice()),
+            ("game/shaderpacks/pack.zip", b"shader".as_slice()),
+        ] {
+            write(&root, path, bytes);
+        }
+        assert!(root.exists());
+
+        let destination = temp.path().join("export.zip");
+        let error = write_export(&plan, &profile, &root, &destination, false).unwrap_err();
+        assert!(error.contains("changed after the preview"), "{error}");
         assert!(!destination.exists());
     }
 
@@ -2621,8 +2992,9 @@ mod tests {
         assert!(entries.is_empty());
     }
 
-    // The end of a listing is reported by `readdir_r`'s result pointer, never by
-    // `errno`, so a clean end stays clean even after an earlier failed syscall.
+    // `readdir` reports a failure only through `errno`, so the slot is cleared
+    // before every call. A clean end therefore stays clean even after an earlier
+    // failed syscall left a value behind.
     #[cfg(unix)]
     #[test]
     fn a_clean_end_of_a_listing_is_not_a_read_error() {
@@ -2644,10 +3016,11 @@ mod tests {
     }
 
     // A name can be listed and then removed before its metadata is read, as a
-    // rotating log does. That one entry disappears; the preview does not fail.
+    // rotating log does. The enumeration still reports the name as vanished
+    // rather than dropping it; the walk decides what that means.
     #[cfg(unix)]
     #[test]
-    fn a_listed_entry_that_vanished_is_skipped_not_fatal() {
+    fn a_listed_entry_that_vanished_is_reported_not_dropped() {
         let temp = tempfile::tempdir().unwrap();
         write(temp.path(), "kept.jar", b"kept");
         let dir = SourceDir::open_root(temp.path()).unwrap();
@@ -2660,6 +3033,28 @@ mod tests {
         let (entries, exceeded) = dir.read_entries(10).unwrap();
         assert!(!exceeded);
         assert_eq!(entries.len(), 1);
+    }
+
+    // Only content the policy already excludes may disappear without a trace.
+    // Anything else could have been exported, so its disappearance is reported
+    // instead of silently shrinking the preview.
+    #[cfg(unix)]
+    #[test]
+    fn a_vanished_entry_is_reported_unless_policy_excludes_it() {
+        let personal = PersonalData::default();
+        assert!(vanished_entry("game/logs/latest.log".to_owned(), personal).is_none());
+        assert!(vanished_entry("game/assets/objects/blob".to_owned(), personal).is_none());
+        let omitted = vanished_entry("game/mods/alpha.jar".to_owned(), personal).unwrap();
+        assert_eq!(omitted.decision, Decision::Omitted);
+        assert_eq!(omitted.reason, Reason::UnreadableEntry);
+        assert!(vanished_entry("game/unknown.dat".to_owned(), personal).is_some());
+        let selected = PersonalData {
+            saves: true,
+            ..PersonalData::default()
+        };
+        assert!(vanished_entry("game/saves/world/level.dat".to_owned(), selected).is_some());
+        let not_selected = PersonalData::default();
+        assert!(vanished_entry("game/saves/world/level.dat".to_owned(), not_selected).is_none());
     }
 
     // One successful `GetFileInformationByHandleEx` call returns only the entries
@@ -2682,6 +3077,64 @@ mod tests {
         let (entries, exceeded) = dir.read_entries(300).unwrap();
         assert!(exceeded, "the allowance was exceeded in a later batch");
         assert_eq!(entries.len(), 300);
+    }
+
+    // `.` and `..` are removed from a batch before it is returned, so a batch
+    // that named only them is empty. Emptiness is not the end of the
+    // enumeration: only `ERROR_NO_MORE_FILES` is, so the next batch must still
+    // be requested and its name returned.
+    #[cfg(windows)]
+    #[test]
+    fn a_dot_only_batch_does_not_end_windows_enumeration() {
+        use std::collections::VecDeque;
+
+        // One `FILE_FULL_DIR_INFO` record: 68 header bytes plus the name.
+        fn record(name: &str, next: u32) -> Vec<u8> {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let mut record = vec![0u8; 68 + units.len() * 2];
+            record[0..4].copy_from_slice(&next.to_le_bytes());
+            record[60..64].copy_from_slice(&(units.len() as u32 * 2).to_le_bytes());
+            for (index, unit) in units.iter().enumerate() {
+                record[68 + index * 2..70 + index * 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            record
+        }
+        // A successful call: `done` stays false whatever the batch held.
+        let parsed = |names: &[(&str, u32)]| {
+            let mut buffer = Vec::new();
+            for (name, next) in names {
+                buffer.extend(record(name, *next));
+            }
+            let (entries, exceeded) = windows::entries(&buffer, 10).unwrap();
+            windows::Listing::Batch(windows::Batch {
+                entries,
+                exceeded,
+                done: false,
+            })
+        };
+
+        let dot_only = parsed(&[(".", 70), ("..", 0)]);
+        let real = parsed(&[("real.jar", 0)]);
+        let end = windows::Listing::Batch(windows::Batch {
+            entries: Vec::new(),
+            exceeded: false,
+            done: true,
+        });
+        let mut batches = VecDeque::from([dot_only, real, end]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = SourceDir::open_root(temp.path()).unwrap();
+        let mut calls = 0;
+        let (entries, exceeded) = dir
+            .read_entries_with(10, |_, _, _| {
+                calls += 1;
+                Ok(batches.pop_front().expect("batches exhausted"))
+            })
+            .unwrap();
+        assert_eq!(calls, 3, "the empty batch must not end the walk");
+        assert!(!exceeded);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, OsString::from("real.jar"));
     }
 
     #[test]
@@ -3036,6 +3489,50 @@ mod tests {
         // Correct behavior: the peer-created file must remain untouched.
         assert!(peer.exists(), "cleanup deleted a peer file");
         assert_eq!(fs::read(&peer).unwrap(), b"peer-owned-distinct");
+    }
+
+    // The write-failure and hard-link cleanup paths unlink a pathname, so the
+    // name is checked against the identity of the staging file this call
+    // created. A peer file that replaced the name must survive, even at the
+    // same size.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn staging_cleanup_removes_only_the_entry_it_reserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".carbon-export-owned.carbon-export-tmp");
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let owned = Staging {
+            path: path.clone(),
+            identity: handle_identity(&file).unwrap(),
+        };
+        drop(file);
+        owned.remove();
+        assert!(!path.exists(), "the owned staging entry is removed");
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let reserved = Staging {
+            path: path.clone(),
+            identity: handle_identity(&file).unwrap(),
+        };
+        file.write_all(b"ours").unwrap();
+        drop(file);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"peer").unwrap();
+        reserved.remove();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"peer",
+            "cleanup deleted a substituted file of the same size"
+        );
     }
 
     #[test]
