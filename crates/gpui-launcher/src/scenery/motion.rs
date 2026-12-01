@@ -1255,6 +1255,144 @@ mod mf {
                 }
             }
         }
+        #[test]
+        fn cover_dimensions_never_upscales_and_stays_even() {
+            for (src_w, src_h) in [(64u32, 64u32), (320, 180), (960, 540), (4096, 2160)] {
+                for target in [
+                    None,
+                    Some((0, 0)),
+                    Some((1, 1)),
+                    Some((1368, 770)),
+                    Some((1920, 1080)),
+                    Some((8192, 4320)),
+                ] {
+                    let (width, height) = cover_dimensions(src_w, src_h, target);
+                    assert_eq!(width % 2, 0, "{src_w}x{src_h} {target:?}");
+                    assert_eq!(height % 2, 0, "{src_w}x{src_h} {target:?}");
+                    assert!(width >= 64 && height >= 64, "{src_w}x{src_h} {target:?}");
+                    assert!(
+                        width <= src_w && height <= src_h,
+                        "{src_w}x{src_h} {target:?}"
+                    );
+                    if matches!(target, None | Some((0, 0))) {
+                        assert_eq!((width, height), (src_w, src_h));
+                    }
+                }
+            }
+            assert_eq!(cover_dimensions(960, 540, Some((480, 270))), (480, 270));
+            assert_eq!(cover_dimensions(960, 540, Some((640, 360))), (640, 360));
+            assert_eq!(cover_dimensions(960, 540, Some((1368, 770))), (960, 540));
+        }
+
+        #[test]
+        fn nv12_planes_rejects_truncated_and_narrow_buffers() {
+            let (width, height, pitch) = (64usize, 64usize, 64usize);
+            let valid = vec![128u8; pitch * (height + height / 2)];
+            let frame = nv12_planes(
+                valid.as_ptr(),
+                valid.len() as u32,
+                width as u32,
+                height as u32,
+                pitch as i32,
+            )
+            .expect("a complete NV12 buffer is accepted");
+            assert_eq!(frame.pitch, pitch);
+            assert_eq!((frame.width, frame.height), (width, height));
+            assert_eq!(frame.y_plane.len(), pitch * height);
+            assert_eq!(frame.uv_plane.len(), pitch * (height / 2));
+
+            assert!(
+                nv12_planes(
+                    valid.as_ptr(),
+                    (valid.len() - 1) as u32,
+                    width as u32,
+                    height as u32,
+                    pitch as i32,
+                )
+                .is_err()
+            );
+            assert!(
+                nv12_planes(
+                    valid.as_ptr(),
+                    valid.len() as u32,
+                    width as u32,
+                    height as u32,
+                    (pitch - 2) as i32,
+                )
+                .is_err()
+            );
+            assert!(
+                nv12_planes(
+                    valid.as_ptr(),
+                    valid.len() as u32,
+                    width as u32,
+                    height as u32,
+                    -(pitch as i32),
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn nv12_planes_accepts_aligned_plane_heights() {
+            let (width, height, pitch) = (64usize, 66usize, 64usize);
+            for plane_height in [height.next_multiple_of(16), height.next_multiple_of(32)] {
+                let data = vec![128u8; pitch * (plane_height + plane_height / 2)];
+                let frame = nv12_planes(
+                    data.as_ptr(),
+                    data.len() as u32,
+                    width as u32,
+                    height as u32,
+                    pitch as i32,
+                )
+                .expect("an aligned plane is accepted");
+                assert_eq!(frame.y_plane.len(), pitch * height);
+                assert_eq!(frame.uv_plane.len(), pitch * (height / 2));
+            }
+        }
+
+        #[test]
+        fn scale_lut_indices_stay_inside_the_source_rows() {
+            for (src_w, src_h, dst_w, dst_h) in [
+                (64usize, 64usize, 64usize, 64usize),
+                (64, 64, 32, 32),
+                (320, 180, 160, 90),
+                (960, 540, 480, 270),
+                (4096, 2160, 1368, 770),
+            ] {
+                let lut = ScaleLut::new(src_w, src_h, dst_w, dst_h);
+                assert_eq!(lut.sx0.len(), dst_w);
+                assert_eq!(lut.sx1.len(), dst_w);
+                assert_eq!(lut.ux.len(), dst_w);
+                for ((x0, x1), ux) in lut.sx0.iter().zip(&lut.sx1).zip(&lut.ux) {
+                    assert!(*x0 < src_w);
+                    assert!(*x1 < src_w);
+                    assert!(*ux + 1 < src_w);
+                    assert_eq!(*ux % 2, 0);
+                }
+            }
+        }
+
+        #[test]
+        fn rgb32_copy_rejects_truncated_buffers_and_narrow_strides() {
+            let data = [0u8; 2 * 2 * 4];
+            let image = copy(data.as_ptr(), data.len() as u32, 2, 2, 8)
+                .expect("a complete RGB32 buffer is accepted");
+            assert_eq!(image.as_raw().len(), 16);
+            assert!(image.pixels().all(|pixel| pixel.0[3] == 255));
+            assert!(copy(data.as_ptr(), (data.len() - 1) as u32, 2, 2, 8).is_err());
+            assert!(copy(data.as_ptr(), data.len() as u32, 2, 2, 4).is_err());
+        }
+
+        #[test]
+        fn viewport_targets_round_trip_and_zero_means_unbounded() {
+            assert_eq!(pack_target(None), 0);
+            assert_eq!(pack_target(Some((0, 0))), 0);
+            assert_eq!(unpack_target(0), None);
+            for target in [(1u32, 1u32), (320, 180), (3840, 2160), (u32::MAX, u32::MAX)] {
+                assert_eq!(unpack_target(pack_target(Some(target))), Some(target));
+            }
+        }
     }
 }
 
