@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, Metadata, OpenOptions},
     io::{Cursor, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
@@ -120,6 +120,8 @@ pub enum Reason {
     UnreadableEntry,
     /// A single entry exceeds the archive byte budget.
     ExceedsBudget,
+    /// A folder is nested deeper than the export can represent.
+    TooDeep,
 }
 
 impl Reason {
@@ -138,6 +140,7 @@ impl Reason {
             Self::CaseCollision => 11,
             Self::UnreadableEntry => 12,
             Self::ExceedsBudget => 13,
+            Self::TooDeep => 14,
         }
     }
 
@@ -179,6 +182,7 @@ impl Reason {
                 "The entry could not be read while preparing the preview.".into()
             }
             Self::ExceedsBudget => "The entry does not fit inside the 16 MiB export limit.".into(),
+            Self::TooDeep => "The folder is nested deeper than a portable export supports.".into(),
         }
     }
 }
@@ -199,7 +203,7 @@ pub struct ExportEntry {
 impl ExportEntry {
     /// Human-readable preview line. Contains only the relative path and a fixed reason.
     pub fn summary(&self) -> String {
-        format!("{} — {}", self.path, self.reason.message())
+        format!("{} â€” {}", self.path, self.reason.message())
     }
 }
 
@@ -313,21 +317,21 @@ impl Scan<'_> {
         } else {
             self.root.join(rel)
         };
-        let mut names = fs::read_dir(&dir)
-            .map_err(|_| "Could not inspect the instance folder.")?
-            .map(|entry| {
-                entry
-                    .map(|entry| entry.file_name())
-                    .map_err(|_| "Could not inspect an instance entry.")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let allowance = MAX_SCANNED.saturating_sub(self.scanned);
+        let (mut names, exceeded) = read_names(&dir, allowance)?;
+        if exceeded {
+            // The remaining allowance cannot hold this directory, so stop the
+            // whole walk without classifying any of its names. The reported
+            // subset then never depends on filesystem enumeration order.
+            self.overflow = true;
+            return Ok(());
+        }
         names.sort();
         for name in names {
-            self.scanned += 1;
-            if self.scanned > MAX_SCANNED {
-                self.overflow = true;
+            if self.overflow {
                 return Ok(());
             }
+            self.scanned += 1;
             let Some(display) = name.to_str() else {
                 let path = child_path(rel, &name.to_string_lossy());
                 self.entries.push(omitted(path, Reason::UnsafeName));
@@ -343,7 +347,7 @@ impl Scan<'_> {
             }
             if meta.is_dir() {
                 if depth >= MAX_DEPTH {
-                    self.entries.push(omitted(path, Reason::UnsafeName));
+                    self.entries.push(omitted(path, Reason::TooDeep));
                     continue;
                 }
                 self.walk(&path, depth + 1)?;
@@ -371,6 +375,25 @@ impl Scan<'_> {
         }
         Ok(())
     }
+}
+
+/// Read at most `allowance` names and report whether the directory holds more.
+///
+/// Reading stops at the first name beyond the allowance, so a directory with
+/// many entries cannot cost memory or CPU in proportion to its full size before
+/// the scan limit is reported.
+fn read_names(dir: &Path, allowance: usize) -> Result<(Vec<std::ffi::OsString>, bool), String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|_| "Could not inspect the instance folder.")? {
+        let name = entry
+            .map_err(|_| "Could not inspect an instance entry.")?
+            .file_name();
+        if names.len() >= allowance {
+            return Ok((names, true));
+        }
+        names.push(name);
+    }
+    Ok((names, false))
 }
 
 fn child_path(parent: &str, name: &str) -> String {
@@ -497,33 +520,48 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Reject entries that collide as files or directories on a case-insensitive target.
-fn resolve_collisions(entries: &mut [ExportEntry]) {
-    // Key -> (leaf occurrences, directory usages). Two leaves alias on a
-    // case-insensitive target, and a leaf that is also a directory prefix cannot
-    // be extracted there either.
-    let mut kinds: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for entry in entries.iter().filter(|e| e.decision == Decision::Included) {
+/// Case-folded view of the archive paths, mirroring the importer's rule: a
+/// duplicate leaf, two spellings of one directory, or a file that is also a
+/// directory prefix cannot be restored on a case-insensitive target.
+#[derive(Default)]
+struct PathTree {
+    /// Lowercase prefix -> (first spelling, is leaf).
+    keys: BTreeMap<String, (String, bool)>,
+    /// Lowercase prefixes that collide in any of those ways.
+    conflicts: BTreeSet<String>,
+}
+
+impl PathTree {
+    fn insert(&mut self, path: &str) {
+        let parts: Vec<&str> = path.split('/').collect();
         let mut prefix = String::new();
-        for part in entry.path.split('/') {
+        for (position, part) in parts.iter().enumerate() {
             if !prefix.is_empty() {
                 prefix.push('/');
             }
             prefix.push_str(part);
-            let kind = kinds.entry(prefix.to_lowercase()).or_insert((0, 0));
-            if prefix == entry.path {
-                kind.0 += 1;
-            } else {
-                kind.1 += 1;
+            let leaf = position + 1 == parts.len();
+            let key = prefix.to_lowercase();
+            match self.keys.get(&key).cloned() {
+                None => {
+                    self.keys.insert(key, (prefix.clone(), leaf));
+                }
+                Some((spelling, existing_leaf)) => {
+                    if spelling != prefix || existing_leaf != leaf || existing_leaf && leaf {
+                        self.conflicts.insert(key);
+                    }
+                }
             }
         }
     }
-    let conflicts: BTreeSet<String> = kinds
-        .iter()
-        .filter(|(_, (leaves, dirs))| *leaves > 1 || (*leaves > 0 && *dirs > 0))
-        .map(|(key, _)| key.clone())
-        .collect();
-    if conflicts.is_empty() {
+}
+
+fn resolve_collisions(entries: &mut [ExportEntry]) {
+    let mut tree = PathTree::default();
+    for entry in entries.iter().filter(|e| e.decision == Decision::Included) {
+        tree.insert(&entry.path);
+    }
+    if tree.conflicts.is_empty() {
         return;
     }
     for entry in entries.iter_mut() {
@@ -537,7 +575,7 @@ fn resolve_collisions(entries: &mut [ExportEntry]) {
                 prefix.push('/');
             }
             prefix.push_str(part);
-            if conflicts.contains(&prefix.to_lowercase()) {
+            if tree.conflicts.contains(&prefix.to_lowercase()) {
                 collides = true;
                 break;
             }
@@ -551,7 +589,7 @@ fn resolve_collisions(entries: &mut [ExportEntry]) {
     }
 }
 
-fn hash_source(root: &Path, entry: &mut ExportEntry) -> Result<(), Reason> {
+fn hash_source(root: &Path, entry: &mut ExportEntry, remaining: &mut u64) -> Result<(), Reason> {
     let (mut file, meta) = open_ordinary(&root.join(&entry.path))?;
     if meta.len() != entry.size {
         return Err(Reason::UnreadableEntry);
@@ -566,6 +604,9 @@ fn hash_source(root: &Path, entry: &mut ExportEntry) -> Result<(), Reason> {
         if read == 0 {
             break;
         }
+        // Charge every byte actually read, including a read that later fails,
+        // so repeated short reads cannot exceed the preview budget.
+        *remaining = remaining.saturating_sub(read as u64);
         total = total.saturating_add(read as u64);
         if total > entry.size {
             return Err(Reason::UnreadableEntry);
@@ -584,6 +625,7 @@ fn compute_digest(
     personal: PersonalData,
     entries: &[ExportEntry],
     manifest: &[u8],
+    problems: &[String],
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(EXPORT_FORMAT.as_bytes());
@@ -610,6 +652,12 @@ fn compute_digest(
         hasher.update([0]);
     }
     hasher.update(manifest);
+    // Bind the blocking state too, so clearing a reported problem cannot turn a
+    // partial preview into a writable plan.
+    for problem in problems {
+        hasher.update(problem.as_bytes());
+        hasher.update([0]);
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -639,7 +687,11 @@ pub fn plan_export(
     let mut entries = scan.entries;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     resolve_collisions(&mut entries);
-    entries.dedup_by(|a, b| a.path == b.path);
+    // Keep distinct omissions that share a display path: two undecodable names
+    // can render identically, and dropping one would undercount them.
+    entries.dedup_by(|a, b| {
+        a.path == b.path && (a.decision != Decision::Omitted || b.decision != Decision::Omitted)
+    });
 
     let mut problems = Vec::new();
     if scan.overflow {
@@ -664,14 +716,13 @@ pub fn plan_export(
             }
             continue;
         }
-        if let Err(reason) = hash_source(instance, entry) {
+        if let Err(reason) = hash_source(instance, entry, &mut remaining) {
             entry.decision = Decision::Omitted;
             entry.reason = reason;
             entry.size = 0;
             entry.sha256 = None;
             continue;
         }
-        remaining -= entry.size;
     }
 
     let included_bytes = entries
@@ -722,7 +773,7 @@ pub fn plan_export(
     if included_bytes.saturating_add(manifest.len() as u64) > MAX_ARCHIVE {
         problems.push("The selected files exceed the 16 MiB export limit.".into());
     }
-    let digest = compute_digest(&profile, personal, &entries, &manifest);
+    let digest = compute_digest(&profile, personal, &entries, &manifest, &problems);
     Ok(ExportPlan {
         profile,
         personal_data: personal,
@@ -756,6 +807,7 @@ pub fn write_export(
         plan.personal_data,
         &plan.entries,
         &plan.manifest,
+        &plan.problems,
     );
     if expected != plan.digest {
         return Err("The export preview no longer matches this plan. Preview again.".into());
@@ -779,7 +831,7 @@ pub fn write_export(
         Ok(meta) if ordinary(&meta) && meta.is_dir() => {}
         _ => return Err("The export folder is unavailable.".into()),
     }
-    let existing = match fs::symlink_metadata(destination) {
+    match fs::symlink_metadata(destination) {
         Ok(meta) => {
             if !ordinary(&meta) || !meta.is_file() {
                 return Err("Choose a regular file path for the export.".into());
@@ -789,13 +841,13 @@ pub fn write_export(
                     "A file already exists at the chosen export path. Confirm replacement.".into(),
                 );
             }
-            true
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err("Could not inspect the chosen export path.".into()),
     };
 
-    let mut seen = BTreeSet::new();
+    let mut tree = PathTree::default();
+    let mut included = 0usize;
     let mut total = 0u64;
     for entry in plan.included() {
         if !valid_path(&entry.path) || entry.sha256.as_deref().is_none_or(str::is_empty) {
@@ -803,15 +855,16 @@ pub fn write_export(
                 "The export plan contains an unsafe or incomplete entry. Preview again.".into(),
             );
         }
-        if !seen.insert(entry.path.to_lowercase()) {
-            return Err("The export plan contains duplicate archive paths.".into());
-        }
+        tree.insert(&entry.path);
+        included += 1;
         total = total
             .checked_add(entry.size)
             .ok_or("The export is too large for this format.")?;
     }
-    if seen
-        .len()
+    if !tree.conflicts.is_empty() {
+        return Err("The export plan contains duplicate or colliding archive paths.".into());
+    }
+    if included
         .checked_add(1)
         .is_none_or(|count| count > MAX_ENTRIES)
     {
@@ -827,39 +880,114 @@ pub fn write_export(
         return Err("The export exceeds the 16 MiB archive limit.".into());
     }
 
-    let temp = parent.join(format!(".{name}.carbon-export-tmp"));
-    if fs::symlink_metadata(&temp).is_ok() {
-        fs::remove_file(&temp)
-            .map_err(|_| "Could not release an interrupted export.".to_string())?;
-    }
-    if let Err(error) = write_archive(plan, instance, &temp) {
+    // Reserve a sibling temp file this call exclusively owns. A deterministic
+    // name could belong to another writer, so nothing pre-existing is removed,
+    // reused or truncated here.
+    let (temp, file) = reserve_temp(parent, name)?;
+    if let Err(error) = write_archive(plan, instance, file, &temp) {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    if !replace && fs::symlink_metadata(destination).is_ok() {
-        let _ = fs::remove_file(&temp);
-        return Err("A file appeared at the chosen export path. Confirm replacement.".into());
-    }
-    if existing {
-        fs::remove_file(destination)
-            .map_err(|_| "Could not replace the existing export file.".to_string())?;
-    }
-    fs::rename(&temp, destination).map_err(|_| "Could not publish the export file.".to_string())?;
+    let published = publish_export(&temp, destination, replace);
+    // This temp path was created by this call, so it is always ours to remove.
+    let _ = fs::remove_file(&temp);
+    published?;
     sync_directory(parent)
         .map_err(|_| "The export was written but its folder could not be confirmed.".to_string())?;
     Ok(ExportOutcome {
-        entries: seen.len() + 1,
+        entries: included + 1,
         bytes: logical,
         digest: plan.digest.clone(),
     })
 }
 
-fn write_archive(plan: &ExportPlan, instance: &Path, temp: &Path) -> Result<(), String> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temp)
-        .map_err(|_| "Could not start the export file.".to_string())?;
+/// Reserve a uniquely named sibling file this call exclusively owns.
+fn reserve_temp(parent: &Path, name: &str) -> Result<(PathBuf, File), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let process = std::process::id();
+    for _ in 0..16 {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".{name}.{process:x}.{sequence:x}.carbon-export-tmp"
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("Could not start the export file.".into()),
+        }
+    }
+    Err("Could not reserve a temporary export file.".into())
+}
+
+/// Publish the finished temporary archive.
+///
+/// With `replace`, one rename swaps in the new archive and leaves the previous
+/// one untouched if it fails. Without `replace`, a hard link refuses an existing
+/// destination atomically, so a file created after the earlier check is never
+/// overwritten; filesystems without hard links fall back to a destination
+/// re-check followed by a rename.
+fn publish_export(temp: &Path, destination: &Path, replace: bool) -> Result<(), String> {
+    if replace {
+        return replace_archive(temp, destination)
+            .map_err(|_| "Could not publish the export file.".to_string());
+    }
+    match fs::hard_link(temp, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err("A file appeared at the chosen export path. Confirm replacement.".into())
+        }
+        Err(_) => {
+            if fs::symlink_metadata(destination).is_ok() {
+                return Err(
+                    "A file appeared at the chosen export path. Confirm replacement.".into(),
+                );
+            }
+            fs::rename(temp, destination)
+                .map_err(|_| "Could not publish the export file.".to_string())
+        }
+    }
+}
+
+/// Replace the destination in one step.
+///
+/// Windows can transiently refuse to replace a file a scanner or indexer is
+/// reading, so the swap is retried briefly; a final failure leaves the previous
+/// archive untouched.
+fn replace_archive(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::rename(temp, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < 5 && transient_replace_error(&error) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn transient_replace_error(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use std::io::ErrorKind;
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+        error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn write_archive(
+    plan: &ExportPlan,
+    instance: &Path,
+    file: File,
+    temp: &Path,
+) -> Result<(), String> {
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -927,7 +1055,8 @@ pub fn review_export(bytes: &[u8]) -> Result<ExportReview, String> {
     {
         return Err("Export contains duplicate, overlapping or unsupported entries.".into());
     }
-    let mut names = BTreeSet::new();
+    let mut tree = PathTree::default();
+    let mut members = 0usize;
     for index in 0..zip.len() {
         let entry = zip
             .by_index_raw(index)
@@ -935,13 +1064,16 @@ pub fn review_export(bytes: &[u8]) -> Result<ExportReview, String> {
         let raw = std::str::from_utf8(entry.name_raw()).map_err(|_| "Unsupported export name.")?;
         let name = raw.strip_suffix('/').unwrap_or(raw);
         let mode = entry.unix_mode().unwrap_or_default() & 0o170000;
-        if !valid_path(name)
-            || !names.insert(name.to_lowercase())
-            || entry.encrypted()
-            || !matches!(mode, 0 | 0o100000)
-        {
+        if !valid_path(name) || entry.encrypted() || !matches!(mode, 0 | 0o100000) {
             return Err("Export contains an unsafe, duplicate or linked entry.".into());
         }
+        tree.insert(name);
+        members += 1;
+    }
+    // Reject the same case-folded duplicate, alias and file/directory-prefix
+    // conflicts the planner refuses to produce.
+    if !tree.conflicts.is_empty() {
+        return Err("Export contains conflicting archive paths.".into());
     }
     let entry = zip
         .by_name(EXPORT_MANIFEST)
@@ -962,10 +1094,24 @@ pub fn review_export(bytes: &[u8]) -> Result<ExportReview, String> {
     if manifest.format != EXPORT_FORMAT {
         return Err("Unsupported export format.".into());
     }
+    // The stored ZIP is already capped, but its declared members are not: bound
+    // the logical size before hashing so a heavily compressed archive cannot
+    // force far more decompression than the writable limit allows.
+    let declared = manifest
+        .files
+        .iter()
+        .try_fold(data.len() as u64, |sum, file| sum.checked_add(file.size));
+    if declared.is_none_or(|sum| sum > MAX_ARCHIVE) {
+        return Err("The export exceeds the 16 MiB archive limit.".into());
+    }
     let mut expected = BTreeSet::new();
     for file in &manifest.files {
         if !valid_path(&file.path) || !expected.insert(file.path.clone()) {
             return Err("Invalid or duplicate file descriptor in the export manifest.".into());
+        }
+        // A descriptor must agree with the opt-in flags it was exported under.
+        if classify(&file.path, manifest.personal_data).0 != Decision::Included {
+            return Err("Export manifest lists a file outside its inclusion policy.".into());
         }
         let mut entry = zip
             .by_name(&file.path)
@@ -999,7 +1145,7 @@ pub fn review_export(bytes: &[u8]) -> Result<ExportReview, String> {
             return Err("Export file content does not match its manifest.".into());
         }
     }
-    if names.len() != expected.len() + 1 {
+    if members != expected.len() + 1 {
         return Err("Export file list does not match its archive.".into());
     }
     Ok(ExportReview {
@@ -1308,7 +1454,7 @@ mod tests {
         let plan = ExportPlan {
             profile: projected.clone(),
             personal_data: personal,
-            digest: compute_digest(&projected, personal, &entries, &manifest),
+            digest: compute_digest(&projected, personal, &entries, &manifest, &[]),
             entries,
             manifest,
             included_bytes: 1,
@@ -1345,7 +1491,7 @@ mod tests {
             "game/mods/star*.jar",
             "game/mods/pipe|.jar",
             "game/mods/bidi\u{202e}txt",
-            "game/mods/ünïcode (1).jar",
+            "game/mods/Ã¼nÃ¯code (1).jar",
         ] {
             assert!(!crate::valid_path(path), "{path}");
         }
@@ -1362,12 +1508,12 @@ mod tests {
     fn exported_names_always_satisfy_the_import_policy() {
         let temp = instance();
         let root = temp.path().join("instance");
-        write(&root, "game/mods/ünïcode.jar", b"unicode");
-        write(&root, "game/mods/Büxi (1).jar", b"unicode");
+        write(&root, "game/mods/Ã¼nÃ¯code.jar", b"unicode");
+        write(&root, "game/mods/BÃ¼xi (1).jar", b"unicode");
         let profile = profile();
         let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
         // Names the importer rejects are omitted with an explicit reason, never written.
-        for path in ["game/mods/ünïcode.jar", "game/mods/Büxi (1).jar"] {
+        for path in ["game/mods/Ã¼nÃ¯code.jar", "game/mods/BÃ¼xi (1).jar"] {
             let entry = plan
                 .entries
                 .iter()
@@ -1492,6 +1638,7 @@ mod tests {
                 PersonalData::default(),
                 &entries,
                 &manifest,
+                &[],
             ),
             entries,
             manifest,
@@ -1582,6 +1729,282 @@ mod tests {
         assert_eq!(b"alphb".len(), 5);
         let error = review_export(&build(b"alphb")).unwrap_err();
         assert!(error.contains("content"), "{error}");
+    }
+
+    fn review_bytes(files: &[(&str, &[u8])], personal: PersonalData) -> Vec<u8> {
+        let manifest = Manifest {
+            format: EXPORT_FORMAT.to_owned(),
+            profile: plan_profile(),
+            personal_data: personal,
+            files: files
+                .iter()
+                .map(|(path, data)| ManifestFile {
+                    path: (*path).to_owned(),
+                    size: data.len() as u64,
+                    sha256: hex::encode(Sha256::digest(data)),
+                })
+                .collect(),
+            excluded: 0,
+            omitted: 0,
+        };
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(EXPORT_MANIFEST, SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&manifest).unwrap();
+        for (path, data) in files {
+            zip.start_file(*path, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn directory_scan_stops_at_the_remaining_allowance() {
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..10 {
+            write(temp.path(), &format!("entry-{index}"), b"x");
+        }
+        let (names, exceeded) = read_names(temp.path(), 3).unwrap();
+        assert!(exceeded);
+        assert_eq!(names.len(), 3);
+        let (names, exceeded) = read_names(temp.path(), 10).unwrap();
+        assert!(!exceeded);
+        assert_eq!(names.len(), 10);
+        let (names, exceeded) = read_names(temp.path(), 0).unwrap();
+        assert!(exceeded);
+        assert!(names.is_empty());
+    }
+
+    #[test]
+    fn depth_limit_has_its_own_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("instance");
+        let mut rel = String::from("game/mods");
+        for index in 0..MAX_DEPTH + 2 {
+            rel.push_str(&format!("/d{index}"));
+        }
+        write(&root, &format!("{rel}/deep.jar"), b"deep");
+        let plan = plan_export(&root, &profile(), PersonalData::default()).unwrap();
+        assert!(plan
+            .entries
+            .iter()
+            .any(|entry| entry.decision == Decision::Omitted && entry.reason == Reason::TooDeep));
+        assert!(!plan
+            .entries
+            .iter()
+            .any(|entry| entry.path.ends_with("deep.jar")));
+    }
+
+    #[test]
+    fn case_alias_directories_are_omitted() {
+        let entry = |path: &str| ExportEntry {
+            path: path.into(),
+            decision: Decision::Included,
+            reason: Reason::PortableContent,
+            size: 1,
+            sha256: Some("a".into()),
+        };
+        let mut entries = vec![
+            entry("game/mods/Lib/a.jar"),
+            entry("game/mods/lib/b.jar"),
+            entry("game/mods/shared/x.jar"),
+            entry("game/mods/shared/y.jar"),
+        ];
+        resolve_collisions(&mut entries);
+        // The importer folds these to one directory with two spellings.
+        assert_eq!(entries[0].decision, Decision::Omitted);
+        assert_eq!(entries[1].decision, Decision::Omitted);
+        assert_eq!(entries[0].reason, Reason::CaseCollision);
+        assert_eq!(entries[1].reason, Reason::CaseCollision);
+        // Several files below one spelling still travel.
+        assert_eq!(entries[2].decision, Decision::Included);
+        assert_eq!(entries[3].decision, Decision::Included);
+    }
+
+    #[test]
+    fn hashing_charges_exactly_the_bytes_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(root, "game/mods/alpha.jar", b"alpha");
+        let mut entry = ExportEntry {
+            path: "game/mods/alpha.jar".into(),
+            decision: Decision::Included,
+            reason: Reason::PortableContent,
+            size: 5,
+            sha256: None,
+        };
+        let mut remaining = 10;
+        hash_source(root, &mut entry, &mut remaining).unwrap();
+        assert_eq!(remaining, 5);
+        assert!(entry.sha256.is_some());
+    }
+
+    #[test]
+    fn clearing_reported_problems_invalidates_the_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("instance");
+        write(&root, "game/mods/alpha.jar", b"alpha");
+        File::create(root.join("game/mods/big.jar"))
+            .unwrap()
+            .set_len(MAX_ARCHIVE + 1)
+            .unwrap();
+        let profile = profile();
+        let mut plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+        assert!(!plan.problems.is_empty());
+        plan.problems.clear();
+        let destination = temp.path().join("export.zip");
+        let error = write_export(&plan, &profile, &root, &destination, false).unwrap_err();
+        assert!(error.contains("no longer matches"), "{error}");
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn a_stale_temporary_file_is_never_removed() {
+        let temp = instance();
+        let root = temp.path().join("instance");
+        let profile = profile();
+        let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+        let stale = temp.path().join(".export.zip.carbon-export-tmp");
+        fs::write(&stale, b"not ours").unwrap();
+        let destination = temp.path().join("export.zip");
+        write_export(&plan, &profile, &root, &destination, false).unwrap();
+        assert_eq!(fs::read(&stale).unwrap(), b"not ours");
+        let leftovers: Vec<String> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.ends_with(".carbon-export-tmp") && name != ".export.zip.carbon-export-tmp"
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn reserved_temporary_files_are_unique_and_exclusive() {
+        let temp = tempfile::tempdir().unwrap();
+        let (first, first_file) = reserve_temp(temp.path(), "export.zip").unwrap();
+        let (second, second_file) = reserve_temp(temp.path(), "export.zip").unwrap();
+        assert_ne!(first, second);
+        assert!(first.exists());
+        assert!(second.exists());
+        let error = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&first)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        drop((first_file, second_file));
+        fs::remove_file(first).unwrap();
+        fs::remove_file(second).unwrap();
+    }
+
+    #[test]
+    fn publication_refuses_an_unexpected_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join(".staged.carbon-export-tmp");
+        fs::write(&staged, b"new").unwrap();
+        let destination = temp.path().join("export.zip");
+        fs::write(&destination, b"old").unwrap();
+        let error = publish_export(&staged, &destination, false).unwrap_err();
+        assert!(error.contains("appeared"), "{error}");
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        assert!(staged.exists(), "the caller removes the temp it owns");
+
+        fs::remove_file(&destination).unwrap();
+        publish_export(&staged, &destination, false).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_publication_keeps_the_previous_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("export.zip");
+        fs::write(&destination, b"old").unwrap();
+        let error =
+            publish_export(&temp.path().join("missing.tmp"), &destination, true).unwrap_err();
+        assert!(error.contains("publish"), "{error}");
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+
+        // End to end: a source changed after the preview aborts before publication.
+        let temp = instance();
+        let root = temp.path().join("instance");
+        let profile = profile();
+        let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+        let destination = temp.path().join("export.zip");
+        write_export(&plan, &profile, &root, &destination, false).unwrap();
+        let original = fs::read(&destination).unwrap();
+        write(&root, "game/mods/alpha.jar", b"changed");
+        let error = write_export(&plan, &profile, &root, &destination, true).unwrap_err();
+        assert!(error.contains("Preview again"), "{error}");
+        assert_eq!(fs::read(&destination).unwrap(), original);
+    }
+
+    #[test]
+    fn review_rejects_more_declared_bytes_than_the_archive_limit() {
+        let block = vec![0u8; 9 * 1024 * 1024];
+        let bytes = review_bytes(
+            &[
+                ("game/mods/a.jar", &block[..]),
+                ("game/mods/b.jar", &block[..]),
+            ],
+            PersonalData::default(),
+        );
+        // The stored archive stays small because both members compress well.
+        assert!((bytes.len() as u64) < MAX_ARCHIVE);
+        let error = review_export(&bytes).unwrap_err();
+        assert!(error.contains("16 MiB"), "{error}");
+    }
+
+    #[test]
+    fn review_rejects_conflicting_archive_paths() {
+        let bytes = review_bytes(
+            &[
+                ("game/mods/tree", b"x".as_slice()),
+                ("game/mods/tree/child.jar", b"y".as_slice()),
+            ],
+            PersonalData::default(),
+        );
+        let error = review_export(&bytes).unwrap_err();
+        assert!(error.contains("conflicting"), "{error}");
+
+        let bytes = review_bytes(
+            &[
+                ("game/mods/Lib/a.jar", b"a".as_slice()),
+                ("game/mods/lib/b.jar", b"b".as_slice()),
+            ],
+            PersonalData::default(),
+        );
+        assert!(review_export(&bytes).is_err());
+    }
+
+    #[test]
+    fn review_rejects_files_that_contradict_the_opt_in_flags() {
+        let path = "game/saves/world/level.dat";
+        let bytes = review_bytes(&[(path, b"world".as_slice())], PersonalData::default());
+        let error = review_export(&bytes).unwrap_err();
+        assert!(error.contains("inclusion policy"), "{error}");
+        let selected = PersonalData {
+            saves: true,
+            ..PersonalData::default()
+        };
+        assert!(review_export(&review_bytes(&[(path, b"world".as_slice())], selected)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn distinct_undecodable_names_are_both_reported() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("instance");
+        let mods = root.join("game/mods");
+        fs::create_dir_all(&mods).unwrap();
+        for byte in [0xffu8, 0xfe] {
+            fs::write(mods.join(OsString::from_vec(vec![b'x', byte])), b"invalid").unwrap();
+        }
+        let plan = plan_export(&root, &profile(), PersonalData::default()).unwrap();
+        // Both render as the same lossy string but remain distinct omissions.
+        assert_eq!(plan.omitted().count(), 2);
     }
 
     #[test]

@@ -72,11 +72,12 @@ fn device_name(part: &str) -> bool {
     })
 }
 
-/// The single archive-member path policy: what Carbon can store and extract.
+/// The single member-name policy shared by the Modrinth importer and the
+/// portable export: what Carbon can safely store and extract.
 ///
-/// Import and export both call this so an archive this crate produces is always
-/// one it accepts. ASCII-only, a narrow character set, no device stems and no
-/// trailing dot or space per segment.
+/// ASCII-only, a narrow character set, no device stems and no trailing dot or
+/// space per segment. This keeps names lexically consistent between the two
+/// formats; it does not make one archive format readable as the other.
 pub(crate) fn valid_path(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
