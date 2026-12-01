@@ -87,9 +87,18 @@ Planned queue semantics: capacity one armed request plus one retry slot; drain a
 | --- | --- | --- |
 | Profile create | `set_profiles` for create only | Yes |
 | `.mrpack` import | `imported_pack.loader.is_none() && imported_pack.pending_files == 0` | Yes only when eligible |
-| Startup/resume | Selected profile only, no `Setup` and no receipt | Yes, once |
+| Startup/resume | Selected profile only; eligibility is receipt-based and one-shot (see ordering rule below) | Yes, once |
 | Edit | Preference change, not creation | No |
 | Clone | CDESK-32 decision | No (planned) |
+
+Startup eligibility and ordering (planned/unshipped; proposed design, owner decision pending on the exact one-shot flag):
+
+- Evaluation happens **after** the asynchronous inspection callback resolves and inserts `Setup` (`receipt: None`) for the selected profile (see `choose_personal`, `crates/gpui-launcher/src/main.rs:1112` and `:1153`). It is not evaluated synchronously before inspection completes.
+- Eligibility is **receipt-based, not Setup-based**: a selected profile is eligible when it has no receipt (`setup.receipt.is_none()`), **including a `Setup` that contains an `inspection` but no receipt**. A `Setup` that carries a receipt is never re-armed. A `Setup` field alone is not a durable receipt; only `receipt` counts.
+- **One-shot**: the startup trigger arms at most once per selected `(profile_id, version)` via an arm key (or equivalent boolean), so an interrupted preparation re-arms exactly once and does not loop on repeated frames or re-selection.
+- **Guarded**: never arm while `busy()`, while pack requirements exist (`pack_has_requirements`), when the profile/version changed, when a request is already armed, or when a receipt exists. Duplicate enqueue is prevented by the single task slot plus the `(profile_id, version)` key comparison (never by timing).
+
+Assumption (owner decision): the one-shot arm key is a separate flag/map keyed on `(profile_id, version)`, not the presence of `Setup`, because `Setup` is recreated by inspection and must not be treated as a durable receipt.
 
 Eligible import post-import message becomes "Pack imported. Preparing the instance." Ineligible imports keep "Pack imported. Review the instance's remaining requirements." and remain pack-blocked.
 
@@ -97,7 +106,7 @@ Drain rules:
 
 1. Drop the request if the profile vanished.
 2. Drop the request if its version changed.
-3. Otherwise call `start_work(Some(profile), "Preparing instance", true, cx, …)` producing `Outcome::Prepared`.
+3. Otherwise call `start_work(Some(profile), None, "Preparing instance", true, cx, …)` producing `Outcome::Prepared`.
 4. Never drain while `busy()`.
 
 ## 7. Offline refusal triggers (planned/unshipped)
