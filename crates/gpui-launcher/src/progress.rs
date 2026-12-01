@@ -379,4 +379,464 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn fraction_prefers_files_clamps_overshoot_and_rejects_empty_totals() {
+        let mixed = Transfer {
+            phase: "Verifying files",
+            files: Some((25, 100)),
+            bytes: (900, 1_000),
+        };
+        // File counts take precedence over byte counts whenever they are present.
+        assert_eq!(mixed.fraction(), Some(0.25));
+        // A zero file total is indeterminate even if the byte total could answer.
+        assert_eq!(
+            Transfer {
+                files: Some((0, 0)),
+                ..mixed
+            }
+            .fraction(),
+            None
+        );
+        // Overshoot in either counter saturates instead of leaving the unit interval.
+        assert_eq!(
+            Transfer {
+                files: Some((250, 100)),
+                ..mixed
+            }
+            .fraction(),
+            Some(1.0)
+        );
+        assert_eq!(
+            Transfer {
+                bytes: (2_000, 1_000),
+                ..mixed
+            }
+            .fraction(),
+            Some(0.25)
+        );
+        // Without files the byte totals decide, and absent totals stay indeterminate.
+        let bytes_only = Transfer {
+            files: None,
+            ..mixed
+        };
+        assert_eq!(bytes_only.fraction(), Some(0.9));
+        assert_eq!(
+            Transfer {
+                bytes: (9, 0),
+                ..bytes_only
+            }
+            .fraction(),
+            None
+        );
+    }
+
+    #[test]
+    fn fraction_stays_finite_within_the_unit_interval_for_extreme_totals() {
+        let base = Transfer {
+            phase: "Downloading",
+            files: None,
+            bytes: (0, 0),
+        };
+        for (done, total) in [
+            (0, u64::MAX),
+            (1, u64::MAX),
+            (u64::MAX / 2, u64::MAX),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (u64::MAX, 1),
+            (1, 1),
+        ] {
+            let fraction = Transfer {
+                bytes: (done, total),
+                ..base
+            }
+            .fraction()
+            .expect("a positive total always has a fraction");
+            assert!(fraction.is_finite(), "{done}/{total} produced {fraction}");
+            assert!(
+                (0.0..=1.0).contains(&fraction),
+                "{done}/{total} produced {fraction}"
+            );
+            // The rail is rendered from this f32, so conversion must stay bounded too.
+            let rendered = fraction as f32;
+            assert!(
+                (0.0..=1.0).contains(&rendered),
+                "{done}/{total} rendered as {rendered}"
+            );
+        }
+        assert_eq!(
+            Transfer {
+                bytes: (0, u64::MAX),
+                ..base
+            }
+            .fraction(),
+            Some(0.0)
+        );
+        assert_eq!(
+            Transfer {
+                bytes: (u64::MAX, 1),
+                ..base
+            }
+            .fraction(),
+            Some(1.0)
+        );
+        assert_eq!(
+            Transfer {
+                bytes: (u64::MAX, u64::MAX),
+                ..base
+            }
+            .fraction(),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn counts_render_exact_progress_text_for_files_and_bytes() {
+        let with_files = Transfer {
+            phase: "Verifying files",
+            files: Some((7, 12)),
+            bytes: (1_572_864, 2_097_152),
+        };
+        assert_eq!(with_files.counts(), "7 / 12 files · 1.5 MiB / 2.0 MiB");
+        // Without file counts only the byte totals are exposed.
+        assert_eq!(
+            Transfer {
+                files: None,
+                ..with_files
+            }
+            .counts(),
+            "1.5 MiB / 2.0 MiB"
+        );
+        // Zero totals still render a stable label for a busy-looking transfer.
+        assert_eq!(
+            Transfer {
+                phase: "Preparing",
+                files: None,
+                bytes: (0, 0),
+            }
+            .counts(),
+            "0 KiB / 0 KiB"
+        );
+        assert_eq!(
+            Transfer {
+                files: Some((0, 2)),
+                ..with_files
+            }
+            .counts(),
+            "0 / 2 files · 1.5 MiB / 2.0 MiB"
+        );
+    }
+
+    #[test]
+    fn labels_expose_phase_copy_and_ignore_amounts() {
+        let busy: Update = "Activating".into();
+        assert_eq!(busy, Update::Busy("Activating"));
+        assert_eq!(busy.label(), "Activating");
+
+        let transfer = Update::Transfer(files(3));
+        assert_eq!(transfer.label(), "Verifying files");
+        // The accessible label is the phase alone; live counts stay in the value.
+        assert_eq!(Update::Transfer(files(99)).label(), transfer.label());
+        assert_ne!(
+            Update::Transfer(Transfer {
+                phase: "Copying",
+                ..files(3)
+            })
+            .label(),
+            transfer.label()
+        );
+    }
+
+    #[test]
+    fn retarget_reports_only_new_targets_or_motion_preference_changes() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, false);
+        // Re-sending the default busy text must not restart the animation clock.
+        assert!(!meter.retarget(Update::Busy("Starting…"), false, start));
+        assert_eq!(meter.changed, start);
+        let later = start + Duration::from_millis(50);
+        assert!(!meter.retarget(Update::Busy("Starting…"), false, later));
+        assert_eq!(meter.changed, start);
+        // A new phase restarts motion at the caller's timestamp.
+        assert!(meter.retarget(Update::Busy("Activating"), false, later));
+        assert_eq!(meter.changed, later);
+        assert_eq!(meter.target, Update::Busy("Activating"));
+        // A motion preference change is a visible change even with identical copy.
+        let even_later = later + Duration::from_millis(10);
+        assert!(meter.retarget(Update::Busy("Activating"), true, even_later));
+        assert_eq!(meter.changed, even_later);
+        assert!(meter.reduced);
+        assert_eq!(meter.sample(even_later), (None, false));
+    }
+
+    #[test]
+    fn same_series_rejects_regressions_phase_and_total_changes() {
+        let base = files(40);
+        assert!(base.same_series(base));
+        assert!(files(60).same_series(base));
+        // Counters must never move backwards within a series.
+        assert!(!files(39).same_series(base));
+        assert!(
+            !Transfer {
+                bytes: (39_999, 100_000),
+                ..files(40)
+            }
+            .same_series(base)
+        );
+        // Phase, totals and the presence of file data all delimit series.
+        assert!(
+            !Transfer {
+                phase: "Copying",
+                ..files(60)
+            }
+            .same_series(base)
+        );
+        assert!(
+            !Transfer {
+                files: Some((60, 101)),
+                ..files(60)
+            }
+            .same_series(base)
+        );
+        assert!(
+            !Transfer {
+                bytes: (60_000, 100_001),
+                ..files(60)
+            }
+            .same_series(base)
+        );
+        assert!(
+            !Transfer {
+                files: None,
+                ..files(60)
+            }
+            .same_series(base)
+        );
+        assert!(
+            !(Transfer {
+                files: None,
+                ..files(60)
+            })
+            .same_series(files(60))
+        );
+    }
+
+    #[test]
+    fn out_of_order_or_cross_series_updates_snap_without_animation() {
+        let now = Instant::now();
+        let mut meter = Meter::new(now, false);
+        meter.retarget(Update::Transfer(files(60)), false, now);
+        let cases = [
+            // Counter regression inside the same series.
+            files(59),
+            // Same file count but a different file total.
+            Transfer {
+                files: Some((59, 200)),
+                ..files(59)
+            },
+            // Same file totals but a different expected byte count.
+            Transfer {
+                bytes: (59_000, 120_000),
+                ..files(59)
+            },
+            // Phase boundaries are never tweened.
+            Transfer {
+                phase: "Copying",
+                ..files(59)
+            },
+            // Dropping file counts changes the series even inside one phase.
+            Transfer {
+                phase: "Copying",
+                files: None,
+                ..files(59)
+            },
+        ];
+        for next in cases {
+            assert!(meter.retarget(Update::Transfer(next), false, now));
+            assert_eq!(meter.sample(now), (Some(next.into()), false));
+            assert!(meter.from.is_none());
+        }
+    }
+
+    #[test]
+    fn animation_starts_at_the_visible_value_and_converges_monotonically() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, false);
+        meter.retarget(Update::Transfer(files(0)), false, start);
+        meter.retarget(Update::Transfer(files(80)), false, start);
+        let first = meter.sample(start);
+        assert_eq!(first.0, Some(files(0).into()));
+        assert!(first.1);
+        let mut previous = first.0.unwrap();
+        for step in 1..18u32 {
+            let sample = meter
+                .sample(start + SETTLE * step / 18)
+                .0
+                .expect("a transfer target always has a sample");
+            assert!(sample.value.files.unwrap().0 >= previous.value.files.unwrap().0);
+            assert!(sample.value.bytes.0 >= previous.value.bytes.0);
+            assert!(sample.fraction.unwrap() >= previous.fraction.unwrap());
+            assert!((0.0..=1.0).contains(&sample.fraction.unwrap()));
+            previous = sample;
+        }
+        assert_eq!(
+            meter.sample(start + SETTLE),
+            (Some(files(80).into()), false)
+        );
+    }
+
+    #[test]
+    fn settle_boundary_ends_motion_and_keeps_the_last_value() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, false);
+        meter.retarget(Update::Transfer(files(10)), false, start);
+        meter.retarget(Update::Transfer(files(50)), false, start);
+        let middle = meter
+            .sample(start + SETTLE / 2)
+            .0
+            .expect("a transfer target always has a sample");
+        assert!(matches!(middle.value.files, Some((done, 100)) if (10..50).contains(&done)));
+        assert!(matches!(middle.value.bytes.0, 10_000..50_000));
+        assert!((0.1..0.5).contains(&middle.fraction.unwrap()));
+        assert!(meter.sample(start + SETTLE - Duration::from_nanos(1)).1);
+        assert_eq!(
+            meter.sample(start + SETTLE),
+            (Some(files(50).into()), false)
+        );
+        // A follow-up update animates from the settled value rather than the stale one.
+        assert!(meter.retarget(Update::Transfer(files(60)), false, start + SETTLE));
+        assert_eq!(meter.sample(start + SETTLE), (Some(files(50).into()), true));
+    }
+
+    #[test]
+    fn completed_and_reduced_motion_transfers_never_interpolate() {
+        let now = Instant::now();
+        let mut meter = Meter::new(now, false);
+        meter.retarget(Update::Transfer(files(10)), false, now);
+        meter.retarget(Update::Transfer(files(100)), false, now);
+        assert_eq!(meter.sample(now), (Some(files(100).into()), false));
+        assert!(meter.from.is_none());
+
+        let mut reduced = Meter::new(now, true);
+        reduced.retarget(Update::Transfer(files(10)), true, now);
+        reduced.retarget(Update::Transfer(files(80)), true, now);
+        assert_eq!(reduced.sample(now), (Some(files(80).into()), false));
+        assert!(reduced.from.is_none());
+
+        // Enabling reduced motion mid-tween drops the in-flight animation.
+        let mut meter = Meter::new(now, false);
+        meter.retarget(Update::Transfer(files(10)), false, now);
+        meter.retarget(Update::Transfer(files(80)), false, now);
+        let middle = now + SETTLE / 2;
+        assert!(meter.sample(middle).1);
+        assert!(meter.retarget(Update::Transfer(files(90)), true, middle));
+        assert_eq!(meter.sample(middle), (Some(files(90).into()), false));
+        assert!(meter.from.is_none());
+    }
+
+    #[test]
+    fn busy_target_discards_amounts_and_bounds_motion() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, false);
+        let just_before = BUSY_MOTION - Duration::from_nanos(1);
+        assert_eq!(meter.sample(start + just_before), (None, true));
+        assert_eq!(meter.sample(start + BUSY_MOTION), (None, false));
+        assert_eq!(
+            meter.sample(start + BUSY_MOTION + Duration::from_secs(60)),
+            (None, false)
+        );
+        // Requesting the same busy phase again keeps motion stopped until it changes.
+        assert!(!meter.retarget(
+            Update::Busy("Starting…"),
+            false,
+            start + BUSY_MOTION + Duration::from_secs(60)
+        ));
+
+        let mut meter = Meter::new(start, false);
+        meter.retarget(Update::Transfer(files(10)), false, start);
+        meter.retarget(Update::Transfer(files(60)), false, start);
+        let middle = start + SETTLE / 2;
+        assert!(meter.sample(middle).0.is_some());
+        assert!(meter.retarget(Update::Busy("Activating"), false, middle));
+        assert_eq!(meter.sample(middle), (None, true));
+        assert_eq!(meter.sample(middle + BUSY_MOTION), (None, false));
+        // Returning to a transfer starts from scratch instead of the abandoned tween.
+        let after = middle + BUSY_MOTION;
+        assert!(meter.retarget(Update::Transfer(files(70)), false, after));
+        assert_eq!(meter.sample(after), (Some(files(70).into()), false));
+    }
+
+    #[test]
+    fn zero_total_series_animates_counts_without_inventing_a_fraction() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, false);
+        let empty = Transfer {
+            phase: "Preparing",
+            files: None,
+            bytes: (0, 0),
+        };
+        meter.retarget(Update::Transfer(empty), false, start);
+        let overshoot = Transfer {
+            bytes: (5, 0),
+            ..empty
+        };
+        meter.retarget(Update::Transfer(overshoot), false, start);
+        assert!(meter.sample(start).0.unwrap().fraction.is_none());
+        let (sample, moving) = meter.sample(start + SETTLE / 2);
+        assert!(moving);
+        let sample = sample.expect("a transfer target always has a sample");
+        assert!(sample.fraction.is_none());
+        assert_eq!(sample.value.bytes.1, 0);
+        assert!((1..5).contains(&sample.value.bytes.0));
+        assert_eq!(
+            meter.sample(start + SETTLE),
+            (Some(overshoot.into()), false)
+        );
+    }
+
+    #[test]
+    fn extreme_counts_stay_bounded_and_finite_during_interpolation() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, false);
+        let empty = Transfer {
+            phase: "Downloading",
+            files: None,
+            bytes: (0, u64::MAX),
+        };
+        let target = Transfer {
+            bytes: (u64::MAX - (1u64 << 40), u64::MAX),
+            ..empty
+        };
+        meter.retarget(Update::Transfer(empty), false, start);
+        assert!(meter.retarget(Update::Transfer(target), false, start));
+        for step in 0..10u32 {
+            let sample = meter
+                .sample(start + SETTLE * step / 10)
+                .0
+                .expect("a transfer target always has a sample");
+            assert_eq!(sample.value.bytes.1, u64::MAX);
+            assert!(sample.value.bytes.0 <= target.bytes.0);
+            let fraction = sample.fraction.unwrap();
+            assert!(fraction.is_finite());
+            assert!((0.0..=1.0).contains(&fraction));
+        }
+        assert_eq!(meter.sample(start + SETTLE), (Some(target.into()), false));
+    }
+
+    #[test]
+    fn clock_regressions_saturate_to_the_animation_start() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, false);
+        meter.retarget(Update::Transfer(files(10)), false, start);
+        // A caller clock that jumps forward starts the tween at the new timestamp.
+        let future = start + Duration::from_secs(1);
+        meter.retarget(Update::Transfer(files(50)), false, future);
+        // A later sample timestamp at or before `changed` must hold the start value.
+        assert_eq!(meter.sample(start), (Some(files(10).into()), true));
+        assert_eq!(
+            meter.sample(future + SETTLE),
+            (Some(files(50).into()), false)
+        );
+    }
 }
