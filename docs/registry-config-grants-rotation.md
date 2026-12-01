@@ -128,7 +128,7 @@ All qualification cells are `Pending (Not Run)` because no registry qualificatio
 | Revoked or withdrawn release | New activation blocked; installed A unaffected; staged B discarded or quarantined per policy. | None available. No revocation or withdrawal record exists in this checkout; the activation guards and the reviewed-hash check are not revocation checks. The sibling CDESK-54 draft (PR #114) also records `revoked`/`withdrawn` as "Not exercisable locally; state reserved only". | Revoked and intentional-withdrawal variants | Pending (Not Run) |
 | Key rotation in the allowed window | Accepted only in the fixture-defined overlap. | None available. Pack-import journal validation is not a key-trust overlap check. | Key-rotation variant inside overlap | Pending (Not Run) |
 | Unknown or retired key | Refused. | None available. The reviewed-hash equality check is not a key-trust decision. | Unknown/retired key variant | Pending (Not Run) |
-| Interrupted rotation or withdrawal write | Recovery restores the previous safe state. | `crates/profiles/src/storage.rs:263-321` | Interrupted rotation/withdrawal case | Pending (Not Run) |
+| Interrupted rotation or withdrawal write | Recovery restores the previous safe state. | None available. `crates/profiles/src/storage.rs:263-321` is a pattern-only interrupted-import recovery shape; no rotation or withdrawal record is implemented. | Interrupted rotation/withdrawal case | Pending (Not Run) |
 | All refusal paths | Saves, settings and profile identity preserved. | `docs/retention.md:22-31`; `crates/store/src/lib.rs:424-575` | All denial and refusal cases | Pending (Not Run) |
 
 ## 5. Allowed exit and personal copy (cross-reference only)
