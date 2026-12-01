@@ -8,6 +8,9 @@ A focused follow-up on world-first and instance-first library modes, including t
 selected projection model and the current direct-launch boundary, is in
 [library modes and Carbon-managed worlds](library-modes-worlds.md).
 
+The owner-deferred Friends and Xbox social scope, with the gates for any future
+revisit, is recorded in [social integration deferral](social-integration-deferral.md).
+
 ## Launcher comparison
 
 | Reference and maturity | Platform scope used here | Evidence and open check |
