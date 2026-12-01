@@ -93,6 +93,8 @@ The schema below is a **synthetic, fixture-only** shape for review. Field names 
 }
 ```
 
+In `release.compatibility`, `minDesktopVersion` is an inclusive lower bound and a `null` `maxDesktopVersion` means there is no upper bound, not an unknown value. The fixture's `0.0.0..null` therefore admits every Desktop version at or above `0.0.0`; a platform mismatch is reported separately (see `PLATFORM_UNSUPPORTED` below) and is not a Desktop-version failure.
+
 Schema rules (contract-draft):
 
 1. `registry`, `publisher`, `release`, `compatibility`, `expiry`, and `content` are data only. They are never converted into a filesystem path, URL, executable, command argument, or entitlement.
@@ -143,7 +145,8 @@ Diagnostics are actionable, redacted and stable. They identify the failed rule a
 | `CHANNEL_UNKNOWN` | `release.channel` not in the reviewed channel set. | `refused` | `rejected` |
 | `SCOPE_MISMATCH` | Requested scope not in `release.scope`. | `refused` | unchanged (authorization failure) |
 | `AUDIENCE_MISMATCH` | Reviewer audience not equal to `release.audience`. | `refused` | unchanged (authorization failure) |
-| `COMPATIBILITY_FAILED` | Desktop version outside `compatibility.minDesktopVersion`..`compatibility.maxDesktopVersion`. | `incompatible` | unchanged |
+| `COMPATIBILITY_FAILED` | Desktop version outside `compatibility.minDesktopVersion`..`compatibility.maxDesktopVersion` (inclusive lower bound; a `null` `maxDesktopVersion` is unbounded). | `incompatible` | unchanged |
+| `PLATFORM_UNSUPPORTED` | `release.platforms` does not include this build's platform. | `incompatible` | unchanged |
 | `EXPIRED` | `expiry.expiresAt` in the past. | `refused` | `expired` |
 | `STALE` | Freshness window exceeded. | `refused` | `stale` |
 | `BAD_HASH` | Reviewed digest mismatch (`content.manifestDigest` or a `content.contentDigests` entry). | `refused` | `rejected` |
