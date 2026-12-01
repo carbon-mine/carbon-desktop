@@ -673,8 +673,8 @@ mod windows {
             // requirements. Byte-pair decoding preserves every code unit
             // (including unpaired surrogates) and makes the LE contract explicit.
             let mut name = Vec::with_capacity(length / 2);
-            for chunk in buffer[offset + DIR_HEADER..name_end].chunks_exact(2) {
-                name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            for chunk in buffer[offset + DIR_HEADER..name_end].as_chunks::<2>().0 {
+                name.push(u16::from_le_bytes(*chunk));
             }
             let dot = u16::from(b'.');
             if name != [dot] && name != [dot, dot] {
