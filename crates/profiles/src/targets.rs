@@ -669,18 +669,25 @@ mod bounds_tests {
             MAX_DESTINATIONS
         );
 
+        // Every negative fixture carries a valid random revision and valid
+        // unrelated fields, so only the named guard can reject it.
+        let valid = || Preferences {
+            revision: Some(Uuid::new_v4()),
+            ..Preferences::default()
+        };
+
         assert_preferences_refused(
             &root,
             id,
             &Preferences {
                 destinations: destinations(MAX_DESTINATIONS + 1),
-                ..Preferences::default()
+                ..valid()
             },
         );
 
         let mut duplicate = Preferences {
             destinations: destinations(2),
-            ..Preferences::default()
+            ..valid()
         };
         duplicate.destinations[1].id = duplicate.destinations[0].id;
         assert_preferences_refused(&root, id, &duplicate);
@@ -688,17 +695,17 @@ mod bounds_tests {
         for invalid_id in [Uuid::nil(), Uuid::from_u128(7)] {
             let mut saved = Preferences {
                 destinations: destinations(1),
-                ..Preferences::default()
+                ..valid()
             };
             saved.destinations[0].id = invalid_id;
             assert_preferences_refused(&root, id, &saved);
         }
 
-        let mut bad_revision = Preferences {
+        let bad_revision = Preferences {
+            revision: Some(Uuid::from_u128(7)),
             destinations: destinations(1),
             ..Preferences::default()
         };
-        bad_revision.revision = Some(Uuid::from_u128(7));
         assert_preferences_refused(&root, id, &bad_revision);
 
         for name in [
@@ -710,7 +717,7 @@ mod bounds_tests {
         ] {
             let mut saved = Preferences {
                 destinations: destinations(1),
-                ..Preferences::default()
+                ..valid()
             };
             saved.destinations[0].name = name;
             assert_preferences_refused(&root, id, &saved);
@@ -724,13 +731,37 @@ mod bounds_tests {
         ] {
             let mut raw = serde_json::to_value(Preferences {
                 destinations: destinations(1),
-                ..Preferences::default()
+                ..valid()
             })
             .unwrap();
+            // The unmodified document is accepted, so the rejection below is
+            // caused only by the injected field and not by another guard.
+            fs::write(
+                preference_path(&root, id),
+                serde_json::to_vec(&raw).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(instance_targets(&root, id).unwrap().destinations.len(), 1);
+
             if field == "address" {
                 raw["destinations"][0][field] = value;
             } else {
                 raw[field] = value;
+            }
+            let decoded = serde_json::from_value::<Preferences>(raw.clone());
+            if field == "favorites" {
+                match decoded {
+                    Ok(_) => panic!("favorites must be rejected as an unknown field"),
+                    Err(error) => assert!(
+                        error.to_string().contains("unknown field"),
+                        "favorites must be rejected as an unknown field"
+                    ),
+                }
+            } else {
+                assert!(
+                    decoded.is_err(),
+                    "a non-normalizable address must fail parsing"
+                );
             }
             fs::write(
                 preference_path(&root, id),
