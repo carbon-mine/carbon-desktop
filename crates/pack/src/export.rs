@@ -203,7 +203,7 @@ pub struct ExportEntry {
 impl ExportEntry {
     /// Human-readable preview line. Contains only the relative path and a fixed reason.
     pub fn summary(&self) -> String {
-        format!("{} â€” {}", self.path, self.reason.message())
+        format!("{} — {}", self.path, self.reason.message())
     }
 }
 
