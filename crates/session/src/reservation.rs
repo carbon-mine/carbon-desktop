@@ -427,4 +427,85 @@ mod tests {
         assert_eq!(fs::read(&alias).unwrap(), first.record_bytes().unwrap());
         assert_eq!(fs::read(&path).unwrap(), first.record_bytes().unwrap());
     }
+
+    /// A cancelled launch never records admission, so nothing may fence the
+    /// next attempt and a fresh lease must carry a different run identity.
+    #[test]
+    fn a_cancelled_reservation_leaves_no_fence() {
+        let owned = tempfile::tempdir().unwrap();
+        let cancelled = reserve(owned.path()).unwrap();
+        let cancelled_id = cancelled.id();
+        drop(cancelled);
+        assert!(!has_pending_run(owned.path()).unwrap());
+        let next = reserve(owned.path()).unwrap();
+        assert_ne!(next.id(), cancelled_id);
+        next.record_admission().unwrap();
+        confirm(&next).unwrap();
+        assert!(!has_pending_run(owned.path()).unwrap());
+    }
+
+    /// Confirming an empty boundary for a reservation that never admitted a run
+    /// is a refused state transition, not a silent success.
+    #[test]
+    fn a_reservation_that_never_admitted_cannot_publish() {
+        let owned = tempfile::tempdir().unwrap();
+        let run = reserve(owned.path()).unwrap();
+        assert!(matches!(confirm(&run), Err(SessionError::Data(_))));
+        assert!(!has_pending_run(owned.path()).unwrap());
+        assert!(!owned.path().join(PENDING).exists());
+    }
+
+    /// The admission record is a bounded canonical document. It names the run
+    /// and the creating session and nothing else.
+    #[test]
+    fn the_admission_record_is_bounded_and_canonical() {
+        let owned = tempfile::tempdir().unwrap();
+        let run = reserve(owned.path()).unwrap();
+        let bytes = run.record_bytes().unwrap();
+        assert!(bytes.len() < MAX_RECORD, "the record exceeds its bound");
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            format!("{HEADER}\n{}\n{}\n", run.id(), session_id().unwrap())
+        );
+        run.record_admission().unwrap();
+        assert_eq!(fs::read(owned.path().join(PENDING)).unwrap(), bytes);
+        confirm(&run).unwrap();
+    }
+
+    /// Every non-canonical, foreign or unbounded record keeps its fence and is
+    /// left exactly as found, so a stale or cancelled owner is never adopted.
+    #[test]
+    fn non_canonical_records_stay_fenced() {
+        let run = Uuid::new_v4();
+        let cases: [Vec<u8>; 9] = [
+            Vec::new(),
+            format!("{HEADER}\n{run}\n").into_bytes(),
+            format!("{HEADER}\n{run}\n0").into_bytes(),
+            format!("{HEADER}\n{run}\n0\nextra\n").into_bytes(),
+            format!("{HEADER}\n{}\n0\n", Uuid::from_bytes([0x11; 16])).into_bytes(),
+            format!("{HEADER}\n{}\n00\n", Uuid::new_v4()).into_bytes(),
+            b"carbon-desktop-sample-run-v3\n".to_vec(),
+            vec![0xff, 0xfe],
+            vec![b'x'; MAX_RECORD],
+        ];
+        for (index, bytes) in cases.iter().enumerate() {
+            let owned = tempfile::tempdir().unwrap();
+            let path = owned.path().join(PENDING);
+            fs::write(&path, bytes).unwrap();
+            let outcome = reserve(owned.path());
+            let observed = match &outcome {
+                Ok(_) => "Ok(a reservation was granted)".to_owned(),
+                Err(error) => format!("Err({error:?})"),
+            };
+            assert!(
+                matches!(outcome, Err(SessionError::RecoveryRequired)),
+                "case {index} must stay fenced, got {observed}"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap().as_slice(),
+                bytes.as_slice(),
+                "case {index} was modified while fenced"
+            );
+        }
+    }
 }
