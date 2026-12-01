@@ -32,13 +32,13 @@ claim.
 | Frame/present boundary | A frame callback or presented-frame observation used only when the harness can prove it corresponds to the visible update being qualified. `request_animation_frame` in `view.rs` and `progress::Meter` is a render scheduling signal, not a display-present timestamp. | Input latency, UIA traversal cost, or Svelte renderer microbenchmarks. |
 | UIA enumeration round-trip | Time for an external UI Automation client to traverse or query nodes, including provider/cross-process overhead. The CDESK-63 measurement comments record this as a separate boundary from app responsiveness. | GPUI search/filter latency, scroll latency, or frame time. |
 
-CDESK-63 measurement comments 12870, 12989, 13010, and 13091 record the
-currently cited boundaries for this procedure: 19.9 ms idle app-side work, a
-225-327 ms UIA enumeration round-trip band, and frame-time/present observations
-as separate measurements. Any run that reports these numbers must cite the exact
-CDESK-63 comment, build SHA, machine, display scale, window size, library size,
-input method, and whether the number is app-side, UIA round-trip, or
-frame/present.
+CDESK-63 comment 12989 records the currently cited UIA figures: 19.9 ms median
+idle UIA round-trip (17.9–40.8 ms) and a 225–327 ms UIA round-trip band while a
+short review task was active; that run did not measure frame or present time.
+Comments 12870, 13010, and 13091 establish scope, blockers, and the row-level
+scroll provider. Any run that reports these numbers must cite the exact CDESK-63
+comment, build SHA, machine, display scale, window size, library size, input
+method, and whether the number is app-side, UIA round-trip, or frame/present.
 
 ## Fixed-window resize exclusion
 
@@ -50,6 +50,27 @@ change which pane is visible and can move focus; they are separate layout
 behavior, not search/scroll responsiveness evidence.
 
 ## Long-running work procedure
+
+Use these command shapes as the reproducible baseline; adjust paths for the host
+and keep evidence outside Git:
+
+```powershell
+# Seed a disposable 100-profile library without opening a window.
+.\target\debug\carbon-desktop-gpui.exe --seed-fixtures large --seed-only --fixture-root <fixture-root>
+
+# Launch the seeded fixture and wait for the app-side readiness handshake.
+# The launcher prints/writes CARBON_LIBRARY_READY <milliseconds> after the
+# first scheduled frame with the populated library and work area.
+.\target\debug\carbon-desktop-gpui.exe --fixture-root <fixture-root> --ready-file <ready-file>
+
+# Capture a disposable-library UIA tree/value smoke shape for reference.
+pwsh -File scripts/check-gpui-uia.ps1 -Executable <carbon-desktop-gpui.exe> -EvidenceDirectory <evidence-dir>
+```
+
+The `CARBON_LIBRARY_READY <milliseconds>` marker is an application-side timing
+signal, not a frame-present or UIA round-trip measurement. The UIA smoke script
+is a read-only harness shape reference; it does not by itself qualify
+sustained-load search/scroll responsiveness.
 
 1. **Use a disposable fixture.** Start from a synthetic large library fixture
    (the existing 100-profile comparison fixture shape used by GPUI accessibility
