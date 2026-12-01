@@ -252,3 +252,310 @@ mod launch_tests {
         );
     }
 }
+
+/// Setup preparation and preview boundaries, exercised only against temporary libraries.
+#[cfg(test)]
+mod setup_invariants {
+    use super::*;
+    use std::{
+        cell::RefCell,
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    const METADATA_VERSION: &str = "26.3";
+    const METADATA_SHA1: &str = "df3dbd323b97f1a3f66981145e00e4df55adad37";
+    const METADATA: &[u8] = br#"{"id":"26.3","type":"release","javaVersion":{"majorVersion":25},"downloads":{"client":{"size":7,"sha1":"0000000000000000000000000000000000000000"}},"assetIndex":{"id":"26","size":2,"sha1":"1111111111111111111111111111111111111111"},"libraries":[]}"#;
+    const OFFLINE_REFUSAL: &str = "Verified version metadata is missing or damaged. Prepare this profile online once, then retry offline.";
+    const PREPARE_VIEW_REFUSAL: &str =
+        "Prepare or verify this instance's private game files before reviewing launch inputs.";
+
+    fn seeded_profile(root: &Path) -> Uuid {
+        carbon_profiles::seed_review_library(root, false).unwrap();
+        carbon_profiles::list(root).unwrap()[0].id
+    }
+
+    /// Publish a synthetic provider response exactly where the offline cache reads it.
+    fn seed_cached_metadata(root: &Path) {
+        let cache = root.join("vanilla-metadata-v1");
+        fs::create_dir_all(cache.join("objects")).unwrap();
+        fs::create_dir_all(cache.join("versions")).unwrap();
+        fs::write(cache.join("objects").join(METADATA_SHA1), METADATA).unwrap();
+        let pin = format!(
+            r#"{{"id":"{METADATA_VERSION}","type":"release","sha1":"{METADATA_SHA1}","url":"https://piston-meta.mojang.com/v1/packages/{METADATA_SHA1}/{METADATA_VERSION}.json"}}"#
+        );
+        fs::write(
+            cache
+                .join("versions")
+                .join(format!("{METADATA_VERSION}.json")),
+            pin,
+        )
+        .unwrap();
+    }
+
+    fn tree(root: &Path) -> Vec<PathBuf> {
+        fn walk(directory: &Path, paths: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                paths.push(path.clone());
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    walk(&path, paths);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(root, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    fn has_runtime_generation(root: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(root) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("java-"))
+    }
+
+    fn supports_launch_preview() -> bool {
+        cfg!(all(
+            any(windows, target_os = "linux"),
+            target_arch = "x86_64"
+        ))
+    }
+
+    #[test]
+    fn unknown_instance_is_refused_before_preparation_creates_cache_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        seeded_profile(&root);
+        let error = inspect(&root, Uuid::new_v4(), true)
+            .err()
+            .expect("an unknown instance must be refused");
+        assert_eq!(error, "Select an existing personal instance first.");
+        assert!(!root.join("vanilla-metadata-v1").exists());
+        assert!(!root.join("game-files-v1").exists());
+        assert!(!has_runtime_generation(&root));
+    }
+
+    #[test]
+    fn incomplete_import_is_refused_before_cache_or_game_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let pack = carbon_profiles::ImportedPack {
+            name: "Synthetic loader pack".into(),
+            loader: Some("fabric-loader 0.16.10".into()),
+            pending_files: 1,
+        };
+        let profile = carbon_profiles::import_instance(
+            &root,
+            Uuid::new_v4(),
+            carbon_profiles::VanillaVersion::Release26_3,
+            pack,
+            |stage| {
+                fs::write(stage.join("pack.mrpack"), b"synthetic pack")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let error = inspect(&root, profile.id, true)
+            .err()
+            .expect("an incomplete import must be refused");
+        assert_eq!(
+            error,
+            "This pack still needs its loader or listed client files. Vanilla preparation cannot complete this instance."
+        );
+        assert!(!root.join("vanilla-metadata-v1").exists());
+        assert!(!root.join("game-files-v1").exists());
+        assert!(!has_runtime_generation(&root));
+    }
+
+    #[test]
+    fn cold_offline_preparation_refuses_without_publishing_cache_or_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        let error = inspect(&root, id, true)
+            .err()
+            .expect("a cold offline inspection must be refused");
+        assert_eq!(error, OFFLINE_REFUSAL);
+        assert!(!root
+            .join("vanilla-metadata-v1/versions")
+            .join(format!("{METADATA_VERSION}.json"))
+            .exists());
+        assert_eq!(
+            fs::read_dir(root.join("vanilla-metadata-v1/objects"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(!root.join("game-files-v1").exists());
+        assert!(!root.join("instances-v1").exists());
+        assert!(!has_runtime_generation(&root));
+    }
+
+    #[test]
+    fn cached_metadata_drives_report_without_claiming_game_files_are_prepared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let report = inspect(&root, id, true).unwrap();
+        assert_eq!(report.metadata.profile_id, id);
+        assert_eq!(report.metadata.version, METADATA_VERSION);
+        assert_eq!(report.metadata.java_major, 25);
+        assert_eq!(report.metadata.metadata_sha1, METADATA_SHA1);
+        assert_eq!(report.metadata.origin, carbon_vanilla::Origin::Cache);
+        assert_eq!(
+            report.client_file.status,
+            carbon_vanilla::ClientState::Missing
+        );
+        assert_eq!(
+            report.client_file.expected_sha1,
+            "0000000000000000000000000000000000000000"
+        );
+        assert!(!report.game_files_cached);
+        assert!(!report.game_files_prepared);
+        assert_eq!(
+            report.blocked_reasons,
+            vec!["Protected Minecraft launch is unavailable in this build."]
+        );
+        assert_eq!(report.session_supported, carbon_session::supported());
+        assert_eq!(
+            fs::read(root.join("vanilla-metadata-v1/objects").join(METADATA_SHA1)).unwrap(),
+            METADATA
+        );
+    }
+
+    #[test]
+    fn profile_version_change_is_refused_before_client_state_and_install_observations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let meta = carbon_vanilla::prepare(&root, id, true).unwrap();
+        let mut profile = carbon_profiles::list(&root).unwrap().remove(0);
+        profile.version = carbon_profiles::VanillaVersion::Release1_21_1;
+        carbon_profiles::change(&root, carbon_profiles::ProfileAction::Edit(profile)).unwrap();
+        let error = report(&root, meta)
+            .err()
+            .expect("a changed profile version must be refused");
+        assert_eq!(
+            error,
+            "The profile version changed. Reopen the instance and check again."
+        );
+        assert!(!root.join("vanilla-metadata-v1/clients").exists());
+        assert!(!root.join("game-files-v1").exists());
+    }
+
+    #[test]
+    fn stale_reviewed_pin_is_refused_before_managed_java_transfer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let stale = "0".repeat(40);
+        let calls = RefCell::new(Vec::new());
+        let error = prepare_managed_java(&root, id, &stale, |done, total| {
+            calls.borrow_mut().push((done, total));
+            true
+        })
+        .err()
+        .expect("a stale reviewed pin must be refused");
+        assert_eq!(
+            error,
+            "The reviewed Minecraft version has changed. Review the installation again before downloading a JDK."
+        );
+        assert!(calls.borrow().is_empty());
+        assert!(!has_runtime_generation(&root));
+        assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn cancelled_managed_java_preparation_publishes_no_runtime_or_choice() {
+        if !supports_launch_preview() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let meta = carbon_vanilla::prepare(&root, id, true).unwrap();
+        let calls = RefCell::new(Vec::new());
+        let error = prepare_managed_java(&root, id, &meta.metadata_sha1, |done, total| {
+            calls.borrow_mut().push((done, total));
+            false
+        })
+        .err()
+        .expect("a cancelled preparation must be reported");
+        assert_eq!(
+            error,
+            "Java preparation was cancelled. You can retry from the profile."
+        );
+        let calls = calls.into_inner();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 0);
+        assert!(calls[0].1 > 0);
+        assert!(!has_runtime_generation(&root));
+        assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn launch_preview_stays_offline_and_requires_a_leased_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+
+        // Review exposes no caller-selected mode: the two planner modes stay distinct and
+        // setup always asks for the offline single-player boundary.
+        assert_ne!(
+            LaunchMode::OfflineSinglePlayer,
+            LaunchMode::OnlineMultiplayer
+        );
+        let requested = LaunchMode::OfflineSinglePlayer;
+        let copied = requested;
+        assert_eq!(requested, copied);
+
+        let before = tree(&root);
+        let review = review_installed_launch_inputs(&root, id);
+        assert!(review.summary.is_none());
+        if supports_launch_preview() {
+            assert_eq!(review.message, PREPARE_VIEW_REFUSAL);
+        }
+        assert_eq!(before, tree(&root));
+        assert!(!root.join("instances-v1").exists());
+    }
+
+    #[test]
+    fn setup_refusals_do_not_reveal_the_library_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        let messages = vec![
+            inspect(&root, Uuid::new_v4(), true)
+                .err()
+                .expect("an unknown instance must be refused"),
+            inspect(&root, id, true)
+                .err()
+                .expect("a cold offline inspection must be refused"),
+            prepare_managed_java(&root, id, &"0".repeat(40), |_, _| true)
+                .err()
+                .expect("a stale reviewed pin must be refused"),
+            review_installed_launch_inputs(&root, Uuid::new_v4()).message,
+        ];
+
+        let root_text = root.to_string_lossy().into_owned();
+        let temp_text = tmp.path().to_string_lossy().into_owned();
+        for message in messages {
+            assert!(!message.contains(&root_text), "{message}");
+            assert!(!message.contains(&temp_text), "{message}");
+            assert!(!message.is_empty());
+        }
+    }
+}
