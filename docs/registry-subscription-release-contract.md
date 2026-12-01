@@ -93,7 +93,7 @@ The schema below is a **synthetic, fixture-only** shape for review. Field names 
 }
 ```
 
-In `release.compatibility`, `minDesktopVersion` is an inclusive lower bound and a `null` `maxDesktopVersion` means there is no upper bound, not an unknown value. The fixture's `0.0.0..null` therefore admits every Desktop version at or above `0.0.0`; a platform mismatch is reported separately (see `PLATFORM_UNSUPPORTED` below) and is not a Desktop-version failure.
+In `release.compatibility`, `minDesktopVersion` is an inclusive lower bound and a non-null `maxDesktopVersion` is an inclusive upper bound, so a Desktop version equal to either bound is inside the range. A `null` `maxDesktopVersion` means there is no upper bound, not an unknown value. The fixture's `0.0.0..null` therefore admits every Desktop version at or above `0.0.0`; a platform mismatch is reported separately (see `PLATFORM_UNSUPPORTED` below) and is not a Desktop-version failure.
 
 Schema rules (contract-draft):
 
@@ -129,6 +129,7 @@ Explicitly absent: there is no `trusted-production`, `signed`, or `entitled` sta
   - `reviewable` - the trust state's selection column permits it and every authorization check (scope, audience) passes.
   - `incompatible` - the release is otherwise acceptable for review, but its platform or Desktop-version range does not match this build, so selection cannot apply here.
   - `refused` - a validation, authorization, safety or trust rule failed; the redacted diagnostic is reported instead of failing silently.
+- When more than one row matches, the single result follows this precedence: `refused` over `incompatible` over `reviewable`. A record whose trust annotation is `TRUST_MATERIAL_MISSING` but whose platform or Desktop version does not match this build is therefore `incompatible`; `TRUST_MATERIAL_MISSING` records the fixture trust annotation only and never upgrades a compatibility failure.
 - The active generation, phase and save revision remain unchanged by any review or selection action (`crates/store/src/lib.rs:50-62`, `crates/store/src/lib.rs:374-407`).
 - Refusal happens before selection becomes actionable for bad signature, bad hash, expired, stale, wrong audience/scope, malformed payload, or symlink/reparse/special-file input.
 - Any later install path keeps generation A healthy before generation B activation and preserves saves and settings per `docs/retention.md`.
@@ -145,7 +146,7 @@ Diagnostics are actionable, redacted and stable. They identify the failed rule a
 | `CHANNEL_UNKNOWN` | `release.channel` not in the reviewed channel set. | `refused` | `rejected` |
 | `SCOPE_MISMATCH` | Requested scope not in `release.scope`. | `refused` | unchanged (authorization failure) |
 | `AUDIENCE_MISMATCH` | Reviewer audience not equal to `release.audience`. | `refused` | unchanged (authorization failure) |
-| `COMPATIBILITY_FAILED` | Desktop version outside `compatibility.minDesktopVersion`..`compatibility.maxDesktopVersion` (inclusive lower bound; a `null` `maxDesktopVersion` is unbounded). | `incompatible` | unchanged |
+| `COMPATIBILITY_FAILED` | Desktop version outside `compatibility.minDesktopVersion`..`compatibility.maxDesktopVersion` (both bounds inclusive when present; a `null` `maxDesktopVersion` is unbounded). | `incompatible` | unchanged |
 | `PLATFORM_UNSUPPORTED` | `release.platforms` does not include this build's platform. | `incompatible` | unchanged |
 | `EXPIRED` | `expiry.expiresAt` in the past. | `refused` | `expired` |
 | `STALE` | Freshness window exceeded. | `refused` | `stale` |
