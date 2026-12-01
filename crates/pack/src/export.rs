@@ -2039,7 +2039,10 @@ mod tests {
         assert!(review_export(&review_bytes(&[(path, b"world".as_slice())], selected)).is_ok());
     }
 
-    #[cfg(unix)]
+    // macOS APFS rejects member names that are not valid UTF-8 with EILSEQ, so a
+    // fixture built from raw 0xFF/0xFE bytes only exists on filesystems that
+    // permit arbitrary bytes. Keep the assertion; gate the platform.
+    #[cfg(target_os = "linux")]
     #[test]
     fn distinct_undecodable_names_are_both_reported() {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
