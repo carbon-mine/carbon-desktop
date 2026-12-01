@@ -1,6 +1,6 @@
 # Friends and Xbox social integration deferral
 
-**Status:** Deferred. Owner decision recorded in [CDESK-88](https://carbon-panel.atlassian.net/browse/CDESK-88), comment `13183` (2026-12-01).
+**Status:** Deferred. Owner decision recorded in [CDESK-88](https://carbonpanel.atlassian.net/browse/CDESK-88) description and comment `13183` (2026-12-01).
 
 This document records the explicit deferral of Friends and Xbox social integration for Carbon Desktop. It is a boundary and decision record, not an implementation plan.
 
