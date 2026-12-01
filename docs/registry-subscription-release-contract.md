@@ -111,7 +111,7 @@ Trust states describe how a synthetic publisher/release is treated during passiv
 | --- | --- | --- | --- |
 | `untrusted` | Default state for any unseen or unrecognized metadata. | Yes, redacted metadata only. | `refused` while unrecognized. |
 | `fixture-local-reviewed` | Synthetic metadata explicitly labelled as local/fixture and reviewed for schema only. | Yes. | `reviewable` when scope, audience and compatibility pass. Never treated as signed or production-trusted. |
-| `rejected` | Failed a validation rule (schema, version, digest, scope, audience or staleness). | Yes; the redacted diagnostic is always shown. | `refused` before it is actionable. |
+| `rejected` | Failed a validation rule that results in rejection (schema, version, channel, digest, signature, malformed payload, symlink/special file, path-derived input, or entitlement inference). Scope/audience mismatches are authorization failures and expiry/freshness use their own states, exactly as the diagnostic table maps them. | Yes; the redacted diagnostic is always shown. | `refused` before it is actionable. |
 | `expired` | `expiry.expiresAt` is in the past relative to the review time. | Yes. | `refused`. |
 | `stale` | `expiry.freshnessWindowSeconds` exceeded without refresh. | Yes. | `refused`. |
 | `revoked` | Reserved for CDESK-53 revocation semantics. | Reserved; not exercisable locally. | `refused`. |
