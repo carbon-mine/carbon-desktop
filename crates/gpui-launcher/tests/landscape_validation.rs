@@ -333,6 +333,17 @@ fn motion_and_playback_bounds_are_validated() {
     assert!(generated_entries(&animated("sky-01", json!(30))).contains(", fps:30, forward:false"));
 }
 
+/// Why a backslash name is refused depends on the platform: `\` separates path
+/// components on Windows, so the single bundled asset filename check rejects
+/// the name outright. On Unix `\` is an ordinary filename byte, so the name is
+/// still a single component and is refused later, as a missing regular file.
+/// Both are refusals; only the reported reason differs.
+const BACKSLASH_REFUSAL: &str = if cfg!(windows) {
+    "Expected a local bundled asset name"
+} else {
+    "Missing regular bundled asset"
+};
+
 #[test]
 fn asset_references_must_be_single_bundled_local_files() {
     let traversal = [
@@ -344,8 +355,6 @@ fn asset_references_must_be_single_bundled_local_files() {
         "nested/poster.jpg",
         "nested/../poster.jpg",
         "/tmp/poster.jpg",
-        "..\\escape.jpg",
-        "nested\\poster.jpg",
     ];
     for name in traversal {
         let mut view = still("sky-01");
@@ -355,6 +364,17 @@ fn asset_references_must_be_single_bundled_local_files() {
         let mut animated_view = animated("sky-01", json!(30));
         animated_view["frames"] = json!(name);
         assert_view_rejected(&animated_view, "Expected a local bundled asset name");
+    }
+
+    // Backslash names are refused on every platform, for the platform's reason.
+    for name in ["..\\escape.jpg", "nested\\poster.jpg"] {
+        let mut view = still("sky-01");
+        view["poster"] = json!(name);
+        assert_view_rejected(&view, BACKSLASH_REFUSAL);
+
+        let mut animated_view = animated("sky-01", json!(30));
+        animated_view["frames"] = json!(name);
+        assert_view_rejected(&animated_view, BACKSLASH_REFUSAL);
     }
 
     // An escape target that really exists one level above the catalog root is
