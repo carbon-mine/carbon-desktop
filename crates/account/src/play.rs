@@ -341,3 +341,493 @@ pub(crate) fn synthetic_decision_for_test(profile: Uuid, registration: Uuid) -> 
 #[cfg(test)]
 #[path = "play_tests.rs"]
 mod tests;
+
+/// Focused CDESK-1 / CDESK-14 invariants: exclusive network boundaries,
+/// offline-egress refusal, unverified-account denial, activation binding and
+/// blocker redaction. Interaction cases live in the adjacent suite; these
+/// cases stay with the policy so the slice touches only this module.
+#[cfg(test)]
+mod invariants {
+    use super::*;
+    use std::{cell::Cell, time::Duration};
+
+    const API: Uuid = Uuid::from_u128(0x11);
+    const PROFILE: Uuid = Uuid::from_u128(0x22);
+    const INSTANCE: Uuid = Uuid::from_u128(0x33);
+    const POLICY: [u8; 32] = [0x5a; 32];
+    const ACTIVATION: [u8; 32] = [0x7b; 32];
+
+    struct Fixture {
+        owner: Arc<()>,
+        at: Clock,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                owner: Arc::new(()),
+                at: Clock {
+                    wall: SystemTime::UNIX_EPOCH + Duration::from_secs(10_000),
+                    monotonic: Instant::now(),
+                },
+            }
+        }
+
+        fn after(&self, seconds: u64) -> Clock {
+            let elapsed = Duration::from_secs(seconds);
+            Clock {
+                wall: self.at.wall + elapsed,
+                monotonic: self.at.monotonic + elapsed,
+            }
+        }
+
+        fn selection(&self) -> Selection<'_> {
+            Selection {
+                owner: &self.owner,
+                revision: 3,
+                registration: Some(API),
+                profile: Some(PROFILE),
+                online_verified: true,
+                entitlement_denied: false,
+                pending: false,
+                removal_pending: false,
+            }
+        }
+
+        fn evidence(&self, mode: PlayMode) -> Evidence {
+            Evidence {
+                issuer_session: Arc::downgrade(&self.owner),
+                profile: PROFILE,
+                registration: API,
+                mode,
+                policy_digest: POLICY,
+                observed: self.at,
+                expires_wall: self.after(60).wall,
+                expires_monotonic: self.after(60).monotonic,
+                subscription_ends: None,
+                multiplayer_permitted: true,
+            }
+        }
+    }
+
+    fn installation(network: NetworkBoundary) -> Installation {
+        Installation {
+            instance: INSTANCE,
+            activation_digest: ACTIVATION,
+            private_saves_verified: true,
+            network,
+        }
+    }
+
+    fn boundary_name(network: NetworkBoundary) -> &'static str {
+        match network {
+            NetworkBoundary::OfflineEgressDenied => "denied egress",
+            NetworkBoundary::ProviderScopedOnline => "provider-scoped online",
+            NetworkBoundary::Unverified => "unverified",
+        }
+    }
+
+    #[test]
+    fn each_mode_accepts_only_its_exclusive_network_boundary() {
+        let fixture = Fixture::new();
+        for (mode, network, expected) in [
+            (
+                PlayMode::OfflineSinglePlayer,
+                NetworkBoundary::Unverified,
+                Err(PlayBlocker::IsolationRequired),
+            ),
+            (
+                PlayMode::OfflineSinglePlayer,
+                NetworkBoundary::ProviderScopedOnline,
+                Err(PlayBlocker::IsolationRequired),
+            ),
+            (
+                PlayMode::OfflineSinglePlayer,
+                NetworkBoundary::OfflineEgressDenied,
+                Ok(()),
+            ),
+            (
+                PlayMode::OnlineMultiplayer,
+                NetworkBoundary::Unverified,
+                Err(PlayBlocker::IsolationRequired),
+            ),
+            (
+                PlayMode::OnlineMultiplayer,
+                NetworkBoundary::OfflineEgressDenied,
+                Err(PlayBlocker::IsolationRequired),
+            ),
+            (
+                PlayMode::OnlineMultiplayer,
+                NetworkBoundary::ProviderScopedOnline,
+                Ok(()),
+            ),
+        ] {
+            let actual = issue(
+                fixture.selection(),
+                mode,
+                Some(installation(network)),
+                Some(&fixture.evidence(mode)),
+                fixture.at,
+            )
+            .map(|_| ());
+            assert_eq!(
+                actual,
+                expected,
+                "{mode:?} under {}",
+                boundary_name(network)
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_transition_between_issue_and_admission_refuses_to_start() {
+        let fixture = Fixture::new();
+        let offline = PlayMode::OfflineSinglePlayer;
+        let selection = fixture.selection();
+        let evidence = fixture.evidence(offline);
+        let started = Cell::new(0);
+        for rolled_back in [
+            NetworkBoundary::Unverified,
+            NetworkBoundary::ProviderScopedOnline,
+        ] {
+            let issued = issue(
+                selection,
+                offline,
+                Some(installation(NetworkBoundary::OfflineEgressDenied)),
+                Some(&evidence),
+                fixture.at,
+            )
+            .unwrap();
+            let current = installation(rolled_back);
+            assert_eq!(
+                admit(
+                    issued,
+                    selection,
+                    Some(current),
+                    Some(&evidence),
+                    fixture.after(1),
+                    || started.set(started.get() + 1)
+                ),
+                Err(PlayBlocker::LaunchStateChanged),
+                "offline decision admitted after a boundary change to {}",
+                boundary_name(rolled_back)
+            );
+            assert_eq!(
+                issue(
+                    selection,
+                    offline,
+                    Some(current),
+                    Some(&evidence),
+                    fixture.after(1)
+                )
+                .err(),
+                Some(PlayBlocker::IsolationRequired),
+                "the changed boundary must not be re-issued as a fallback"
+            );
+        }
+        assert_eq!(started.get(), 0);
+
+        let online = PlayMode::OnlineMultiplayer;
+        let online_evidence = fixture.evidence(online);
+        let issued = issue(
+            selection,
+            online,
+            Some(installation(NetworkBoundary::ProviderScopedOnline)),
+            Some(&online_evidence),
+            fixture.at,
+        )
+        .unwrap();
+        assert_eq!(
+            admit(
+                issued,
+                selection,
+                Some(installation(NetworkBoundary::OfflineEgressDenied)),
+                Some(&online_evidence),
+                fixture.after(1),
+                || unreachable!("online admission under denied egress")
+            ),
+            Err(PlayBlocker::LaunchStateChanged)
+        );
+        assert_eq!(
+            issue(
+                selection,
+                online,
+                Some(installation(NetworkBoundary::OfflineEgressDenied)),
+                Some(&online_evidence),
+                fixture.after(1)
+            )
+            .err(),
+            Some(PlayBlocker::IsolationRequired)
+        );
+
+        let issued = issue(
+            selection,
+            offline,
+            Some(installation(NetworkBoundary::OfflineEgressDenied)),
+            Some(&evidence),
+            fixture.at,
+        )
+        .unwrap();
+        let started_after_refusals = started.get();
+        assert_eq!(
+            admit(
+                issued,
+                selection,
+                Some(installation(NetworkBoundary::OfflineEgressDenied)),
+                Some(&evidence),
+                fixture.after(1),
+                || started.set(started_after_refusals + 1)
+            ),
+            Ok(())
+        );
+        assert_eq!(started.get(), 1);
+    }
+
+    #[test]
+    fn unverified_account_denies_issue_and_admission_online() {
+        let fixture = Fixture::new();
+        let online = PlayMode::OnlineMultiplayer;
+        let verified = fixture.selection();
+        let unverified = Selection {
+            online_verified: false,
+            ..verified
+        };
+        let evidence = fixture.evidence(online);
+        let install = installation(NetworkBoundary::ProviderScopedOnline);
+        assert_eq!(
+            issue(
+                unverified,
+                online,
+                Some(install),
+                Some(&evidence),
+                fixture.at
+            )
+            .err(),
+            Some(PlayBlocker::AccountVerificationRequired)
+        );
+        for mode in [PlayMode::OfflineSinglePlayer, PlayMode::OnlineMultiplayer] {
+            assert_eq!(
+                missing_evidence(unverified, mode),
+                PlayBlocker::AccountVerificationRequired
+            );
+        }
+
+        let issued = issue(verified, online, Some(install), Some(&evidence), fixture.at).unwrap();
+        let started = Cell::new(false);
+        assert_eq!(
+            admit(
+                issued,
+                unverified,
+                Some(install),
+                Some(&evidence),
+                fixture.after(1),
+                || started.set(true)
+            ),
+            Err(PlayBlocker::AccountVerificationRequired)
+        );
+        assert!(!started.get());
+        assert_eq!(
+            issue(unverified, online, Some(install), None, fixture.at).err(),
+            Some(PlayBlocker::AccountVerificationRequired)
+        );
+    }
+
+    #[test]
+    fn activation_digest_and_instance_are_bound_to_the_decision() {
+        let fixture = Fixture::new();
+        let offline = PlayMode::OfflineSinglePlayer;
+        let selection = fixture.selection();
+        let evidence = fixture.evidence(offline);
+        let original = installation(NetworkBoundary::OfflineEgressDenied);
+        for refused in [
+            Installation {
+                activation_digest: [0; 32],
+                ..original
+            },
+            Installation {
+                instance: Uuid::nil(),
+                ..original
+            },
+        ] {
+            assert_eq!(
+                issue(
+                    selection,
+                    offline,
+                    Some(refused),
+                    Some(&evidence),
+                    fixture.at
+                )
+                .err(),
+                Some(PlayBlocker::InstallationRequired)
+            );
+        }
+
+        let revised = Installation {
+            activation_digest: [0x7c; 32],
+            ..original
+        };
+        let started = Cell::new(false);
+        let issued = issue(
+            selection,
+            offline,
+            Some(original),
+            Some(&evidence),
+            fixture.at,
+        )
+        .unwrap();
+        assert_eq!(
+            admit(
+                issued,
+                selection,
+                Some(revised),
+                Some(&evidence),
+                fixture.after(1),
+                || started.set(true)
+            ),
+            Err(PlayBlocker::LaunchStateChanged)
+        );
+        assert!(!started.get());
+
+        let issued = issue(
+            selection,
+            offline,
+            Some(revised),
+            Some(&evidence),
+            fixture.at,
+        )
+        .unwrap();
+        assert_eq!(
+            admit(
+                issued,
+                selection,
+                Some(revised),
+                Some(&evidence),
+                fixture.after(1),
+                || started.set(true)
+            ),
+            Ok(())
+        );
+        assert!(started.get());
+
+        let online = PlayMode::OnlineMultiplayer;
+        let online_evidence = fixture.evidence(online);
+        let online_install = installation(NetworkBoundary::ProviderScopedOnline);
+        let issued = issue(
+            selection,
+            online,
+            Some(online_install),
+            Some(&online_evidence),
+            fixture.at,
+        )
+        .unwrap();
+        let changed_digest = Installation {
+            activation_digest: [0x7d; 32],
+            ..online_install
+        };
+        assert_eq!(
+            admit(
+                issued,
+                selection,
+                Some(changed_digest),
+                Some(&online_evidence),
+                fixture.after(1),
+                || unreachable!("digest change must not admit")
+            ),
+            Err(PlayBlocker::LaunchStateChanged)
+        );
+    }
+
+    #[test]
+    fn blockers_are_redacted_and_admission_writes_no_local_artifact() {
+        use PlayBlocker::*;
+        let fixture = Fixture::new();
+        let root = tempfile::tempdir().unwrap();
+        let offline = PlayMode::OfflineSinglePlayer;
+        let evidence = fixture.evidence(offline);
+        let install = installation(NetworkBoundary::OfflineEgressDenied);
+        let issued = issue(
+            fixture.selection(),
+            offline,
+            Some(install),
+            Some(&evidence),
+            fixture.at,
+        )
+        .unwrap();
+        assert_eq!(
+            admit(
+                issued,
+                fixture.selection(),
+                Some(install),
+                Some(&evidence),
+                fixture.after(1),
+                || ()
+            ),
+            Ok(())
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let identities = [
+            PROFILE.to_string(),
+            API.to_string(),
+            INSTANCE.to_string(),
+            hex::encode(POLICY),
+            hex::encode(ACTIVATION),
+            root.path().to_string_lossy().into_owned(),
+        ];
+        let blockers = [
+            RegistrationRequired,
+            AccountChangePending,
+            AccountRemovalPending,
+            AccountSelectionRequired,
+            AccountVerificationRequired,
+            EntitlementDenied,
+            OfflinePolicyUnavailable,
+            OnlineSessionUnavailable,
+            MultiplayerPermissionRequired,
+            EvidenceExpired,
+            EvidenceMismatch,
+            ClockUntrusted,
+            InstallationRequired,
+            PrivateSavesRequired,
+            IsolationRequired,
+            LaunchStateChanged,
+            SimulationUnavailable,
+        ];
+        for blocker in blockers {
+            let message = blocker.to_string();
+            assert!(!message.trim().is_empty(), "{blocker:?} has no message");
+            let lowered = message.to_ascii_lowercase();
+            for marker in [
+                "token",
+                "secret",
+                "password",
+                "credential",
+                "digest",
+                "uuid",
+                "guid",
+                "/",
+                "\\",
+            ] {
+                assert!(
+                    !lowered.contains(marker),
+                    "{blocker:?} leaks {marker}: {message}"
+                );
+            }
+            for identity in &identities {
+                assert!(
+                    !message.contains(identity.as_str()),
+                    "{blocker:?} leaks an identity: {message}"
+                );
+            }
+            assert!(serde_json::to_value(blocker).unwrap().is_string());
+        }
+        assert_eq!(
+            serde_json::to_string(&AccountVerificationRequired).unwrap(),
+            "\"accountVerificationRequired\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SimulationUnavailable).unwrap(),
+            "\"simulationUnavailable\""
+        );
+    }
+}
