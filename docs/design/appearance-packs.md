@@ -2,7 +2,7 @@
 
 # Original voxel art and local appearance packs
 
-Status: draft PR-A format and policy specification for [CDESK-94](https://linear.app/carbon-mine/issue/CDESK-94) (Jira: CDESK-94). This document defines the proposed contract only. It does not adopt an art pack, change licenses, add a hosted service, or approve production UI changes.
+Status: draft PR-A format and policy specification for `CDESK-94` (comment `12514` hold context). This document defines the proposed contract only. It does not adopt an art pack, change licenses, add a hosted service, or approve production UI changes.
 
 ## Purpose
 
@@ -94,12 +94,21 @@ The pack manifest is `appearance-pack.json` at the pack root. It is UTF-8 JSON, 
   },
   "attribution": [
     {
+      "id": "icons-home",
       "asset": "icons/instance/*.png",
+      "source": "Original artwork by Example Artist",
+      "license": "CC-BY-4.0",
+      "required_notice": "Credit Example Artist in redistributed packs."
+    },
+    {
+      "id": "backdrop-home",
+      "asset": "backdrops/home/*",
       "source": "Original artwork by Example Artist",
       "license": "CC-BY-4.0",
       "required_notice": "Credit Example Artist in redistributed packs."
     }
   ],
+  "attribution_scope": "asset-scoped",
   "slots": {
     "instance_icons": {
       "format": "carbon-instance-icon-set-v1",
@@ -139,7 +148,8 @@ The pack manifest is `appearance-pack.json` at the pack root. It is UTF-8 JSON, 
 | `description` | string | no | Plain text summary, max 280 chars. |
 | `authors` | array | yes | At least one author/creator entry. |
 | `license` | object | yes | SPDX identifier when available, plus included notice file. |
-| `attribution` | array | yes | Per-asset or per-group attribution records; may be empty only when all assets are original and covered by top-level license/author fields and the manifest explicitly states `attribution_scope: "self-authored"`. |
+| `attribution` | array | yes | Per-asset or per-group attribution records. May be empty only when `attribution_scope` is `"self-authored"`. |
+| `attribution_scope` | string | conditional | Required as `"self-authored"` when `attribution` is empty and every declared asset is original and covered by the top-level license/author fields. Otherwise omit it or set `"asset-scoped"`. |
 | `slots` | object | yes | Declared appearance slots. Unknown slot names are rejected in v1. |
 | `capabilities` | object | yes | Must declare `offline_only: true` and `data_only: true`. |
 
@@ -152,6 +162,7 @@ The pack manifest is `appearance-pack.json` at the pack root. It is UTF-8 JSON, 
 | `authors[].url` | Optional HTTPS URL for provenance display only; never fetched during validation. |
 | `license.spdx` | Required SPDX expression or `LicenseRef-*` for reviewed custom terms. |
 | `license.notice_file` | Required local file in pack containing license/notice text. |
+| `attribution[].id` | Optional stable identifier referenced by slot `attribution_id` fields. |
 | `attribution[].asset` | Pack-relative glob or slot reference covered by the record. |
 | `attribution[].source` | Human-readable source/provenance statement. |
 | `attribution[].license` | License for that asset/group. |
@@ -177,7 +188,7 @@ Rules:
 - Format: `carbon-instance-icon-set-v1`.
 - Files must be local PNGs declared in the manifest.
 - Each entry has stable `id`, plain-text `label`, and `file`.
-- v1 should not override built-in icon IDs silently. Custom IDs must be namespaced by pack ID or use a pack-local ID that is mapped explicitly.
+- v1 should not override built-in icon IDs silently. Custom IDs must be namespaced by pack ID or use a pack-local ID that is mapped explicitly in app-managed pack enablement metadata; profile metadata must not be rewritten implicitly.
 - Recommended image constraints: square PNG, 16x16 source intent or approved larger source downscaled by build/review tooling, transparent background allowed, no animation/APNG in v1.
 - Max entries in v1: 64.
 - Max file size per icon: 256 KiB.
@@ -197,6 +208,7 @@ Rules:
 - v1 proposal: `poster` JPEG/PNG, optional `motion` MP4, optional `frames`/`fps` metadata for review tooling. Final codec/container allowlist is fixed at implementation time and must be stricter than "accept anything".
 - `fps` range: 1-30. `frames` range: 1-3600.
 - Playback: `loop` or `once`; default `loop` only for motion designed for seamless looping.
+- `attribution_id` is optional and, when present, must match an `attribution[].id` record covering the slot's declared files.
 - Reduced-motion users get poster/still presentation. No animated fallback when motion is unavailable.
 - Backdrops must preserve text/button/focus legibility over the Home shelf and command regions. Packs cannot disable overlays, blur, or contrast guards.
 
