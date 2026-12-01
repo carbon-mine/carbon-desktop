@@ -1033,7 +1033,7 @@ pub fn write_export(
     // Reserve a sibling temp file this call exclusively owns. A deterministic
     // name could belong to another writer, so nothing pre-existing is removed,
     // reused or truncated here.
-    let (temp, file) = reserve_temp(parent)?;
+    let (temp, file) = reserve_temp(parent, destination)?;
     if let Err(error) = write_archive(plan, instance, file, &temp) {
         let _ = fs::remove_file(&temp);
         return Err(error);
@@ -1057,16 +1057,32 @@ pub fn write_export(
 /// basename. Embedding a legal but long destination component could push this
 /// sibling name past the filesystem's per-component limit, making a valid
 /// destination unexportable. A deterministic name could belong to another
-/// writer, so nothing pre-existing is removed, reused or truncated here.
-fn reserve_temp(parent: &Path) -> Result<(PathBuf, File), String> {
+/// writer, so nothing pre-existing is removed, reused or truncated here. A
+/// candidate that names the chosen destination is skipped so staging never
+/// writes at the final pathname.
+fn reserve_temp(parent: &Path, destination: &Path) -> Result<(PathBuf, File), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let process = std::process::id();
+    reserve_temp_with(parent, destination, std::process::id(), || {
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    })
+}
+
+fn reserve_temp_with(
+    parent: &Path,
+    destination: &Path,
+    process: u32,
+    mut next_sequence: impl FnMut() -> u64,
+) -> Result<(PathBuf, File), String> {
     for _ in 0..16 {
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(
-            ".carbon-export-{process:x}-{sequence:x}.carbon-export-tmp"
-        ));
+        let name = staging_name(process, next_sequence());
+        if destination
+            .file_name()
+            .is_some_and(|chosen| chosen.to_string_lossy().eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let temp = parent.join(&name);
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1074,6 +1090,10 @@ fn reserve_temp(parent: &Path) -> Result<(PathBuf, File), String> {
         }
     }
     Err("Could not reserve a temporary export file.".into())
+}
+
+fn staging_name(process: u32, sequence: u64) -> String {
+    format!(".carbon-export-{process:x}-{sequence:x}.carbon-export-tmp")
 }
 
 /// Publish the finished temporary archive.
@@ -2103,8 +2123,9 @@ mod tests {
     #[test]
     fn reserved_temporary_files_are_unique_and_exclusive() {
         let temp = tempfile::tempdir().unwrap();
-        let (first, first_file) = reserve_temp(temp.path()).unwrap();
-        let (second, second_file) = reserve_temp(temp.path()).unwrap();
+        let destination = temp.path().join("export.zip");
+        let (first, first_file) = reserve_temp(temp.path(), &destination).unwrap();
+        let (second, second_file) = reserve_temp(temp.path(), &destination).unwrap();
         assert_ne!(first, second);
         assert!(first.exists());
         assert!(second.exists());
@@ -2122,6 +2143,42 @@ mod tests {
         drop((first_file, second_file));
         fs::remove_file(first).unwrap();
         fs::remove_file(second).unwrap();
+    }
+
+    #[test]
+    fn a_staging_candidate_matching_the_destination_is_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let process = 0x51u32;
+        let destination = temp.path().join(staging_name(process, 0));
+        let mut sequence = 0u64;
+        let (staged, file) = reserve_temp_with(temp.path(), &destination, process, || {
+            let current = sequence;
+            sequence += 1;
+            current
+        })
+        .unwrap();
+        assert_ne!(staged, destination);
+        assert!(
+            !destination.exists(),
+            "staging must not create the chosen destination"
+        );
+        drop(file);
+        fs::remove_file(staged).unwrap();
+    }
+
+    #[test]
+    fn a_staging_shaped_destination_keeps_its_archive() {
+        let temp = instance();
+        let root = temp.path().join("instance");
+        let profile = profile();
+        let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+        let destination = temp.path().join(staging_name(std::process::id(), 0));
+        for replace in [false, true] {
+            write_export(&plan, &profile, &root, &destination, replace).unwrap();
+            assert!(destination.exists(), "replace={replace}");
+            let bytes = fs::read(&destination).unwrap();
+            review_export(&bytes).unwrap();
+        }
     }
 
     // A 240-byte basename is legal on ext4, APFS and NTFS, but the former
