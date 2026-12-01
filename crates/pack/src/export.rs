@@ -3525,8 +3525,19 @@ mod tests {
         };
         file.write_all(b"ours").unwrap();
         drop(file);
+        // The substitute is written at its own name and then renamed over the
+        // freed one. Writing it at `path` after unlinking would let Linux tmpfs
+        // hand the freed inode straight back, so the substitution would keep the
+        // reserved identity and prove nothing.
+        let peer = temp.path().join("peer-source");
+        fs::write(&peer, b"peer").unwrap();
         fs::remove_file(&path).unwrap();
-        fs::write(&path, b"peer").unwrap();
+        fs::rename(&peer, &path).unwrap();
+        assert_ne!(
+            path_identity(&path).unwrap(),
+            reserved.identity,
+            "the substituted file must have a distinct OS file identity"
+        );
         reserved.remove();
         assert_eq!(
             fs::read(&path).unwrap(),
