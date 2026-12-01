@@ -1,11 +1,13 @@
 //! Framework-neutral instance inspection and selection of verified Java runtimes.
 mod java;
+mod validate;
 use carbon_profiles::{JavaChoice, VanillaVersion};
 use carbon_vanilla::launch::{preview_launch_inputs, LaunchMode, LaunchSummary, PlanError};
 pub use java::RuntimeReport;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+pub use validate::{validate_settings, EffectiveSettings, JavaEffective, ValidationReport};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +21,7 @@ pub struct SetupReport {
     pub game_files_prepared: bool,
     pub session_supported: bool,
     pub blocked_reasons: Vec<&'static str>,
+    pub validation: ValidationReport,
 }
 
 #[derive(Serialize)]
@@ -106,6 +109,17 @@ pub fn report(root: &Path, meta: carbon_vanilla::PreparedVersion) -> Result<Setu
     let game_files_cached = carbon_vanilla::has_game_install(root, meta.profile_id)?;
     let game_files_prepared =
         game_files_cached && carbon_vanilla::has_instance_view(root, meta.profile_id)?;
+    let validation = match carbon_profiles::existing_profile(root, meta.profile_id) {
+        Ok(Some(profile)) => {
+            validate::observe(&profile, major, Ok(choice.as_ref()), Ok(&managed_java))
+        }
+        Ok(None) => validate::unavailable(
+            "The saved instance is unavailable. Reload the instance list and retry.",
+        ),
+        Err(_) => validate::unavailable(
+            "The saved instance could not be read. Restore the profile library and retry.",
+        ),
+    };
     Ok(SetupReport {
         game_files_cached,
         game_files_prepared,
@@ -115,6 +129,7 @@ pub fn report(root: &Path, meta: carbon_vanilla::PreparedVersion) -> Result<Setu
         managed_java,
         client_file,
         blocked_reasons,
+        validation,
     })
 }
 
