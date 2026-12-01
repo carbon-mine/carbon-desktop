@@ -407,15 +407,25 @@ impl SourceDir {
         let listed = (|| -> Result<(Vec<(OsString, Child)>, bool), Reason> {
             let mut entries = Vec::new();
             loop {
-                // SAFETY: `stream` is an open directory stream owned by this call.
-                let entry = unsafe { libc::readdir(stream) };
-                if entry.is_null() {
-                    // `readdir` reports a read error the same way as the end of
-                    // the listing, exactly as `std::fs::read_dir` does.
+                // `readdir` reports a read error the same way as the end of the
+                // listing and signals it only through `errno`; `readdir_r`
+                // returns the error itself, so a listing that failed halfway is
+                // never mistaken for a complete one.
+                // SAFETY: `dirent` is plain data that `readdir_r` fills
+                // completely, and `found` receives the trailing pointer.
+                let mut dirent: libc::dirent = unsafe { std::mem::zeroed() };
+                let mut found: *mut libc::dirent = std::ptr::null_mut();
+                // SAFETY: `stream` is an open directory stream owned by this
+                // call, `dirent` is writable storage and `found` is writable.
+                let status = unsafe { libc::readdir_r(stream, &mut dirent, &mut found) };
+                if status != 0 {
+                    return Err(Reason::UnreadableEntry);
+                }
+                if found.is_null() {
                     return Ok((entries, false));
                 }
-                // SAFETY: `d_name` is the NUL-terminated name inside `entry`.
-                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                // SAFETY: `d_name` is the NUL-terminated name inside `dirent`.
+                let name = unsafe { CStr::from_ptr(dirent.d_name.as_ptr()) }.to_bytes();
                 if name == b"." || name == b".." {
                     continue;
                 }
@@ -423,7 +433,13 @@ impl SourceDir {
                     return Ok((entries, true));
                 }
                 let name = OsStr::from_bytes(name);
-                entries.push((name.to_owned(), self.child(name)?));
+                let Some(child) = self.child(name)? else {
+                    // The name was listed a moment ago and is gone now. A
+                    // rotated log leaves nothing to classify and must not fail
+                    // the rest of the preview.
+                    continue;
+                };
+                entries.push((name.to_owned(), child));
             }
         })();
         // SAFETY: the stream is open, owned by this call and not used again.
@@ -432,7 +448,11 @@ impl SourceDir {
     }
 
     /// Classify one child from this directory handle without following it.
-    fn child(&self, name: &OsStr) -> Result<Child, Reason> {
+    ///
+    /// `Ok(None)` means the name was listed but has since been removed: a log
+    /// can be rotated away between the listing and this lookup, and the rest of
+    /// the listing is still valid. Every other inspection failure is reported.
+    fn child(&self, name: &OsStr) -> Result<Option<Child>, Reason> {
         use std::{
             ffi::CString,
             os::unix::{ffi::OsStrExt, io::AsRawFd},
@@ -452,24 +472,27 @@ impl SourceDir {
             )
         };
         if found != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
             return Err(Reason::UnreadableEntry);
         }
         // `st_mode` and the `S_IF*` constants share the platform's `mode_t`, so
         // this stays portable without a cast that clippy rejects on Linux.
         let format = stat.st_mode & libc::S_IFMT;
         if format == libc::S_IFLNK {
-            return Ok(Child::Link);
+            return Ok(Some(Child::Link));
         }
         if format == libc::S_IFDIR {
-            return Ok(Child::Dir);
+            return Ok(Some(Child::Dir));
         }
         if format == libc::S_IFREG {
-            return Ok(Child::File {
+            return Ok(Some(Child::File {
                 len: u64::try_from(stat.st_size).unwrap_or(0),
-            });
+            }));
         }
         // Devices, sockets and FIFOs are never opened, as before.
-        Ok(Child::Link)
+        Ok(Some(Child::Link))
     }
 
     /// Open a child directory relative to this handle.
@@ -569,6 +592,7 @@ mod windows {
     pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     pub(super) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FULL_DIR_INFO: i32 = 14;
     const FILE_FULL_DIR_RESTART_INFO: i32 = 15;
     const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
     const ERROR_MORE_DATA: i32 = 234;
@@ -589,9 +613,11 @@ mod windows {
 
     /// Outcome of one directory listing call.
     pub(super) enum Listing {
+        /// One batch of directory information.
         Entries(Vec<u8>),
+        /// The end of the enumeration was reported instead of another batch.
         Empty,
-        /// The buffer cannot hold the complete listing.
+        /// The buffer cannot hold the next part of the listing.
         TooSmall,
     }
 
@@ -616,19 +642,24 @@ mod windows {
         padding: u32,
     }
 
-    /// List a directory from its handle, restarting the enumeration so a result
-    /// never depends on a previous call's position.
-    pub(super) fn list(handle: HANDLE, size: usize) -> Result<Listing, Reason> {
+    /// List the next batch of a directory from its handle.
+    ///
+    /// `restart` starts the enumeration again from the first entry, so a result
+    /// never depends on a previous call's position. Otherwise the call continues
+    /// from where this handle's last successful batch stopped. One successful
+    /// call can return only part of a directory, so the caller keeps asking until
+    /// the end of the enumeration is reported.
+    pub(super) fn list(handle: HANDLE, restart: bool, size: usize) -> Result<Listing, Reason> {
+        let class = if restart {
+            FILE_FULL_DIR_RESTART_INFO
+        } else {
+            FILE_FULL_DIR_INFO
+        };
         let mut buffer = vec![0u8; size];
         // SAFETY: `buffer` is `size` writable bytes and `handle` is an open
         // directory handle owned by the caller.
         let ok = unsafe {
-            GetFileInformationByHandleEx(
-                handle,
-                FILE_FULL_DIR_RESTART_INFO,
-                buffer.as_mut_ptr().cast(),
-                size as u32,
-            )
+            GetFileInformationByHandleEx(handle, class, buffer.as_mut_ptr().cast(), size as u32)
         };
         if ok != 0 {
             return Ok(Listing::Entries(buffer));
@@ -858,21 +889,41 @@ impl SourceDir {
 
     fn read_entries(&self, allowance: usize) -> Result<(Vec<(OsString, Child)>, bool), Reason> {
         use std::os::windows::io::AsRawHandle;
-        // Directories in a game instance are small. A listing that does not fit
-        // the largest buffer is reported as an overflow, so the preview blocks
-        // instead of deciding on a partial listing.
+        // Directories in a game instance are small. The buffer is doubled until
+        // one entry fits and never past this cap; a batch larger than the cap is
+        // reported as an overflow, so the preview blocks instead of deciding on
+        // a partial listing.
         const MAX_LISTING: usize = 4 * 1024 * 1024;
         let mut size = 64 * 1024;
-        let buffer = loop {
-            // SAFETY: `self.dir` is an open directory handle owned by this value.
-            match windows::list(self.dir.as_raw_handle(), size)? {
-                windows::Listing::Empty => return Ok((Vec::new(), false)),
-                windows::Listing::Entries(buffer) => break buffer,
-                windows::Listing::TooSmall if size < MAX_LISTING => size *= 2,
-                windows::Listing::TooSmall => return Ok((Vec::new(), true)),
+        let mut names: Vec<(OsString, Child)> = Vec::new();
+        // The first call restarts the enumeration; every later call on the same
+        // handle continues it where the previous batch stopped.
+        let mut restart = true;
+        loop {
+            let buffer = loop {
+                // SAFETY: `self.dir` is an open directory handle owned by this value.
+                match windows::list(self.dir.as_raw_handle(), restart, size)? {
+                    windows::Listing::Empty => return Ok((names, false)),
+                    windows::Listing::Entries(buffer) => break buffer,
+                    windows::Listing::TooSmall if size < MAX_LISTING => size *= 2,
+                    windows::Listing::TooSmall => return Ok((names, true)),
+                }
+            };
+            restart = false;
+            // The allowance carries across batches: a listing that needs one more
+            // name than the remaining allowance stops the whole walk.
+            let remaining = allowance.saturating_sub(names.len());
+            let (mut batch, exceeded) = windows::entries(&buffer, remaining)?;
+            let complete = batch.is_empty();
+            names.append(&mut batch);
+            if exceeded {
+                return Ok((names, true));
             }
-        };
-        windows::entries(&buffer, allowance)
+            if complete {
+                // A successful call that named nothing has reached the end.
+                return Ok((names, false));
+            }
+        }
     }
 
     fn open_child(&self, name: &OsStr) -> Result<Self, Reason> {
@@ -1115,9 +1166,11 @@ fn open_ordinary(path: &Path) -> Result<(File, Metadata), Reason> {
 ///
 /// The instance can change between the preview and the write, so a directory
 /// that was ordinary while scanning could become a link. Every component is
-/// therefore opened relative to the handle of the directory that listed it, with
-/// links refused, so a content read cannot escape the instance under that race.
-fn open_source(root: &Path, rel: &str) -> Result<(File, Metadata), Reason> {
+/// therefore opened relative to the handle of the root the caller already
+/// opened — never by repeating the instance pathname — with links refused, so a
+/// content read cannot escape the instance, or reach a different directory that
+/// now answers to the instance pathname, under that race.
+fn open_source(root: &SourceDir, rel: &str) -> Result<(File, Metadata), Reason> {
     let parts: Vec<&str> = rel.split('/').collect();
     if parts.is_empty()
         || parts
@@ -1127,11 +1180,15 @@ fn open_source(root: &Path, rel: &str) -> Result<(File, Metadata), Reason> {
         return Err(Reason::UnreadableEntry);
     }
     let (leaf, ancestors) = parts.split_last().ok_or(Reason::UnreadableEntry)?;
-    let mut dir = SourceDir::open_root(root)?;
+    let mut dir: Option<SourceDir> = None;
     for part in ancestors {
-        dir = dir.open_child(OsStr::new(part))?;
+        let parent = dir.as_ref().unwrap_or(root);
+        dir = Some(parent.open_child(OsStr::new(part))?);
     }
-    dir.open_file(OsStr::new(leaf))
+    match dir {
+        Some(dir) => dir.open_file(OsStr::new(leaf)),
+        None => root.open_file(OsStr::new(leaf)),
+    }
 }
 
 fn sync_directory(path: &Path) -> std::io::Result<()> {
@@ -1213,7 +1270,11 @@ fn resolve_collisions(entries: &mut [ExportEntry]) {
     }
 }
 
-fn hash_source(root: &Path, entry: &mut ExportEntry, remaining: &mut u64) -> Result<(), Reason> {
+fn hash_source(
+    root: &SourceDir,
+    entry: &mut ExportEntry,
+    remaining: &mut u64,
+) -> Result<(), Reason> {
     let (mut file, meta) = open_source(root, &entry.path)?;
     if meta.len() != entry.size {
         return Err(Reason::UnreadableEntry);
@@ -1345,7 +1406,7 @@ pub fn plan_export(
             }
             continue;
         }
-        if let Err(reason) = hash_source(instance, entry, &mut remaining) {
+        if let Err(reason) = hash_source(&root, entry, &mut remaining) {
             entry.decision = Decision::Omitted;
             entry.reason = reason;
             entry.size = 0;
@@ -1512,8 +1573,16 @@ pub fn write_export(
     // Reserve a sibling temp file this call exclusively owns. A deterministic
     // name could belong to another writer, so nothing pre-existing is removed,
     // reused or truncated here.
+    //
+    // The root the archive is written from is opened once and retained, so every
+    // source is resolved relative to this handle rather than to a pathname that
+    // another directory could answer to by now.
+    let root = SourceDir::open_root(instance).map_err(|reason| match reason {
+        Reason::LinkedEntry => "The selected instance is not an ordinary folder.",
+        _ => "The selected instance folder is unavailable.",
+    })?;
     let (temp, file) = reserve_temp(parent, destination)?;
-    if let Err(error) = write_archive(plan, instance, file) {
+    if let Err(error) = write_archive(plan, &root, file) {
         // The writer dropped its handle before returning, so this cleanup is
         // path-based: only the entry this call created at reservation is meant
         // to be removed. A same-directory writer could have swapped that
@@ -1684,7 +1753,7 @@ fn transient_replace_error(error: &std::io::Error) -> bool {
     }
 }
 
-fn write_archive(plan: &ExportPlan, instance: &Path, file: File) -> Result<(), String> {
+fn write_archive(plan: &ExportPlan, root: &SourceDir, file: File) -> Result<(), String> {
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -1694,7 +1763,7 @@ fn write_archive(plan: &ExportPlan, instance: &Path, file: File) -> Result<(), S
         .map_err(|_| failed())?;
     zip.write_all(&plan.manifest).map_err(|_| failed())?;
     for entry in plan.included() {
-        let (mut source, meta) = open_source(instance, &entry.path).map_err(|reason| {
+        let (mut source, meta) = open_source(root, &entry.path).map_err(|reason| {
             format!(
                 "An exported file became unavailable ({}). Preview again.",
                 reason.message()
@@ -2441,7 +2510,7 @@ mod tests {
         fs::write(outside.join("Beta.jar"), b"beta").unwrap();
         symlink(&outside, &mods).unwrap();
 
-        assert!(open_source(&root, "game/mods/alpha.jar").is_err());
+        assert!(open_source(&SourceDir::open_root(&root).unwrap(), "game/mods/alpha.jar").is_err());
         let destination = temp.path().join("export.zip");
         let error = write_export(&plan, &profile, &root, &destination, false).unwrap_err();
         assert!(error.contains("Preview again"), "{error}");
@@ -2550,6 +2619,69 @@ mod tests {
         let (entries, exceeded) = dir.read_entries(0).unwrap();
         assert!(exceeded);
         assert!(entries.is_empty());
+    }
+
+    // The end of a listing is reported by `readdir_r`'s result pointer, never by
+    // `errno`, so a clean end stays clean even after an earlier failed syscall.
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_end_of_a_listing_is_not_a_read_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        write(temp.path(), "kept.jar", b"kept");
+        let missing = temp.path().join("missing");
+        // Leave a failed syscall's errno behind, as any earlier call can.
+        // SAFETY: the path is NUL-terminated below and opened read-only.
+        let failed = unsafe {
+            let name = std::ffi::CString::new(missing.as_os_str().as_bytes()).unwrap();
+            libc::open(name.as_ptr(), libc::O_RDONLY)
+        };
+        assert!(failed < 0);
+        let dir = SourceDir::open_root(temp.path()).unwrap();
+        let (entries, exceeded) = dir.read_entries(10).unwrap();
+        assert!(!exceeded);
+        assert_eq!(entries.len(), 1);
+    }
+
+    // A name can be listed and then removed before its metadata is read, as a
+    // rotating log does. That one entry disappears; the preview does not fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_entry_that_vanished_is_skipped_not_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        write(temp.path(), "kept.jar", b"kept");
+        let dir = SourceDir::open_root(temp.path()).unwrap();
+        assert!(matches!(dir.child(OsStr::new("rotated.log")), Ok(None)));
+        // Other inspection failures still surface instead of being skipped.
+        assert_eq!(
+            dir.child(OsStr::new("bad\0name")).unwrap_err(),
+            Reason::UnreadableEntry
+        );
+        let (entries, exceeded) = dir.read_entries(10).unwrap();
+        assert!(!exceeded);
+        assert_eq!(entries.len(), 1);
+    }
+
+    // One successful `GetFileInformationByHandleEx` call returns only the entries
+    // that fit its buffer, so a directory larger than one batch must be read to
+    // the end and the scan allowance must carry across batches.
+    #[cfg(windows)]
+    #[test]
+    fn windows_enumeration_continues_past_the_first_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        // 600 names of 79 characters need roughly 136 KiB of directory records,
+        // more than the first 64 KiB batch can hold.
+        let name = |index: usize| format!("{index:04}-{}.jar", "e".repeat(70));
+        for index in 0..600 {
+            write(temp.path(), &name(index), b"x");
+        }
+        let dir = SourceDir::open_root(temp.path()).unwrap();
+        let (entries, exceeded) = dir.read_entries(MAX_SCANNED).unwrap();
+        assert!(!exceeded, "the whole directory fits the allowance");
+        assert_eq!(entries.len(), 600);
+        let (entries, exceeded) = dir.read_entries(300).unwrap();
+        assert!(exceeded, "the allowance was exceeded in a later batch");
+        assert_eq!(entries.len(), 300);
     }
 
     #[test]
@@ -2801,9 +2933,38 @@ mod tests {
             sha256: None,
         };
         let mut remaining = 10;
-        hash_source(root, &mut entry, &mut remaining).unwrap();
+        hash_source(
+            &SourceDir::open_root(root).unwrap(),
+            &mut entry,
+            &mut remaining,
+        )
+        .unwrap();
         assert_eq!(remaining, 5);
         assert!(entry.sha256.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hashing_uses_the_root_the_preview_opened() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("instance");
+        write(&root, "game/mods/alpha.jar", b"original");
+        let opened = SourceDir::open_root(&root).unwrap();
+        let mut entry = ExportEntry {
+            path: "game/mods/alpha.jar".into(),
+            decision: Decision::Included,
+            reason: Reason::PortableContent,
+            size: 8,
+            sha256: None,
+        };
+        // The pathname is freed and a different tree with a same-size file takes
+        // it. Hashing must still read the root this call opened, not the new
+        // directory that now answers to the same name.
+        fs::rename(&root, temp.path().join("instance-moved")).unwrap();
+        write(&root, "game/mods/alpha.jar", b"swapped!");
+        let mut remaining = 100;
+        hash_source(&opened, &mut entry, &mut remaining).unwrap();
+        assert_eq!(entry.sha256, Some(hex::encode(Sha256::digest(b"original"))));
     }
 
     #[test]
