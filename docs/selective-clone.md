@@ -40,7 +40,7 @@ All anchors were verified at `03bef540`.
 | `crates/profiles/src/storage.rs:263-324` | The pack-import recovery decision table, including ambiguous-state preservation. |
 | `crates/profiles/src/storage.rs:350-376` | `publish`: bounded write, sync, rename, and directory sync for personal indexes. |
 | `crates/vanilla/src/game/view.rs:16-17` | View byte/file bounds (`MAX_VIEW_BYTES`, `MAX_VIEW_FILES`) for a bounded copy walk. |
-| `crates/vanilla/src/game/view.rs:212-233` | `lease_installed_view` is the lease concept: `content` plus a shared lock on `view.lock`. |
+| `crates/vanilla/src/game/view.rs:212-236` | `lease_installed_view` is the lease concept: `content`, `view.lock`, and the shared lock acquired by `try_lock_shared`. |
 | `crates/vanilla/src/game/view.rs:387` | `regular_lock` is the existing lock discipline to reuse for lease/refusal checks. |
 | `crates/vanilla/src/game/view.rs:621-629` | `content`, `.content-stage`, and `game` are distinct instance-local classes. |
 | `crates/setup/src/lib.rs:215` and `crates/vanilla/src/game/mod.rs:68` | Active receipts and verified objects live under `game-files-v1` and are shared state. |
@@ -100,8 +100,9 @@ and never overwrites or replaces a destination world.
 The planned write sequence mirrors the shipped pack-import transaction
 (`storage.rs:206-261`), with the clone-specific stage name:
 
-1. Allocate a fresh v4 UUID and require `instances-v1/<new-id>` to be absent. A
-   destination that appears during the operation is a failure, not a merge.
+1. Allocate a fresh v4 UUID and require `instances-v1/<new-id>` to be absent at
+   preflight. A destination that exists, or that appears before the destination
+   parent is claimed in step 5, is a collision, not a merge.
 2. Write a bounded, versioned clone journal under `personal/`, following the
    `pack-import.json` precedent (`storage.rs:13-16`) and its publish-before-copy
    ordering. The journal records source and destination identity, the selection,
@@ -116,11 +117,20 @@ The planned write sequence mirrors the shipped pack-import transaction
    (`storage.rs:18-49`); symlinks, Windows reparse points, and special files are
    refused with no partial publish. Bound file count and bytes in the style of
    `storage.rs:9-16` and `view.rs:16-17`.
-5. Sync each copied file and the stage directory, write a completion marker, then
-   rename the stage into `instances-v1/<new-id>/game` as one atomic step. Use the
-   `publish` durability semantics of `storage.rs:350-376` for index writes.
+5. Sync each copied file and the stage directory, then write a completion marker.
+   Claim the destination parent next: create `instances-v1/<new-id>` exclusively
+   (a create that fails if anything already exists there), so a concurrent
+   external creation is a collision rather than a merge, and so the operation
+   never publishes into a directory it did not create. Only after the claim
+   succeeds, rename the stage to `instances-v1/<new-id>/game` as one atomic step.
+   The claimed parent is initially empty and is removed only while it is still
+   empty and contains no `game` entry. Use the `publish` durability semantics of
+   `storage.rs:350-376` for index writes.
 6. Publish the new profile index only after the copy succeeds, through
-   `change_if_current` (`lib.rs:300-328`). That path keeps the stale-editor guard
+   `change_if_current` (`lib.rs:300-328`), passing `Some(&editor_snapshot)` from
+   the editor state that requested the clone. Its `original: Option<&Profile>`
+   argument makes the stale-editor guard conditional, so passing `None` is not an
+   acceptable implementation of this path. That call keeps the stale-editor guard
    and copies the Java choice before the new ID becomes visible. A lost result is
    recovered by reloading the list before retrying.
 
@@ -131,35 +141,54 @@ clone journal and the existing `recover_import` decision pattern
 - **Complete destination plus valid marker and consistent index** (this clone's
   own entry may be absent): publish the index entry if missing, confirm
   durability, then clear the journal.
-- **Stage only, no published destination:** discard the recorded stage, publish
-  no profile, clear the journal.
+- **Stage only, no published destination, and a valid completion marker:**
+  discard the recorded stage, remove the claimed destination parent if it exists
+  and is still empty (no `game` entry), publish no profile, clear the journal.
 - **Ambiguous state** (stage plus destination, index mismatch, missing or invalid
   marker, unexpected entry): fail closed. Preserve bytes, report the condition,
   and publish no new profile. Only the exact recorded `.clone-<new-id>` stage may
   be removed by the owning recovery path.
 
+The completion marker is checked before the destination: a stage without a valid
+marker is ambiguous even when no destination exists, so an interrupted copy is
+preserved rather than silently discarded. The "stage only" rule applies only to a
+stage that completed and whose destination was never published.
+
 Source bytes are never deleted or modified. An injected mid-copy failure must
 leave either no new profile or a complete clone, with no partial index entry and
-a cleaned stage. Errors, receipts, and UI strings must not contain an absolute
+a cleaned stage; a claimed but empty destination parent is removed with it.
+Errors, receipts, and UI strings must not contain an absolute
 source path, an account identifier, or a token; the destination is identified by
 the user-chosen name.
 
 ## Refusal conditions
 
-The native clone must fail closed, write nothing, and publish no profile when:
+The native clone must fail closed and publish no profile in the cases below. The
+guarantee differs by phase: a preflight refusal writes nothing, while a failure
+after the journal and stage exist can only clean up its own recorded artifacts.
+
+Preflight refusals, before the journal or stage is written, write nothing:
 
 - the source profile has an `imported_pack`. The existing refusal and message at
   `lib.rs:210-214` ("Import the same pack again to make an independent copy of its
   original contents.") are preserved for both the wire clone and
   `clone_with_data`; the native path is not a bypass;
 - a game run or a content lease may be active. Reuse the `regular_lock`
-  discipline (`view.rs:387`) and the lease concept (`view.rs:212-233`, `:623`);
+  discipline (`view.rs:387`) and the lease concept (`view.rs:212-236`, `:623`);
   when activity cannot be ruled out, refuse rather than take a point-in-time
   snapshot;
-- a destination directory already exists or appears during the copy;
 - the copied selection contains a link, reparse point, or special file, or
   exceeds the file/byte bounds;
-- the editor snapshot passed to `change_if_current` is stale (`lib.rs:306-310`);
+- the editor snapshot passed to `change_if_current` is stale (`lib.rs:306-310`).
+
+Refusals after the journal and stage exist:
+
+- a destination directory already exists or appears during the copy, or the
+  destination-parent claim fails. This is not a no-write case: the journal and
+  the `.clone-<new-id>` stage already exist. Publish no profile, remove only the
+  recorded stage and the claimed parent while it is still empty, clear the
+  journal only when the remaining on-disk state is unambiguous, and otherwise
+  preserve and report the ambiguous state;
 - journal recovery finds inconsistent state.
 
 A live-instance clone is not a shipped capability. Whether a later slice allows
@@ -212,7 +241,9 @@ that exist today. No `cargo` command was run for this documentation slice.
   destination, index unchanged.
 - Active lock or run: clone refused, no writes.
 - Injected mid-copy failure: no profile or a complete clone; stage cleaned.
-- Destination collision: rejected before any write.
+- Destination collision before staging: rejected with no write. Collision after
+  staging or at the parent claim: no profile published, only the recorded stage
+  and the empty claimed parent removed.
 - Interrupted then reopened library: journal recovers to a consistent state,
   source intact.
 - GPUI: choice required, keyboard-only operation, cancel makes no changes.
