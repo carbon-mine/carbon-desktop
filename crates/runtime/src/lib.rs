@@ -172,6 +172,16 @@ pub fn installed(root: &Path, major: u16) -> Result<RuntimeStatus, RuntimeError>
     let Some(spec) = artifact(major) else {
         return Ok(RuntimeStatus::Unsupported { major });
     };
+    installed_pinned(root, major, spec)
+}
+
+/// Fast presence check against an explicit pin, separated from host lookup so
+/// the offline tests can exercise it with a synthetic archive.
+fn installed_pinned(
+    root: &Path,
+    major: u16,
+    spec: &Artifact,
+) -> Result<RuntimeStatus, RuntimeError> {
     let generation = root.join(cache_name(major, spec));
     if !storage::check_root(root)? || !exists(&generation)? {
         return Ok(RuntimeStatus::Available {
