@@ -231,7 +231,7 @@ One deployer, one artifact. In the same pull request: the documentation workflow
 1. Require the triggering run's conclusion `success`, event `push`, branch `main` and a 40-hex `head_sha`.
 2. Check out that exact SHA and require it to equal the tip of `origin/main`.
 3. Re-verify through the API that the same SHA has a successful `Desktop CI` push run, as the screenshot workflow does today.
-4. Download `readme-screenshots-<sha>` from the triggering run with `gh run download`, using `actions: read` and a scoped token, then verify every PNG against `manifest.json` (`id`, file, width, height, sha256).
+4. Download `readme-screenshots-<sha>` from the triggering run with `gh run download`, using `actions: read` and a scoped token, then verify every PNG against the complete public manifest schema (`id`, file, alt, width, height, bytes, sha256). Reject unexpected schema changes unless deliberately versioned.
 5. Build the docs from the pin and require `git diff --quiet <pin> <sha> -- docs-site design-system`.
 6. Assemble `.site-build/pages/`: screenshot PNG files and `manifest.json` at the root, the documentation under `docs/`, nothing else.
 7. `python scripts/check_site.py --assemble-root .site-build/pages` and the full docs check.
