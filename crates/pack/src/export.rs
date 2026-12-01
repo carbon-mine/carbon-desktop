@@ -3034,20 +3034,18 @@ mod tests {
     #[test]
     fn windows_entries_decodes_utf16_on_misaligned_subslice() {
         // Build one valid, non-overlapping directory record by hand.
-        // Header is 72 bytes (FullDirHeader, including padding); the filename
-        // "x" follows as UTF-16LE (`78 00`).
+        // The filename begins at byte 68, within FullDirHeader's padding.
         let mut record = vec![0u8; 72 + 2];
         // file_name_length = 2 at offset 60.
         record[60..64].copy_from_slice(&2u32.to_le_bytes());
-        // filename bytes at offset 72.
-        record[72] = 0x78;
-        record[73] = 0x00;
+        record[68] = 0x78;
+        record[69] = 0x00;
 
-        // Force a misaligned base pointer: the global allocator aligns the
-        // outer allocation, so dropping the first byte yields an odd address.
+        // Choose the offset based on the allocation's actual address.
         let mut storage = vec![0u8; record.len() + 1];
-        storage[1..].copy_from_slice(&record);
-        let buffer = &storage[1..];
+        let start = usize::from((storage.as_ptr() as usize).is_multiple_of(2));
+        storage[start..start + record.len()].copy_from_slice(&record);
+        let buffer = &storage[start..start + record.len()];
         assert_eq!(buffer.as_ptr() as usize % 2, 1, "subslice must be misaligned");
         assert_eq!(buffer.len(), record.len());
 
