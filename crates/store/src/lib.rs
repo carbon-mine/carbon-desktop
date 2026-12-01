@@ -15,6 +15,13 @@ use sha2::{Digest, Sha256};
 use disk::{atomic_write, directory, existing_file, lockfile, read_json, write_json};
 use fixtures::{Blob, ALL};
 
+/// Physical bytes allocated for one existing regular file, when the platform reports them.
+///
+/// The fixture store uses this for its own metrics. It is public so a caller that measures a
+/// storage tree can report physical allocation without duplicating platform probes. Callers
+/// are responsible for refusing links and special files before probing.
+pub use disk::allocation;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum InstanceId {

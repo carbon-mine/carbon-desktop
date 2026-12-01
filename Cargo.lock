@@ -1023,6 +1023,7 @@ version = "0.0.0"
 dependencies = [
  "carbon-profiles",
  "carbon-runtime",
+ "carbon-store",
  "hex",
  "libc",
  "reqwest",

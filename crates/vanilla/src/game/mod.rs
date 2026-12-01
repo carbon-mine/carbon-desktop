@@ -1,4 +1,6 @@
 pub mod launch;
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod measure;
 mod plan;
 #[cfg(test)]
 mod tests;
