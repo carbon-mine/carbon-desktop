@@ -16,7 +16,7 @@ The Mojang version catalog and game-file acquisition paths are implemented in `c
 ## Non-goals
 
 - No automatic infinite retry and no unbounded backoff loop.
-- No silent fallback to cached, stale or unauthenticated source data.
+- No silent fallback to stale or unauthenticated source data; any offline catalog fallback is explicitly labelled with `CatalogSource::Fixture` provenance and is non-installable.
 - No new provider surface. This contract hardens the clients and stores already built.
 - No change to launch, loader installation, gameplay or account sign-in.
 - A provider withdrawal is not a local removal. Installed content stays installed, readable and playable.
@@ -77,10 +77,10 @@ Rate limiting and server errors are classified as temporary and never collapse i
 - `crates/account/src/device.rs:306-314`: a pending poll returns a `retry_after` duration instead of spinning.
 - `crates/vanilla/src/provider.rs:25-85`: one shared deadline across up to two redirects, a 5-second connect timeout, a capped body, and any non-200 status as a typed error. Redirects are re-validated against host and path (`:39-63`). Any non-200 is a typed error, so 410 must be separated here rather than lumped in (`:64-68`).
 - `crates/vanilla/src/catalog.rs:279-292` (`cached`): a cached catalog is trusted only when the sidecar matches the stored body's exact byte length and SHA-256 digest. A damaged or relabelled record is ignored and the next source is used, so a partial document is never returned as the catalog.
-- `crates/vanilla/src/catalog.rs:358-378` (`version_catalog`): a failed catalog write leaves the previous catalog active and still returns the list that was just verified. Offline with a cold cache returns an explicit "prepare online once" error instead of stale data.
-- `crates/vanilla/src/lib.rs:190-195`: an offline miss instructs the player to prepare online once rather than serving stale data.
+- `crates/vanilla/src/catalog.rs:358-378` (`version_catalog`): a failed catalog write leaves the previous catalog active and still returns the list that was just verified. Offline with a cold cache returns `Ok(VersionCatalog)` built from the bundled synthetic fixture and explicitly labelled `CatalogSource::Fixture`; fixture entries are display-only and are not installable metadata. The "Connect once to fetch it, then retry offline" error string in this function is reachable only if the bundled fixture itself fails to parse, not on the cold-cache path. `catalog` at `:386-387` delegates to `version_catalog` and inherits the same behavior.
+- `crates/vanilla/src/lib.rs:190-195` (`prepare_with`, version-metadata preparation): an offline miss for verified version metadata returns the explicit "Prepare this profile online once, then retry offline." error rather than serving stale data. This is the version-metadata preparation path, not the catalog path.
 
-There is no silent fallback to cached or unauthenticated source data. A network failure during catalog read either uses a verified cache or reports the offline state explicitly.
+There is no silent fallback to stale or unauthenticated network data. A network failure during catalog read either uses a verified cache (`CatalogSource::Cache`) or, offline with a cold cache, returns an explicitly labelled bundled fixture (`CatalogSource::Fixture`) whose entries are non-installable display data. No unverified network body is served as a catalog. The actionable offline "prepare online once" error in this area belongs to version-metadata preparation at `crates/vanilla/src/lib.rs:190-195`, not to `version_catalog`.
 
 ## Preserving healthy prior instance state
 
@@ -154,8 +154,9 @@ The following cases are required and must each produce the typed variant named:
 - No space and sync failure: `Storage`, previous generation intact.
 - Cancel between chunks: `Cancelled`, verified objects reusable, instance unchanged, Cancel re-enabled after the task ends.
 - Cancel during a wait for `Retry-After`: returns promptly rather than sleeping the full interval.
-- Offline with a warm verified cache: succeeds and reports `Cache` as the provenance.
-- Offline with a cold cache: explicit "prepare online once" error, no partial write.
+- Offline with a warm verified cache: succeeds and reports `CatalogSource::Cache` as the provenance.
+- Offline with a cold cache: `version_catalog` succeeds with the bundled synthetic fixture and reports `CatalogSource::Fixture` as the provenance; fixture entries are non-installable and no partial write occurs.
+- Offline version-metadata miss in `prepare_with` (`crates/vanilla/src/lib.rs:190-195`): explicit "Prepare this profile online once, then retry offline." error, no partial write.
 - Interrupted import then reopen: either the previous complete instance or the completed new one, never a half-published directory.
 - Outage while a pack instance is installed: the instance still lists, still opens, and remains visibly blocked only by its existing pack requirement, not by the outage.
 
