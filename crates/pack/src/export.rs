@@ -3046,7 +3046,11 @@ mod tests {
         let start = usize::from((storage.as_ptr() as usize).is_multiple_of(2));
         storage[start..start + record.len()].copy_from_slice(&record);
         let buffer = &storage[start..start + record.len()];
-        assert_eq!(buffer.as_ptr() as usize % 2, 1, "subslice must be misaligned");
+        assert_eq!(
+            buffer.as_ptr() as usize % 2,
+            1,
+            "subslice must be misaligned"
+        );
         assert_eq!(buffer.len(), record.len());
 
         let (entries, exceeded) = windows::entries(buffer, 10).unwrap();
