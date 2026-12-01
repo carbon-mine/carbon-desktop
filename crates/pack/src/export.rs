@@ -931,7 +931,11 @@ fn reserve_temp(parent: &Path, name: &str) -> Result<(PathBuf, File), String> {
 /// without hard links), publication fails closed rather than falling back to a
 /// check-then-rename that could replace a concurrently created file.
 fn publish_export(temp: &Path, destination: &Path, replace: bool) -> Result<(), String> {
-    publish_export_with(temp, destination, replace, fs::hard_link)
+    publish_export_with(temp, destination, replace, create_hard_link)
+}
+
+fn create_hard_link(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::hard_link(temp, destination)
 }
 
 fn publish_export_with(
@@ -949,10 +953,7 @@ fn publish_export_with(
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Err("A file appeared at the chosen export path. Confirm replacement.".into())
         }
-        Err(_) => Err(
-            "Could not publish the export safely. Nothing was overwritten; choose another folder."
-                .into(),
-        ),
+        Err(_) => Err("Could not publish the export safely. Nothing was overwritten.".into()),
     }
 }
 
