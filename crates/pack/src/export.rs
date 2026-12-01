@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs::{self, File, Metadata, OpenOptions},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -304,24 +305,572 @@ pub struct ExportReview {
     pub omitted: usize,
 }
 
-struct Scan<'a> {
-    root: &'a Path,
+/// One directory entry, classified from metadata taken without following it.
+#[derive(Clone, Copy, Debug)]
+enum Child {
+    /// A symbolic link, junction, reparse point or other special entry. It is
+    /// reported and never enumerated into, opened or read.
+    Link,
+    Dir,
+    File {
+        len: u64,
+    },
+}
+
+/// A directory opened as a handle, and the only way a source is resolved.
+///
+/// The preview and the writer both reach an instance through this type: the
+/// instance root is opened once, a directory is enumerated from its own handle,
+/// and a child is opened relative to the handle of the directory that listed it.
+/// A component swapped for a link between a listing and a read therefore cannot
+/// redirect an enumeration, a metadata lookup or a content read outside the
+/// instance. Unix opens children with `openat`, classifies them with `fstatat`
+/// and lists them through `fdopendir`. Windows has no relative open, so a child
+/// is opened as a reparse-point handle and the opened object must then resolve
+/// inside the instance root before it is used.
+struct SourceDir {
+    #[cfg(any(unix, windows))]
+    dir: File,
+    /// Pathname of this directory. Used only by the non-Unix open, which cannot
+    /// reach a child by name through a handle.
+    #[cfg(windows)]
+    at: PathBuf,
+    /// Canonical path of the instance root, as raw UTF-16 units: the containment
+    /// boundary every non-Unix open is checked against.
+    #[cfg(windows)]
+    boundary: Vec<u16>,
+}
+
+#[cfg(unix)]
+impl SourceDir {
+    fn open_root(root: &Path) -> Result<Self, Reason> {
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, io::FromRawFd},
+        };
+        let root =
+            CString::new(root.as_os_str().as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
+        // SAFETY: `root` is a NUL-terminated path and the flags are constants.
+        let fd = unsafe {
+            libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(open_reason(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` is a new descriptor owned by this function only.
+        Ok(Self {
+            dir: unsafe { File::from_raw_fd(fd) },
+        })
+    }
+
+    /// Enumerate at most `allowance` names, each classified without following a
+    /// link, and report whether the directory holds more.
+    ///
+    /// Reading stops at the first name beyond the allowance, so a directory with
+    /// many entries cannot cost memory or CPU in proportion to its full size
+    /// before the scan limit is reported.
+    fn read_entries(&self, allowance: usize) -> Result<(Vec<(OsString, Child)>, bool), Reason> {
+        use std::{
+            ffi::CStr,
+            os::unix::{ffi::OsStrExt, io::AsRawFd},
+        };
+
+        // A fresh open of the directory itself provides a stream that starts at
+        // the beginning and does not disturb another stream's position (`dup`
+        // would share the offset). `closedir` owns exactly this descriptor, so
+        // the caller's handle stays usable.
+        // SAFETY: `self.dir` is an open directory descriptor and `c"."` is a
+        // NUL-terminated name that refers to the directory itself.
+        let fresh = unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fresh < 0 {
+            return Err(Reason::UnreadableEntry);
+        }
+        // SAFETY: `fresh` is an open descriptor and `fdopendir` owns it on
+        // success.
+        let stream = unsafe { libc::fdopendir(fresh) };
+        if stream.is_null() {
+            // SAFETY: nothing owns the descriptor here and it is still open.
+            unsafe { libc::close(fresh) };
+            return Err(Reason::UnreadableEntry);
+        }
+        let listed = (|| -> Result<(Vec<(OsString, Child)>, bool), Reason> {
+            let mut entries = Vec::new();
+            loop {
+                // SAFETY: `stream` is an open directory stream owned by this call.
+                let entry = unsafe { libc::readdir(stream) };
+                if entry.is_null() {
+                    // `readdir` reports a read error the same way as the end of
+                    // the listing, exactly as `std::fs::read_dir` does.
+                    return Ok((entries, false));
+                }
+                // SAFETY: `d_name` is the NUL-terminated name inside `entry`.
+                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                if entries.len() >= allowance {
+                    return Ok((entries, true));
+                }
+                let name = OsStr::from_bytes(name);
+                entries.push((name.to_owned(), self.child(name)?));
+            }
+        })();
+        // SAFETY: the stream is open, owned by this call and not used again.
+        unsafe { libc::closedir(stream) };
+        listed
+    }
+
+    /// Classify one child from this directory handle without following it.
+    fn child(&self, name: &OsStr) -> Result<Child, Reason> {
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, io::AsRawFd},
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
+        // SAFETY: `stat` is plain data that `fstatat` fills in completely.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.dir` is an open directory descriptor, `name` is one
+        // component inside it, and `AT_SYMLINK_NOFOLLOW` collects a link's own
+        // metadata instead of following it.
+        let found = unsafe {
+            libc::fstatat(
+                self.dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if found != 0 {
+            return Err(Reason::UnreadableEntry);
+        }
+        // `st_mode` and the `S_IF*` constants share the platform's `mode_t`, so
+        // this stays portable without a cast that clippy rejects on Linux.
+        let format = stat.st_mode & libc::S_IFMT;
+        if format == libc::S_IFLNK {
+            return Ok(Child::Link);
+        }
+        if format == libc::S_IFDIR {
+            return Ok(Child::Dir);
+        }
+        if format == libc::S_IFREG {
+            return Ok(Child::File {
+                len: u64::try_from(stat.st_size).unwrap_or(0),
+            });
+        }
+        // Devices, sockets and FIFOs are never opened, as before.
+        Ok(Child::Link)
+    }
+
+    /// Open a child directory relative to this handle.
+    fn open_child(&self, name: &OsStr) -> Result<Self, Reason> {
+        use std::{
+            ffi::CString,
+            os::unix::{
+                ffi::OsStrExt,
+                io::{AsRawFd, FromRawFd},
+            },
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
+        // SAFETY: `self.dir` is an open directory descriptor and `name` is one
+        // component inside it; `O_NOFOLLOW` refuses a replaced link.
+        let fd = unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(open_reason(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` is a new descriptor owned by this function only.
+        Ok(Self {
+            dir: unsafe { File::from_raw_fd(fd) },
+        })
+    }
+
+    /// Open one child file relative to this handle.
+    fn open_file(&self, name: &OsStr) -> Result<(File, Metadata), Reason> {
+        use std::{
+            ffi::CString,
+            os::unix::{
+                ffi::OsStrExt,
+                io::{AsRawFd, FromRawFd},
+            },
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
+        // SAFETY: as `open_child`; `O_NONBLOCK` keeps a replaced FIFO from
+        // blocking the open.
+        let fd = unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(open_reason(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` is a new descriptor owned by this function only.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(|_| Reason::UnreadableEntry)?;
+        if !ordinary(&meta) {
+            return Err(Reason::LinkedEntry);
+        }
+        if !meta.is_file() {
+            return Err(Reason::UnreadableEntry);
+        }
+        Ok((file, meta))
+    }
+}
+
+#[cfg(unix)]
+fn open_reason(error: std::io::Error) -> Reason {
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        Reason::LinkedEntry
+    } else {
+        Reason::UnreadableEntry
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    //! Windows primitives for handle-verified source reads.
+    //!
+    //! Win32 has no `openat`. A child is opened by pathname with
+    //! `FILE_FLAG_OPEN_REPARSE_POINT`, so a link at the last component is opened
+    //! as a link and refused instead of followed, and a directory is listed
+    //! through its own handle with `GetFileInformationByHandleEx`. Every opened
+    //! object must then resolve inside the instance root, so a component swapped
+    //! for a junction cannot redirect a read that was already accepted; the check
+    //! is on the object the handle refers to, not on a pathname that is resolved
+    //! again later.
+
+    use super::*;
+    use std::{
+        ffi::c_void,
+        io,
+        os::windows::{ffi::OsStringExt, raw::HANDLE},
+    };
+
+    pub(super) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    pub(super) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FULL_DIR_RESTART_INFO: i32 = 15;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const ERROR_MORE_DATA: i32 = 234;
+    const ERROR_NO_MORE_FILES: i32 = 18;
+    /// `FILE_FULL_DIR_INFO` is this many bytes before the variable file name.
+    const DIR_HEADER: usize = 68;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: HANDLE,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+        fn GetFinalPathNameByHandleW(handle: HANDLE, path: *mut u16, len: u32, flags: u32) -> u32;
+    }
+
+    /// Outcome of one directory listing call.
+    pub(super) enum Listing {
+        Entries(Vec<u8>),
+        Empty,
+        /// The buffer cannot hold the complete listing.
+        TooSmall,
+    }
+
+    /// `FILE_FULL_DIR_INFO` without the trailing file name.
+    ///
+    /// The kernel's header is 68 bytes wide; the last field here is alignment
+    /// padding so an unaligned read never runs past the header.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FullDirHeader {
+        next_entry_offset: u32,
+        file_index: u32,
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        end_of_file: i64,
+        allocation_size: i64,
+        file_attributes: u32,
+        file_name_length: u32,
+        ea_size: u32,
+        padding: u32,
+    }
+
+    /// List a directory from its handle, restarting the enumeration so a result
+    /// never depends on a previous call's position.
+    pub(super) fn list(handle: HANDLE, size: usize) -> Result<Listing, Reason> {
+        let mut buffer = vec![0u8; size];
+        // SAFETY: `buffer` is `size` writable bytes and `handle` is an open
+        // directory handle owned by the caller.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FILE_FULL_DIR_RESTART_INFO,
+                buffer.as_mut_ptr().cast(),
+                size as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(Listing::Entries(buffer));
+        }
+        match io::Error::last_os_error().raw_os_error().unwrap_or(0) {
+            ERROR_NO_MORE_FILES => Ok(Listing::Empty),
+            ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA => Ok(Listing::TooSmall),
+            _ => Err(Reason::UnreadableEntry),
+        }
+    }
+
+    /// Names and kinds from one listing, stopping at `allowance` and reporting
+    /// whether another entry followed.
+    pub(super) fn entries(
+        buffer: &[u8],
+        allowance: usize,
+    ) -> Result<(Vec<(OsString, Child)>, bool), Reason> {
+        let mut entries = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let header_end = offset
+                .checked_add(std::mem::size_of::<FullDirHeader>())
+                .ok_or(Reason::UnreadableEntry)?;
+            if header_end > buffer.len() {
+                return Err(Reason::UnreadableEntry);
+            }
+            // SAFETY: the header lies inside `buffer`, and the copy is unaligned
+            // so the buffer's alignment does not matter.
+            let header: FullDirHeader =
+                unsafe { std::ptr::read_unaligned(buffer.as_ptr().add(offset).cast()) };
+            let length = header.file_name_length as usize;
+            let name_end = offset
+                .checked_add(DIR_HEADER)
+                .and_then(|start| start.checked_add(length))
+                .ok_or(Reason::UnreadableEntry)?;
+            if name_end > buffer.len() || !length.is_multiple_of(2) {
+                return Err(Reason::UnreadableEntry);
+            }
+            // SAFETY: the name occupies `length` bytes inside `buffer`, and a
+            // `u16` slice has no alignment requirement for a raw borrow.
+            let name = unsafe {
+                std::slice::from_raw_parts(
+                    buffer.as_ptr().add(offset + DIR_HEADER).cast::<u16>(),
+                    length / 2,
+                )
+            };
+            let dot = u16::from(b'.');
+            if name != [dot] && name != [dot, dot] {
+                if entries.len() >= allowance {
+                    return Ok((entries, true));
+                }
+                entries.push((
+                    OsString::from_wide(name),
+                    super::child_from(header.file_attributes, header.end_of_file),
+                ));
+            }
+            if header.next_entry_offset == 0 {
+                return Ok((entries, false));
+            }
+            let next = header.next_entry_offset as usize;
+            if next == 0 {
+                return Err(Reason::UnreadableEntry);
+            }
+            offset += next;
+        }
+    }
+
+    /// Canonical path of an open object, as raw UTF-16 units.
+    pub(super) fn canonical(handle: HANDLE) -> Result<Vec<u16>, Reason> {
+        // A zero-length buffer asks the API how much the path needs.
+        // SAFETY: a null buffer with a zero length writes nothing.
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+        if needed == 0 {
+            return Err(Reason::UnreadableEntry);
+        }
+        let mut path = vec![0u16; needed as usize + 1];
+        // SAFETY: `path` holds `needed` units plus room for the terminator.
+        let written =
+            unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), path.len() as u32, 0) };
+        if written == 0 || written as usize >= path.len() {
+            return Err(Reason::UnreadableEntry);
+        }
+        path.truncate(written as usize);
+        Ok(path)
+    }
+
+    /// Whether `child` is the `root` object itself or lies below it.
+    ///
+    /// Windows path comparison ignores case. Only ASCII letters are folded here,
+    /// so an unusual non-ASCII spelling is refused instead of accepted and a read
+    /// never falls outside the boundary.
+    pub(super) fn within(root: &[u16], child: &[u16]) -> bool {
+        let fold = |unit: u16| {
+            if (u16::from(b'A')..=u16::from(b'Z')).contains(&unit) {
+                unit | 0x20
+            } else {
+                unit
+            }
+        };
+        let separator = u16::from(b'\\');
+        let mut root = root;
+        while root.last() == Some(&separator) {
+            root = &root[..root.len() - 1];
+        }
+        if root.is_empty() || child.len() < root.len() {
+            return false;
+        }
+        if !child[..root.len()]
+            .iter()
+            .map(|unit| fold(*unit))
+            .eq(root.iter().map(|unit| fold(*unit)))
+        {
+            return false;
+        }
+        child.len() == root.len() || child[root.len()] == separator
+    }
+}
+
+#[cfg(windows)]
+fn child_from(attributes: u32, len: i64) -> Child {
+    if attributes & windows::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        Child::Link
+    } else if attributes & windows::FILE_ATTRIBUTE_DIRECTORY != 0 {
+        Child::Dir
+    } else {
+        Child::File {
+            len: u64::try_from(len).unwrap_or(0),
+        }
+    }
+}
+
+/// Open a directory as a handle that refuses a reparse point at its own name.
+#[cfg(windows)]
+fn open_dir_handle(path: &Path) -> Result<File, Reason> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(windows::FILE_FLAG_BACKUP_SEMANTICS | windows::FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(path).map_err(|_| Reason::UnreadableEntry)?;
+    let meta = file.metadata().map_err(|_| Reason::UnreadableEntry)?;
+    if !ordinary(&meta) {
+        return Err(Reason::LinkedEntry);
+    }
+    if !meta.is_dir() {
+        return Err(Reason::UnreadableEntry);
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+impl SourceDir {
+    fn open_root(root: &Path) -> Result<Self, Reason> {
+        use std::os::windows::io::AsRawHandle;
+        let dir = open_dir_handle(root)?;
+        // SAFETY: `dir` is an open handle owned by this value.
+        let boundary = windows::canonical(dir.as_raw_handle())?;
+        Ok(Self {
+            dir,
+            at: root.to_path_buf(),
+            boundary,
+        })
+    }
+
+    fn read_entries(&self, allowance: usize) -> Result<(Vec<(OsString, Child)>, bool), Reason> {
+        use std::os::windows::io::AsRawHandle;
+        // Directories in a game instance are small. A listing that does not fit
+        // the largest buffer is reported as an overflow, so the preview blocks
+        // instead of deciding on a partial listing.
+        const MAX_LISTING: usize = 4 * 1024 * 1024;
+        let mut size = 64 * 1024;
+        let buffer = loop {
+            // SAFETY: `self.dir` is an open directory handle owned by this value.
+            match windows::list(self.dir.as_raw_handle(), size)? {
+                windows::Listing::Empty => return Ok((Vec::new(), false)),
+                windows::Listing::Entries(buffer) => break buffer,
+                windows::Listing::TooSmall if size < MAX_LISTING => size *= 2,
+                windows::Listing::TooSmall => return Ok((Vec::new(), true)),
+            }
+        };
+        windows::entries(&buffer, allowance)
+    }
+
+    fn open_child(&self, name: &OsStr) -> Result<Self, Reason> {
+        use std::os::windows::io::AsRawHandle;
+        let at = self.at.join(name);
+        let dir = open_dir_handle(&at)?;
+        // SAFETY: `dir` is an open handle owned by this value.
+        if !windows::within(&self.boundary, &windows::canonical(dir.as_raw_handle())?) {
+            // A component that became a junction between the listing and this
+            // open is refused: the opened directory is not inside the instance.
+            return Err(Reason::LinkedEntry);
+        }
+        Ok(Self {
+            dir,
+            at,
+            boundary: self.boundary.clone(),
+        })
+    }
+
+    fn open_file(&self, name: &OsStr) -> Result<(File, Metadata), Reason> {
+        use std::os::windows::io::AsRawHandle;
+        let (file, meta) = open_ordinary(&self.at.join(name))?;
+        // SAFETY: `file` is an open handle owned by this value.
+        if !windows::within(&self.boundary, &windows::canonical(file.as_raw_handle())?) {
+            return Err(Reason::LinkedEntry);
+        }
+        Ok((file, meta))
+    }
+}
+
+/// Without a verified handle walk there is no containment to rely on, so
+/// instance reads are refused rather than resolved by pathname after a check.
+#[cfg(not(any(unix, windows)))]
+impl SourceDir {
+    fn open_root(_: &Path) -> Result<Self, Reason> {
+        Err(Reason::UnreadableEntry)
+    }
+
+    fn read_entries(&self, _: usize) -> Result<(Vec<(OsString, Child)>, bool), Reason> {
+        Err(Reason::UnreadableEntry)
+    }
+
+    fn open_child(&self, _: &OsStr) -> Result<Self, Reason> {
+        Err(Reason::UnreadableEntry)
+    }
+
+    fn open_file(&self, _: &OsStr) -> Result<(File, Metadata), Reason> {
+        Err(Reason::UnreadableEntry)
+    }
+}
+
+struct Scan {
     personal: PersonalData,
     entries: Vec<ExportEntry>,
     scanned: usize,
     overflow: bool,
 }
 
-impl Scan<'_> {
-    fn walk(&mut self, rel: &str, depth: usize) -> Result<(), String> {
-        verify_ancestors(self.root, rel)?;
-        let dir = if rel.is_empty() {
-            self.root.to_path_buf()
-        } else {
-            self.root.join(rel)
-        };
+impl Scan {
+    fn walk(&mut self, dir: &SourceDir, rel: &str, depth: usize) -> Result<(), String> {
         let allowance = MAX_SCANNED.saturating_sub(self.scanned);
-        let (mut names, exceeded) = read_names(&dir, allowance)?;
+        let (mut children, exceeded) = dir
+            .read_entries(allowance)
+            .map_err(|_| "Could not inspect the instance folder.")?;
         if exceeded {
             // The remaining allowance cannot hold this directory, so stop the
             // whole walk without classifying any of its names. The reported
@@ -329,8 +878,8 @@ impl Scan<'_> {
             self.overflow = true;
             return Ok(());
         }
-        names.sort();
-        for name in names {
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, child) in children {
             if self.overflow {
                 return Ok(());
             }
@@ -341,87 +890,47 @@ impl Scan<'_> {
                 continue;
             };
             let path = child_path(rel, display);
-            let source = self.root.join(&path);
-            let meta = fs::symlink_metadata(&source)
-                .map_err(|_| "Could not inspect an instance entry.")?;
-            if !ordinary(&meta) {
-                self.entries.push(omitted(path, Reason::LinkedEntry));
-                continue;
-            }
-            if meta.is_dir() {
-                if depth >= MAX_DEPTH {
-                    self.entries.push(omitted(path, Reason::TooDeep));
-                    continue;
-                }
-                self.walk(&path, depth + 1)?;
-            } else if meta.is_file() {
-                let (decision, reason) = classify(&path, self.personal);
-                let mut entry = ExportEntry {
-                    path,
-                    decision,
-                    reason,
-                    size: 0,
-                    sha256: None,
-                };
-                if decision == Decision::Included {
-                    if valid_path(&entry.path) {
-                        entry.size = meta.len();
-                    } else {
-                        entry.decision = Decision::Omitted;
-                        entry.reason = Reason::UnsafeName;
+            match child {
+                Child::Link => self.entries.push(omitted(path, Reason::LinkedEntry)),
+                Child::Dir => {
+                    if depth >= MAX_DEPTH {
+                        self.entries.push(omitted(path, Reason::TooDeep));
+                        continue;
                     }
+                    // Descend through the handle of the directory that listed
+                    // this name, so the child cannot be redirected by a swap.
+                    let next = dir.open_child(&name).map_err(|reason| match reason {
+                        Reason::LinkedEntry => {
+                            "The instance folder changed during the preview. Preview again."
+                                .to_string()
+                        }
+                        _ => "Could not inspect the instance folder.".to_string(),
+                    })?;
+                    self.walk(&next, &path, depth + 1)?;
                 }
-                self.entries.push(entry);
-            } else {
-                self.entries.push(omitted(path, Reason::LinkedEntry));
+                Child::File { len } => {
+                    let (decision, reason) = classify(&path, self.personal);
+                    let mut entry = ExportEntry {
+                        path,
+                        decision,
+                        reason,
+                        size: 0,
+                        sha256: None,
+                    };
+                    if decision == Decision::Included {
+                        if valid_path(&entry.path) {
+                            entry.size = len;
+                        } else {
+                            entry.decision = Decision::Omitted;
+                            entry.reason = Reason::UnsafeName;
+                        }
+                    }
+                    self.entries.push(entry);
+                }
             }
         }
         Ok(())
     }
-}
-
-/// Re-check that the instance root and every directory above `rel` are still
-/// ordinary directories.
-///
-/// The walk checks each directory when it lists it, but the tree can change
-/// between that check and the next enumeration. This narrows the window so a
-/// directory swapped for a link cannot redirect enumeration outside the
-/// instance.
-fn verify_ancestors(root: &Path, rel: &str) -> Result<(), String> {
-    let parts: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
-    let mut current = root.to_path_buf();
-    let mut index = 0;
-    loop {
-        let meta = fs::symlink_metadata(&current)
-            .map_err(|_| "The instance folder changed during the preview. Preview again.")?;
-        if !ordinary(&meta) || !meta.is_dir() {
-            return Err("The instance folder changed during the preview. Preview again.".into());
-        }
-        let Some(part) = parts.get(index) else {
-            return Ok(());
-        };
-        current.push(part);
-        index += 1;
-    }
-}
-
-/// Read at most `allowance` names and report whether the directory holds more.
-///
-/// Reading stops at the first name beyond the allowance, so a directory with
-/// many entries cannot cost memory or CPU in proportion to its full size before
-/// the scan limit is reported.
-fn read_names(dir: &Path, allowance: usize) -> Result<(Vec<std::ffi::OsString>, bool), String> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|_| "Could not inspect the instance folder.")? {
-        let name = entry
-            .map_err(|_| "Could not inspect an instance entry.")?
-            .file_name();
-        if names.len() >= allowance {
-            return Ok((names, true));
-        }
-        names.push(name);
-    }
-    Ok((names, false))
 }
 
 fn child_path(parent: &str, name: &str) -> String {
@@ -507,7 +1016,7 @@ fn ordinary(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
+        if meta.file_attributes() & windows::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return false;
         }
     }
@@ -538,126 +1047,27 @@ fn open_ordinary(path: &Path) -> Result<(File, Metadata), Reason> {
     Ok((file, meta))
 }
 
-/// Open a planned source file, refusing links in every path component.
+/// Open a planned source file through the instance's directory handles.
 ///
 /// The instance can change between the preview and the write, so a directory
-/// that was ordinary while scanning could become a link. On Unix the path is
-/// walked from an open instance directory with `openat` and `O_NOFOLLOW`, so
-/// content reads cannot escape the instance even under that race. Other
-/// platforms re-check every ancestor immediately before the open.
+/// that was ordinary while scanning could become a link. Every component is
+/// therefore opened relative to the handle of the directory that listed it, with
+/// links refused, so a content read cannot escape the instance under that race.
 fn open_source(root: &Path, rel: &str) -> Result<(File, Metadata), Reason> {
-    if rel.is_empty()
-        || rel
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == "..")
     {
         return Err(Reason::UnreadableEntry);
     }
-    #[cfg(unix)]
-    {
-        open_source_unix(root, rel)
-    }
-    #[cfg(not(unix))]
-    {
-        open_source_checked(root, rel)
-    }
-}
-
-#[cfg(unix)]
-fn open_source_unix(root: &Path, rel: &str) -> Result<(File, Metadata), Reason> {
-    use std::{
-        ffi::CString,
-        os::unix::{
-            ffi::OsStrExt,
-            io::{AsRawFd, FromRawFd},
-        },
-    };
-
-    let root_path =
-        CString::new(root.as_os_str().as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
-    // SAFETY: the path is a valid C string and the flags are constants.
-    let fd = unsafe {
-        libc::open(
-            root_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(open_source_reason(std::io::Error::last_os_error()));
-    }
-    let mut dir = unsafe { File::from_raw_fd(fd) };
-
-    let parts: Vec<&str> = rel.split('/').collect();
-    let (leaf, ancestors) = parts
-        .split_last()
-        .filter(|(leaf, _)| !leaf.is_empty())
-        .ok_or(Reason::UnreadableEntry)?;
+    let (leaf, ancestors) = parts.split_last().ok_or(Reason::UnreadableEntry)?;
+    let mut dir = SourceDir::open_root(root)?;
     for part in ancestors {
-        let part = CString::new(part.as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
-        // SAFETY: dir is an open directory descriptor and part is a valid name.
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                part.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(open_source_reason(std::io::Error::last_os_error()));
-        }
-        dir = unsafe { File::from_raw_fd(fd) };
+        dir = dir.open_child(OsStr::new(part))?;
     }
-
-    let leaf = CString::new(leaf.as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
-    // SAFETY: dir is an open directory descriptor and leaf is a valid name.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(open_source_reason(std::io::Error::last_os_error()));
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
-    let meta = file.metadata().map_err(|_| Reason::UnreadableEntry)?;
-    if !ordinary(&meta) {
-        return Err(Reason::LinkedEntry);
-    }
-    if !meta.is_file() {
-        return Err(Reason::UnreadableEntry);
-    }
-    Ok((file, meta))
-}
-
-#[cfg(unix)]
-fn open_source_reason(error: std::io::Error) -> Reason {
-    if error.raw_os_error() == Some(libc::ELOOP) {
-        Reason::LinkedEntry
-    } else {
-        Reason::UnreadableEntry
-    }
-}
-
-#[cfg(not(unix))]
-fn open_source_checked(root: &Path, rel: &str) -> Result<(File, Metadata), Reason> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
-        return Err(Reason::UnreadableEntry);
-    }
-    let mut current = root.to_path_buf();
-    for part in &parts[..parts.len() - 1] {
-        current.push(part);
-        let meta = fs::symlink_metadata(&current).map_err(|_| Reason::UnreadableEntry)?;
-        if !ordinary(&meta) {
-            return Err(Reason::LinkedEntry);
-        }
-        if !meta.is_dir() {
-            return Err(Reason::UnreadableEntry);
-        }
-    }
-    open_ordinary(&root.join(rel))
+    dir.open_file(OsStr::new(leaf))
 }
 
 fn sync_directory(path: &Path) -> std::io::Result<()> {
@@ -826,14 +1236,19 @@ pub fn plan_export(
         Ok(_) => return Err("The selected instance is not an ordinary folder.".into()),
         Err(_) => return Err("The selected instance folder is unavailable.".into()),
     }
+    // The authoritative root: every source read below is resolved against this
+    // handle, so the check above is only an early, friendlier refusal.
+    let root = SourceDir::open_root(instance).map_err(|reason| match reason {
+        Reason::LinkedEntry => "The selected instance is not an ordinary folder.",
+        _ => "The selected instance folder is unavailable.",
+    })?;
     let mut scan = Scan {
-        root: instance,
         personal,
         entries: Vec::new(),
         scanned: 0,
         overflow: false,
     };
-    scan.walk("", 0)?;
+    scan.walk(&root, "", 0)?;
     let mut entries = scan.entries;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     resolve_collisions(&mut entries);
@@ -2004,15 +2419,153 @@ mod tests {
         for index in 0..10 {
             write(temp.path(), &format!("entry-{index}"), b"x");
         }
-        let (names, exceeded) = read_names(temp.path(), 3).unwrap();
+        let dir = SourceDir::open_root(temp.path()).unwrap();
+        let (entries, exceeded) = dir.read_entries(3).unwrap();
         assert!(exceeded);
-        assert_eq!(names.len(), 3);
-        let (names, exceeded) = read_names(temp.path(), 10).unwrap();
+        assert_eq!(entries.len(), 3);
+        let (entries, exceeded) = dir.read_entries(10).unwrap();
         assert!(!exceeded);
-        assert_eq!(names.len(), 10);
-        let (names, exceeded) = read_names(temp.path(), 0).unwrap();
+        assert_eq!(entries.len(), 10);
+        let (entries, exceeded) = dir.read_entries(0).unwrap();
         assert!(exceeded);
-        assert!(names.is_empty());
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn entries_are_classified_from_the_directory_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        write(temp.path(), "file.jar", b"abcde");
+        fs::create_dir(temp.path().join("nested")).unwrap();
+        let dir = SourceDir::open_root(temp.path()).unwrap();
+        // The listing comes from the handle and carries every entry's kind and
+        // size, so classification never resolves a pathname after a check.
+        let (entries, exceeded) = dir.read_entries(10).unwrap();
+        assert!(!exceeded);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        let kind = |name: &str| {
+            entries
+                .iter()
+                .find(|(entry, _)| entry.to_str() == Some(name))
+                .map(|(_, child)| child)
+        };
+        assert!(matches!(kind("file.jar"), Some(Child::File { len: 5 })));
+        assert!(matches!(kind("nested"), Some(Child::Dir)));
+        // Descending goes through the parent handle, not a joined pathname.
+        let nested = dir.open_child(OsStr::new("nested")).unwrap();
+        let (entries, exceeded) = nested.read_entries(10).unwrap();
+        assert!(!exceeded);
+        assert!(entries.is_empty());
+    }
+
+    /// Create a directory link. Unix uses `symlink`; Windows uses a junction,
+    /// which needs no privilege. Returns false where the platform refuses.
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link).is_ok();
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn a_link_in_the_middle_is_never_enumerated_or_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("instance");
+        write(&root, "game/mods/alpha.jar", b"alpha");
+        let outside = temp.path().join("outside");
+        write(&outside, "mods/sentinel.jar", b"CANARY-OUTSIDE");
+        // Replace a real directory with a link to a tree outside the instance.
+        fs::remove_dir_all(root.join("game/mods")).unwrap();
+        if !link_dir(&outside, &root.join("game/mods")) {
+            // The platform refuses to create the link, so the scenario cannot be
+            // built here.
+            return;
+        }
+        let plan = plan_export(&root, &profile(), PersonalData::default()).unwrap();
+        // The link is reported and never entered: no name from the outside tree
+        // reaches the preview or the archive.
+        assert!(plan
+            .entries
+            .iter()
+            .any(|entry| entry.path == "game/mods" && entry.reason == Reason::LinkedEntry));
+        assert!(plan
+            .entries
+            .iter()
+            .all(|entry| !entry.path.contains("sentinel")));
+        assert!(plan.included().next().is_none(), "{:?}", included(&plan));
+        let destination = temp.path().join("export.zip");
+        write_export(&plan, &profile(), &root, &destination, false).unwrap();
+        let bytes = fs::read(&destination).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("CANARY-OUTSIDE"));
+    }
+
+    // White box: the containment boundary itself rejects an ordinary directory
+    // that is outside the instance even though it carries no reparse point, which
+    // is the case a component swapped for a junction between the listing and the
+    // open produces on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn windows_containment_requires_a_component_boundary() {
+        let units = |path: &str| -> Vec<u16> { path.encode_utf16().collect() };
+        let root = units(r"\\?\C:\game\instance");
+        assert!(windows::within(&root, &units(r"\\?\C:\game\instance")));
+        assert!(windows::within(
+            &root,
+            &units(r"\\?\C:\GAME\instance\mods\a.jar")
+        ));
+        // A shared name prefix is not containment.
+        assert!(!windows::within(
+            &root,
+            &units(r"\\?\C:\game\instance-elsewhere\a.jar")
+        ));
+        assert!(!windows::within(&root, &units(r"\\?\C:\game")));
+        // A trailing separator on the boundary does not widen it.
+        let trailing = units(r"\\?\C:\game\instance\");
+        assert!(windows::within(
+            &trailing,
+            &units(r"\\?\C:\game\instance\mods")
+        ));
+        assert!(!windows::within(
+            &trailing,
+            &units(r"\\?\C:\game\instance-elsewhere")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_containment_refuses_an_ordinary_directory_outside_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("instance");
+        fs::create_dir_all(root.join("game/mods")).unwrap();
+        let outside = temp.path().join("outside");
+        write(&outside, "nested/other.jar", b"other");
+        write(&outside, "leaked.jar", b"leaked");
+        let boundary = SourceDir::open_root(&root).unwrap().boundary.clone();
+        let smuggled = SourceDir {
+            dir: open_dir_handle(&outside).unwrap(),
+            at: outside.clone(),
+            boundary,
+        };
+        assert!(matches!(
+            smuggled.open_child(OsStr::new("nested")),
+            Err(Reason::LinkedEntry)
+        ));
+        assert!(matches!(
+            smuggled.open_file(OsStr::new("leaked.jar")),
+            Err(Reason::LinkedEntry)
+        ));
     }
 
     #[test]
