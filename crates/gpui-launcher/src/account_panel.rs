@@ -529,4 +529,289 @@ mod tests {
         );
         assert!(!panel.can_check());
     }
+
+    fn summary(id: Uuid, name: &str, verified: bool) -> AccountSummary {
+        AccountSummary {
+            id,
+            name: name.into(),
+            verified,
+        }
+    }
+
+    fn view(state: AccountState, message: &str) -> AccountView {
+        AccountView {
+            state,
+            message: message.into(),
+            name: None,
+            user_code: None,
+            accounts: Vec::new(),
+            active_account: None,
+            cancellable: false,
+            removal_retry: None,
+        }
+    }
+
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<_> = value
+            .as_object()
+            .expect("account projections serialize as JSON objects")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn empty_offline_pending_and_error_views_offer_only_their_own_actions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut panel = AccountPanel::new(root.path());
+
+        panel.snapshot = view(
+            AccountState::SignedOut,
+            "Sign in with the Microsoft account that owns Minecraft: Java Edition.",
+        );
+        assert!(!panel.signed_in());
+        assert!(!panel.pending());
+        assert!(!panel.unavailable());
+        assert!(!panel.needs_poll(), "a settled empty view polls nothing");
+        assert!(panel.can_add());
+        assert!(panel.can_check());
+        assert!(panel.client_setting_editable());
+        assert_eq!(panel.toolbar_label(), "Sign in");
+        assert!(
+            panel
+                .play_hint()
+                .starts_with("Sign in to check this Minecraft account")
+        );
+
+        panel.snapshot = view(AccountState::Starting, "Starting Microsoft sign-in.");
+        assert!(panel.pending());
+        assert!(
+            panel.needs_poll(),
+            "an in-flight operation keeps the panel polling"
+        );
+        assert_eq!(panel.toolbar_label(), "Minecraft account");
+        assert!(!panel.can_add());
+        assert!(!panel.can_check());
+        assert!(!panel.can_sign_out(Uuid::new_v4()));
+
+        panel.snapshot = view(
+            AccountState::AwaitingBrowser,
+            "Open the browser and enter this code to authorize Carbon.",
+        );
+        assert!(panel.pending());
+        assert!(!panel.can_check());
+        assert!(!panel.can_add());
+
+        panel.snapshot = view(
+            AccountState::Error,
+            "The Microsoft account change could not be completed.",
+        );
+        assert!(!panel.pending());
+        assert!(!panel.needs_poll(), "a settled error must stop the poller");
+        assert!(panel.can_add(), "a failed change must remain retryable");
+        assert!(panel.can_check());
+        assert_eq!(panel.toolbar_label(), "Sign in");
+        assert_eq!(
+            panel.snapshot.message,
+            "The Microsoft account change could not be completed."
+        );
+
+        panel.snapshot = view(
+            AccountState::Unavailable,
+            "Minecraft account sign-in is not configured. Use account setup or the Minecraft Launcher.",
+        );
+        assert!(panel.unavailable());
+        assert!(
+            !panel.can_add(),
+            "an unconfigured build cannot start sign-in"
+        );
+        assert!(!panel.can_check());
+        assert_eq!(panel.toolbar_label(), "Minecraft account");
+        assert!(
+            panel
+                .play_hint()
+                .starts_with("Minecraft account sign-in is not configured")
+        );
+    }
+
+    #[test]
+    fn active_switch_and_removal_boundaries_follow_saved_identities_and_retry_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut panel = AccountPanel::new(root.path());
+        let active = Uuid::new_v4();
+        let saved = Uuid::new_v4();
+        let unknown = Uuid::new_v4();
+        panel.snapshot = view(
+            AccountState::SignedIn,
+            "Minecraft: Java Edition account verified.",
+        );
+        panel.snapshot.accounts = vec![
+            summary(active, "Forest", true),
+            summary(saved, "Coast", true),
+        ];
+        panel.snapshot.active_account = Some(active);
+
+        assert!(panel.signed_in());
+        assert!(panel.account(active).is_some());
+        assert!(panel.account(saved).is_some());
+        assert!(
+            panel.account(unknown).is_none(),
+            "a switch target must already be a known account"
+        );
+        assert_eq!(panel.toolbar_label(), "Minecraft account");
+        assert!(
+            panel.play_hint().starts_with("This account is signed in"),
+            "a verified active account must not be described as unverified"
+        );
+        assert!(
+            panel.can_sign_out(saved),
+            "removal is offered for any saved account, not only the active one"
+        );
+        assert!(!panel.can_sign_out(unknown));
+
+        panel.snapshot.removal_retry = Some(saved);
+        assert!(
+            !panel.can_add(),
+            "Add must never stand in for a removal retry"
+        );
+        assert!(!panel.can_check());
+        assert!(panel.can_sign_out(saved));
+        assert!(
+            !panel.can_sign_out(active),
+            "one removal retry blocks removing the other account"
+        );
+
+        panel.snapshot.removal_retry = None;
+        assert!(panel.can_add(), "clearing the retry reopens Add");
+        assert!(panel.can_check());
+        assert!(panel.can_sign_out(active));
+
+        panel.snapshot.accounts = vec![
+            summary(active, "Forest", false),
+            summary(saved, "Coast", true),
+        ];
+        assert!(
+            !panel.signed_in(),
+            "another verified account cannot vouch for the active one"
+        );
+        assert!(
+            panel
+                .play_hint()
+                .starts_with("Verify the active Minecraft account")
+        );
+
+        panel.snapshot.accounts = vec![summary(saved, "Coast", true)];
+        panel.snapshot.active_account = Some(active);
+        assert!(
+            panel.active_account().is_none(),
+            "a removed active account must not resolve through a stale id"
+        );
+        assert!(!panel.signed_in());
+        assert!(panel.can_check());
+        assert!(!panel.can_sign_out(active));
+        assert_eq!(panel.toolbar_label(), "Minecraft account");
+    }
+
+    #[test]
+    fn removing_the_registration_pauses_actions_with_removal_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut panel = AccountPanel::new(root.path());
+        let account = Uuid::new_v4();
+        panel.snapshot = view(
+            AccountState::SignedIn,
+            "Minecraft: Java Edition account verified.",
+        );
+        panel.snapshot.accounts = vec![summary(account, "Forest", true)];
+        panel.snapshot.active_account = Some(account);
+
+        panel.client_configured = false;
+        panel.client_pending_restart = true;
+        assert!(panel.custom_client_pending_restart());
+        assert!(!panel.can_add());
+        assert!(!panel.can_check());
+        assert!(!panel.can_sign_out(account));
+        assert!(panel.play_hint().starts_with("Restart Carbon Desktop"));
+        assert!(panel.restart_message().contains("finish removing"));
+        assert!(!panel.restart_message().contains("apply the saved"));
+    }
+
+    /// The account projection is the only state the panel renders or serializes.
+    /// This is a structural, tempdir-only check: it does not exercise the OS
+    /// keychain or a live provider, and no credential is ever asserted absent
+    /// from storage that the panel does not own.
+    #[test]
+    fn account_projections_never_expose_synthetic_credentials_from_a_fixture_root() {
+        let root = tempfile::tempdir().unwrap();
+        let token = "synthetic-refresh-token-4f8c2d9b";
+        std::fs::write(
+            root.path().join("synthetic-credentials.json"),
+            format!(r#"{{"kind":"synthetic","refresh_token":"{token}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("credentials.json"),
+            format!(r#"{{"access_token":"{token}"}}"#),
+        )
+        .unwrap();
+
+        let id = Uuid::new_v4();
+        let mut projected = view(
+            AccountState::SignedIn,
+            "Minecraft: Java Edition account verified.",
+        );
+        projected.name = Some("Forest".into());
+        projected.user_code = Some("ABCD-1234".into());
+        projected.accounts = vec![summary(id, "Forest", true)];
+        projected.active_account = Some(id);
+
+        let value = serde_json::to_value(&projected).unwrap();
+        assert_eq!(
+            keys(&value),
+            [
+                "accounts",
+                "activeAccount",
+                "cancellable",
+                "message",
+                "name",
+                "removalRetry",
+                "state",
+                "userCode",
+            ],
+            "the account projection has a fixed, token-free shape"
+        );
+        assert_eq!(
+            keys(&value["accounts"][0]),
+            ["id", "name", "verified"],
+            "account summaries carry only public identity fields"
+        );
+        for key in value.as_object().unwrap().keys() {
+            let key = key.to_ascii_lowercase();
+            assert!(
+                !key.contains("token")
+                    && !key.contains("secret")
+                    && !key.contains("credential")
+                    && !key.contains("password"),
+                "the account projection must not gain a credential field: {key}"
+            );
+        }
+
+        let panel = AccountPanel::new(root.path());
+        for rendered in [
+            serde_json::to_string(&projected).unwrap(),
+            serde_json::to_string(&panel.snapshot).unwrap(),
+            panel.snapshot.message.clone(),
+            panel.toolbar_label().to_owned(),
+            panel.play_hint().to_owned(),
+            panel.restart_message().to_owned(),
+            panel.browser_error.clone().unwrap_or_default(),
+            panel.launcher_error.clone().unwrap_or_default(),
+        ] {
+            assert!(
+                !rendered.contains(token),
+                "panel state must never echo credential material: {rendered}"
+            );
+        }
+    }
 }
