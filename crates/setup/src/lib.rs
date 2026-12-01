@@ -390,6 +390,7 @@ mod setup_invariants {
         assert!(!has_runtime_generation(&root));
     }
 
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     #[test]
     fn cached_metadata_drives_report_without_claiming_game_files_are_prepared() {
         let tmp = tempfile::tempdir().unwrap();
@@ -424,6 +425,44 @@ mod setup_invariants {
             fs::read(root.join("vanilla-metadata-v1/objects").join(METADATA_SHA1)).unwrap(),
             METADATA
         );
+    }
+
+    /// The cached provider metadata is platform neutral, but observing the
+    /// private game files is not. A host without native preparation support
+    /// must refuse instead of reporting the metadata cache as prepared game
+    /// files.
+    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+    #[test]
+    fn cached_metadata_never_claims_game_files_without_native_preparation_support() {
+        const UNSUPPORTED: &str = "Game file preparation is unsupported on this platform.";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let prepared = carbon_vanilla::prepare(&root, id, true).unwrap();
+        assert_eq!(prepared.origin, carbon_vanilla::Origin::Cache);
+        let observed = report(&root, prepared);
+        if cfg!(any(windows, target_os = "linux")) {
+            // ARM and 32-bit Windows and Linux hosts still plan game files, so
+            // only the metadata cache may be observed here.
+            let report = observed.expect("game file planning is supported on this host");
+            assert!(!report.game_files_cached);
+            assert!(!report.game_files_prepared);
+        } else {
+            let error = observed
+                .err()
+                .expect("game file preparation is unsupported on this host");
+            assert_eq!(error, UNSUPPORTED);
+        }
+        // Observation may create the empty game-file directories, but it must
+        // never publish a receipt, object or instance view.
+        assert!(
+            tree(&root.join("game-files-v1"))
+                .iter()
+                .all(|path| path.is_dir()),
+            "observation must not write game files"
+        );
+        assert!(!root.join("instances-v1").exists());
     }
 
     #[test]
