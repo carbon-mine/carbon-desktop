@@ -326,15 +326,17 @@ enum Child {
 /// redirect an enumeration, a metadata lookup or a content read outside the
 /// instance. Unix opens children with `openat`, classifies them with `fstatat`
 /// and lists them through `fdopendir`. Windows has no relative open, so a child
-/// is opened as a reparse-point handle and the opened object must then resolve
-/// inside the instance root before it is used.
+/// is opened by pathname and the opened object must then prove it is a direct
+/// child of the handle that listed it, not merely somewhere inside the instance,
+/// before it is used.
 struct SourceDir {
     #[cfg(any(unix, windows))]
     dir: File,
-    /// Pathname of this directory. Used only by the non-Unix open, which cannot
-    /// reach a child by name through a handle.
+    /// Canonical path of this directory, taken from its own handle, as raw
+    /// UTF-16 units. Windows has no relative open, so the child is opened by
+    /// joining this name; the open is then verified against it.
     #[cfg(windows)]
-    at: PathBuf,
+    at: Vec<u16>,
     /// Canonical path of the instance root, as raw UTF-16 units: the containment
     /// boundary every non-Unix open is checked against.
     #[cfg(windows)]
@@ -549,11 +551,12 @@ mod windows {
     //! Win32 has no `openat`. A child is opened by pathname with
     //! `FILE_FLAG_OPEN_REPARSE_POINT`, so a link at the last component is opened
     //! as a link and refused instead of followed, and a directory is listed
-    //! through its own handle with `GetFileInformationByHandleEx`. Every opened
-    //! object must then resolve inside the instance root, so a component swapped
-    //! for a junction cannot redirect a read that was already accepted; the check
-    //! is on the object the handle refers to, not on a pathname that is resolved
-    //! again later.
+    //! through its own handle with `GetFileInformationByHandleEx`. The opened
+    //! object must then prove two things before it is used: its canonical path
+    //! lies inside the instance root, and its canonical parent is the directory
+    //! handle that named it. The second check is what refuses a component that
+    //! became a junction to another directory *inside* the same instance between
+    //! the listing and the open, which a root-contents check alone would accept.
 
     use super::*;
     use std::{
@@ -717,30 +720,67 @@ mod windows {
     /// Windows path comparison ignores case. Only ASCII letters are folded here,
     /// so an unusual non-ASCII spelling is refused instead of accepted and a read
     /// never falls outside the boundary.
-    pub(super) fn within(root: &[u16], child: &[u16]) -> bool {
-        let fold = |unit: u16| {
-            if (u16::from(b'A')..=u16::from(b'Z')).contains(&unit) {
-                unit | 0x20
-            } else {
-                unit
-            }
-        };
-        let separator = u16::from(b'\\');
-        let mut root = root;
-        while root.last() == Some(&separator) {
-            root = &root[..root.len() - 1];
+    fn folded(unit: u16) -> u16 {
+        if (u16::from(b'A')..=u16::from(b'Z')).contains(&unit) {
+            unit | 0x20
+        } else {
+            unit
         }
+    }
+
+    /// The path without trailing separators, so `C:\a` and `C:\a\` compare equal.
+    fn trimmed(path: &[u16]) -> &[u16] {
+        let separator = u16::from(b'\\');
+        let mut end = path.len();
+        while end > 0 && path[end - 1] == separator {
+            end -= 1;
+        }
+        &path[..end]
+    }
+
+    /// Whether `child` is the `root` object itself or lies below it.
+    pub(super) fn within(root: &[u16], child: &[u16]) -> bool {
+        let root = trimmed(root);
+        let separator = u16::from(b'\\');
         if root.is_empty() || child.len() < root.len() {
             return false;
         }
         if !child[..root.len()]
             .iter()
-            .map(|unit| fold(*unit))
-            .eq(root.iter().map(|unit| fold(*unit)))
+            .map(|unit| folded(*unit))
+            .eq(root.iter().map(|unit| folded(*unit)))
         {
             return false;
         }
         child.len() == root.len() || child[root.len()] == separator
+    }
+
+    /// Whether two canonical paths name the same directory.
+    ///
+    /// `GetFinalPathNameByHandleW` returns one spelling per object on a volume,
+    /// so this is an identity test on directories: a directory cannot be hard
+    /// linked on Windows, unlike a file.
+    pub(super) fn same(left: &[u16], right: &[u16]) -> bool {
+        let left = trimmed(left);
+        let right = trimmed(right);
+        left.len() == right.len()
+            && left
+                .iter()
+                .map(|unit| folded(*unit))
+                .eq(right.iter().map(|unit| folded(*unit)))
+    }
+
+    /// The parent directory of a canonical path, without a trailing separator.
+    ///
+    /// A canonical path is absolute, so the final separator separates the leaf
+    /// name. The result is `None` for a path that has no parent component.
+    pub(super) fn parent_of(path: &[u16]) -> Option<&[u16]> {
+        let separator = u16::from(b'\\');
+        let index = path.iter().rposition(|unit| *unit == separator)?;
+        if index == 0 || index + 1 >= path.len() {
+            return None;
+        }
+        Some(&path[..index])
     }
 }
 
@@ -776,17 +816,42 @@ fn open_dir_handle(path: &Path) -> Result<File, Reason> {
     Ok(file)
 }
 
+/// The path named by raw UTF-16 units taken from a canonical handle name.
+#[cfg(windows)]
+fn path_of(units: &[u16]) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    PathBuf::from(OsString::from_wide(units))
+}
+
+/// Refuse an object that is not a direct child of the directory that named it.
+///
+/// The canonical path of an open handle describes the object the handle refers
+/// to. If a component was replaced by a junction or another link after the
+/// listing, the resolved parent is no longer the held directory: either the
+/// object lies outside the instance, or it is a different directory inside it.
+/// Containment alone accepts the second case, so both are required.
+#[cfg(windows)]
+fn require_child_of(boundary: &[u16], parent: &[u16], child: &[u16]) -> Result<(), Reason> {
+    if !windows::within(boundary, child) {
+        return Err(Reason::LinkedEntry);
+    }
+    if !windows::parent_of(child).is_some_and(|found| windows::same(found, parent)) {
+        return Err(Reason::LinkedEntry);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 impl SourceDir {
     fn open_root(root: &Path) -> Result<Self, Reason> {
         use std::os::windows::io::AsRawHandle;
         let dir = open_dir_handle(root)?;
         // SAFETY: `dir` is an open handle owned by this value.
-        let boundary = windows::canonical(dir.as_raw_handle())?;
+        let at = windows::canonical(dir.as_raw_handle())?;
         Ok(Self {
             dir,
-            at: root.to_path_buf(),
-            boundary,
+            boundary: at.clone(),
+            at,
         })
     }
 
@@ -811,14 +876,13 @@ impl SourceDir {
 
     fn open_child(&self, name: &OsStr) -> Result<Self, Reason> {
         use std::os::windows::io::AsRawHandle;
-        let at = self.at.join(name);
-        let dir = open_dir_handle(&at)?;
+        let dir = open_dir_handle(&path_of(&self.at).join(name))?;
         // SAFETY: `dir` is an open handle owned by this value.
-        if !windows::within(&self.boundary, &windows::canonical(dir.as_raw_handle())?) {
-            // A component that became a junction between the listing and this
-            // open is refused: the opened directory is not inside the instance.
-            return Err(Reason::LinkedEntry);
-        }
+        let at = windows::canonical(dir.as_raw_handle())?;
+        // A component that became a junction between the listing and this open
+        // is refused, including one that points at another directory inside the
+        // same instance: the opened directory is not a child of this handle.
+        require_child_of(&self.boundary, &self.at, &at)?;
         Ok(Self {
             dir,
             at,
@@ -828,11 +892,10 @@ impl SourceDir {
 
     fn open_file(&self, name: &OsStr) -> Result<(File, Metadata), Reason> {
         use std::os::windows::io::AsRawHandle;
-        let (file, meta) = open_ordinary(&self.at.join(name))?;
+        let (file, meta) = open_ordinary(&path_of(&self.at).join(name))?;
         // SAFETY: `file` is an open handle owned by this value.
-        if !windows::within(&self.boundary, &windows::canonical(file.as_raw_handle())?) {
-            return Err(Reason::LinkedEntry);
-        }
+        let at = windows::canonical(file.as_raw_handle())?;
+        require_child_of(&self.boundary, &self.at, &at)?;
         Ok((file, meta))
     }
 }
@@ -2511,6 +2574,58 @@ mod tests {
         assert!(!String::from_utf8_lossy(&bytes).contains("CANARY-OUTSIDE"));
     }
 
+    // White box: the held directory's own pathname can be replaced by a junction
+    // to another directory *inside* the same instance after it was listed.
+    // Containment alone accepts that target, so the open must also prove that the
+    // object it reached is a child of the handle that named it.
+    #[cfg(windows)]
+    #[test]
+    fn an_in_root_junction_swap_after_listing_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("instance");
+        write(&root, "mods/alpha.jar", b"listed");
+        write(&root, "spare/alpha.jar", b"CANARY-OTHER-OBJECT");
+        let dir = SourceDir::open_root(&root).unwrap();
+        let held = dir.open_child(OsStr::new("mods")).unwrap();
+        fs::rename(root.join("mods"), root.join("mods-held")).unwrap();
+        if !link_dir(&root.join("spare"), &root.join("mods")) {
+            // The platform refuses to create a junction, so the scenario cannot
+            // be built here.
+            return;
+        }
+        assert_eq!(
+            held.open_file(OsStr::new("alpha.jar")).unwrap_err(),
+            Reason::LinkedEntry
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_parent_and_same_compare_canonical_paths() {
+        let units = |path: &str| -> Vec<u16> { path.encode_utf16().collect() };
+        assert_eq!(
+            windows::parent_of(&units(r"\\?\C:\game\instance\mods\a.jar")),
+            Some(&units(r"\\?\C:\game\instance\mods")[..])
+        );
+        assert_eq!(
+            windows::parent_of(&units(r"\\?\C:\a.jar")),
+            Some(&units(r"\\?\C:")[..])
+        );
+        // Case and a trailing separator never change the answer.
+        assert!(windows::same(
+            &units(r"\\?\C:\game"),
+            &units(r"\\?\C:\GAME\")
+        ));
+        assert!(!windows::same(
+            &units(r"\\?\C:\game"),
+            &units(r"\\?\C:\game\mods")
+        ));
+        assert!(!windows::same(
+            &units(r"\\?\C:\game\mods"),
+            &units(r"\\?\C:\game\mods-elsewhere")
+        ));
+    }
+
     // White box: the containment boundary itself rejects an ordinary directory
     // that is outside the instance even though it carries no reparse point, which
     // is the case a component swapped for a junction between the listing and the
@@ -2553,10 +2668,11 @@ mod tests {
         write(&outside, "nested/other.jar", b"other");
         write(&outside, "leaked.jar", b"leaked");
         let boundary = SourceDir::open_root(&root).unwrap().boundary.clone();
-        let smuggled = SourceDir {
-            dir: open_dir_handle(&outside).unwrap(),
-            at: outside.clone(),
-            boundary,
+        let smuggled = {
+            use std::os::windows::io::AsRawHandle;
+            let dir = open_dir_handle(&outside).unwrap();
+            let at = windows::canonical(dir.as_raw_handle()).unwrap();
+            SourceDir { dir, at, boundary }
         };
         assert!(matches!(
             smuggled.open_child(OsStr::new("nested")),
