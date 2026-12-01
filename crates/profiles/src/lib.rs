@@ -6,6 +6,7 @@ mod library;
 mod server;
 mod storage;
 mod targets;
+pub mod validation;
 pub mod world_preview;
 pub use folder::open_game_folder;
 pub use folders::{
@@ -142,10 +143,13 @@ impl Profile {
                 "Invalid saved profile identity or name. Preserve the profile library.".into(),
             );
         }
-        if !(512..=16384).contains(&self.memory_mib) {
+        if !(validation::MIN_MEMORY_MIB..=validation::MAX_MEMORY_MIB).contains(&self.memory_mib) {
             return Err("Choose 512 to 16384 MiB of memory.".into());
         }
-        if !(320..=7680).contains(&self.window_width) || !(240..=4320).contains(&self.window_height)
+        if !(validation::MIN_WINDOW_WIDTH..=validation::MAX_WINDOW_WIDTH)
+            .contains(&self.window_width)
+            || !(validation::MIN_WINDOW_HEIGHT..=validation::MAX_WINDOW_HEIGHT)
+                .contains(&self.window_height)
         {
             return Err("Choose a window width of 320 to 7680 and height of 240 to 4320.".into());
         }
