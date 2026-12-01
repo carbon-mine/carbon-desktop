@@ -824,7 +824,7 @@ pub fn write_export(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or("Choose a folder for the export.")?;
-    let name = destination
+    destination
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
@@ -885,7 +885,7 @@ pub fn write_export(
     // Reserve a sibling temp file this call exclusively owns. A deterministic
     // name could belong to another writer, so nothing pre-existing is removed,
     // reused or truncated here.
-    let (temp, file) = reserve_temp(parent, name)?;
+    let (temp, file) = reserve_temp(parent)?;
     if let Err(error) = write_archive(plan, instance, file, &temp) {
         let _ = fs::remove_file(&temp);
         return Err(error);
@@ -904,14 +904,20 @@ pub fn write_export(
 }
 
 /// Reserve a uniquely named sibling file this call exclusively owns.
-fn reserve_temp(parent: &Path, name: &str) -> Result<(PathBuf, File), String> {
+///
+/// The staging name is deliberately short and independent of the destination
+/// basename. Embedding a legal but long destination component could push this
+/// sibling name past the filesystem's per-component limit, making a valid
+/// destination unexportable. A deterministic name could belong to another
+/// writer, so nothing pre-existing is removed, reused or truncated here.
+fn reserve_temp(parent: &Path) -> Result<(PathBuf, File), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let process = std::process::id();
     for _ in 0..16 {
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(
-            ".{name}.{process:x}.{sequence:x}.carbon-export-tmp"
+            ".carbon-export-{process:x}-{sequence:x}.carbon-export-tmp"
         ));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => return Ok((temp, file)),
@@ -1063,6 +1069,11 @@ pub fn review_export(bytes: &[u8]) -> Result<ExportReview, String> {
     {
         return Err("Export contains duplicate, overlapping or unsupported entries.".into());
     }
+    // Carbon reads names from the central directory, so a local header that
+    // spells the same member differently would make the review attest a path
+    // that another consumer of the archive does not see.
+    zip.validate_header_consistency()
+        .map_err(|_| "Export contains inconsistent ZIP headers.".to_string())?;
     let mut tree = PathTree::default();
     let mut members = 0usize;
     for index in 0..zip.len() {
@@ -1768,6 +1779,32 @@ mod tests {
     }
 
     #[test]
+    fn review_rejects_a_local_header_name_that_differs_from_the_central_directory() {
+        let bytes = review_bytes(
+            &[("game/mods/alpha.jar", b"alpha".as_slice())],
+            PersonalData::default(),
+        );
+        // A writer-produced archive is the control: both headers agree.
+        review_export(&bytes).unwrap();
+
+        let header = {
+            let mut zip = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            let entry = zip.by_name("game/mods/alpha.jar").unwrap();
+            assert_eq!(entry.name_raw(), b"game/mods/alpha.jar".as_slice());
+            entry.header_start() as usize
+        };
+        // Local file header: 30 fixed bytes, then the member name.
+        let name = header + 30;
+        assert_eq!(&bytes[name..name + 19], &b"game/mods/alpha.jar"[..]);
+        let mut edited = bytes.clone();
+        // Same length and still ordinary: only the local spelling differs.
+        edited[name..name + 19].copy_from_slice(b"game/mods/bravo.jar");
+        assert_ne!(edited, bytes);
+        let error = review_export(&edited).unwrap_err();
+        assert!(error.contains("inconsistent"), "{error}");
+    }
+
+    #[test]
     fn directory_scan_stops_at_the_remaining_allowance() {
         let temp = tempfile::tempdir().unwrap();
         for index in 0..10 {
@@ -1873,7 +1910,7 @@ mod tests {
         let root = temp.path().join("instance");
         let profile = profile();
         let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
-        let stale = temp.path().join(".export.zip.carbon-export-tmp");
+        let stale = temp.path().join(".carbon-export-1-1.carbon-export-tmp");
         fs::write(&stale, b"not ours").unwrap();
         let destination = temp.path().join("export.zip");
         write_export(&plan, &profile, &root, &destination, false).unwrap();
@@ -1882,7 +1919,8 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| {
-                name.ends_with(".carbon-export-tmp") && name != ".export.zip.carbon-export-tmp"
+                name.ends_with(".carbon-export-tmp")
+                    && name != ".carbon-export-1-1.carbon-export-tmp"
             })
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
@@ -1891,11 +1929,16 @@ mod tests {
     #[test]
     fn reserved_temporary_files_are_unique_and_exclusive() {
         let temp = tempfile::tempdir().unwrap();
-        let (first, first_file) = reserve_temp(temp.path(), "export.zip").unwrap();
-        let (second, second_file) = reserve_temp(temp.path(), "export.zip").unwrap();
+        let (first, first_file) = reserve_temp(temp.path()).unwrap();
+        let (second, second_file) = reserve_temp(temp.path()).unwrap();
         assert_ne!(first, second);
         assert!(first.exists());
         assert!(second.exists());
+        // The staging name never embeds the destination, so it stays short even
+        // when the chosen destination component is legal but long.
+        for path in [&first, &second] {
+            assert!(path.file_name().unwrap().len() <= 64, "{path:?}");
+        }
         let error = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1905,6 +1948,23 @@ mod tests {
         drop((first_file, second_file));
         fs::remove_file(first).unwrap();
         fs::remove_file(second).unwrap();
+    }
+
+    // A 240-byte basename is legal on ext4, APFS and NTFS, but the former
+    // staging name embedded it and grew past the 255-byte per-component limit,
+    // so a valid destination could never be exported.
+    #[test]
+    fn a_long_but_legal_destination_component_is_exported() {
+        let temp = instance();
+        let root = temp.path().join("instance");
+        let profile = profile();
+        let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+        let name = format!("{}.zip", "e".repeat(236));
+        assert_eq!(name.len(), 240);
+        let destination = temp.path().join(&name);
+        write_export(&plan, &profile, &root, &destination, false).unwrap();
+        let bytes = fs::read(&destination).unwrap();
+        review_export(&bytes).unwrap();
     }
 
     #[test]
