@@ -491,9 +491,11 @@ fn synthetic_supported_version_plan_contract_and_negative_cases() {
         // Negative cases per artifact class (synthetic, plan-level).
         let mut bad_digest = doc.clone();
         bad_digest["downloads"]["client"]["sha1"] = json!("not-a-sha1");
+        let err =
+            Plan::version(&info, &serde_json::to_vec(&bad_digest).unwrap(), platform).unwrap_err();
         assert!(
-            Plan::version(&info, &serde_json::to_vec(&bad_digest).unwrap(), platform).is_err(),
-            "{version_id} bad digest"
+            err.contains("Unsupported Mojang object origin, size or digest."),
+            "{version_id} bad digest: {err}"
         );
 
         let mut conflicting_size_index: Value = serde_json::from_slice(&index).unwrap();
@@ -512,9 +514,11 @@ fn synthetic_supported_version_plan_contract_and_negative_cases() {
             "https://example.invalid/v1/packages/{}/index.json",
             digest(&index)
         ));
+        let err =
+            Plan::version(&info, &serde_json::to_vec(&wrong_host).unwrap(), platform).unwrap_err();
         assert!(
-            Plan::version(&info, &serde_json::to_vec(&wrong_host).unwrap(), platform).is_err(),
-            "{version_id} wrong host"
+            err.contains("Unsupported Mojang asset index or library count."),
+            "{version_id} wrong host: {err}"
         );
 
         let mut missing_classifier = doc.clone();
