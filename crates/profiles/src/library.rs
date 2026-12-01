@@ -457,12 +457,15 @@ mod tests {
         let path = root.join("personal/library-mode.json");
         let bytes = br#"{"version":2,"mode":"instances"}"#;
         fs::write(&path, bytes).unwrap();
-        assert!(library_mode(root).is_err());
+        assert_eq!(
+            library_mode(root).unwrap_err(),
+            "The library mode preference version is unsupported. Preserve it and reload the library."
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
-    fn interrupted_next_does_not_replace_last_published_valid_mode_on_read() {
+    fn leftover_next_does_not_change_published_mode_on_read() {
         let temp = root();
         let root = temp.path();
         crate::seed_review_library(root, false).unwrap();
@@ -474,6 +477,10 @@ mod tests {
         assert_eq!(
             fs::read(root.join("personal/library-mode.json")).unwrap(),
             valid
+        );
+        assert_eq!(
+            fs::read(root.join("personal/library-mode.next")).unwrap(),
+            interrupted
         );
     }
 
