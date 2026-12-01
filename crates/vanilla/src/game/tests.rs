@@ -427,7 +427,8 @@ fn synthetic_supported_version_plan_contract_and_negative_cases() {
         let native_path = "libraries/com/example/native/1/native-1-native.jar";
         let log_path = "assets/log_configs/client.xml";
         let index_path = "assets/indexes/index.json";
-        let asset_path = format!("assets/objects/{0}/{0}", digest(&asset));
+        let asset_hash = digest(&asset);
+        let asset_path = format!("assets/objects/{}/{asset_hash}", &asset_hash[..2]);
 
         assert_eq!(plan.client_sha1, digest(&client), "{version_id}");
         assert_eq!(plan.asset_index_id, "index", "{version_id}");
@@ -481,7 +482,7 @@ fn synthetic_supported_version_plan_contract_and_negative_cases() {
         let expected_total = client.len() as u64
             + index.len() as u64
             + log.len() as u64
-            + (library.len() as u64) * 2
+            + library.len() as u64
             + native.len() as u64
             + asset.len() as u64;
         assert_eq!(s.total_bytes, expected_total, "{version_id}");
