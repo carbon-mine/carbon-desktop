@@ -236,4 +236,191 @@ mod tests {
         assert!(previews.update_map(&next, 1, WorldMap::Unsupported));
         assert_eq!(previews.latest(a).unwrap().display_name, "Forest");
     }
+
+    #[test]
+    fn entry_sequence_is_strict_and_a_stale_entry_cannot_change_the_visit() {
+        let a = Uuid::new_v4();
+        let first = entry(a, 4, "minecraft:overworld");
+        let mut previews = WorldPreviews::<()>::default();
+        assert!(previews.record_confirmed_entry(first.clone(), "Forest".into()));
+        assert!(previews.update_map(&first, 2, WorldMap::Preparing));
+
+        let same_sequence = EntryKey {
+            dimension: "minecraft:the_end".into(),
+            ..first.clone()
+        };
+        assert!(!previews.record_confirmed_entry(same_sequence, "End".into()));
+        let multiplayer = EntryKey {
+            destination: Destination::Multiplayer(
+                ServerAddress::parse("play.example.org").unwrap(),
+            ),
+            ..first.clone()
+        };
+        assert!(!previews.record_confirmed_entry(multiplayer, "Lantern Bay".into()));
+        assert!(
+            !previews.record_confirmed_entry(entry(a, 3, "minecraft:the_nether"), "Older".into())
+        );
+
+        let latest = previews.latest(a).unwrap();
+        assert_eq!(latest.key, first);
+        assert_eq!(latest.display_name, "Forest");
+        assert!(matches!(latest.map, WorldMap::Preparing));
+
+        // Rejected entries must not reset the revision checkpoint: the request
+        // that was already in flight at revision 2 can still complete.
+        assert!(previews.update_map(&first, 2, WorldMap::Unreadable));
+    }
+
+    #[test]
+    fn a_provider_response_must_match_every_field_of_the_visit_key() {
+        let a = Uuid::new_v4();
+        let key = entry(a, 1, "minecraft:overworld");
+        let mut previews = WorldPreviews::default();
+        assert!(previews.record_confirmed_entry(key.clone(), "Forest".into()));
+
+        let other_dimension = EntryKey {
+            dimension: "minecraft:the_nether".into(),
+            ..key.clone()
+        };
+        let other_world = EntryKey {
+            destination: Destination::LocalWorld("Meadow".into()),
+            ..key.clone()
+        };
+        let other_server = EntryKey {
+            destination: Destination::Multiplayer(
+                ServerAddress::parse("play.example.org").unwrap(),
+            ),
+            ..key.clone()
+        };
+        for stale in [&other_dimension, &other_world, &other_server] {
+            assert!(!previews.update_map(stale, 1, WorldMap::Unsupported));
+        }
+        assert!(matches!(
+            previews.latest(a).unwrap().map,
+            WorldMap::NoCapture
+        ));
+
+        let unknown = entry(Uuid::new_v4(), 1, "minecraft:overworld");
+        assert!(!previews.update_map(&unknown, 1, WorldMap::Unsupported));
+        assert!(previews.latest(unknown.instance).is_none());
+
+        assert!(previews.update_map(
+            &key,
+            1,
+            WorldMap::Drawable {
+                coverage: Coverage::Complete,
+                image: 3
+            }
+        ));
+        assert!(matches!(
+            previews.latest(a).unwrap().map,
+            WorldMap::Drawable {
+                coverage: Coverage::Complete,
+                image: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn one_revision_completes_at_most_one_preparing_request() {
+        let a = Uuid::new_v4();
+        let key = entry(a, 1, "minecraft:overworld");
+        let mut previews = WorldPreviews::<()>::default();
+        assert!(previews.record_confirmed_entry(key.clone(), "Forest".into()));
+
+        assert!(previews.update_map(&key, 7, WorldMap::Preparing));
+        assert!(!previews.update_map(&key, 7, WorldMap::Preparing));
+        assert!(previews.update_map(&key, 7, WorldMap::Unsupported));
+        assert!(!previews.update_map(&key, 7, WorldMap::NoCapture));
+        assert!(!previews.update_map(&key, 7, WorldMap::Preparing));
+        assert!(matches!(
+            previews.latest(a).unwrap().map,
+            WorldMap::Unsupported
+        ));
+
+        assert!(previews.update_map(&key, 8, WorldMap::Preparing));
+        assert!(!previews.update_map(&key, 7, WorldMap::Unreadable));
+        assert!(!previews.update_map(&key, 8, WorldMap::Preparing));
+        assert!(previews.update_map(&key, 8, WorldMap::NoCapture));
+        assert!(matches!(
+            previews.latest(a).unwrap().map,
+            WorldMap::NoCapture
+        ));
+    }
+
+    #[test]
+    fn the_first_response_for_a_visit_needs_no_preparing_request() {
+        let a = Uuid::new_v4();
+        let key = entry(a, 1, "minecraft:overworld");
+        let mut previews = WorldPreviews::default();
+        assert!(previews.record_confirmed_entry(key.clone(), "Forest".into()));
+
+        assert!(previews.update_map(&key, 0, WorldMap::Unreadable));
+        assert!(!previews.update_map(&key, 0, WorldMap::NoCapture));
+        assert!(matches!(
+            previews.latest(a).unwrap().map,
+            WorldMap::Unreadable
+        ));
+
+        assert!(previews.update_map(
+            &key,
+            1,
+            WorldMap::Drawable {
+                coverage: Coverage::Partial,
+                image: 1
+            }
+        ));
+        assert!(!previews.update_map(&key, 0, WorldMap::NoCapture));
+        assert!(matches!(
+            previews.latest(a).unwrap().map,
+            WorldMap::Drawable {
+                coverage: Coverage::Partial,
+                image: 1
+            }
+        ));
+    }
+
+    #[test]
+    fn revisions_are_scoped_per_instance_and_restart_after_a_new_visit() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let a_key = entry(a, 1, "minecraft:overworld");
+        let b_key = entry(b, 1, "minecraft:overworld");
+        let mut previews = WorldPreviews::default();
+        assert!(previews.record_confirmed_entry(a_key.clone(), "Forest".into()));
+        assert!(previews.record_confirmed_entry(b_key.clone(), "Lantern Bay".into()));
+
+        assert!(previews.update_map(&a_key, 5, WorldMap::Preparing));
+        assert!(previews.update_map(
+            &b_key,
+            5,
+            WorldMap::Drawable {
+                coverage: Coverage::Complete,
+                image: 2
+            }
+        ));
+        assert!(previews.update_map(&a_key, 5, WorldMap::NoCapture));
+        assert!(!previews.update_map(&a_key, 4, WorldMap::Unreadable));
+
+        let next = entry(a, 2, "minecraft:the_nether");
+        assert!(previews.record_confirmed_entry(next.clone(), "Forest".into()));
+        assert!(previews.update_map(&next, 1, WorldMap::Unsupported));
+        assert!(!previews.update_map(&next, 1, WorldMap::Preparing));
+        assert!(!previews.update_map(&a_key, 6, WorldMap::Unreadable));
+        assert!(previews.update_map(&next, 2, WorldMap::Preparing));
+
+        assert_eq!(previews.latest(a).unwrap().key, next);
+        assert!(matches!(
+            previews.latest(a).unwrap().map,
+            WorldMap::Preparing
+        ));
+        assert_eq!(previews.latest(b).unwrap().key, b_key);
+        assert!(matches!(
+            previews.latest(b).unwrap().map,
+            WorldMap::Drawable {
+                coverage: Coverage::Complete,
+                image: 2
+            }
+        ));
+    }
 }
