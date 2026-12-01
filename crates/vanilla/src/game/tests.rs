@@ -358,7 +358,8 @@ fn malformed_source_rules_paths_aliases_and_oversize_are_refused() {
 #[test]
 fn synthetic_supported_version_plan_contract_and_negative_cases() {
     let platform = fixture_platform();
-    let (os, _arch) = platform.label().split_once('-').unwrap();
+    let platform_label = platform.label();
+    let (os, _arch) = platform_label.split_once('-').unwrap();
     for version in VanillaVersion::ALL {
         let version_id = version.id();
         let release_type = if version == VanillaVersion::Snapshot24w14a {
@@ -544,10 +545,7 @@ fn synthetic_supported_version_plan_contract_and_negative_cases() {
         let err = legacy_layout
             .add_assets(&serde_json::to_vec(&legacy_index).unwrap())
             .unwrap_err();
-        assert!(
-            err.contains("legacy asset layout"),
-            "{version_id}: {err}"
-        );
+        assert!(err.contains("legacy asset layout"), "{version_id}: {err}");
     }
 }
 
