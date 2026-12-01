@@ -136,4 +136,52 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn invalid_and_non_finite_inputs_are_total() {
+        // layout_stage must be total: every f32 input yields a defined stage
+        // without panicking, even for non-finite or otherwise invalid widths
+        // and rails. These inputs are not meaningful viewport measurements, but
+        // the classifier must not panic or produce an undefined result.
+        let widths = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -1.0,
+            320.0,
+        ];
+        let rails = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -1.0,
+            RAIL_MIN_WIDTH,
+            RAIL_DEFAULT_WIDTH,
+            RAIL_MAX_WIDTH,
+        ];
+        for &width in &widths {
+            for &rail in &rails {
+                let stage = layout_stage(width, rail);
+                match stage {
+                    LayoutStage::Single
+                    | LayoutStage::Compact
+                    | LayoutStage::Standard
+                    | LayoutStage::Wide => {}
+                }
+            }
+        }
+
+        // A negative or otherwise out-of-band rail is clamped before
+        // classification, so it cannot change the result of a valid width.
+        assert_eq!(
+            layout_stage(WIDE_MIN_WIDTH, -10.0),
+            layout_stage(WIDE_MIN_WIDTH, RAIL_MIN_WIDTH)
+        );
+        assert_eq!(
+            layout_stage(WIDE_MIN_WIDTH, 0.0),
+            layout_stage(WIDE_MIN_WIDTH, RAIL_MIN_WIDTH)
+        );
+    }
 }
