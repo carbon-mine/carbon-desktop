@@ -2,6 +2,8 @@
 
 This branch is the native Rust-rendered alternative for the frontend comparison. It uses the same Carbon profile, runtime, vanilla game file, fixture store and protected Windows sample-session crates as the standalone candidate. Both editions keep their live data in separate roots.
 
+For flow-by-flow backend parity status and evidence expectations, see [GPUI primary launcher parity matrix](gpui-parity.md).
+
 ## Initial window size
 
 The first launcher window uses a preferred GPUI layout of 1368 × 808 logical pixels. On Windows the native menu occupies 20 pixels of that layout at 96 DPI, leaving a 1368 × 788 client. It shrinks to fit a smaller display. The main launcher keeps this size. You can move, minimize and restore it. A valid saved position survives restart; the launcher ignores saved user dimensions and maximized state from older builds. Native child windows keep their own sizing policies. The Minecraft game window has its own resolution setting.
