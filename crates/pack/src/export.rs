@@ -314,6 +314,7 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn walk(&mut self, rel: &str, depth: usize) -> Result<(), String> {
+        verify_ancestors(self.root, rel)?;
         let dir = if rel.is_empty() {
             self.root.to_path_buf()
         } else {
@@ -376,6 +377,31 @@ impl Scan<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Re-check that the instance root and every directory above `rel` are still
+/// ordinary directories.
+///
+/// The walk checks each directory when it lists it, but the tree can change
+/// between that check and the next enumeration. This narrows the window so a
+/// directory swapped for a link cannot redirect enumeration outside the
+/// instance.
+fn verify_ancestors(root: &Path, rel: &str) -> Result<(), String> {
+    let parts: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
+    let mut current = root.to_path_buf();
+    let mut index = 0;
+    loop {
+        let meta = fs::symlink_metadata(&current)
+            .map_err(|_| "The instance folder changed during the preview. Preview again.")?;
+        if !ordinary(&meta) || !meta.is_dir() {
+            return Err("The instance folder changed during the preview. Preview again.".into());
+        }
+        let Some(part) = parts.get(index) else {
+            return Ok(());
+        };
+        current.push(part);
+        index += 1;
     }
 }
 
@@ -512,6 +538,128 @@ fn open_ordinary(path: &Path) -> Result<(File, Metadata), Reason> {
     Ok((file, meta))
 }
 
+/// Open a planned source file, refusing links in every path component.
+///
+/// The instance can change between the preview and the write, so a directory
+/// that was ordinary while scanning could become a link. On Unix the path is
+/// walked from an open instance directory with `openat` and `O_NOFOLLOW`, so
+/// content reads cannot escape the instance even under that race. Other
+/// platforms re-check every ancestor immediately before the open.
+fn open_source(root: &Path, rel: &str) -> Result<(File, Metadata), Reason> {
+    if rel.is_empty()
+        || rel
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(Reason::UnreadableEntry);
+    }
+    #[cfg(unix)]
+    {
+        open_source_unix(root, rel)
+    }
+    #[cfg(not(unix))]
+    {
+        open_source_checked(root, rel)
+    }
+}
+
+#[cfg(unix)]
+fn open_source_unix(root: &Path, rel: &str) -> Result<(File, Metadata), Reason> {
+    use std::{
+        ffi::CString,
+        os::unix::{
+            ffi::OsStrExt,
+            io::{AsRawFd, FromRawFd},
+        },
+    };
+
+    let root_path =
+        CString::new(root.as_os_str().as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
+    // SAFETY: the path is a valid C string and the flags are constants.
+    let fd = unsafe {
+        libc::open(
+            root_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(open_source_reason(std::io::Error::last_os_error()));
+    }
+    let mut dir = unsafe { File::from_raw_fd(fd) };
+
+    let parts: Vec<&str> = rel.split('/').collect();
+    let (leaf, ancestors) = parts
+        .split_last()
+        .filter(|(leaf, _)| !leaf.is_empty())
+        .ok_or(Reason::UnreadableEntry)?;
+    for part in ancestors {
+        let part = CString::new(part.as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
+        // SAFETY: dir is an open directory descriptor and part is a valid name.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(open_source_reason(std::io::Error::last_os_error()));
+        }
+        dir = unsafe { File::from_raw_fd(fd) };
+    }
+
+    let leaf = CString::new(leaf.as_bytes()).map_err(|_| Reason::UnreadableEntry)?;
+    // SAFETY: dir is an open directory descriptor and leaf is a valid name.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(open_source_reason(std::io::Error::last_os_error()));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|_| Reason::UnreadableEntry)?;
+    if !ordinary(&meta) {
+        return Err(Reason::LinkedEntry);
+    }
+    if !meta.is_file() {
+        return Err(Reason::UnreadableEntry);
+    }
+    Ok((file, meta))
+}
+
+#[cfg(unix)]
+fn open_source_reason(error: std::io::Error) -> Reason {
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        Reason::LinkedEntry
+    } else {
+        Reason::UnreadableEntry
+    }
+}
+
+#[cfg(not(unix))]
+fn open_source_checked(root: &Path, rel: &str) -> Result<(File, Metadata), Reason> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+        return Err(Reason::UnreadableEntry);
+    }
+    let mut current = root.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        current.push(part);
+        let meta = fs::symlink_metadata(&current).map_err(|_| Reason::UnreadableEntry)?;
+        if !ordinary(&meta) {
+            return Err(Reason::LinkedEntry);
+        }
+        if !meta.is_dir() {
+            return Err(Reason::UnreadableEntry);
+        }
+    }
+    open_ordinary(&root.join(rel))
+}
+
 fn sync_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     return File::open(path)?.sync_all();
@@ -592,7 +740,7 @@ fn resolve_collisions(entries: &mut [ExportEntry]) {
 }
 
 fn hash_source(root: &Path, entry: &mut ExportEntry, remaining: &mut u64) -> Result<(), Reason> {
-    let (mut file, meta) = open_ordinary(&root.join(&entry.path))?;
+    let (mut file, meta) = open_source(root, &entry.path)?;
     if meta.len() != entry.size {
         return Err(Reason::UnreadableEntry);
     }
@@ -1011,7 +1159,7 @@ fn write_archive(
         .map_err(|_| failed())?;
     zip.write_all(&plan.manifest).map_err(|_| failed())?;
     for entry in plan.included() {
-        let (mut source, meta) = open_ordinary(&instance.join(&entry.path)).map_err(|reason| {
+        let (mut source, meta) = open_source(instance, &entry.path).map_err(|reason| {
             format!(
                 "An exported file became unavailable ({}). Preview again.",
                 reason.message()
@@ -1716,6 +1864,32 @@ mod tests {
         write_export(&plan, &profile, &root, &destination, false).unwrap();
         let bytes = fs::read(&destination).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("CANARY-LINK"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_source_directory_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let temp = instance();
+        let root = temp.path().join("instance");
+        let profile = profile();
+        let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+
+        // Replace a scanned directory with a link to a tree holding same-sized
+        // files. Opening the planned path must fail rather than read outside.
+        let mods = root.join("game/mods");
+        fs::rename(&mods, root.join("game/mods-kept")).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("alpha.jar"), b"other").unwrap();
+        fs::write(outside.join("Beta.jar"), b"beta").unwrap();
+        symlink(&outside, &mods).unwrap();
+
+        assert!(open_source(&root, "game/mods/alpha.jar").is_err());
+        let destination = temp.path().join("export.zip");
+        let error = write_export(&plan, &profile, &root, &destination, false).unwrap_err();
+        assert!(error.contains("Preview again"), "{error}");
+        assert!(!destination.exists());
     }
 
     #[test]
