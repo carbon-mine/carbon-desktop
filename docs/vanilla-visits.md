@@ -51,7 +51,8 @@ The visits/witness contract is gated by the following tickets. All gates must be
 | `CDESK-15` | Production account sign-in and entitlement flow. Verified launch evidence must be tied to the qualified account/session path, not a development-only or unqualified stand-in. |
 | `CDESK-19` | Vanilla visits gate for the qualified world-play evidence path required by this contract. The verified launch and confirmed save/reopen phases must have their CDESK-19 acceptance evidence before a visit is treated as complete. |
 | `CDESK-22` | Shared session supervisor and process-tree ownership/drain. Visit witnesses depend on observable run ownership, stop/drain outcomes and no orphaned or ambiguous process tree, as bounded by [Protected sample run reservation](session-reservation.md) and [Linux process tree fixture](linux-supervision.md). |
-| `CDESK-23` | Vanilla visits gate for the end-to-end save/reopen witness closure required by this contract. Confirmed save/reopen evidence must satisfy the CDESK-23 acceptance boundary before the visit claim is closed. |
+| `CDESK-23` | Qualified typed launch-plan producer prerequisite. The launch path depends on the chosen and qualified launch adapter that produces the typed Minecraft launch plan; it is an upstream input to the runner and supervisor gates, not an end-to-end save/reopen witness gate. |
+| `CDESK-24` | End-to-end vanilla play, save and reopen witness closure. Confirmed save/reopen evidence must satisfy the CDESK-24 acceptance boundary, alongside the qualified world-play evidence required by `CDESK-19`, before the visit claim is closed. |
 
 ## Platform requirement
 
