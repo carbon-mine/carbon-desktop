@@ -14,11 +14,13 @@ signed-registry cell below is `Pending (Not Run)`.
 ## Base and verification
 
 Anchors were re-verified with `git show` against `origin/main` at
-`74be17f12b146f3b1c0dde0a1a0c3b5b20babba2`
-(`docs(worlds): define world and screenshot transfer contract (CDESK-46) (#88)`).
+`08a24de5cf7fa79ec79a01cfc9133b575edfdacd`
+(`docs(discovery): link social integration deferral (CDESK-88 follow-up) (#119)`).
 Plan comment `13188` states its base as `16d802c0`; the store, fixture, storage and
-owner-review anchors it cites still resolve at `74be17f`, with the line numbers corrected
-to the current file below. Every code anchor in this document is the re-verified one.
+owner-review anchors it cites still resolve at `08a24de5`, with the line numbers re-derived
+for that commit below. The only movement since `74be17f` is seven inserted lines at
+`crates/store/src/lib.rs:18-24`, so every store anchor after line 18 moved by seven.
+Every code anchor in this document is the re-verified one.
 
 ## Scope
 
@@ -61,16 +63,16 @@ cannot start until `CDESK-53` supplies a contract.
 
 | ID | Case | Expected outcome | Evidence artifact (local / fixture / contract-draft) | Local fixture (slice 2) | Protected execution (slice 4) | Signed registry (slice 5) | CDESK-53 gate |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Q1 | Interrupt before or after object publish | Resume completes; A stays active and playable | `crates/store/src/lib.rs:367-400` (stage journals interrupted phase and keeps A active); `docs/storage.md:28-34` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q2 | Cancel from review, staged or interrupted | Returns to idle; active generation unchanged | `crates/store/src/lib.rs:449-454` (cancel resets phase and progress); `docs/storage.md:30-31` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q3 | Shared file between A and B | Reused, not refetched; counters attribute bytes correctly | `crates/store/src/fixtures.rs:1-63`; `crates/store/src/lib.rs:298-324` (validity check before reuse); `docs/storage.md:22-26`, `:48-56` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q4 | Activate B | Only when staged and both generations healthy | `crates/store/src/lib.rs:455-500` (activate path); `:326-333` (healthy); `docs/storage.md:32` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q5 | Rollback to A | Only when save is compatible | `crates/store/src/lib.rs:458-467` (rollback requires idle phase and B active); `:481-484` (save compatibility check); `docs/storage.md:32` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q6 | Save edited under B | Rollback refused; pre-B backup preserved | `crates/store/src/lib.rs:481-484` (refusal when `save.requires_b`); `:402-415` (pre-B backup); `docs/storage.md:16` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q7 | Shared-digest corruption | Repaired; unrelated instances unaffected | `crates/store/src/lib.rs:501-524` (repair visits needed objects); `:525-540` (simulate damage); `docs/storage.md:26` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q8 | Full disk or partial response | No partial published object; retry reuses verified bytes | `crates/store/src/lib.rs:298-324` (verify before publish); `docs/storage.md:33-34`, `:62-68` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q9 | Parallel command or content lease | Activation deferred safely | `crates/store/src/lib.rs:281-296` (reader lease check); `:468-471` (activation waits for content reader); `docs/storage.md:17`, `:34` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
-| Q10 | Invalid metadata or content | Rejected before activation; A untouched | `crates/store/src/lib.rs:373-375` (healthy A required before staging); `:256-279` (digest and length verification); `docs/storage.md:20` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q1 | Interrupt before or after object publish | Resume completes; A stays active and playable | `crates/store/src/lib.rs:374-407` (stage journals interrupted phase and keeps A active); `docs/storage.md:28-34` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q2 | Cancel from review, staged or interrupted | Returns to idle; active generation unchanged | `crates/store/src/lib.rs:456-461` (cancel resets phase and progress); `docs/storage.md:30-31` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q3 | Shared file between A and B | Reused, not refetched; counters attribute bytes correctly | `crates/store/src/fixtures.rs:1-63`; `crates/store/src/lib.rs:305-331` (validity check before reuse); `docs/storage.md:22-26`, `:48-56` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q4 | Activate B | Only when staged and both generations healthy | `crates/store/src/lib.rs:462-507` (activate path); `:333-340` (healthy); `docs/storage.md:32` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q5 | Rollback to A | Only when save is compatible | `crates/store/src/lib.rs:465-474` (rollback requires idle phase and B active); `:488-491` (save compatibility check); `docs/storage.md:32` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q6 | Save edited under B | Rollback refused; pre-B backup preserved | `crates/store/src/lib.rs:488-491` (refusal when `save.requires_b`); `:409-422` (pre-B backup); `docs/storage.md:16` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q7 | Shared-digest corruption | Repaired; unrelated instances unaffected | `crates/store/src/lib.rs:508-531` (repair visits needed objects); `:532-547` (simulate damage); `docs/storage.md:26` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q8 | Full disk or partial response | No partial published object; retry reuses verified bytes | `crates/store/src/lib.rs:305-331` (verify before publish); `docs/storage.md:33-34`, `:62-68` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q9 | Parallel command or content lease | Refused with an actionable diagnostic; retry after the content reader exits (observed semantics — the store does not queue or defer) | `crates/store/src/lib.rs:288-303` (reader lease check returns "A fixture instance is using this content. Close its reader and retry."); `:475-478` (activation refused while the content-reader lease is held, "Activation is waiting for this instance's content reader to exit."); `docs/storage.md:17`, `:34` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
+| Q10 | Invalid metadata or content | Rejected before activation; A untouched | `crates/store/src/lib.rs:380-382` (healthy A required before staging); `:263-286` (digest and length verification); `docs/storage.md:20` | Pending (Not Run) | Pending (Not Run) | Pending (Not Run) | Blocked (CDESK-53 To Do) |
 
 ## Safety rules carried from the plan
 
@@ -86,10 +88,14 @@ cannot start until `CDESK-53` supplies a contract.
 - No claim of signed-registry qualification: blocked by `CDESK-53`.
 - No provider-download claim beyond the app-owned allowlisted loopback fixture
   (`docs/storage.md:62-68`).
-- No gameplay-visible filesystem, install or launch qualification; that belongs to the
-  protected execution path and to `CDESK-57`.
+- No gameplay-visible filesystem, install or launch qualification; the protected runtime
+  host and join qualification are owned by `CDESK-57`
+  (the CDESK-57 qualification runbook, PR #117). This matrix supplies the A/B release
+  cases that the `CDESK-57` runbook consumes; it does not gate the runtime host on itself.
 - This ticket blocks `CDESK-57` and `CDESK-81`, so its evidence format must be
-  reusable by both.
+  reusable by both. The `CDESK-57` gate on "CDESK-55 staged A/B qualification" refers to
+  these A/B release cases and their evidence shape, not to the runtime host, which
+  `CDESK-57` owns.
 - A qualification record here is supporting evidence, not release promotion
   (`docs/release-gates.md:1-3`, `:15`).
 
@@ -102,31 +108,32 @@ matrix.
 
 ## Anchor index
 
-All line numbers verified at `origin/main` `74be17f`.
+All line numbers verified at `origin/main` `08a24de5`. Store anchors after
+`crates/store/src/lib.rs:18` moved by seven lines relative to `74be17f`.
 
 | Anchor | What it establishes |
 | --- | --- |
 | `crates/store/src/lib.rs:1` | Local, fixed-input fixture store; no game or provider access |
-| `crates/store/src/lib.rs:42-46` | `Generation { A, B }` |
-| `crates/store/src/lib.rs:48-55` | `Phase { Idle, Review, Interrupted, Staged }` |
-| `crates/store/src/lib.rs:84-95` | `InstanceView` exposes generation, phase, health, revisions and review diff |
-| `crates/store/src/lib.rs:256-279` | Cached object validity checks length and SHA-256 digest |
-| `crates/store/src/lib.rs:281-296` | Reader lease refusal while content is in use |
-| `crates/store/src/lib.rs:298-324` | `ensure`: reuse verified bytes or fetch, verify and publish |
-| `crates/store/src/lib.rs:326-333` | `healthy`: all selected blobs verify |
-| `crates/store/src/lib.rs:367-400` | `stage`: requires healthy A, journals interrupted phase, stages B while A stays active |
-| `crates/store/src/lib.rs:402-415` | `protect_backup`: pre-B player backup |
-| `crates/store/src/lib.rs:417-468` | `change`: action dispatch for review, stage, cancel, interrupt, resume, activate, rollback, repair and simulate/edit actions |
-| `crates/store/src/lib.rs:449-454` | Cancel resets phase to idle and clears progress |
-| `crates/store/src/lib.rs:455-500` | Activate and rollback path, including health and save checks |
-| `crates/store/src/lib.rs:458-467` | Rollback requires idle phase with B active |
-| `crates/store/src/lib.rs:468-471` | Activation waits for the content reader lease |
-| `crates/store/src/lib.rs:481-484` | Save compatibility check and rollback refusal |
-| `crates/store/src/lib.rs:501-524` | Repair visits needed immutable objects |
-| `crates/store/src/lib.rs:525-540` | Simulate missing or corrupt shared object |
+| `crates/store/src/lib.rs:49-53` | `Generation { A, B }` |
+| `crates/store/src/lib.rs:55-62` | `Phase { Idle, Review, Interrupted, Staged }` |
+| `crates/store/src/lib.rs:91-102` | `InstanceView` exposes generation, phase, health, revisions and review diff |
+| `crates/store/src/lib.rs:263-286` | Cached object validity checks length and SHA-256 digest |
+| `crates/store/src/lib.rs:288-303` | Reader lease refusal while content is in use |
+| `crates/store/src/lib.rs:305-331` | `ensure`: reuse verified bytes or fetch, verify and publish |
+| `crates/store/src/lib.rs:333-340` | `healthy`: all selected blobs verify |
+| `crates/store/src/lib.rs:374-407` | `stage`: requires healthy A, journals interrupted phase, stages B while A stays active |
+| `crates/store/src/lib.rs:409-422` | `protect_backup`: pre-B player backup |
+| `crates/store/src/lib.rs:424-575` | `change`: action dispatch for review, stage, cancel, interrupt, resume, activate, rollback, repair and simulate/edit actions |
+| `crates/store/src/lib.rs:456-461` | Cancel resets phase to idle and clears progress |
+| `crates/store/src/lib.rs:462-507` | Activate and rollback path, including health and save checks |
+| `crates/store/src/lib.rs:465-474` | Rollback requires idle phase with B active |
+| `crates/store/src/lib.rs:475-478` | Activation refused while the content reader lease is held |
+| `crates/store/src/lib.rs:488-491` | Save compatibility check and rollback refusal |
+| `crates/store/src/lib.rs:508-531` | Repair visits needed immutable objects |
+| `crates/store/src/lib.rs:532-547` | Simulate missing or corrupt shared object |
 | `crates/store/src/fixtures.rs:1-63` | Deterministic inert blobs with checked-in seeds and digests |
 | `docs/storage.md:16` | Pre-B backup and compatibility behaviour |
-| `docs/storage.md:17` | OS file locks serialize operations and defer activation |
+| `docs/storage.md:17` | OS file locks serialize operations; the storage doc calls the reader-lease refusal "defer activation" (Q9 records the observed behaviour: the store refuses and asks the caller to retry) |
 | `docs/storage.md:20` | Path and symlink/reparse safety boundary |
 | `docs/storage.md:22-26` | Fixture v1 objects and selections |
 | `docs/storage.md:28-34` | Transaction and recovery rules |
@@ -148,5 +155,5 @@ All line numbers verified at `origin/main` `74be17f`.
 - Slice 2 (local fixture test audit) may add cases only for real gaps against
   `docs/storage.md:58`.
 - Slice 3 (evidence template) should reuse the row shape and gate column above.
-- Slice 4 (protected execution) remains blocked on a runtime host.
+- Slice 4 (protected execution) remains blocked on a runtime host owned by `CDESK-57`.
 - Slice 5 (signed-registry replay) remains blocked on `CDESK-53`.
