@@ -667,21 +667,22 @@ mod windows {
             if name_end > buffer.len() || !length.is_multiple_of(2) {
                 return Err(Reason::UnreadableEntry);
             }
-            // SAFETY: the name occupies `length` bytes inside `buffer`, and a
-            // `u16` slice has no alignment requirement for a raw borrow.
-            let name = unsafe {
-                std::slice::from_raw_parts(
-                    buffer.as_ptr().add(offset + DIR_HEADER).cast::<u16>(),
-                    length / 2,
-                )
-            };
+            // Decode the UTF-16LE filename byte-by-byte into an owned, aligned
+            // Vec<u16>. The source buffer is only byte-aligned, so borrowing it
+            // directly as &[u16] would violate slice::from_raw_parts alignment
+            // requirements. Byte-pair decoding preserves every code unit
+            // (including unpaired surrogates) and makes the LE contract explicit.
+            let mut name = Vec::with_capacity(length / 2);
+            for chunk in buffer[offset + DIR_HEADER..name_end].chunks_exact(2) {
+                name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
             let dot = u16::from(b'.');
             if name != [dot] && name != [dot, dot] {
                 if entries.len() >= allowance {
                     return Ok((entries, true));
                 }
                 entries.push((
-                    OsString::from_wide(name),
+                    OsString::from_wide(&name),
                     super::child_from(header.file_attributes, header.end_of_file),
                 ));
             }
@@ -3027,5 +3028,32 @@ mod tests {
         zip.write_all(b"{}").unwrap();
         let bytes = zip.finish().unwrap().into_inner();
         assert!(review_export(&bytes).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_entries_decodes_utf16_on_misaligned_subslice() {
+        // Build one valid, non-overlapping directory record by hand.
+        // Header is 72 bytes (FullDirHeader, including padding); the filename
+        // "x" follows as UTF-16LE (`78 00`).
+        let mut record = vec![0u8; 72 + 2];
+        // file_name_length = 2 at offset 60.
+        record[60..64].copy_from_slice(&2u32.to_le_bytes());
+        // filename bytes at offset 72.
+        record[72] = 0x78;
+        record[73] = 0x00;
+
+        // Force a misaligned base pointer: the global allocator aligns the
+        // outer allocation, so dropping the first byte yields an odd address.
+        let mut storage = vec![0u8; record.len() + 1];
+        storage[1..].copy_from_slice(&record);
+        let buffer = &storage[1..];
+        assert_eq!(buffer.as_ptr() as usize % 2, 1, "subslice must be misaligned");
+        assert_eq!(buffer.len(), record.len());
+
+        let (entries, exceeded) = windows::entries(buffer, 10).unwrap();
+        assert!(!exceeded);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, OsString::from("x"));
     }
 }
