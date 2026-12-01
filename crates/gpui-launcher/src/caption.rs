@@ -137,9 +137,12 @@ impl CaptionShell {
     }
 
     /// Width left for dragging after both reserves and the fixed content.
+    ///
+    /// A viewport narrower than the reserved chrome has no drag region. Report
+    /// zero rather than a negative width; `fits` still refuses that viewport.
     pub(super) fn drag(self, width: f32) -> f32 {
         let (leading, trailing) = self.reserve();
-        width - leading - trailing - self.kind.content_width()
+        (width - leading - trailing - self.kind.content_width()).max(0.0)
     }
 
     /// Whether this width still leaves the breakpoint's drag minimum.
@@ -183,7 +186,7 @@ mod tests {
         close: 46.0,
     };
     const TRAFFIC: CaptionKind = CaptionKind::NativeTrafficLights { inset: 86.0 };
-    const WIDTHS: [f32; 6] = [1368.0, 1040.0, 900.0, 620.0, 560.0, 400.0];
+    const WIDTHS: [f32; 8] = [1368.0, 1040.0, 1039.0, 900.0, 620.0, 560.0, 559.0, 400.0];
 
     #[test]
     fn caption_native_reserves_nothing() {
@@ -272,6 +275,137 @@ mod tests {
                     shell.drag_min()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn native_caption_drags_across_the_whole_viewport() {
+        for width in WIDTHS {
+            let shell = CaptionShell::new(CaptionKind::Native, width);
+            assert_eq!(shell.reserve(), (0.0, 0.0));
+            assert_eq!(CaptionKind::Native.content_width(), 0.0);
+            assert_eq!(shell.drag(width), width);
+        }
+    }
+
+    #[test]
+    fn caption_chrome_and_drag_partition_each_supported_viewport() {
+        for width in WIDTHS {
+            for kind in [CaptionKind::Native, DRAWN, TRAFFIC] {
+                let shell = CaptionShell::new(kind, width);
+                let (leading, trailing) = shell.reserve();
+                let content = kind.content_width();
+                let drag = shell.drag(width);
+
+                assert!(leading >= 0.0, "{kind:?} at {width} has a negative inset");
+                assert!(
+                    trailing >= 0.0,
+                    "{kind:?} at {width} has a negative button reserve"
+                );
+                assert!(
+                    content >= 0.0,
+                    "{kind:?} at {width} has a negative fixed content width"
+                );
+                assert!(
+                    drag >= 0.0,
+                    "{kind:?} at {width} has a negative drag region"
+                );
+                assert!(
+                    (leading + content + drag + trailing - width).abs() <= 1e-3,
+                    "{kind:?} at {width} left a gap or overlap"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drawn_caption_keeps_menu_and_buttons_outside_the_drag_region() {
+        let width = 1368.0;
+        let shell = CaptionShell::new(DRAWN, width);
+        let (leading, trailing) = shell.reserve();
+
+        assert_eq!(leading, 0.0);
+        assert_eq!(DRAWN.content_width(), MENU_WIDTH);
+        assert_eq!(trailing, 46.0 + 46.0 + WINDOW_BUTTON_GAP);
+        assert_eq!(shell.drag(width), width - MENU_WIDTH - trailing);
+
+        // The drag region ends exactly where the trailing button reserve starts.
+        let drag_left = leading + DRAWN.content_width();
+        let drag_right = drag_left + shell.drag(width);
+        assert_eq!(drag_right, width - trailing);
+        assert!(drag_left < drag_right);
+    }
+
+    #[test]
+    fn traffic_light_inset_stays_outside_the_drag_region() {
+        let width = 1368.0;
+        let shell = CaptionShell::new(TRAFFIC, width);
+        let (leading, trailing) = shell.reserve();
+
+        assert_eq!((leading, trailing), (86.0, 0.0));
+        assert_eq!(TRAFFIC.content_width(), 0.0);
+        assert_eq!(shell.drag(width), width - leading);
+        assert_eq!(leading + shell.drag(width), width);
+    }
+
+    #[test]
+    fn caption_reserve_stays_logical_as_the_viewport_grows() {
+        // The caption reserves logical pixels, so a wider (or higher-DPI)
+        // physical viewport must not scale the inset or button allowance.
+        for width in [400.0, 560.0, 1040.0, 1368.0, 1920.0, 2736.0] {
+            for kind in [CaptionKind::Native, DRAWN, TRAFFIC] {
+                let shell = CaptionShell::new(kind, width);
+                let (leading, trailing) = kind.caption_reserve();
+                assert_eq!(shell.reserve(), (leading, trailing));
+                assert_eq!(
+                    shell.drag(width),
+                    width - leading - trailing - kind.content_width()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_drag_minimum_is_exact_at_the_overflow_boundary() {
+        let cases = [
+            (CaptionKind::Native, 24.0),
+            // Menu 46 + buttons 100 + drag minimum 24.
+            (DRAWN, 170.0),
+            // Traffic-light inset 86 + drag minimum 24.
+            (TRAFFIC, 110.0),
+        ];
+
+        for (kind, threshold) in cases {
+            let shell = CaptionShell::new(kind, threshold);
+            assert_eq!(shell.breakpoint(), CaptionBreakpoint::Narrow);
+            assert_eq!(shell.drag(threshold), 24.0);
+            assert!(shell.fits(threshold), "{kind:?} at {threshold} must fit");
+            assert!(
+                !CaptionShell::new(kind, threshold - 0.5).fits(threshold - 0.5),
+                "{kind:?} just below {threshold} must not fit"
+            );
+        }
+    }
+
+    #[test]
+    fn over_reserved_and_zero_area_viewports_report_no_drag() {
+        let over_reserved = [(CaptionKind::Native, 0.0), (DRAWN, 145.0), (TRAFFIC, 85.0)];
+
+        for (kind, width) in over_reserved {
+            let shell = CaptionShell::new(kind, width);
+            assert_eq!(shell.drag(width), 0.0, "{kind:?} at {width}");
+            assert!(!shell.fits(width), "{kind:?} at {width} must not fit");
+        }
+
+        for kind in [CaptionKind::Native, DRAWN, TRAFFIC] {
+            let shell = CaptionShell::new(kind, 0.0);
+            assert_eq!(shell.drag(0.0), 0.0, "{kind:?} at zero width");
+            assert!(!shell.fits(0.0), "{kind:?} at zero width must not fit");
+            assert_eq!(shell.drag(f32::NAN), 0.0, "{kind:?} with NaN width");
+            assert!(
+                !shell.fits(f32::NAN),
+                "{kind:?} with NaN width must not fit"
+            );
         }
     }
 }
