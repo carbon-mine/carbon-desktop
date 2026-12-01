@@ -126,3 +126,7 @@ cargo test --locked -p carbon-desktop-gpui
 ```
 
 They cover the empty state, duplicate display names, scope separation, collapsed versus searched sections, missing and unknown recovery rows, an empty folder, filing ownership and one-step reorder bounds. The folder presentation is additive: an existing flat library keeps its rows and no folder is created without an explicit command.
+
+## Related evaluation
+
+For owner decisions on organization options beyond shipped folders, including named groups, custom instance/folder icons, additional clone controls and recommended search/sort defaults, see [library organization evaluation](library-organization-evaluation.md). That record is decision-only and does not implement unshipped UI controls.
