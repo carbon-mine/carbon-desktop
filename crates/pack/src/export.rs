@@ -6,7 +6,9 @@
 //! skipped silently. Classification is deny-by-default: only game-owned portable
 //! content is included, personal data requires an explicit opt-in, and anything
 //! unknown is omitted. The writer re-verifies every planned byte and publishes a
-//! complete archive through a same-directory temporary file and rename.
+//! complete archive through a same-directory temporary file: an atomic hard link
+//! that refuses an existing destination, or a single rename when replacement was
+//! explicitly confirmed.
 use crate::{valid_path, MAX_ARCHIVE, MAX_ENTRIES, MAX_INDEX};
 use carbon_profiles::Profile;
 use serde::{Deserialize, Serialize};
@@ -790,8 +792,8 @@ pub fn plan_export(
 /// Refuses a profile or plan that changed since the preview, a stale source
 /// file, an unsafe or duplicate member, a limit breach, and an existing
 /// destination unless `replace` is set. The archive is written to a
-/// same-directory temporary file, synced and renamed, so a partial archive is
-/// never published.
+/// same-directory temporary file, synced and published atomically, so a partial
+/// archive is never published.
 pub fn write_export(
     plan: &ExportPlan,
     profile: &Profile,
@@ -925,27 +927,32 @@ fn reserve_temp(parent: &Path, name: &str) -> Result<(PathBuf, File), String> {
 /// With `replace`, one rename swaps in the new archive and leaves the previous
 /// one untouched if it fails. Without `replace`, a hard link refuses an existing
 /// destination atomically, so a file created after the earlier check is never
-/// overwritten; filesystems without hard links fall back to a destination
-/// re-check followed by a rename.
+/// overwritten. If the link cannot be created (for example on a filesystem
+/// without hard links), publication fails closed rather than falling back to a
+/// check-then-rename that could replace a concurrently created file.
 fn publish_export(temp: &Path, destination: &Path, replace: bool) -> Result<(), String> {
+    publish_export_with(temp, destination, replace, fs::hard_link)
+}
+
+fn publish_export_with(
+    temp: &Path,
+    destination: &Path,
+    replace: bool,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     if replace {
         return replace_archive(temp, destination)
             .map_err(|_| "Could not publish the export file.".to_string());
     }
-    match fs::hard_link(temp, destination) {
+    match link(temp, destination) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Err("A file appeared at the chosen export path. Confirm replacement.".into())
         }
-        Err(_) => {
-            if fs::symlink_metadata(destination).is_ok() {
-                return Err(
-                    "A file appeared at the chosen export path. Confirm replacement.".into(),
-                );
-            }
-            fs::rename(temp, destination)
-                .map_err(|_| "Could not publish the export file.".to_string())
-        }
+        Err(_) => Err(
+            "Could not publish the export safely. Nothing was overwritten; choose another folder."
+                .into(),
+        ),
     }
 }
 
@@ -1914,6 +1921,46 @@ mod tests {
         fs::remove_file(&destination).unwrap();
         publish_export(&staged, &destination, false).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_no_replace_link_keeps_the_destination_and_never_renames() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join(".staged.carbon-export-tmp");
+        fs::write(&staged, b"new").unwrap();
+        let destination = temp.path().join("export.zip");
+        fs::write(&destination, b"old").unwrap();
+
+        let error = publish_export_with(&staged, &destination, false, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        })
+        .unwrap_err();
+        assert!(error.contains("Nothing was overwritten"), "{error}");
+        assert_eq!(fs::read(&destination).unwrap(), b"old");
+        assert_eq!(
+            fs::read(&staged).unwrap(),
+            b"new",
+            "the caller removes the staged archive it owns"
+        );
+    }
+
+    #[test]
+    fn failed_no_replace_link_does_not_publish_a_partial_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join(".staged.carbon-export-tmp");
+        fs::write(&staged, b"new").unwrap();
+        let destination = temp.path().join("export.zip");
+
+        let error = publish_export_with(&staged, &destination, false, |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert!(error.contains("Nothing was overwritten"), "{error}");
+        assert!(
+            fs::symlink_metadata(&destination).is_err(),
+            "a failed link must not fall back to rename"
+        );
+        assert_eq!(fs::read(&staged).unwrap(), b"new");
     }
 
     #[test]
