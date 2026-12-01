@@ -267,8 +267,6 @@ mod setup_invariants {
     const METADATA_SHA1: &str = "df3dbd323b97f1a3f66981145e00e4df55adad37";
     const METADATA: &[u8] = br#"{"id":"26.3","type":"release","javaVersion":{"majorVersion":25},"downloads":{"client":{"size":7,"sha1":"0000000000000000000000000000000000000000"}},"assetIndex":{"id":"26","size":2,"sha1":"1111111111111111111111111111111111111111"},"libraries":[]}"#;
     const OFFLINE_REFUSAL: &str = "Verified version metadata is missing or damaged. Prepare this profile online once, then retry offline.";
-    const PREPARE_VIEW_REFUSAL: &str =
-        "Prepare or verify this instance's private game files before reviewing launch inputs.";
 
     fn seeded_profile(root: &Path) -> Uuid {
         carbon_profiles::seed_review_library(root, false).unwrap();
@@ -319,13 +317,6 @@ mod setup_invariants {
         entries
             .flatten()
             .any(|entry| entry.file_name().to_string_lossy().starts_with("java-"))
-    }
-
-    fn supports_launch_preview() -> bool {
-        cfg!(all(
-            any(windows, target_os = "linux"),
-            target_arch = "x86_64"
-        ))
     }
 
     #[test]
@@ -425,7 +416,10 @@ mod setup_invariants {
             report.blocked_reasons,
             vec!["Protected Minecraft launch is unavailable in this build."]
         );
-        assert_eq!(report.session_supported, carbon_session::supported());
+        // Only a Windows x86_64 build can include the protected session fixture.
+        if !cfg!(all(windows, target_arch = "x86_64")) {
+            assert!(!report.session_supported);
+        }
         assert_eq!(
             fs::read(root.join("vanilla-metadata-v1/objects").join(METADATA_SHA1)).unwrap(),
             METADATA
@@ -476,11 +470,9 @@ mod setup_invariants {
         assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
     }
 
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     #[test]
     fn cancelled_managed_java_preparation_publishes_no_runtime_or_choice() {
-        if !supports_launch_preview() {
-            return;
-        }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("library");
         let id = seeded_profile(&root);
@@ -505,29 +497,100 @@ mod setup_invariants {
         assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
     }
 
+    /// Platforms without a pinned runtime must refuse the same call instead of
+    /// returning early without publishing a runtime or a Java choice.
+    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
     #[test]
-    fn launch_preview_stays_offline_and_requires_a_leased_view() {
+    fn managed_java_preparation_refuses_without_a_platform_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let meta = carbon_vanilla::prepare(&root, id, true).unwrap();
+        let calls = RefCell::new(Vec::new());
+        let error = prepare_managed_java(&root, id, &meta.metadata_sha1, |done, total| {
+            calls.borrow_mut().push((done, total));
+            true
+        })
+        .err()
+        .expect("an unavailable platform runtime must be refused");
+        assert_eq!(
+            error,
+            "A managed runtime is unavailable for this Java version and platform."
+        );
+        assert!(calls.borrow().is_empty());
+        assert!(!has_runtime_generation(&root));
+        assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
+    }
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn launch_preview_refuses_unavailable_imported_and_unleased_instances() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("library");
         let id = seeded_profile(&root);
         seed_cached_metadata(&root);
 
-        // Review exposes no caller-selected mode: the two planner modes stay distinct and
-        // setup always asks for the offline single-player boundary.
-        assert_ne!(
-            LaunchMode::OfflineSinglePlayer,
-            LaunchMode::OnlineMultiplayer
+        let unknown = review_installed_launch_inputs(&root, Uuid::new_v4());
+        assert!(unknown.summary.is_none());
+        assert_eq!(
+            unknown.message,
+            "This instance is unavailable. Reload your instance list and retry."
         );
-        let requested = LaunchMode::OfflineSinglePlayer;
-        let copied = requested;
-        assert_eq!(requested, copied);
 
+        let pack_root = tmp.path().join("pack-library");
+        fs::create_dir_all(&pack_root).unwrap();
+        let pack = carbon_profiles::ImportedPack {
+            name: "Synthetic loader pack".into(),
+            loader: Some("fabric-loader 0.16.10".into()),
+            pending_files: 1,
+        };
+        let imported = carbon_profiles::import_instance(
+            &pack_root,
+            Uuid::new_v4(),
+            carbon_profiles::VanillaVersion::Release26_3,
+            pack,
+            |stage| {
+                fs::write(stage.join("pack.mrpack"), b"synthetic pack")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let imported_review = review_installed_launch_inputs(&pack_root, imported.id);
+        assert!(imported_review.summary.is_none());
+        assert_eq!(
+            imported_review.message,
+            "Imported packs require their own launch preparation."
+        );
+
+        // Review refuses before leasing a view and must not create or alter storage.
         let before = tree(&root);
         let review = review_installed_launch_inputs(&root, id);
         assert!(review.summary.is_none());
-        if supports_launch_preview() {
-            assert_eq!(review.message, PREPARE_VIEW_REFUSAL);
-        }
+        assert_eq!(
+            review.message,
+            "Prepare or verify this instance's private game files before reviewing launch inputs."
+        );
+        assert_eq!(before, tree(&root));
+        assert!(!root.join("instances-v1").exists());
+    }
+
+    /// The same review must report platform unavailability rather than a
+    /// vacuous pass when the host cannot plan launches.
+    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+    #[test]
+    fn launch_preview_reports_platform_unavailability_without_touching_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let before = tree(&root);
+        let review = review_installed_launch_inputs(&root, id);
+        assert!(review.summary.is_none());
+        assert_eq!(
+            review.message,
+            "Vanilla launch input review is unavailable on this platform."
+        );
         assert_eq!(before, tree(&root));
         assert!(!root.join("instances-v1").exists());
     }
