@@ -516,3 +516,326 @@ pub fn change_instance_targets(
 
 #[cfg(test)]
 mod tests;
+
+/// Exact-limit coverage for the saved-destination, world-listing and preference
+/// bounds above. Every case runs in a temporary root and contacts no server.
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    use crate::{change, ProfileAction, VanillaVersion};
+
+    const UNREADABLE: &str = "Saved launch targets are unreadable. Preserve the instance data.";
+
+    fn create(root: &Path, name: &str) -> Uuid {
+        change(
+            root,
+            ProfileAction::Create {
+                name: name.to_owned(),
+                version: VanillaVersion::Release26_3,
+                memory_mib: 2048,
+                window_width: 1280,
+                window_height: 720,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.name == name)
+        .unwrap()
+        .id
+    }
+
+    fn add(name: &str, address: &str) -> TargetAction {
+        TargetAction::SaveDestination {
+            id: None,
+            name: name.to_owned(),
+            address: ServerAddress::parse(address).unwrap(),
+        }
+    }
+
+    fn saves(root: &Path, id: Uuid) -> PathBuf {
+        root.join("instances-v1")
+            .join(id.to_string())
+            .join("game/saves")
+    }
+
+    fn world(saves: &Path, name: &str) {
+        let directory = saves.join(name);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("level.dat"), b"synthetic level").unwrap();
+    }
+
+    fn preference_path(root: &Path, id: Uuid) -> PathBuf {
+        root.join("personal").join(format!("targets-{id}.json"))
+    }
+
+    fn write_preferences(root: &Path, id: Uuid, saved: &Preferences) {
+        fs::write(
+            preference_path(root, id),
+            serde_json::to_vec(saved).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn assert_preferences_refused(root: &Path, id: Uuid, saved: &Preferences) {
+        write_preferences(root, id, saved);
+        let path = preference_path(root, id);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(instance_targets(root, id).unwrap_err(), UNREADABLE);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    fn saved_destination(name: &str) -> SavedDestination {
+        SavedDestination {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            address: ServerAddress::parse("play.example.org").unwrap(),
+        }
+    }
+
+    #[test]
+    fn saved_destination_cap_is_sixty_four_for_writes_and_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let id = create(&root, "Destination limit");
+        let mut targets = instance_targets(&root, id).unwrap();
+        for index in 0..MAX_DESTINATIONS {
+            targets = change_instance_targets(
+                &root,
+                id,
+                targets.revision,
+                add(
+                    &format!("Server {index:02}"),
+                    &format!("server-{index}.example.net"),
+                ),
+            )
+            .unwrap();
+        }
+        assert_eq!(targets.destinations.len(), MAX_DESTINATIONS);
+        let full_revision = targets.revision;
+        let path = preference_path(&root, id);
+        let before = fs::read(&path).unwrap();
+
+        let error = change_instance_targets(
+            &root,
+            id,
+            full_revision,
+            add("Server 65", "server-64.example.net"),
+        )
+        .unwrap_err();
+        assert_eq!(error, "This instance already has 64 saved destinations.");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let reloaded = instance_targets(&root, id).unwrap();
+        assert_eq!(reloaded.revision, full_revision);
+        assert_eq!(reloaded.destinations.len(), MAX_DESTINATIONS);
+
+        // Removing exactly one entry returns exactly one slot.
+        let removed = change_instance_targets(
+            &root,
+            id,
+            full_revision,
+            TargetAction::RemoveDestination(reloaded.destinations[0].id),
+        )
+        .unwrap();
+        assert_eq!(removed.destinations.len(), MAX_DESTINATIONS - 1);
+        let replaced = change_instance_targets(
+            &root,
+            id,
+            removed.revision,
+            add("Replacement", "replacement.example.net"),
+        )
+        .unwrap();
+        assert_eq!(replaced.destinations.len(), MAX_DESTINATIONS);
+    }
+
+    #[test]
+    fn saved_destination_preferences_reject_out_of_bounds_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let id = create(&root, "Preference bounds");
+        let destinations = |count: usize| {
+            (0..count)
+                .map(|index| saved_destination(&format!("Server {index}")))
+                .collect::<Vec<_>>()
+        };
+
+        let at_limit = Preferences {
+            revision: Some(Uuid::new_v4()),
+            destinations: destinations(MAX_DESTINATIONS),
+            ..Preferences::default()
+        };
+        write_preferences(&root, id, &at_limit);
+        assert_eq!(
+            instance_targets(&root, id).unwrap().destinations.len(),
+            MAX_DESTINATIONS
+        );
+
+        assert_preferences_refused(
+            &root,
+            id,
+            &Preferences {
+                destinations: destinations(MAX_DESTINATIONS + 1),
+                ..Preferences::default()
+            },
+        );
+
+        let mut duplicate = Preferences {
+            destinations: destinations(2),
+            ..Preferences::default()
+        };
+        duplicate.destinations[1].id = duplicate.destinations[0].id;
+        assert_preferences_refused(&root, id, &duplicate);
+
+        for invalid_id in [Uuid::nil(), Uuid::from_u128(7)] {
+            let mut saved = Preferences {
+                destinations: destinations(1),
+                ..Preferences::default()
+            };
+            saved.destinations[0].id = invalid_id;
+            assert_preferences_refused(&root, id, &saved);
+        }
+
+        let mut bad_revision = Preferences {
+            destinations: destinations(1),
+            ..Preferences::default()
+        };
+        bad_revision.revision = Some(Uuid::from_u128(7));
+        assert_preferences_refused(&root, id, &bad_revision);
+
+        for name in [
+            String::new(),
+            " padded".to_owned(),
+            "padded ".to_owned(),
+            "n".repeat(81),
+            "bad\nname".to_owned(),
+        ] {
+            let mut saved = Preferences {
+                destinations: destinations(1),
+                ..Preferences::default()
+            };
+            saved.destinations[0].name = name;
+            assert_preferences_refused(&root, id, &saved);
+        }
+
+        // The stored address is normalized through the same parser, and unknown
+        // fields fail closed so an older build never silently rewrites the file.
+        for (field, value) in [
+            ("address", serde_json::json!("https://server.example")),
+            ("favorites", serde_json::json!([])),
+        ] {
+            let mut raw = serde_json::to_value(Preferences {
+                destinations: destinations(1),
+                ..Preferences::default()
+            })
+            .unwrap();
+            if field == "address" {
+                raw["destinations"][0][field] = value;
+            } else {
+                raw[field] = value;
+            }
+            fs::write(
+                preference_path(&root, id),
+                serde_json::to_vec(&raw).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(instance_targets(&root, id).unwrap_err(), UNREADABLE);
+        }
+    }
+
+    #[test]
+    fn preference_file_size_limit_is_inclusive_and_preserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let id = create(&root, "Preference size");
+        let path = preference_path(&root, id);
+
+        // An existing preference file must carry a UUID revision, so the padded
+        // document still validates once a random revision is present.
+        let mut at_limit = serde_json::to_vec(&Preferences {
+            revision: Some(Uuid::new_v4()),
+            ..Preferences::default()
+        })
+        .unwrap();
+        at_limit.resize(MAX_PREFERENCE_BYTES as usize, b' ');
+        assert_eq!(at_limit.len() as u64, MAX_PREFERENCE_BYTES);
+        fs::write(&path, &at_limit).unwrap();
+        assert!(instance_targets(&root, id).unwrap().destinations.is_empty());
+
+        let mut over_limit = at_limit;
+        over_limit.push(b' ');
+        fs::write(&path, &over_limit).unwrap();
+        assert_eq!(instance_targets(&root, id).unwrap_err(), UNREADABLE);
+        assert_eq!(fs::read(&path).unwrap(), over_limit);
+    }
+
+    #[test]
+    fn world_listing_is_sorted_and_ignores_non_world_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let id = create(&root, "World listing");
+        let saves = saves(&root, id);
+        fs::create_dir_all(&saves).unwrap();
+        // Names are chosen so a case-insensitive filesystem cannot merge entries.
+        world(&saves, "beta");
+        world(&saves, "Zulu");
+        world(&saves, "alpha");
+        // 255 characters is the largest accepted directory label.
+        let longest = "w".repeat(255);
+        world(&saves, &longest);
+        fs::write(saves.join("notes.txt"), b"synthetic note").unwrap();
+        fs::create_dir_all(saves.join("no-level-data")).unwrap();
+        fs::create_dir_all(saves.join("level-is-directory").join("level.dat")).unwrap();
+
+        let targets = instance_targets(&root, id).unwrap();
+        let names: Vec<&str> = targets
+            .worlds
+            .iter()
+            .map(|world| world.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Zulu", "alpha", "beta", longest.as_str()]);
+        assert!(targets.world_issue.is_none());
+        assert!(targets.missing_labels.is_empty());
+
+        let presence = save_presence(&root, id);
+        assert!(presence.complete);
+        assert_eq!(presence.worlds.len(), 4);
+        assert!(presence.worlds.contains(&longest));
+        for observed in ["notes.txt", "no-level-data", "level-is-directory"] {
+            assert!(presence.present.contains(observed), "{observed}");
+        }
+    }
+
+    #[test]
+    fn world_entry_limit_is_inclusive_and_reports_the_exact_issue() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let id = create(&root, "World entry limit");
+        let saves = saves(&root, id);
+        fs::create_dir_all(&saves).unwrap();
+        for index in 0..MAX_WORLD_ENTRIES {
+            fs::File::create(saves.join(format!("entry-{index:04}"))).unwrap();
+        }
+
+        let at_limit = instance_targets(&root, id).unwrap();
+        assert!(at_limit.world_issue.is_none());
+        assert!(at_limit.worlds.is_empty());
+
+        fs::File::create(saves.join("entry-over")).unwrap();
+        let over_limit = instance_targets(&root, id).unwrap();
+        assert_eq!(
+            over_limit.world_issue.as_deref(),
+            Some("This instance has too many save directory entries to list safely.")
+        );
+        assert!(over_limit.worlds.is_empty());
+        assert!(over_limit.missing_labels.is_empty());
+
+        // Saved destinations stay usable while local save listing is locked.
+        let saved = change_instance_targets(
+            &root,
+            id,
+            over_limit.revision,
+            add("Fallback", "fallback.example.net"),
+        )
+        .unwrap();
+        assert_eq!(saved.destinations.len(), 1);
+    }
+}
