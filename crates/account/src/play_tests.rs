@@ -495,3 +495,75 @@ fn online_requires_current_entitlement_and_separate_multiplayer_scope() {
         Some(PlayBlocker::AccountVerificationRequired)
     );
 }
+
+#[test]
+fn synthetic_profile_and_registration_binding_mismatches_are_evidence_mismatches() {
+    let fixture = Fixture::new();
+    let mode = PlayMode::OfflineSinglePlayer;
+    let selected = fixture.selection();
+    let install = Some(installation(mode));
+
+    let profile_mismatch_in_evidence = Evidence {
+        profile: COAST,
+        ..fixture.evidence(mode)
+    };
+    assert_eq!(
+        issue(
+            selected,
+            mode,
+            install,
+            Some(&profile_mismatch_in_evidence),
+            fixture.at
+        )
+        .err(),
+        Some(PlayBlocker::EvidenceMismatch)
+    );
+
+    let profile_mismatch_in_selection = Selection {
+        profile: Some(COAST),
+        ..selected
+    };
+    assert_eq!(
+        issue(
+            profile_mismatch_in_selection,
+            mode,
+            install,
+            Some(&fixture.evidence(mode)),
+            fixture.at
+        )
+        .err(),
+        Some(PlayBlocker::EvidenceMismatch)
+    );
+
+    let registration_mismatch_in_evidence = Evidence {
+        registration: Uuid::from_u128(5),
+        ..fixture.evidence(mode)
+    };
+    assert_eq!(
+        issue(
+            selected,
+            mode,
+            install,
+            Some(&registration_mismatch_in_evidence),
+            fixture.at
+        )
+        .err(),
+        Some(PlayBlocker::EvidenceMismatch)
+    );
+
+    let registration_mismatch_in_selection = Selection {
+        registration: Some(Uuid::from_u128(5)),
+        ..selected
+    };
+    assert_eq!(
+        issue(
+            registration_mismatch_in_selection,
+            mode,
+            install,
+            Some(&fixture.evidence(mode)),
+            fixture.at
+        )
+        .err(),
+        Some(PlayBlocker::EvidenceMismatch)
+    );
+}
