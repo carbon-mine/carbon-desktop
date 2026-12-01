@@ -202,9 +202,50 @@ in, launch Java, open the game, or touch a real player library.
   existing comparison UIA walkthrough still passed after explicitly selecting
   Instances for its disposable root.
 
-Remaining native checks: Linux/AT-SPI, light and dark palettes, narrow layout,
-screen reader and keyboard-only traversal, imported and server-bound fixture
-sources, a partial-scan fixture, and a real restart during a concurrent write.
+Remaining native checks (6A evidence ledger; prepared 1 December 2026 from Jira
+CDESK-107 comments 13032 and 13208 and the recorded Windows run above; no new
+native run was performed). Verified items are limited to the narrow disposable
+synthetic Windows mode/preference observations already documented; everything
+else is pending/not run.
+
+Verified (disposable synthetic Windows fixture only; UI Automation; no sign-in,
+Java start, game entry or real player library):
+
+- [x] Windows x64 debug build, 29 November 2026: Home opened in Worlds mode with
+  a real recommendation, **Open world**, the backing-instance action and the
+  explicit direct-launch-unavailable status.
+- [x] **Open world** reached Library with `Find a world`, four real fixture
+  worlds (`Cove`, `Harbour`, `Highlands`, `Ridge`), distinct backing-instance/
+  source subtitles and a selected-world panel.
+- [x] **App settings** opened an owned window with Worlds and Instances radio
+  choices; switching to Instances changed the Library to `Find an instance` and
+  the 12-profile list; switching back restored `Find a world`.
+- [x] Persisted preference ended as `{"version":1,"mode":"worlds"}`; the
+  existing comparison UIA walkthrough still passed after explicitly selecting
+  Instances for its disposable root.
+- [x] Native Windows migration/restore of the mode preference, both-way mode
+  switching with existing data and truthful world detail on a disposable
+  synthetic fixture (unchanged profiles/saves, no Java start) — Jira CDESK-107
+  comment 13032, 30 November 2026.
+
+Pending / not run (no existing evidence proves the exact item):
+
+- [ ] Linux/AT-SPI on a native Linux desktop (WSL or Xvfb is X11 only, not
+  native desktop).
+- [ ] Light and dark palettes.
+- [ ] Narrow layout.
+- [ ] Screen reader and keyboard-only traversal.
+- [ ] Imported and server-bound fixture-source verification.
+- [ ] Partial-scan fixture.
+- [ ] Real restart during a concurrent write.
+- [ ] Twenty-cycle native package validation (20 back-and-forth switches) on
+  Windows x64 and native Linux, with identical IDs/backing instances after each.
+- [ ] Physical platform, mixed-DPI and accessibility acceptance.
+- [ ] Direct world entry, gameplay, world creation/copy/delete and map evidence.
+- [ ] CDESK-106-dependent managed-world verification.
+- [ ] Release verification: locked tests, six-target **Desktop CI Gate**,
+  evidence attached to the PR, draft-PR read-back and Jira read-back.
+
 Gameplay, world creation/copy/delete, direct entry and map evidence remain
 outside this slice. Evidence is kept outside Git.
 
