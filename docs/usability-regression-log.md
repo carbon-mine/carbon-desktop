@@ -40,7 +40,7 @@ Anchors cited by `CDESK-69` comment `13199` and reused by this protocol:
 | `docs/ci.md:36` | PR CI must never imply production gameplay qualification; hosted or virtual runs never replace physical hardware or provider gates. |
 | `docs/gpui.md:93-106` | Existing evidence and remaining unverified areas that this review must not silently claim. |
 | `docs/gpui-accessibility.md:28-34` | Open accessibility qualifications; Narrator, Orca speech and High Contrast remain separate qualifications. |
-| `docs/discovery/README.md:41-53` | "Observed" applies only after running the cited release. |
+| `docs/discovery/README.md:5` | "Observed" applies only after running the cited release. |
 | `docs/retention.md:22-45` | Preservation guarantees and explicit deletion modes that migration and recovery walks must not cross. |
 | `design-system/README.md` | Visual and interaction conventions to review against. |
 | `docs/owner-review.md` | Prior owner walkthrough wording and feedback baseline. |
