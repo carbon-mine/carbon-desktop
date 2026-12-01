@@ -113,7 +113,7 @@ Every qualification run must produce a redacted artifact bundle. Fields below ar
 | `phases.join_confirmed_at` | RFC 3339 timestamp/null | `JoinConfirmed` timestamp. |
 | `last_observed_phase` | enum/null | `ProcessStarted`, `ConnectionAttempted`, `JoinConfirmed`, or null. |
 | `outcome` | enum | `Pending (Not Run)`, `confirmed`, `unavailable`, `failed`, `blocked`, or `incomplete`. |
-| `failure_class` | enum/null | Required for `failed`, `blocked` or `incomplete`. An `unavailable` outcome must carry the specific class, which for a stopped, unreachable or DNS-failing destination is `connection_unreachable`. |
+| `failure_class` | enum/null | Required for `unavailable`, `failed`, `blocked` or `incomplete`. For an `unavailable` outcome the class is specific, and a stopped, unreachable or DNS-failing destination is `connection_unreachable`. |
 | `join_duration_ms` | integer/null | Duration from `ProcessStarted` to `JoinConfirmed` when confirmed; otherwise null. |
 | `evidence_refs` | array | Redacted log/screenshot/video/trace references. No secrets, tokens, or private server secrets. |
 
@@ -151,7 +151,7 @@ Every unrun qualification cell is `Pending (Not Run)`. A cell may be updated onl
 | Stopped or unreachable server | Reported as unavailable, not as a join failure: `outcome: unavailable` with `failure_class: connection_unreachable`; no `JoinConfirmed`; manual fallback preserved. | Pending (Not Run) | Pending (Not Run) |
 | Mismatched local pack | Refused before or at admission with typed diagnostic; no join confirmation; manual fallback offered where applicable. | Pending (Not Run) | Pending (Not Run) |
 | Entitlement or multiplayer permission missing | Blocked before `ProcessStarted`; no process launch. | Pending (Not Run) | Pending (Not Run) |
-| Process start without join | Never recorded as joined; final outcome is failed/blocked/incomplete with last observed phase. | Pending (Not Run) | Pending (Not Run) |
+| Process start without join | Never recorded as joined; final outcome is `unavailable`, `failed`, `blocked` or `incomplete` with the last observed phase and, where the outcome requires one, a failure class. A destination that stops, becomes unreachable or fails DNS after start is `unavailable` with `connection_unreachable`, not a join failure. | Pending (Not Run) | Pending (Not Run) |
 | Manual fallback | Copy server address/manual path remains available; fallback is not recorded as Carbon join qualification. | Pending (Not Run) | Pending (Not Run) |
 
 ## Failure classification (contract draft)
