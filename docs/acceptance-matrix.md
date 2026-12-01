@@ -53,8 +53,8 @@ Record all of the following, or mark the row `Pending (Not Run)` / `Blocked`:
 
 - Tested commit SHA and branch/tag context.
 - Build artifact identity and build command.
-- OS, architecture, distro/compositor, display session (X11 vs Wayland), GPU and
-  driver, filesystem, package/runtime versions.
+- OS, architecture, distro/compositor, display session (X11 vs Wayland), display
+  scale, GPU and driver, filesystem, package/runtime versions.
 - Java supplier and version, Minecraft version, loader/version where applicable.
 - Disposable profile/instance identity and fixture revision.
 - Steps performed, expected vs observed outcome.
@@ -139,9 +139,9 @@ Wayland is recorded separately from X11. All rows are `Pending (Not Run)`.
 1. Publish only combinations actually exercised on a named physical host and build
    SHA. Untested cells remain `Pending (Not Run)` or `Blocked`.
 2. A published combination must include: OS/architecture, display session
-   (X11/Wayland), distro/compositor, GPU and driver, filesystem, Java supplier
-   and version, Minecraft version, loader and version (if applicable), profile
-   type, network state, and build SHA.
+   (X11/Wayland), display scale, distro/compositor, GPU and driver, filesystem,
+   Java supplier and version, Minecraft version, loader and version (if
+   applicable), profile type, network state, and build SHA.
 3. Do not generalize beyond the tested combinations. Similar hardware, distros,
    compositors, GPUs, filesystems, or Java suppliers are not covered by
    inference.
