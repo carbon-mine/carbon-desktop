@@ -448,6 +448,50 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
     const SAMPLE: &str = include_str!("../../../fixtures/pack-index.json");
+
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn archive_with_raw_name(name: &str) -> Vec<u8> {
+        zip_bytes(&[(INDEX, SAMPLE.as_bytes()), (name, b"")])
+    }
+
+    fn relative_tree(root: &Path) -> Vec<String> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
+                if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                    walk(&path, root, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+
+    fn staging_leftovers(root: &Path) -> Vec<String> {
+        relative_tree(root)
+            .into_iter()
+            .filter(|path| path.contains(".pack-") || path.contains("pack-import"))
+            .collect()
+    }
+
     #[test]
     fn review_reports_client_requirements() {
         let p = inspect(&archive(SAMPLE, Some("overrides/config/forest.txt"))).unwrap();
@@ -591,5 +635,249 @@ mod tests {
         }
         assert!(inspect(&archive(SAMPLE, Some("../outside"))).is_err());
         assert!(inspect(&archive(&" ".repeat(MAX_INDEX as usize + 1), None)).is_err());
+    }
+
+    #[test]
+    fn unsafe_archive_member_paths_and_links_are_rejected() {
+        for name in [
+            "/config/absolute.txt",
+            "C:/config/drive.txt",
+            "//server/share/config.txt",
+            "overrides\\config\\backslash.txt",
+            "overrides/config/../escape.txt",
+            "client-overrides/config/../../escape.txt",
+            "overrides/config/con.txt",
+            "overrides/config/COM1",
+            "overrides/config/trailing.",
+            "overrides/config/trailing ",
+            "overrides/options.txt",
+        ] {
+            assert!(inspect(&archive_with_raw_name(name)).is_err(), "{name}");
+        }
+        let long = format!("overrides/config/{}", "a".repeat(240));
+        assert!(inspect(&archive_with_raw_name(&long)).is_err(), "{long}");
+        for (name, target) in [
+            ("overrides/config/link.txt", "../../saves/level.dat"),
+            ("client-overrides/config", "/etc/passwd"),
+        ] {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(INDEX, SimpleFileOptions::default()).unwrap();
+            zip.write_all(SAMPLE.as_bytes()).unwrap();
+            zip.add_symlink(name, target, SimpleFileOptions::default())
+                .unwrap();
+            let bytes = zip.finish().unwrap().into_inner();
+            let error = inspect(&bytes).err().unwrap();
+            assert!(error.contains("link"), "{name}: {error}");
+        }
+        let prefixed = {
+            let mut bytes = vec![0u8; 1];
+            bytes.extend(archive(SAMPLE, None));
+            bytes
+        };
+        let error = inspect(&prefixed).err().unwrap();
+        assert!(
+            error.contains("Invalid pack ZIP") || error.contains("unsupported"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn archive_member_names_reject_case_aliases_and_file_directory_collisions() {
+        let aliases = zip_bytes(&[
+            (INDEX, SAMPLE.as_bytes()),
+            ("overrides/config/Same.txt", b"a"),
+            ("client-overrides/config/same.txt", b"b"),
+        ]);
+        let error = inspect(&aliases).err().unwrap();
+        assert!(
+            error.contains("collide") || error.contains("duplicate"),
+            "{error}"
+        );
+        let file_and_directory = zip_bytes(&[
+            (INDEX, SAMPLE.as_bytes()),
+            ("overrides/config/thing", b"a"),
+            ("overrides/config/thing/nested.txt", b"b"),
+        ]);
+        assert!(inspect(&file_and_directory).is_err());
+        let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+        let mut alias = index["files"][0].clone();
+        alias["path"] = "mods/FOREST.txt".into();
+        let first = index["files"][0].clone();
+        index["files"] = serde_json::json!([first, alias]);
+        assert!(inspect(&archive(&index.to_string(), None)).is_err());
+    }
+
+    #[test]
+    fn directory_entries_are_inspected_but_only_files_become_overrides() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(INDEX, SimpleFileOptions::default()).unwrap();
+        zip.write_all(SAMPLE.as_bytes()).unwrap();
+        zip.add_directory("overrides/config/", SimpleFileOptions::default())
+            .unwrap();
+        zip.start_file("overrides/config/client.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"client").unwrap();
+        let pack = inspect(&zip.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(pack.review.overrides, 1);
+    }
+
+    #[test]
+    fn import_bounds_archive_entry_counts() {
+        let entries = |count: usize| {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(INDEX, SimpleFileOptions::default()).unwrap();
+            zip.write_all(SAMPLE.as_bytes()).unwrap();
+            for i in 0..count {
+                zip.start_file(
+                    format!("overrides/config/entry-{i}.txt"),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let at_limit = inspect(&entries(MAX_ENTRIES - 1)).unwrap();
+        assert_eq!(at_limit.review.overrides, MAX_ENTRIES - 1);
+        let error = inspect(&entries(MAX_ENTRIES)).err().unwrap();
+        assert!(
+            error.contains("duplicate, overlapping or unsupported"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn import_bounds_archive_size_and_declared_payload() {
+        let oversized = vec![0u8; MAX_ARCHIVE as usize + 1];
+        assert!(inspect(&oversized).err().unwrap().contains("16 MiB"));
+
+        let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+        index["files"][0]["fileSize"] = (1u64 << 40).into();
+        assert!(inspect(&archive(&index.to_string(), None)).is_ok());
+        index["files"][0]["fileSize"] = ((1u64 << 40) + 1).into();
+        assert!(inspect(&archive(&index.to_string(), None))
+            .err()
+            .unwrap()
+            .contains("outside the pack limits"));
+
+        let mut overflowing: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+        let mut second = overflowing["files"][0].clone();
+        overflowing["files"][0]["fileSize"] = (1u64 << 40).into();
+        second["path"] = "mods/overflow.txt".into();
+        second["fileSize"] = u64::MAX.into();
+        let first = overflowing["files"][0].clone();
+        overflowing["files"] = serde_json::json!([first, second]);
+        assert!(inspect(&archive(&overflowing.to_string(), None))
+            .err()
+            .unwrap()
+            .contains("too large"));
+    }
+
+    #[test]
+    fn import_bounds_unpacked_client_override_bytes() {
+        const MIB: usize = 1024 * 1024;
+        let overrides = |extra_byte: bool| {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(INDEX, SimpleFileOptions::default()).unwrap();
+            zip.write_all(SAMPLE.as_bytes()).unwrap();
+            let chunk = vec![0u8; MIB];
+            for name in ["bulk-a.bin", "bulk-b.bin"] {
+                zip.start_file(
+                    format!("overrides/config/{name}"),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+                for _ in 0..32 {
+                    zip.write_all(&chunk).unwrap();
+                }
+            }
+            if extra_byte {
+                zip.start_file("overrides/config/extra.bin", SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        assert_eq!(inspect(&overrides(false)).unwrap().review.overrides, 2);
+        assert!(inspect(&overrides(true)).err().unwrap().contains("64 MiB"));
+    }
+
+    #[test]
+    fn successful_import_removes_staging_and_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let source = temp.path().join("fixture.mrpack");
+        std::fs::write(&source, client_pack()).unwrap();
+        let review = review_file(&source).unwrap();
+        let profile = import_reviewed(&root, &source, &review.sha256, review.import_id).unwrap();
+        assert_eq!(staging_leftovers(&root), Vec::<String>::new());
+        let instances = root.join("instances-v1");
+        assert_eq!(std::fs::read_dir(&instances).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read(
+                instances
+                    .join(profile.id.to_string())
+                    .join("game/config/profile.txt")
+            )
+            .unwrap(),
+            b"client"
+        );
+    }
+
+    #[test]
+    fn failed_import_discards_stage_and_journal_without_publishing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let id = uuid::Uuid::new_v4();
+        let error = carbon_profiles::import_instance(
+            &root,
+            id,
+            VanillaVersion::Release1_21_1,
+            ImportedPack {
+                name: "Synthetic staged pack".into(),
+                loader: None,
+                pending_files: 1,
+            },
+            |stage| {
+                let partial = stage.join("game/config/partial.txt");
+                std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+                std::fs::write(&partial, b"partial").unwrap();
+                Err("Injected staging failure.".into())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("Injected staging failure"), "{error}");
+        assert!(carbon_profiles::list(&root).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_dir(root.join("instances-v1"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(staging_leftovers(&root), Vec::<String>::new());
+        assert!(!root.join("instances-v1").join(id.to_string()).exists());
+    }
+
+    #[test]
+    fn review_file_refuses_directories_wrong_extensions_and_oversized_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("folder.mrpack");
+        std::fs::create_dir(&directory).unwrap();
+        let error = review_file(&directory).err().unwrap();
+        assert!(
+            error.contains("regular file") || error.contains("Could not open"),
+            "{error}"
+        );
+        let wrong_extension = temp.path().join("pack.zip");
+        std::fs::write(&wrong_extension, b"x").unwrap();
+        assert!(review_file(&wrong_extension)
+            .err()
+            .unwrap()
+            .contains(".mrpack"));
+        let oversized = temp.path().join("oversized.mrpack");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(MAX_ARCHIVE + 1)
+            .unwrap();
+        assert!(review_file(&oversized).err().unwrap().contains("16 MiB"));
     }
 }
