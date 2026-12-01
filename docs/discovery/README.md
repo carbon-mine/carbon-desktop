@@ -11,6 +11,10 @@ selected projection model and the current direct-launch boundary, is in
 The owner-deferred Friends and Xbox social scope, with the gates for any future
 revisit, is recorded in [social integration deferral](social-integration-deferral.md).
 
+The deferred profile customization and optional account services scope, with the
+conditions for revisiting, is recorded in
+[profile customization deferral](profile-customization-deferral.md).
+
 ## Launcher comparison
 
 | Reference and maturity | Platform scope used here | Evidence and open check |
