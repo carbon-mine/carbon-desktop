@@ -230,8 +230,8 @@ Java start, game entry or real player library):
 
 Pending / not run (no existing evidence proves the exact item):
 
-- [ ] Linux/AT-SPI on a native Linux desktop (WSL or Xvfb is X11 only, not
-  native desktop).
+- [ ] Linux/AT-SPI on a native Linux desktop; WSL or Xvfb evidence does not by
+  itself qualify a native Linux desktop.
 - [ ] Light and dark palettes.
 - [ ] Narrow layout.
 - [ ] Screen reader and keyboard-only traversal.
