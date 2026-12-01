@@ -1,6 +1,6 @@
 # Build, run and review
 
-For current GPUI development, use the [native runbook](gpui.md) and [CI commands](ci.md). The following shell-specific instructions document the retired Svelte/Tauri implementation.
+For current GPUI development, use the [native runbook](gpui.md) and [CI commands](ci.md). The following shell-specific instructions document the retired Svelte/Tauri implementation. The historical Tauri/NSIS build notes below produce development artifacts only and do not define a current release promotion path; see [Release promotion gates](release-gates.md).
 
 ## Historical Windows Tauri development host
 
