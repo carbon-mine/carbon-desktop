@@ -336,7 +336,13 @@ mod tests {
             Ok(_) => panic!("offline preparation without cached metadata unexpectedly succeeded"),
             Err(error) => error,
         };
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert!(error.contains("metadata is missing or damaged"), "{error}");
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        assert_eq!(
+            error,
+            "Game file preparation is unsupported on this platform."
+        );
         assert!(!root.path.join("game-files-v1").exists());
         assert_eq!(carbon_profiles::list(&root.path).unwrap().len(), 1);
         assert_eq!(
@@ -365,10 +371,17 @@ mod tests {
             Ok(_) => panic!("preparation of an unknown profile unexpectedly succeeded"),
             Err(error) => error,
         };
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert!(
             prepare_error.contains("Select an existing personal instance first."),
             "{prepare_error}"
         );
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        assert_eq!(
+            prepare_error,
+            "Game file preparation is unsupported on this platform."
+        );
+        assert!(!root.path.join("game-files-v1").exists());
         assert_eq!(carbon_profiles::list(&root.path).unwrap().len(), 1);
         assert_eq!(
             carbon_store::snapshot(&root.path).unwrap().instances.len(),
