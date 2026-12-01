@@ -407,3 +407,211 @@ pub fn select_java(
     choices.insert(id, choice);
     storage::save_java_choices(&dir, &choices)
 }
+
+/// Lifecycle invariants for the ordered profile index: identity, bounds, labels and refusal.
+#[cfg(test)]
+mod profile_lifecycle {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::fs;
+
+    fn action(value: Value) -> ProfileAction {
+        serde_json::from_value(value).expect("a well-formed profile action")
+    }
+
+    fn create(name: &str) -> ProfileAction {
+        action(json!({
+            "kind": "create",
+            "name": name,
+            "version": "26.3",
+            "memoryMiB": 2048,
+            "windowWidth": 1280,
+            "windowHeight": 720,
+        }))
+    }
+
+    fn clone_of(id: Uuid, name: &str) -> ProfileAction {
+        action(json!({"kind": "clone", "id": id, "name": name}))
+    }
+
+    fn rename(profile: &Profile, name: &str) -> ProfileAction {
+        let mut wire = serde_json::to_value(profile).expect("a serializable profile");
+        wire["kind"] = json!("edit");
+        wire["name"] = json!(name);
+        action(wire)
+    }
+
+    fn index(root: &Path) -> PathBuf {
+        root.join("personal/profiles.json")
+    }
+
+    #[test]
+    fn names_accept_exactly_one_to_eighty_trimmed_scalar_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let single = change(root, create("Q")).unwrap();
+        assert_eq!(single[0].name, "Q");
+
+        let eighty = "日".repeat(80);
+        let rows = change(root, create(&format!("  {eighty}  "))).unwrap();
+        assert_eq!(rows[1].name, eighty);
+        assert_eq!(rows[1].name.chars().count(), 80);
+
+        // Only the edges are trimmed; a name is a label, not a path.
+        let rows = change(root, create("  My   survival  ")).unwrap();
+        assert_eq!(rows[2].name, "My   survival");
+
+        let before = fs::read(index(root)).unwrap();
+        let too_long = "日".repeat(81);
+        let error = change(root, create(&too_long)).unwrap_err();
+        assert!(error.contains("1 to 80"), "{error}");
+        assert_eq!(fs::read(index(root)).unwrap(), before);
+        assert_eq!(list(root).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn control_bidi_and_line_separators_are_refused_by_create_clone_and_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let rows = change(root, create("Base")).unwrap();
+        let before = fs::read(index(root)).unwrap();
+
+        let mut marks = vec![
+            '\u{0}', '\u{7}', '\u{1b}', '\u{7f}', '\u{85}', '\u{61c}', '\u{200e}', '\u{200f}',
+            '\u{2028}', '\u{2029}',
+        ];
+        marks.extend((0x202a..=0x202e).filter_map(char::from_u32));
+        marks.extend((0x2066..=0x2069).filter_map(char::from_u32));
+        for mark in marks {
+            let name = format!("safe{mark}name");
+            assert!(change(root, create(&name)).is_err(), "create {mark:?}");
+            assert!(
+                change(root, clone_of(rows[0].id, &name)).is_err(),
+                "clone {mark:?}"
+            );
+            assert!(
+                change(root, rename(&rows[0], &name)).is_err(),
+                "edit {mark:?}"
+            );
+        }
+
+        // Whitespace-only labels collapse to an empty name and are refused.
+        assert!(change(root, create(" \t ")).is_err());
+        assert!(change(root, rename(&rows[0], "   ")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), before);
+        assert_eq!(list(root).unwrap(), rows);
+    }
+
+    #[test]
+    fn two_profiles_may_share_a_name_but_never_an_identity_or_position() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let first = change(root, create("Same")).unwrap().remove(0);
+
+        let rows = change(root, create("Same")).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], first);
+        assert_eq!(rows[1].name, "Same");
+        assert_ne!(rows[1].id, first.id);
+
+        let rows = change(root, clone_of(first.id, "Same")).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].name, "Same");
+        assert_ne!(rows[2].id, first.id);
+        assert_eq!(
+            rows[0], first,
+            "a clone never reorders or rewrites the source"
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|profile| profile.id)
+                .collect::<HashSet<_>>()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_refused_or_blocked_rename_preserves_the_saved_index_and_position() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let rows = change(root, create("Before")).unwrap();
+        let original = fs::read(index(root)).unwrap();
+
+        let too_long = "n".repeat(81);
+        assert!(change(root, rename(&rows[0], &too_long)).is_err());
+        assert!(change(root, rename(&rows[0], "\u{202e}spoof")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), original);
+
+        // A blocked scratch path fails the whole edit instead of publishing a partial rename.
+        let scratch = root.join("personal/profiles.next");
+        fs::create_dir(&scratch).unwrap();
+        assert!(change(root, rename(&rows[0], "After")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), original);
+        assert_eq!(list(root).unwrap(), rows);
+        assert!(scratch.is_dir());
+
+        fs::remove_dir(&scratch).unwrap();
+        let renamed = change(root, rename(&rows[0], "  After  ")).unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].id, rows[0].id);
+        assert_eq!(renamed[0].name, "After");
+    }
+
+    #[test]
+    fn a_blocked_clone_publishes_no_profile_and_no_java_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = change(root, create("Source")).unwrap().remove(0);
+        let choice = JavaChoice::Directory(root.join("jdk"));
+        select_java(root, source.id, source.version, choice.clone()).unwrap();
+        let profiles = fs::read(index(root)).unwrap();
+        let java = fs::read(root.join("personal/java.json")).unwrap();
+
+        let scratch = root.join("personal/java.next");
+        fs::create_dir(&scratch).unwrap();
+        assert!(change(root, clone_of(source.id, "Copy")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), profiles);
+        assert_eq!(fs::read(root.join("personal/java.json")).unwrap(), java);
+        assert_eq!(list(root).unwrap(), vec![source.clone()]);
+        assert!(scratch.is_dir());
+
+        fs::remove_dir(&scratch).unwrap();
+        let rows = change(root, clone_of(source.id, "Copy")).unwrap();
+        let cloned = rows.last().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(cloned.id, source.id);
+        assert_eq!(java_choice(root, cloned.id).unwrap().1, Some(choice));
+    }
+
+    #[test]
+    fn profile_actions_carry_no_delete_or_path_channel_and_refuse_unknown_kinds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let rows = change(root, create("Keep me")).unwrap();
+        let before = fs::read(index(root)).unwrap();
+
+        for payload in [
+            json!({"kind": "delete", "id": rows[0].id}),
+            json!({"kind": "remove", "id": rows[0].id}),
+            json!({
+                "kind": "edit",
+                "id": rows[0].id,
+                "name": "Keep me",
+                "version": "26.3",
+                "memoryMiB": 2048,
+                "windowWidth": 1280,
+                "windowHeight": 720,
+                "path": "C:/elsewhere",
+            }),
+            json!({"kind": "clone", "id": rows[0].id, "name": "Copy", "jvmArgs": "-Xmx1G"}),
+        ] {
+            assert!(serde_json::from_value::<ProfileAction>(payload).is_err());
+        }
+
+        assert!(change(root, rename(&rows[0], " ")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), before);
+        assert_eq!(list(root).unwrap(), rows);
+    }
+}
