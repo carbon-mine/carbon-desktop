@@ -3203,3 +3203,295 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
             .all(|(&a, &b)| a.to_ascii_lowercase() == b)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carbon_profiles::{ServerAddress, VanillaVersion};
+    use std::collections::HashSet;
+
+    fn profile(name: &str, version: VanillaVersion) -> Profile {
+        Profile {
+            icon_id: None,
+            imported_pack: None,
+            server_address: None,
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            version,
+            memory_mib: 2048,
+            window_width: 1280,
+            window_height: 720,
+        }
+    }
+
+    fn fixture(phase: Phase, healthy: bool) -> InstanceView {
+        InstanceView {
+            id: InstanceId::Sample,
+            name: "Forest sample",
+            generation: Generation::A,
+            phase,
+            healthy,
+            setting: 0,
+            save_revision: 0,
+            review: None,
+        }
+    }
+
+    #[test]
+    fn every_fixture_phase_has_one_distinct_player_facing_status() {
+        let healthy = [
+            (Phase::Idle, "Installed"),
+            (Phase::Review, "Awaiting review"),
+            (Phase::Interrupted, "Interrupted"),
+            (Phase::Staged, "Awaiting activation"),
+        ];
+        let mut seen = HashSet::new();
+        for (phase, expected) in healthy {
+            let status = fixture_status(&fixture(phase, true));
+            assert_eq!(status, expected, "{phase:?}");
+            assert!(seen.insert(status), "{status} is shared by two phases");
+        }
+        assert_eq!(seen.len(), healthy.len());
+        // An unhealthy fixture reports repair before any phase-specific status,
+        // so the rail and the detail can never present it as usable.
+        for (phase, _) in healthy {
+            assert_eq!(fixture_status(&fixture(phase, false)), "Repair needed");
+        }
+    }
+
+    #[test]
+    fn an_empty_query_keeps_every_instance_row_listed() {
+        for name in ["Dream", "Hardcore 2025", "Café", "İstanbul"] {
+            let instance = profile(name, VanillaVersion::Release26_3);
+            assert!(
+                matches_profile_query(&instance, ""),
+                "{name} must stay listed"
+            );
+        }
+    }
+
+    #[test]
+    fn instance_search_matches_the_name_and_version_without_dropping_the_row() {
+        let instance = profile("Dream", VanillaVersion::Release1_21_1);
+        for query in [
+            "dream",
+            "drea",
+            "eam",
+            "1.21.1",
+            "1.21",
+            "dream 1.21",
+            "eam 1.21",
+        ] {
+            assert!(matches_profile_query(&instance, query), "{query}");
+            // The predicate is a pure filter, so asking twice cannot flip the row.
+            let first = matches_profile_query(&instance, query);
+            let second = matches_profile_query(&instance, query);
+            assert_eq!(first, second, "{query}");
+        }
+        for query in ["nightmare", "1.20.1", "zzz", "dream 1.20"] {
+            assert!(!matches_profile_query(&instance, query), "{query}");
+        }
+    }
+
+    #[test]
+    fn ascii_search_agrees_with_the_full_lowercase_rule() {
+        let names = ["Dream", "Hardcore 2025", "Test-Instance", "Alpha", "A"];
+        let queries = [
+            "",
+            "d",
+            "dream",
+            "26.3",
+            "26",
+            "6.",
+            "hardcore 2",
+            "e 2",
+            "instance",
+            "test-instance",
+            "t-i",
+            "zzz",
+            "alpha 24w",
+            "a 2",
+            "-",
+            " ",
+        ];
+        for name in names {
+            let instance = profile(name, VanillaVersion::Snapshot24w14a);
+            let joined = format!("{} {}", instance.name, instance.version.id()).to_lowercase();
+            for query in queries {
+                // The ASCII byte fast path must preserve the general substring
+                // rule, including queries that span the name/version boundary.
+                assert_eq!(
+                    matches_profile_query(&instance, query),
+                    joined.contains(query),
+                    "profile {name:?}, query {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_names_fall_back_to_full_case_folding() {
+        // "İ" lowercases to "i\u{307}" and is invisible to the byte fast path;
+        // a fast-path miss must not hide a real Unicode match.
+        let instance = profile("İstanbul", VanillaVersion::Release26_3);
+        assert!(matches_profile_query(&instance, "i"));
+        assert!(matches_profile_query(&instance, "i\u{307}stanbul"));
+        assert!(matches_profile_query(&instance, "stanbul"));
+        assert!(!matches_profile_query(&instance, "ankara"));
+    }
+
+    #[test]
+    fn narrowing_a_search_never_adds_rows() {
+        let profiles = [
+            profile("Dream", VanillaVersion::Release26_3),
+            profile("Dream Hardcore", VanillaVersion::Release1_20_4),
+            profile("Café", VanillaVersion::Release1_21_1),
+            profile("İstanbul", VanillaVersion::Snapshot24w14a),
+        ];
+        let queries = [
+            "d", "dr", "dream", "eam", "26", "26.3", "1.20", "caf", "i", "i\u{307}", "stanbul",
+            " 2", "m 2",
+        ];
+        for wider in queries {
+            for narrower in queries {
+                if !wider.contains(narrower) {
+                    continue;
+                }
+                for candidate in &profiles {
+                    if matches_profile_query(candidate, wider) {
+                        assert!(
+                            matches_profile_query(candidate, narrower),
+                            "{:?} matched {wider:?} but not the narrower {narrower:?}",
+                            candidate.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn library_row_ids_stay_stable_and_distinct_per_member() {
+        let instance = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let first = FolderMember::World {
+            instance,
+            directory: "World".to_owned(),
+        };
+        let second = FolderMember::World {
+            instance,
+            directory: "World copy".to_owned(),
+        };
+        let local = FolderMember::Instance { id: instance };
+        let copy = first.clone();
+        assert_eq!(member_key_id(&first), member_key_id(&copy));
+        let ids: HashSet<String> = [&first, &second, &local]
+            .into_iter()
+            .map(member_key_id)
+            .collect();
+        assert_eq!(ids.len(), 3);
+        assert_ne!(
+            member_key_id(&FolderMember::Instance { id: other }),
+            member_key_id(&local)
+        );
+        // A world row never reuses its backing instance's row id, and changing
+        // the save directory is a different world even within one instance.
+        assert!(member_key_id(&local).starts_with("instance-"));
+        assert!(member_key_id(&first).starts_with("world-"));
+        assert_ne!(member_key_id(&first), member_key_id(&second));
+    }
+
+    #[test]
+    fn folder_heading_ids_stay_stable_and_distinct_per_folder() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let key = FolderKey::Folder(first);
+        let again = key;
+        assert_eq!(folder_key_id(key), first.to_string());
+        assert_eq!(folder_key_id(key), folder_key_id(again));
+        assert_ne!(
+            folder_key_id(FolderKey::Folder(first)),
+            folder_key_id(FolderKey::Folder(second))
+        );
+        assert_eq!(folder_key_id(FolderKey::Ungrouped), "ungrouped");
+        assert_ne!(
+            folder_key_id(FolderKey::Ungrouped),
+            folder_key_id(FolderKey::Folder(first))
+        );
+    }
+
+    #[test]
+    fn each_workspace_tab_owns_one_focus_slot() {
+        let tabs = [Tab::Overview, Tab::Settings, Tab::Storage];
+        let mut seen = HashSet::new();
+        for tab in tabs {
+            let index = tab.index();
+            // `view.rs` indexes `tab_focus` with this value, which has one slot
+            // per tab; an alias or out-of-bounds index would move focus wrongly.
+            assert!(index < tabs.len(), "{tab:?}");
+            assert!(seen.insert(index), "{tab:?} shares a focus slot");
+        }
+        assert_eq!(seen.len(), tabs.len());
+    }
+
+    #[test]
+    fn the_primary_action_follows_the_instance_kind() {
+        let local = profile("Dream", VanillaVersion::Release26_3);
+        assert_eq!(Launcher::primary_label(&local), "Play");
+        let mut server = profile("Public", VanillaVersion::Release26_3);
+        server.server_address = Some(ServerAddress::parse("play.example.net").unwrap());
+        assert_eq!(Launcher::primary_label(&server), "Review join");
+    }
+
+    #[test]
+    fn the_library_mode_preference_survives_a_restart_and_reports_a_corrupt_file() {
+        let root = tempfile::tempdir().unwrap();
+        // A fresh root opens world-first: `Launcher::new` only falls back to the
+        // default when no preference was stored.
+        assert_eq!(
+            carbon_profiles::library_mode(root.path()).unwrap(),
+            LibraryMode::Worlds
+        );
+        assert_eq!(
+            carbon_profiles::set_library_mode(root.path(), LibraryMode::Instances).unwrap(),
+            LibraryMode::Instances
+        );
+        // A new launcher reads the saved mode back instead of resetting the view.
+        assert_eq!(
+            carbon_profiles::library_mode(root.path()).unwrap(),
+            LibraryMode::Instances
+        );
+
+        // An unreadable preference is reported for the view's banner, preserved
+        // on disk, and falls back to the same in-session default.
+        let path = root.path().join("personal").join("library-mode.json");
+        std::fs::write(&path, b"not a mode").unwrap();
+        let issue = carbon_profiles::library_mode(root.path()).unwrap_err();
+        assert!(!issue.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a mode");
+        assert_eq!(
+            carbon_profiles::library_mode(root.path()).unwrap_or_default(),
+            LibraryMode::Worlds
+        );
+    }
+
+    #[test]
+    fn byte_search_matches_only_complete_ascii_needle_windows() {
+        assert!(contains_ascii_icase("Dream", ""));
+        assert!(contains_ascii_icase("Dream", "d"));
+        assert!(contains_ascii_icase("Dream", "rea"));
+        assert!(contains_ascii_icase("Dream", "eam"));
+        assert!(!contains_ascii_icase("Dream", "dreams"));
+        // A non-ASCII byte must never satisfy an ASCII needle byte.
+        assert!(!contains_ascii_icase("Café", "fe"));
+        for haystack in ["Dream", "Hardcore 2025", "Test-Instance"] {
+            for needle in ["d", "dream", "e 2", "instance", "-", "2025", "zzz"] {
+                assert_eq!(
+                    contains_ascii_icase(haystack, needle),
+                    haystack.to_lowercase().contains(needle),
+                    "{haystack:?}, {needle:?}"
+                );
+            }
+        }
+    }
+}
