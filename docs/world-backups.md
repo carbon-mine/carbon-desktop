@@ -118,7 +118,7 @@ never presents a partial backup as complete.
 
 | Limit | Value | Rationale |
 | --- | --- | --- |
-| Save directory entries in one world | 4,096 | Existing `MAX_WORLD_ENTRIES` (`crates/profiles/src/targets.rs:15`) |
+| Save directory entries in one world | 4,096 | Same order as `MAX_WORLD_ENTRIES` (`crates/profiles/src/targets.rs:15`), which bounds the per-instance `game/saves` listing; this backup bound applies to one world's tree and is separate |
 | Files in one backup tree | 4,096 | Matches the save-entry bound |
 | Bytes in one world file | 1 GiB | Above observed vanilla saves, below unusable hashing |
 | Total bytes in one backup | 8 GiB | Bounded snapshot and progress |
