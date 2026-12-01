@@ -2,6 +2,8 @@
 
 The [Desktop CI workflow](../.github/workflows/desktop-ci.yml) builds and tests GPUI and the shared Rust services for pull requests targeting `main` and pushes to `main`. **Desktop CI Gate** is the single branch protection check. It requires every native platform job to succeed. [Standard GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 
+Release promotion is separate from PR CI. See [Release promotion gates](release-gates.md) for the gate tiers, required release evidence, manual gate registry, and explicit prohibitions.
+
 | Platform | Native runner | Rust target |
 | --- | --- | --- |
 | Windows x64 | `windows-2025` | `x86_64-pc-windows-msvc` |
@@ -31,4 +33,4 @@ Reviewed pull requests enter the `main` merge queue after their individual six-p
 
 Review the final diff and resolve findings on the pull request. A change to player-facing behavior requires a UI and interaction review. Exercise the affected journey in a disposable library at wide and narrow sizes. Inspect layout hierarchy, spacing, typography, active and focus states, native dialogs, keyboard navigation and error recovery. Check supported light and dark appearances where the change affects rendering. Record the build, affected edition, surfaces actually inspected and any unverified platform behavior. Attach representative screenshots when the UI changes. For a backend-only PR, identify which user-visible behavior was checked or why the change has no UI impact.
 
-Address actionable human, automated and independent review findings before merge. Run the required checks on the updated branch. The development workflow builds and tests without publishing packages. Release publication is a separate owner decision.
+Address actionable human, automated and independent review findings before merge. Run the required checks on the updated branch. PR CI must never publish packages, upload private inputs, or imply production gameplay qualification. Hosted or virtual CI runs never replace physical hardware or provider qualification gates. Release promotion requires the separate owner-approved gate described in [Release promotion gates](release-gates.md).

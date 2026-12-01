@@ -2,6 +2,8 @@
 
 Carbon Desktop's first storage slice lets a reviewer install independent samples, change a sample save or setting, stage an update, interrupt it and repair a damaged object. Every input belongs to the application. Each object is inert, deterministically generated data. The sample save is a JSON revision counter. No provider, real mod, Minecraft world, registry, account or game process participates.
 
+Production app data classes and retention guarantees are defined in [Data retention contract](retention.md). This document covers only the disposable `fixture-library-v1` slice.
+
 ## On-disk contract
 
 The shell supplies a fixed `fixture-library-v1` directory inside the app-local data directory. The webview supplies an action and one of three instance IDs. It has no path, file contents, URL, executable or command argument input. The Rust entry points are `carbon_store::snapshot` and `carbon_store::apply`. The Tauri commands are `fixture_library` and `fixture_action`.
