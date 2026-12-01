@@ -1513,13 +1513,33 @@ pub fn write_export(
     // name could belong to another writer, so nothing pre-existing is removed,
     // reused or truncated here.
     let (temp, file) = reserve_temp(parent, destination)?;
-    if let Err(error) = write_archive(plan, instance, file, &temp) {
+    if let Err(error) = write_archive(plan, instance, file) {
+        // The writer dropped its handle before returning, so this cleanup is
+        // path-based: only the entry this call created at reservation is meant
+        // to be removed. A same-directory writer could have swapped that
+        // entry in the meantime. Portable identity-checked unlinking does not
+        // exist, so the window is documented rather than claimed closed.
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
     let published = publish_export(&temp, destination, replace);
-    // This temp path was created by this call, so it is always ours to remove.
-    let _ = fs::remove_file(&temp);
+    // Test-only seam: let a deterministic peer recreate the staging pathname
+    // after publication, before this call decides whether to clean it up.
+    #[cfg(test)]
+    STAGING_PEER_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(&temp);
+        }
+    });
+    // A replacement rename moves the reserved entry onto the destination, so
+    // the staging pathname is free again and may already name a file another
+    // writer created. Only unlink the entry while this call still owns it.
+    // Rename itself is path-based, so publication remains subject to a
+    // same-directory swap; closing that needs handle-relative rename, which
+    // Rust does not expose portably.
+    if !matches!(&published, Ok(StagingOwnership::Released)) {
+        let _ = fs::remove_file(&temp);
+    }
     published?;
     sync_directory(parent)
         .map_err(|_| "The export was written but its folder could not be confirmed.".to_string())?;
@@ -1575,6 +1595,19 @@ fn staging_name(process: u32, sequence: u64) -> String {
     format!(".carbon-export-{process:x}-{sequence:x}.carbon-export-tmp")
 }
 
+/// Who owns the reserved staging entry after a publication attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StagingOwnership {
+    /// Publication left the entry at its staging pathname. This call still owns
+    /// that entry and must remove it, whether publication succeeded through a
+    /// hard link or failed.
+    Owned,
+    /// A replacement rename moved the entry onto the destination. The staging
+    /// pathname was released and may already name a file this call never
+    /// created, so it must not be unlinked.
+    Released,
+}
+
 /// Publish the finished temporary archive.
 ///
 /// With `replace`, one rename swaps in the new archive and leaves the previous
@@ -1583,7 +1616,14 @@ fn staging_name(process: u32, sequence: u64) -> String {
 /// overwritten. If the link cannot be created (for example on a filesystem
 /// without hard links), publication fails closed rather than falling back to a
 /// check-then-rename that could replace a concurrently created file.
-fn publish_export(temp: &Path, destination: &Path, replace: bool) -> Result<(), String> {
+///
+/// The returned [`StagingOwnership`] tells the caller whether the staging entry
+/// is still its own to remove or was consumed by the rename.
+fn publish_export(
+    temp: &Path,
+    destination: &Path,
+    replace: bool,
+) -> Result<StagingOwnership, String> {
     publish_export_with(temp, destination, replace, create_hard_link)
 }
 
@@ -1596,13 +1636,14 @@ fn publish_export_with(
     destination: &Path,
     replace: bool,
     link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), String> {
+) -> Result<StagingOwnership, String> {
     if replace {
         return replace_archive(temp, destination)
+            .map(|()| StagingOwnership::Released)
             .map_err(|_| "Could not publish the export file.".to_string());
     }
     match link(temp, destination) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(StagingOwnership::Owned),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Err("A file appeared at the chosen export path. Confirm replacement.".into())
         }
@@ -1643,12 +1684,7 @@ fn transient_replace_error(error: &std::io::Error) -> bool {
     }
 }
 
-fn write_archive(
-    plan: &ExportPlan,
-    instance: &Path,
-    file: File,
-    temp: &Path,
-) -> Result<(), String> {
+fn write_archive(plan: &ExportPlan, instance: &Path, file: File) -> Result<(), String> {
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
@@ -1691,8 +1727,10 @@ fn write_archive(
     }
     let file = zip.finish().map_err(|_| failed())?;
     file.sync_all().map_err(|_| failed())?;
-    drop(file);
-    let written = fs::metadata(temp).map_err(|_| failed())?;
+    // Measure the handle that just wrote and synced the archive, not the
+    // staging pathname: another writer with directory access could swap that
+    // entry once a path lookup is used.
+    let written = file.metadata().map_err(|_| failed())?;
     if written.len() > MAX_ARCHIVE {
         return Err("The export exceeds the 16 MiB archive limit.".into());
     }
@@ -1839,6 +1877,25 @@ pub fn review_export_file(path: &Path) -> Result<ExportReview, String> {
         return Err("Export exceeds the 16 MiB limit.".into());
     }
     review_export(&bytes)
+}
+
+#[cfg(test)]
+type StagingPeerHook = Box<dyn Fn(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    // Test-only seam invoked after publication and before staging cleanup.
+    // Thread-local so a concurrently running test never sees another test's
+    // hook, and compiled out of every non-test build.
+    static STAGING_PEER_HOOK: std::cell::RefCell<Option<StagingPeerHook>> =
+        const { std::cell::RefCell::new(None) };
+    static STAGING_PEER_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_staging_peer_hook(hook: Option<StagingPeerHook>) {
+    STAGING_PEER_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
 
 #[cfg(test)]
@@ -2788,6 +2845,36 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn staging_cleanup_does_not_delete_a_peer_file_after_replace_rename() {
+        let temp = instance();
+        let root = temp.path().join("instance");
+        let profile = profile();
+        let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+        let destination = temp.path().join("export.zip");
+        // Establish an initial destination so the replace=true path is taken.
+        write_export(&plan, &profile, &root, &destination, false).unwrap();
+        assert!(destination.exists());
+
+        set_staging_peer_hook(Some(Box::new(|staging| {
+            // A distinct synthetic file a peer creates at the staging pathname
+            // once the successful rename has freed it.
+            fs::write(staging, b"peer-owned-distinct").unwrap();
+            STAGING_PEER_PATH.with(|slot| *slot.borrow_mut() = Some(staging.to_path_buf()));
+        })));
+        let result = write_export(&plan, &profile, &root, &destination, true);
+        set_staging_peer_hook(None);
+
+        assert!(result.is_ok(), "{result:?}");
+        review_export(&fs::read(&destination).unwrap()).unwrap();
+        let peer = STAGING_PEER_PATH
+            .with(|slot| slot.borrow().clone())
+            .expect("the peer hook ran");
+        // Correct behavior: the peer-created file must remain untouched.
+        assert!(peer.exists(), "cleanup deleted a peer file");
+        assert_eq!(fs::read(&peer).unwrap(), b"peer-owned-distinct");
     }
 
     #[test]
