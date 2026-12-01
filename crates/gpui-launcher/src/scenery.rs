@@ -804,6 +804,37 @@ impl Render for SceneView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    fn solid(width: u32, height: u32, color: [u8; 4]) -> RenderImage {
+        let mut raw = Vec::with_capacity((width as usize * height as usize) * 4);
+        for _ in 0..width * height {
+            raw.extend_from_slice(&color);
+        }
+        let image = image::RgbaImage::from_raw(width, height, raw).unwrap();
+        RenderImage::new([image::Frame::new(image)])
+    }
+
+    fn frame_pack(frames: &[&[u8]]) -> Vec<u8> {
+        let mut pack = Vec::new();
+        pack.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        let mut offset = 0u32;
+        for frame in frames {
+            pack.extend_from_slice(&offset.to_le_bytes());
+            offset += frame.len() as u32;
+        }
+        pack.extend_from_slice(&offset.to_le_bytes());
+        for frame in frames {
+            pack.extend_from_slice(frame);
+        }
+        pack
+    }
+
+    fn table_word(pack: &mut [u8], index: usize, value: u32) {
+        let offset = 4 + index * 4;
+        pack[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
     #[test]
     fn late_decode_skips_stale_frames_and_spaces_the_next_presentation() {
         let due = Instant::now();
@@ -1040,5 +1071,426 @@ mod tests {
         assert_eq!(px(17, 0), px(17, 1));
         assert_eq!(px(17, 17), px(17, 16));
         assert!(px(17, 8)[0] > 40 && px(17, 8)[0] < 200);
+    }
+
+    #[test]
+    fn word_requires_a_complete_little_endian_prefix() {
+        let bytes = [1, 2, 3, 4, 0xaa];
+        assert_eq!(word(&bytes, 0), Some(0x0403_0201));
+        assert_eq!(word(&bytes, 1), Some(0xaa04_0302));
+        assert_eq!(word(&bytes, 2), None);
+        assert_eq!(word(&bytes, usize::MAX), None);
+        assert_eq!(word(&[], 0), None);
+    }
+
+    #[test]
+    fn frame_packs_accept_two_to_1024_frames_and_reject_out_of_range_counts() {
+        let minimum = frame_pack(&[b"a", b"b"]);
+        let frames = Frames::open(&minimum).unwrap();
+        assert_eq!(frames.count, 2);
+        assert_eq!(frames.at(0), Some(b"a".as_slice()));
+        assert_eq!(frames.at(1), Some(b"b".as_slice()));
+        assert_eq!(frames.at(2), None);
+        assert_eq!(frames.at(usize::MAX), None);
+
+        let payload: Vec<&[u8]> = (0..1024).map(|_| b"x".as_slice()).collect();
+        let maximum = frame_pack(&payload);
+        let frames = Frames::open(&maximum).unwrap();
+        assert_eq!(frames.count, 1024);
+        assert_eq!(frames.at(1023), Some(b"x".as_slice()));
+        assert_eq!(frames.at(1024), None);
+
+        let mut too_many = vec![0u8; 8];
+        too_many[..4].copy_from_slice(&1025u32.to_le_bytes());
+        assert!(Frames::open(&too_many).is_none());
+        for count in [0u32, 1] {
+            let mut pack = frame_pack(&[]);
+            pack[..4].copy_from_slice(&count.to_le_bytes());
+            assert!(Frames::open(&pack).is_none(), "{count}");
+        }
+    }
+
+    #[test]
+    fn frame_packs_reject_truncated_headers_and_corrupt_offsets() {
+        let pack = frame_pack(&[b"one", b"two"]);
+        for length in 0..pack.len() {
+            assert!(Frames::open(&pack[..length]).is_none(), "{length}");
+        }
+        assert!(Frames::open(&pack).is_some());
+
+        let mut nonzero_start = pack.clone();
+        table_word(&mut nonzero_start, 0, 1);
+        assert!(Frames::open(&nonzero_start).is_none());
+
+        for sentinel in [pack.len() as u32 - 1, pack.len() as u32 + 1] {
+            let mut mismatched = pack.clone();
+            table_word(&mut mismatched, 2, sentinel);
+            assert!(Frames::open(&mismatched).is_none(), "{sentinel}");
+        }
+
+        let mut trailing = pack.clone();
+        trailing.push(0);
+        assert!(Frames::open(&trailing).is_none());
+    }
+
+    #[test]
+    fn frame_packs_reject_empty_inverted_and_out_of_bounds_slices() {
+        let mut equal = frame_pack(&[b"aaaa", b"bbbb"]);
+        table_word(&mut equal, 1, 8);
+        let frames = Frames::open(&equal).unwrap();
+        assert_eq!(frames.at(0), Some(b"aaaabbbb".as_slice()));
+        assert_eq!(frames.at(1), None);
+
+        let mut beyond = frame_pack(&[b"aaaa", b"bbbb"]);
+        table_word(&mut beyond, 1, 12);
+        let frames = Frames::open(&beyond).unwrap();
+        assert_eq!(frames.at(0), None);
+        assert_eq!(frames.at(1), None);
+    }
+
+    #[test]
+    fn wind_indexes_stay_in_bounds_and_repeat_at_the_loop_seam() {
+        for count in [2usize, 3, 4, 5, 8, 1024] {
+            let frames = Frames {
+                table: &[],
+                images: &[],
+                count,
+            };
+            let cycle = (count - 1) * 2;
+            for step in 0..cycle * 3 + 5 {
+                assert_eq!(frames.index(step, true), step % count);
+                let backward = frames.index(step, false);
+                assert!(backward < count);
+                assert_eq!(backward, frames.index(step + cycle, false));
+            }
+            assert_eq!(frames.index(count, true), 0);
+            assert_eq!(frames.index(count * 7 + count - 1, true), count - 1);
+            assert_eq!(frames.index(0, false), 0);
+            assert_eq!(frames.index(count - 1, false), count - 1);
+            assert_eq!(frames.index(cycle, false), 0);
+            assert_eq!(frames.index(2 * cycle, false), 0);
+        }
+    }
+
+    #[test]
+    fn frame_deadline_aligns_to_the_cadence_and_never_underflows() {
+        let due = Instant::now();
+        for fps in 1..=60u8 {
+            let period = Duration::from_secs_f64(1. / f64::from(fps));
+            assert!(!period.is_zero(), "{fps}");
+            let lates = [
+                Duration::ZERO,
+                Duration::from_nanos(1),
+                period / 2,
+                period.saturating_sub(Duration::from_nanos(1)),
+                period,
+                period + Duration::from_nanos(1),
+                period * 3,
+                period * 3 + period / 3,
+                period * 500,
+            ];
+            for late in lates {
+                let now = due + late;
+                let skipped = late.as_nanos() / period.as_nanos();
+                let (aligned, advance) = frame_deadline(due, now, period);
+                assert_eq!(advance as u128, skipped + 1);
+                assert_eq!(aligned, due + period * skipped as u32);
+                assert!(aligned >= due && aligned <= now);
+                assert_eq!(
+                    aligned.saturating_duration_since(due).as_nanos() % period.as_nanos(),
+                    0
+                );
+
+                let (step, next) = after_present(usize::MAX - 1, due, now, period);
+                assert_eq!(step, (usize::MAX - 1).wrapping_add(skipped as usize));
+                assert_eq!(next, (aligned + period).max(now + period / 2));
+                let (plain, _) = after_present(7, due, now, period);
+                assert_eq!(plain, 7 + skipped as usize);
+            }
+        }
+
+        let period = Duration::from_millis(40);
+        let early = due - period;
+        assert_eq!(frame_deadline(due, early, period), (due, 1));
+        assert_eq!(after_present(4, due, early, period), (4, due + period));
+    }
+
+    #[test]
+    fn decode_refuses_empty_truncated_and_non_jpeg_assets() {
+        assert!(decode(&[]).is_none());
+        assert!(decode(b"\xff\xd8").is_none());
+        assert!(decode(b"not a jpeg").is_none());
+        assert!(decode(&[0u8; 1024]).is_none());
+        for view in Landscape::ALL {
+            let truncated = &view.0.poster[..view.0.poster.len().min(32)];
+            assert!(decode(truncated).is_none(), "{}", view.id());
+        }
+    }
+
+    #[test]
+    fn decode_preserves_grayscale_jpegs_through_the_image_fallback() {
+        use image::ImageEncoder;
+
+        let mut gray = Vec::with_capacity(64);
+        for y in 0..8u8 {
+            for x in 0..8u8 {
+                gray.push(x * 12 + y * 5);
+            }
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100)
+            .write_image(&gray, 8, 8, image::ExtendedColorType::L8)
+            .unwrap();
+        let mut reference = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap()
+            .into_rgba8();
+        for pixel in reference.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        let decoded = decode(&jpeg).unwrap();
+        assert_eq!(decoded.as_bytes(0), Some(reference.as_raw().as_slice()));
+    }
+
+    #[test]
+    fn corrupt_bundled_frame_packs_are_refused_as_a_whole() {
+        assert!(Frames::open(&[]).is_none());
+        assert!(Frames::open(&[0u8; 4096]).is_none());
+        for view in Landscape::ALL {
+            let Some(pack) = view.0.motion else {
+                continue;
+            };
+            assert!(Frames::open(pack).is_some(), "{}", view.id());
+            assert!(
+                Frames::open(&pack[..pack.len() - 1]).is_none(),
+                "{}",
+                view.id()
+            );
+            assert!(decode(view.0.poster).is_some(), "{}", view.id());
+        }
+    }
+
+    #[test]
+    fn blur_backdrop_bounds_tiny_and_extreme_sources_without_seams() {
+        for (width, height, expected_width, expected_height) in [
+            (1u32, 1u32, 3u32, 3u32),
+            (2, 1, 4, 3),
+            (121, 1, 122, 3),
+            (120, 1, 122, 3),
+            (1, 120, 3, 122),
+            (240, 3, 122, 3),
+            (480, 240, 122, 62),
+            (3, 240, 5, 242),
+        ] {
+            let source = solid(width, height, [32, 64, 128, 255]);
+            let blurred = blur_backdrop(&source).unwrap();
+            let size = blurred.size(0);
+            assert_eq!(
+                (u32::from(size.width), u32::from(size.height)),
+                (expected_width, expected_height),
+                "{width}x{height}"
+            );
+            let bytes = blurred.as_bytes(0).unwrap();
+            assert_eq!(bytes.len(), (expected_width * expected_height * 4) as usize);
+            assert!(bytes.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+
+            let stride = expected_width as usize * 4;
+            let bx = expected_width as usize - 2;
+            let by = expected_height as usize - 2;
+            let px = |x: usize, y: usize| -> &[u8] { &bytes[(y * stride + x * 4)..][..4] };
+            for y in 1..=by {
+                let row = y * stride;
+                assert_eq!(&bytes[row..row + 4], &bytes[row + 4..row + 8]);
+                let last = row + bx * 4;
+                assert_eq!(&bytes[last..last + 4], &bytes[last + 4..last + 8]);
+            }
+            for x in 0..expected_width as usize {
+                assert_eq!(px(x, 0), px(x, 1));
+                assert_eq!(
+                    px(x, expected_height as usize - 1),
+                    px(x, expected_height as usize - 2)
+                );
+            }
+            let interior = px(1, 1);
+            for y in 1..=by {
+                for x in 1..=bx {
+                    assert_eq!(px(x, y), interior);
+                }
+            }
+            let spread = |pixel: &[u8]| {
+                let (low, high) = pixel[..3]
+                    .iter()
+                    .fold((255u8, 0u8), |(low, high), &channel| {
+                        (low.min(channel), high.max(channel))
+                    });
+                high - low
+            };
+            assert!(spread(interior) > spread(&[32, 64, 128, 255]));
+        }
+    }
+
+    #[test]
+    fn blur_backdrop_refuses_zero_sized_sources() {
+        let empty = RenderImage::new([image::Frame::new(image::RgbaImage::new(0, 0))]);
+        assert!(blur_backdrop(&empty).is_none());
+    }
+
+    #[test]
+    fn catalog_lookup_is_exact_and_selection_stays_in_family_and_bounds() {
+        assert!(Landscape::ALL.len() >= 2);
+        let ids: BTreeSet<_> = Landscape::ALL.iter().map(|view| view.id()).collect();
+        assert_eq!(ids.len(), Landscape::ALL.len());
+        let families: BTreeSet<_> = Landscape::ALL.iter().map(|view| view.family()).collect();
+        assert!(families.len() >= 2);
+
+        assert!(Landscape::from_id("").is_none());
+        assert!(Landscape::from_id("not-a-landscape").is_none());
+        let first = Landscape::ALL[0].id();
+        assert!(Landscape::from_id(&first.to_uppercase()).is_none());
+        assert!(Landscape::from_id(&first[..first.len() - 1]).is_none());
+
+        for previous in Landscape::ALL {
+            for seed in 0..Landscape::ALL.len() as u128 * 3 {
+                let chosen = Landscape::shuffle(Some(*previous), seed);
+                assert!(Landscape::from_id(chosen.id()).is_some_and(|view| view == chosen));
+                assert_ne!(chosen.family(), previous.family());
+                assert_eq!(chosen.id(), Landscape::shuffle(Some(*previous), seed).id());
+            }
+        }
+        for seed in 0..Landscape::ALL.len() as u128 {
+            assert_eq!(
+                Landscape::shuffle(None, seed).id(),
+                Landscape::ALL[(seed % Landscape::ALL.len() as u128) as usize].id()
+            );
+        }
+    }
+
+    #[test]
+    fn shuffle_avoids_the_previous_family_and_falls_back_without_repeating() {
+        static ALPHA: Scene = Scene {
+            id: "alpha",
+            family: "shared",
+            name: "Alpha",
+            attribution: "Carbon",
+            poster: &[],
+            motion: None,
+            fps: 0,
+            forward: false,
+        };
+        static BETA: Scene = Scene {
+            id: "beta",
+            family: "shared",
+            name: "Beta",
+            attribution: "Carbon",
+            poster: &[],
+            motion: None,
+            fps: 0,
+            forward: false,
+        };
+        static GAMMA: Scene = Scene {
+            id: "gamma",
+            family: "other",
+            name: "Gamma",
+            attribution: "Carbon",
+            poster: &[],
+            motion: None,
+            fps: 0,
+            forward: false,
+        };
+        let catalog = [Landscape(&ALPHA), Landscape(&BETA), Landscape(&GAMMA)];
+        for previous in [None, Some(catalog[0]), Some(catalog[1]), Some(catalog[2])] {
+            for seed in 0..16u128 {
+                let chosen = Landscape::shuffle_in(&catalog, previous, seed);
+                assert!(catalog.iter().any(|view| view.id() == chosen.id()));
+                if let Some(previous) = previous {
+                    assert_ne!(chosen.family(), previous.family());
+                }
+                assert_eq!(
+                    chosen.id(),
+                    Landscape::shuffle_in(&catalog, previous, seed).id()
+                );
+            }
+        }
+
+        let shared = [Landscape(&ALPHA), Landscape(&BETA)];
+        for seed in 0..8u128 {
+            assert_eq!(
+                Landscape::shuffle_in(&shared, Some(shared[0]), seed).id(),
+                "beta"
+            );
+            assert_eq!(
+                Landscape::shuffle_in(&shared, Some(shared[1]), seed).id(),
+                "alpha"
+            );
+        }
+        let single = [Landscape(&GAMMA)];
+        assert_eq!(Landscape::shuffle_in(&single, None, 0).id(), "gamma");
+        assert_eq!(
+            Landscape::shuffle_in(&single, Some(single[0]), 9).id(),
+            "gamma"
+        );
+        for seed in 0..catalog.len() as u128 * 3 {
+            assert_eq!(
+                Landscape::shuffle_in(&catalog, None, seed).id(),
+                catalog[seed as usize % catalog.len()].id()
+            );
+        }
+    }
+
+    #[test]
+    fn source_credit_strips_only_the_renderer_suffix() {
+        static CREDITED: Scene = Scene {
+            id: "credited",
+            family: "fixture",
+            name: "Credited",
+            attribution: "World by Author. Rendered in Fabric 1.21.1 with Sodium.",
+            poster: &[],
+            motion: None,
+            fps: 0,
+            forward: false,
+        };
+        static PLAIN: Scene = Scene {
+            id: "plain",
+            family: "fixture",
+            name: "Plain",
+            attribution: "Plain world credit.",
+            poster: &[],
+            motion: None,
+            fps: 0,
+            forward: false,
+        };
+        assert_eq!(Landscape(&CREDITED).source_credit(), "World by Author");
+        assert_eq!(Landscape(&PLAIN).source_credit(), "Plain world credit.");
+
+        for view in Landscape::ALL {
+            let credit = view.source_credit();
+            assert!(!credit.is_empty(), "{}", view.id());
+            if view.attribution().contains(". Rendered in ") {
+                assert!(!credit.contains("Rendered in"), "{}", view.id());
+                assert!(credit.len() < view.attribution().len(), "{}", view.id());
+            } else {
+                assert_eq!(credit, view.attribution(), "{}", view.id());
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_playback_metadata_stays_within_the_supported_bounds() {
+        for view in Landscape::ALL {
+            assert!(!view.id().is_empty() && !view.name().is_empty());
+            assert!(!view.family().is_empty() && !view.attribution().is_empty());
+            assert!(view.0.poster.starts_with(&[0xff, 0xd8]), "{}", view.id());
+            let Some(pack) = view.0.motion else {
+                assert_eq!(view.0.fps, 0, "{}", view.id());
+                assert!(!view.0.forward, "{}", view.id());
+                continue;
+            };
+            assert!((1..=60).contains(&view.0.fps), "{}", view.id());
+            let frames = Frames::open(pack).unwrap();
+            assert!((2..=1024).contains(&frames.count), "{}", view.id());
+            for index in [0, frames.count / 2, frames.count - 1] {
+                let bytes = frames.at(index).unwrap();
+                assert!(bytes.starts_with(&[0xff, 0xd8]), "{} {index}", view.id());
+            }
+        }
     }
 }
