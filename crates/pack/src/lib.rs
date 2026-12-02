@@ -1,4 +1,5 @@
 //! Review and import a bounded client-side subset of Modrinth pack format v1.
+pub mod export;
 use carbon_profiles::{ImportedPack, Profile, VanillaVersion};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -54,27 +55,37 @@ struct Pack {
     overrides: BTreeMap<String, usize>,
 }
 
-fn valid_path(name: &str) -> bool {
+/// Windows refuses these stems regardless of extension, so archive members use the same rule.
+fn device_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    })
+}
+
+/// The single member-name policy shared by the Modrinth importer and the
+/// portable export: what Carbon can safely store and extract.
+///
+/// ASCII-only, a narrow character set, no device stems and no trailing dot or
+/// space per segment. This keeps names lexically consistent between the two
+/// formats; it does not make one archive format readable as the other.
+pub(crate) fn valid_path(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
         && name.is_ascii()
         && name.split('/').all(|part| {
-            let stem = part
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .trim_end()
-                .to_ascii_uppercase();
-            let device = matches!(
-                stem.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
-            ) || ["COM", "LPT"].iter().any(|prefix| {
-                stem.strip_prefix(prefix)
-                    .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
-            });
             !part.is_empty()
                 && !part.ends_with(['.', ' '])
-                && !device
+                && !device_name(part)
                 && part
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"._+- ()[]".contains(&c))
