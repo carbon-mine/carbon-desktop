@@ -59,7 +59,7 @@ Generated, never committed:
 - `.site-build/work/docs-site/src/generated/design-tokens.json` - parsed from the seeded token stylesheet.
 - `.site-build/site/docs/source.json` - build receipt for the checker.
 
-`version-index.json` carries `schema_version`, `repository`, `generated_from` (contract path and SHA-256), `channels.current` and a `versions` array with one entry: channel, display, full commit, route, `default: true`, and the list of page slugs that exist at the pin. `source.json` carries schema `carbon-desktop-docs-source/v1`, revision, channel, route, full `pinned_url`, `build_mode`, the tokens and fonts SHA-256 with `seed_verified`, and the screenshots commit and manifest name.
+`version-index.json` carries `schema_version`, `repository`, `generated_from` (contract path and SHA-256), `channels.current` and a `versions` array with one entry: channel, display, full commit, route, `default: true`, and the list of page slugs that exist at the pin. `source.json` carries schema `carbon-desktop-docs-source/v1`, `revision` (the full content pin from the contract), `deployment_revision` (the full captured deployment tip, present only on publication builds), channel, route, full `pinned_url`, `build_mode`, the tokens and fonts SHA-256 with `seed_verified`, and the screenshots commit and manifest name; a preview omits both revisions and sets `build_mode: preview`.
 
 ## User content tree and page list
 
@@ -114,23 +114,14 @@ Files: `docs/adr/0004-user-documentation-site.md`, `docs/user-docs-site-plan.md`
 
 Exit: anchors re-verified against `origin/main`; no workflow, source tree or generator added; no publication claimed.
 
-### S1 - Contract and pin validation
-
-Files:
-
-- `docs/site-source.json`
-- `scripts/build_site.py` (contract loading, schema validation, `--check-source`, `--print-tip` only)
-- `.gitignore` (add `/.site-build/` and `docs-site/src/generated/`)
-
-Exit: `python scripts/build_site.py --check-source` passes for the checked-in contract and fails for synthetic short-SHA, wrong-route, wrong-display, second-channel, unknown-key and missing-source-path inputs, exercised from `scripts/check_site.py` unit tests. The contract initially pins the merge commit of the slice that last changed `docs-site/`; see the fixed-point rule below.
-
-### S2 - Starlight shell
+### S1 - Starlight shell and initial source tree
 
 Files:
 
 - `docs-site/package.json`, `docs-site/package-lock.json`, `docs-site/tsconfig.json`
 - `docs-site/astro.config.mjs`
 - `docs-site/src/content.config.ts`
+- `docs-site/src/content/docs/index.mdx` (stub home page with `title`, `description` and `lifecycle: shipped`, replaced by the authored page in S3)
 - `docs-site/src/styles/custom.css`
 - `docs-site/src/components/SiteTitle.astro`
 - `docs-site/src/components/VersionBanner.astro`
@@ -140,11 +131,21 @@ Files:
 - `docs-site/public/brand-mark-dark.svg`
 - `docs-site/public/favicon.png`
 
-Exit: `npm ci` and `npm run build` succeed with `DOCS_BASE_PATH=/carbon-desktop/docs/`, `WEBSITE_BASE_PATH=/carbon-desktop/` and `WEBSITE_ORIGIN=https://carbon-mine.github.io`. The banner renders one `Current` label, one `data-site-commit` element holding the full SHA, and one pinned link. Asset URLs, canonical URLs and the search base stay inside the docs base. Brand marks are copies of the seeded SVGs, not new artwork.
+Exit: `npm ci` and `npm run build` succeed with `DOCS_BASE_PATH=/carbon-desktop/docs/`, `WEBSITE_BASE_PATH=/carbon-desktop/` and `WEBSITE_ORIGIN=https://carbon-mine.github.io`. The banner renders one `Current` label, one `data-site-commit` element and one pinned link from a synthetic SHA supplied for the smoke build; the contract and the real pin arrive in S2. Asset URLs, canonical URLs and the search base stay inside the docs base. Brand marks are copies of the seeded SVGs, not new artwork. This slice creates the initial `docs-site/` tree, including a tracked file under `docs-site/src/content/docs/`, so every source path named by the contract already exists at its merge commit.
+
+### S2 - Contract and pin validation
+
+Files:
+
+- `docs/site-source.json`
+- `scripts/build_site.py` (contract loading, schema validation, `--check-source`, `--print-tip` only)
+- `.gitignore` (add `/.site-build/` and `docs-site/src/generated/`)
+
+Exit: `python scripts/build_site.py --check-source` passes for the checked-in contract, which pins the merge commit of S1 - the first commit whose tree contains `docs-site/` - and fails with distinct messages for synthetic short-SHA, wrong-route, wrong-display, second-channel, unknown-key and missing-source-path contracts. The unit tests for those rejections are delivered with the checker in S5; S2 exercises them through `--check-source` so it does not depend on a file it has not created. Because S2 changes no published input, the pin still names the last commit that changed `docs-site/`; see the fixed-point rule in the ADR's Consequences.
 
 ### S3 - User content
 
-Files: every page in the table above, under `docs-site/src/content/docs/`.
+Files: every page in the table above, under `docs-site/src/content/docs/`, with `index.mdx` replacing the S1 stub.
 
 Exit: every page has `title`, `description` and `lifecycle`; every `limited` and `in-development` page renders `StatusNotice`; `in-development` pages are `noindex` and excluded from Pagefind; no page links to an unpublished internal route; no page describes Tauri as current; every mechanism claim cites a shipped path verified on `origin/main`; every page was read end to end by a reviewer other than the author.
 
@@ -163,10 +164,10 @@ Behaviour:
 3. Refuse when `git diff --quiet <pin> origin/main -- docs-site design-system` exits non-zero, with the message that a re-pin is required. A pin may lag only in files that do not affect the published site.
 4. Export `docs-site/` and `design-system/` with `git archive <commit>` into `.site-build/work/`; nothing is read from the working tree in pinned mode.
 5. Run `python design-system/verify_seed.py` inside the exported tree; abort on any failure.
-6. Write the generated version index, token JSON and `source.json` into the export; compute SHA-256 for the token and font stylesheets.
+6. Write the generated version index, token JSON and `source.json` into the export; compute SHA-256 for the token and font stylesheets. The receipt records `revision` from the contract, adds `deployment_revision` only when the publisher supplies the captured deployment SHA, and makes the banner name `revision` rather than the deployment tip.
 7. Run `npm ci --no-audit --no-fund` and `npm run build` with the base and origin environment, with telemetry disabled.
 8. Copy `dist/` to `.site-build/site/docs/`; write `sitemap.xml` under `docs/` with `lastmod` taken from the pinned commit date, excluding `404.html` and `noindex` pages.
-9. `--preview` builds the working tree instead, forces `build_mode: preview`, labels the banner "Unpublished preview", and makes `source.json` say so. A preview build can never satisfy the publication check.
+9. `--preview` builds the working tree instead, forces `build_mode: preview`, omits both revisions, labels the banner `Unpublished preview` with no `Pinned to <sha7>` claim, and makes `source.json` say so. A preview build can never satisfy the publication check.
 
 Exit: two consecutive builds from the same pin produce the same page set, the same `version-index.json` bytes and the same `source.json`. Exported pages contain no working-tree-only edit. Removing the pin, replacing it with `main`, or adding a docs change after the pin each fail with a distinct message.
 
@@ -176,7 +177,7 @@ File: `scripts/check_site.py`, stdlib only, `unittest.TestCase` classes, runnabl
 
 Unit tests build synthetic site trees in temporary directories and must cover at least:
 
-- contract acceptance and every rejection listed in S1;
+- contract acceptance and every rejection listed in S2;
 - index derives from the contract, including the page slug list;
 - `source.json` revision, pinned URL and route agree with the contract and the built banner;
 - every internal `href` and `src` resolves to a file or directory index under the docs base; a missing file, a path escaping the base, a `//` in a route and a link to a sibling site path all fail;
@@ -186,11 +187,11 @@ Unit tests build synthetic site trees in temporary directories and must cover at
 - the card file named by `og:image` exists, is PNG, and its IHDR is 1200x630, read with `struct` and no imaging library;
 - sitemap covers exactly the navigable pages, with valid `lastmod`, no duplicates and no `noindex` page;
 - a `404.html` exists and no page outside `/docs/` is produced;
-- the banner contains exactly one `data-site-commit` with the full 40-hex pin, exactly one `Pinned to <sha7>` anchor, and no channel other than `Current`;
+- the banner check branches on `build_mode` in `source.json`: a `preview` build shows `Unpublished preview`, omits `data-site-commit`, and makes no `Pinned to <sha7>` claim; a publication build has exactly one `data-site-commit` with the full 40-hex `revision`, exactly one `Pinned to <sha7>` anchor linking `${repository}/commit/<FULL_SHA>`, and no channel other than `Current`;
 - served `tokens.css` and `fonts.css` hashes equal the receipt and the pinned blobs;
-- leak scan: generated output contains no `docs/handoff`, `docs/owner-review`, `docs/discovery`, `docs/adr`, `docs/critical-review`, `docs/release-gates`, `docs/dev-`, `docs/implementation`, `docs/gpui-parity`, or `.artifacts/` path;
+- leak scan over site routes, internal `href`/`src` targets and exported file paths: reject `docs/handoff`, `docs/owner-review`, `docs/discovery`, `docs/adr`, `docs/critical-review`, `docs/release-gates`, `docs/dev-`, `docs/implementation`, `docs/gpui-parity`, or `.artifacts/`. Scan these three sources separately from absolute repository URLs, so a permitted `${repository}/blob/<pin>/...` or `/tree/<pin>/...` link to an internal document is accepted while the same path as a site route or exported file still fails;
 - secret scan: no `ghp_`, `github_pat_`, `Bearer `, `BEGIN PRIVATE KEY`, `client_id=`, `C:\Users\`, `/home/`, `%APPDATA%`, `\AppData\`, device-code shaped strings, UUID-shaped account or instance identifiers paired with a name, or email addresses, outside an allowlist of documentation examples;
-- `--assemble-root` mode: the artifact root holds exactly the manifest's PNG files, `manifest.json` and `docs/`; missing, renamed, extra or oversized files fail; `manifest.json` commit equals `source.json` revision;
+- `--assemble-root` mode: the artifact root holds exactly the manifest's PNG files, `manifest.json` and `docs/`; missing, renamed, extra or oversized files fail; `manifest.json.commit` equals `source.json.deployment_revision` (the captured tip), while `source.json.revision` is the content pin named by the banner. The two SHAs may differ only after a pin-only merge, and the build gate must already have proved `git diff --quiet <revision> <deployment_revision> -- docs-site design-system`, so identical published trees are accepted without requiring the manifest commit to equal the content pin;
 - every `in-development` page contains the not-shipped notice and no instructions presented as available.
 
 Exit: `python scripts/check_site.py` passes on the built site, `python scripts/check_site.py --dist .site-build/site/docs` passes on the exported directory, and `python scripts/check_site.py --assemble-root .site-build/pages` passes on a locally assembled artifact. Each negative test fails for its stated reason.
@@ -207,13 +208,13 @@ Exit: every page declares the same absolute PNG with a `?v=` cache token; the co
 
 ### S7 - Pull request validation
 
-File: `.github/workflows/docs-site.yml` (`verify` job only).
+File: `.github/workflows/docs-site.yml` (an always-present `gate` job and a path-conditional `verify` job).
 
-Triggers: `pull_request` on `main` for `docs-site/**`, `docs/site-source.json`, `scripts/build_site.py`, `scripts/check_site.py`, `design-system/**`, `.github/workflows/docs-site.yml`; `workflow_dispatch`.
+Triggers: `pull_request` on `main` for every pull request, with no workflow-level `paths` filter, plus `workflow_dispatch`. The `gate` job runs on every trigger and exposes the path condition as an output; `verify` depends on `gate` and runs only when the pull request changes `docs-site/**`, `docs/site-source.json`, `scripts/build_site.py`, `scripts/check_site.py`, `design-system/**`, or `.github/workflows/docs-site.yml`. A path-filtered required workflow never starts for an unrelated pull request, so `gate` - not `verify` - is the required check and reports success when `verify` is skipped.
 
-Steps: pinned `actions/checkout`, pinned `actions/setup-node` at 24.22.1, `npm ci --prefix docs-site`, `python scripts/check_site.py` unit tests, `python scripts/build_site.py --preview`, `python scripts/check_site.py --dist .site-build/site/docs`, artifact upload of the preview for review. No Pages permission, no deploy, no pin claim. Path filters keep the job off unrelated Rust changes.
+Steps: `gate` evaluates the path condition without building; `verify` uses pinned `actions/checkout`, pinned `actions/setup-node` at 24.22.1, `npm ci --prefix docs-site`, `python scripts/check_site.py` unit tests, `python scripts/build_site.py --preview`, `python scripts/check_site.py --dist .site-build/site/docs`, and artifact upload of the preview for review. No Pages permission, no deploy, no pin claim.
 
-Exit: the workflow is required on the default branch; a docs-only pull request never builds Rust; a preview build is visibly labelled and its `source.json` says `preview`.
+Exit: the `gate` check is required on the default branch and reports success for every pull request, including Rust-only changes; a docs-only pull request runs `verify` and never builds Rust; a preview build is visibly labelled and its `source.json` says `preview` with no pin claim.
 
 ### S8 - Assembly and the single deployer
 
@@ -226,18 +227,18 @@ Files:
 
 One deployer, one artifact. In the same pull request: the documentation workflow gains the deploy job and the screenshot workflow stops deploying. Any split leaves a window where a screenshot deployment erases `/docs/`.
 
-`publish` runs on `workflow_run` completion of `README screenshots` on `main`, or on `workflow_dispatch`:
+`publish` runs on `workflow_run` completion of `README screenshots` on `main`, or on `workflow_dispatch` with a required `screenshot_run_id` input naming an existing `README screenshots` run. On dispatch, resolve that run through the API first and use it in place of the `workflow_run` trigger for every step below, so manual recovery applies the same checks and downloads the same named artifact.
 
-1. Require the triggering run's conclusion `success`, event `push`, branch `main` and a 40-hex `head_sha`.
+1. Resolve the triggering run (from the `workflow_run` event, or from `screenshot_run_id` on dispatch) and require conclusion `success`, event `workflow_run`, head branch `main`, and a 40-hex `head_sha`. The deployable main-branch capture is itself triggered by a completed `Desktop CI` run, so the screenshot run's event is `workflow_run`, not `push`; step 3 verifies the originating `Desktop CI` push separately. Reject a missing, failed or wrong-event run.
 2. Check out that exact SHA and require it to equal the tip of `origin/main`.
-3. Re-verify through the API that the same SHA has a successful `Desktop CI` push run, as the screenshot workflow does today.
-4. Download `readme-screenshots-<sha>` from the triggering run with `gh run download`, using `actions: read` and a scoped token, then verify every PNG against the complete public manifest schema (`id`, file, alt, width, height, bytes, sha256). Reject unexpected schema changes unless deliberately versioned.
-5. Build the docs from the pin and require `git diff --quiet <pin> <sha> -- docs-site design-system`.
+3. Re-verify through the API that the `Desktop CI` run that triggered the screenshot run has event `push`, conclusion `success` and `head_sha` equal to that SHA, matching the screenshot workflow's own gate.
+4. Download `readme-screenshots-<sha>` from the resolved run with `gh run download`, using `actions: read` and a scoped token, then verify every PNG against the complete public manifest schema (`id`, file, alt, width, height, bytes, sha256). Reject unexpected schema changes unless deliberately versioned.
+5. Build the docs from the contract pin, pass the resolved capture SHA as `deployment_revision`, and require `git diff --quiet <pin> <sha> -- docs-site design-system`, so a pin-only lag is accepted only when the published trees are identical.
 6. Assemble `.site-build/pages/`: screenshot PNG files and `manifest.json` at the root, the documentation under `docs/`, nothing else.
 7. `python scripts/check_site.py --assemble-root .site-build/pages` and the full docs check.
 8. Upload the Pages artifact and deploy with `actions/deploy-pages` in the `github-pages` environment. The job carries `group: carbon-desktop-pages`, `cancel-in-progress: false`.
 
-`deploy` re-checks the tip of `main` immediately before publishing, then fetches `/docs/`, `/docs/source.json`, `/docs/version-index.json`, the three PNG URLs and `manifest.json`, and fails when the banner commit, the receipt and the manifest disagree. Every shared artifact, including a future homepage or design-system build, must use the same `carbon-desktop-pages` group; no nested group and no self-dispatch.
+`deploy` re-checks the tip of `main` immediately before publishing, then fetches `/docs/`, `/docs/source.json`, `/docs/version-index.json`, the three PNG URLs and `manifest.json`, and fails when the banner commit, `source.json.revision`, `source.json.deployment_revision` and the manifest `commit` disagree with the pin and the captured tip; the manifest may name a pin-only tip ahead of the banner's content pin only when the two published trees match. Every shared artifact, including a future homepage or design-system build, must use the same `carbon-desktop-pages` group; no nested group and no self-dispatch.
 
 Exit: exactly one workflow in the repository declares `pages: write`; a screenshot capture failure blocks publication and writes nothing; a moved `main` refuses the deploy; the root still serves the three PNGs and `manifest.json` and still has no `index.html`; `/docs/` is reachable and every README image URL is unchanged.
 
@@ -252,7 +253,7 @@ Runbook: after reviewing the site against a green `main` commit, open a pull-req
 - Generated output, npm trees and assembled Pages artifacts exist only under `.site-build/`, which is git-ignored. `git status` must stay clean after a build except for the two authored files of the current slice.
 - No credentials or personal data: no Microsoft client IDs, tokens, device codes, refresh credentials, account UUIDs, names, instance IDs, personal library paths, screenshots of a personal library, or absolute user paths. Documentation examples use placeholders and synthetic fixtures only.
 - Only claim shipped behaviour. Every page carries a lifecycle; `limited` pages state their bounds and `in-development` pages state that the feature is unavailable and are excluded from search and crawlers.
-- Internal documents are not published and are not reachable as site routes. Only `docs-site/src/content/docs` is exported; the checker scans built output for internal paths.
+- Internal documents are not published and are not reachable as site routes. Only `docs-site/src/content/docs` is exported; the checker scans site routes, internal `href`/`src` targets and exported files for internal paths, and handles permitted absolute repository links to internal documents as a separate case so they do not fail the build.
 - A documentation content change does not alter the screenshot workflow, its manifest schema or the published root layout. The single-deployment change in S8 is the only workflow edit, and it removes a deployment rather than changing what is captured.
 - No telemetry, analytics, third-party scripts, remote fonts, or cookies. The site is static HTML, CSS and JS built from this repository.
 - Images are synthetic fixtures or deliberately selected, reviewed screenshots; never a personal library, save, account window, or device code.
@@ -274,14 +275,14 @@ Every row is unrun. Replace a cell only with a command, job or native observatio
 | A07 | Every `#fragment`, including cross-page anchors, resolves | checker anchor tests | Pending (Not Run) |
 | A08 | No generated page contains an internal documentation path | checker leak scan | Pending (Not Run) |
 | A09 | No secret, credential or personal-data pattern is published | checker secret scan and reviewer checklist | Pending (Not Run) |
-| A10 | Banner shows `Current`, one full-SHA marker and `Pinned to <sha7>` linking `/commit/<FULL_SHA>` | checker banner tests on every page | Pending (Not Run) |
+| A10 | Publication banners show `Current`, one full-SHA marker and `Pinned to <sha7>` linking `/commit/<FULL_SHA>`; previews claim no pin | checker banner tests on every page, branched on `source.json.build_mode` | Pending (Not Run) |
 | A11 | Social metadata is complete and the card is an existing 1200x630 PNG with a cache token | checker metadata and IHDR tests | Pending (Not Run) |
 | A12 | Sitemap matches navigable pages, excludes `noindex` and 404, and has a pinned-commit `lastmod` | checker sitemap tests | Pending (Not Run) |
 | A13 | `limited` and `in-development` pages render their notice; unshipped pages are not indexed or searchable | checker lifecycle tests and built HTML inspection | Pending (Not Run) |
 | A14 | Design tokens publish only after `design-system/verify_seed.py` passes, and served hashes match the pin | build failure test plus checker hash comparison | Pending (Not Run) |
-| A15 | PR workflow builds and checks without deploying or claiming a pin | `Documentation site` pull-request run | Pending (Not Run) |
+| A15 | PR workflow builds and checks without deploying or claiming a pin; the always-present gate reports success on a Rust-only PR | `Documentation site` `gate` and `verify` runs on a docs-only and a Rust-only pull request | Pending (Not Run) |
 | A16 | Assembled artifact root holds only the manifest PNGs, `manifest.json` and `docs/` | `python scripts/check_site.py --assemble-root .site-build/pages` | Pending (Not Run) |
-| A17 | Manifest commit, receipt revision and banner commit are the same full SHA | checker assembly comparison | Pending (Not Run) |
+| A17 | Manifest commit equals the receipt's `deployment_revision`, and the banner names `revision`; they differ only for an accepted pin-only lag with identical published trees | checker assembly comparison plus the pin-to-tip `git diff --quiet` gate | Pending (Not Run) |
 | A18 | Exactly one workflow holds Pages permission; the shared group is non-cancelling | workflow inspection and a concurrent-run test | Pending (Not Run) |
 | A19 | A failed capture blocks publication with zero Pages writes | induce a capture failure on a scratch branch in this repository | Pending (Not Run) |
 | A20 | A moved `main` refuses the deploy at the final gate | simulate a newer commit between build and deploy | Pending (Not Run) |
@@ -292,7 +293,7 @@ Every row is unrun. Replace a cell only with a command, job or native observatio
 | A25 | Search returns only published, navigable pages under `/docs/` | built preview and published search | Pending (Not Run) |
 | A26 | Canonical, `og:url`, sitemap and search URLs stay inside `/carbon-desktop/docs/` | checker plus published metadata inspection | Pending (Not Run) |
 | A27 | Re-pin changes only the commit field and publishes that exact SHA | runbook rehearsal on a scratch branch | Pending (Not Run) |
-| A28 | The new check is required on the default branch and `Desktop CI Gate` still passes | repository settings review and a full PR run | Pending (Not Run) |
+| A28 | The always-present `gate` check is required on the default branch and `Desktop CI Gate` still passes | repository settings review and a full PR run | Pending (Not Run) |
 
 ## Verified anchors for this slice
 
