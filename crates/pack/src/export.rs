@@ -527,12 +527,13 @@ impl SourceDir {
                     }
                     return Ok((entries, false));
                 }
-                // SAFETY: `found` is a valid `dirent` owned by the stream until
-                // its next call, and `d_name` is a fixed array inside it.
-                let dirent = unsafe { &*found };
-                // Bounded by the record's own array, so a name that were ever
-                // unterminated could not read past the dirent either.
-                let Some(name) = dirent_name(&dirent.d_name) else {
+                // SAFETY: `found` is the record the stream returned and owns
+                // until its next call. A record can be shorter than
+                // `libc::dirent`, so only the address of the `d_name` field is
+                // formed, with `&raw const`, and the name is copied out before
+                // the next call can reuse the stream's buffer. No reference to
+                // the whole record or the whole array is created.
+                let Some(name) = (unsafe { dirent_name(&raw const (*found).d_name) }) else {
                     return Err(Reason::UnreadableEntry);
                 };
                 if name == b"." || name == b".." {
@@ -684,16 +685,17 @@ fn open_reason(error: std::io::Error) -> Reason {
 /// unverifiable end as a complete listing.
 #[cfg(unix)]
 fn errno_slot() -> *mut libc::c_int {
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "emscripten",
-        target_os = "l4re"
-    ))]
+    #[cfg(any(target_os = "linux", target_os = "emscripten", target_os = "l4re"))]
     {
         // SAFETY: the platform's errno accessor returns the calling thread's
         // slot, which stays valid until that thread exits.
         unsafe { libc::__errno_location() }
+    }
+    // Bionic, unlike glibc, exports its thread's errno slot as `__errno`.
+    #[cfg(target_os = "android")]
+    {
+        // SAFETY: as above: this is the platform's errno accessor.
+        unsafe { libc::__errno() }
     }
     #[cfg(any(
         target_os = "macos",
@@ -715,7 +717,6 @@ fn errno_slot() -> *mut libc::c_int {
     }
     #[cfg(not(any(
         target_os = "linux",
-        target_os = "android",
         target_os = "emscripten",
         target_os = "l4re",
         target_os = "macos",
@@ -733,18 +734,35 @@ fn errno_slot() -> *mut libc::c_int {
     }
 }
 
-/// The NUL-terminated name inside a `dirent`, bounded by its own array.
+/// Copy the NUL-terminated name at a `dirent`'s `d_name` field address.
 ///
 /// `readdir` returns the record itself, unlike the deprecated `readdir_r`'s
-/// caller-supplied buffer, but the scan still stops at the end of `d_name` so a
-/// record without a terminator is refused instead of read past.
+/// caller-supplied buffer, and that record can be shorter than a full
+/// `libc::dirent`. The caller therefore takes the field address with
+/// `&raw const` instead of forming a reference to the whole record or to the
+/// whole array. The scan stops at the first NUL and at the array's own bound, so
+/// a record without a terminator is refused instead of read past, and the bytes
+/// are copied so the caller never keeps a pointer into the stream's buffer
+/// across a `readdir` call.
+///
+/// # Safety
+///
+/// `name` must point at the `d_name` array of a record returned by the most
+/// recent `readdir` call on a stream that has not been read again, so its bytes
+/// stay valid until this function returns.
 #[cfg(unix)]
-fn dirent_name(name: &[libc::c_char]) -> Option<&[u8]> {
-    // SAFETY: `c_char` and `u8` are one byte each and every bit pattern of a
-    // byte array is a valid `u8` slice.
-    let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr().cast::<u8>(), name.len()) };
-    let end = bytes.iter().position(|byte| *byte == 0)?;
-    Some(&bytes[..end])
+unsafe fn dirent_name<const N: usize>(name: *const [libc::c_char; N]) -> Option<Vec<u8>> {
+    let bytes = name.cast::<u8>();
+    for len in 0..N {
+        // SAFETY: the caller guarantees `bytes` addresses the record's own
+        // `d_name` array, and `len` stays below that array's declared length.
+        if unsafe { bytes.add(len).read() } == 0 {
+            // SAFETY: the first `len` bytes were just read from the same array
+            // and every bit pattern is a valid `u8`.
+            return Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -1895,12 +1913,7 @@ pub fn write_export(
     if opened != plan.root {
         return Err("The instance folder changed after the preview. Preview again.".into());
     }
-    let (temp, file) = reserve_temp(parent, destination)?;
-    let staging = Staging {
-        path: temp,
-        identity: handle_identity(&file)
-            .map_err(|_| "Could not start the export file.".to_string())?,
-    };
+    let (staging, file) = reserve_temp(parent, destination)?;
     if let Err(error) = write_archive(plan, &root, file) {
         staging.remove();
         return Err(error);
@@ -1966,7 +1979,11 @@ impl Staging {
 /// writer, so nothing pre-existing is removed, reused or truncated here. A
 /// candidate that names the chosen destination is skipped so staging never
 /// writes at the final pathname.
-fn reserve_temp(parent: &Path, destination: &Path) -> Result<(PathBuf, File), String> {
+///
+/// Identity acquisition happens here rather than in the caller so the
+/// reservation owns its entry from the moment `create_new` succeeds: a lookup
+/// failure discards the created file instead of leaking it.
+fn reserve_temp(parent: &Path, destination: &Path) -> Result<(Staging, File), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     reserve_temp_with(parent, destination, std::process::id(), || {
@@ -1979,7 +1996,7 @@ fn reserve_temp_with(
     destination: &Path,
     process: u32,
     mut next_sequence: impl FnMut() -> u64,
-) -> Result<(PathBuf, File), String> {
+) -> Result<(Staging, File), String> {
     for _ in 0..16 {
         let name = staging_name(process, next_sequence());
         if destination
@@ -1990,12 +2007,44 @@ fn reserve_temp_with(
         }
         let temp = parent.join(&name);
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => return Ok((temp, file)),
+            Ok(file) => {
+                // `create_new` created this entry and this call has not renamed
+                // or unlinked it, so a reservation that cannot be identified is
+                // still this call's to discard rather than leak.
+                let Some(identity) = handle_identity(&file).ok() else {
+                    discard_reserved(&temp, &file);
+                    return Err("Could not start the export file.".into());
+                };
+                return Ok((
+                    Staging {
+                        path: temp,
+                        identity,
+                    },
+                    file,
+                ));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err("Could not start the export file.".into()),
         }
     }
     Err("Could not reserve a temporary export file.".into())
+}
+
+/// Discard a reservation whose identity could not be established.
+///
+/// The entry belongs to this call because `create_new` created the name and
+/// nothing has released it since, so it is removed instead of leaking and
+/// making a retry accumulate empty staging files. The unlink stays verified:
+/// the name is removed only while it resolves to the exact file this call
+/// created, so a pathname a peer substituted is left in place. When that cannot
+/// be proven, nothing is unlinked.
+fn discard_reserved(path: &Path, file: &File) {
+    let (Ok(opened), Ok(named)) = (handle_identity(file), path_identity(path)) else {
+        return;
+    };
+    if opened == named {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn staging_name(process: u32, sequence: u64) -> String {
@@ -3552,23 +3601,53 @@ mod tests {
         let destination = temp.path().join("export.zip");
         let (first, first_file) = reserve_temp(temp.path(), &destination).unwrap();
         let (second, second_file) = reserve_temp(temp.path(), &destination).unwrap();
-        assert_ne!(first, second);
-        assert!(first.exists());
-        assert!(second.exists());
+        assert_ne!(first.path, second.path);
+        assert!(first.path.exists());
+        assert!(second.path.exists());
         // The staging name never embeds the destination, so it stays short even
         // when the chosen destination component is legal but long.
-        for path in [&first, &second] {
+        for path in [&first.path, &second.path] {
             assert!(path.file_name().unwrap().len() <= 64, "{path:?}");
         }
         let error = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&first)
+            .open(&first.path)
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         drop((first_file, second_file));
-        fs::remove_file(first).unwrap();
-        fs::remove_file(second).unwrap();
+        fs::remove_file(first.path).unwrap();
+        fs::remove_file(second.path).unwrap();
+    }
+
+    // Reservation takes cleanup ownership at `create_new`, before the identity
+    // is recorded. A reservation whose identity lookup failed is discarded, but
+    // only while the name still resolves to the file this call created, so a
+    // peer-substituted pathname survives.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_unidentified_reservation_is_discarded_only_while_it_is_ours() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("export.zip");
+
+        let (staged, file) = reserve_temp(temp.path(), &destination).unwrap();
+        let path = staged.path.clone();
+        discard_reserved(&path, &file);
+        assert!(!path.exists(), "the unidentified reservation is removed");
+
+        let (staged, file) = reserve_temp(temp.path(), &destination).unwrap();
+        let path = staged.path.clone();
+        let peer = temp.path().join("peer-source");
+        fs::write(&peer, b"peer-owned").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&peer, &path).unwrap();
+        discard_reserved(&path, &file);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"peer-owned",
+            "discard deleted a substituted file"
+        );
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -3583,13 +3662,13 @@ mod tests {
             current
         })
         .unwrap();
-        assert_ne!(staged, destination);
+        assert_ne!(staged.path, destination);
         assert!(
             !destination.exists(),
             "staging must not create the chosen destination"
         );
         drop(file);
-        fs::remove_file(staged).unwrap();
+        fs::remove_file(staged.path).unwrap();
     }
 
     #[test]
