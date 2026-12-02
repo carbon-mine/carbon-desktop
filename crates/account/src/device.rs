@@ -593,8 +593,11 @@ fn expires_at(started: Instant, seconds: u64) -> Result<Instant, AccountError> {
 fn allowed_browser_url(value: &str) -> Result<String, AccountError> {
     let url = Url::parse(value).map_err(|_| AccountError::InvalidResponse)?;
     if url.scheme() == "https"
-        && matches!(url.host_str(), Some("microsoft.com" | "www.microsoft.com"))
-        && url.path() == "/devicelogin"
+        && matches!(
+            (url.host_str(), url.path()),
+            (Some("microsoft.com" | "www.microsoft.com"), "/devicelogin")
+                | (Some("www.microsoft.com"), "/link")
+        )
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()

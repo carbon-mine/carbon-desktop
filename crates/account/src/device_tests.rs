@@ -386,6 +386,24 @@ fn unknown_entitlement_or_missing_profile_never_returns_an_account() {
 }
 
 #[test]
+fn device_challenge_accepts_microsoft_link_route() {
+    let uri = "https://www.microsoft.com/link";
+    let fixture = Fixture::new([reply(
+        "device",
+        200,
+        json!({
+            "device_code": DEVICE_CODE,
+            "user_code": "ABCDEFGH",
+            "verification_uri": uri,
+            "expires_in": 900,
+            "interval": 5,
+        }),
+    )]);
+    assert_eq!(fixture.begin().challenge().verification_uri, uri);
+    fixture.complete();
+}
+
+#[test]
 fn browser_target_stays_with_microsoft_and_excludes_parameters() {
     for address in [
         "https://microsoft.com.evil.test/devicelogin",
@@ -395,6 +413,9 @@ fn browser_target_stays_with_microsoft_and_excludes_parameters() {
         "https://microsoft.com/devicelogin#where",
         "http://www.microsoft.com/devicelogin",
         "https://microsoft.com/different",
+        "https://www.microsoft.com/link?code=misdirection",
+        "https://www.microsoft.com/link/another-page",
+        "https://microsoft.com.evil.test/link",
     ] {
         assert_eq!(
             allowed_browser_url(address),
