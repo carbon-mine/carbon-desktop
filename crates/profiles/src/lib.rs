@@ -1,4 +1,5 @@
 //! Personal vanilla launch preferences. Profile display names never become paths.
+mod content;
 mod folder;
 mod folders;
 pub mod icons;
@@ -8,6 +9,10 @@ mod storage;
 mod targets;
 pub mod validation;
 pub mod world_preview;
+pub use content::{
+    content_inventory, ContentCategory, ContentEntry, ContentEntryKind, ContentFolder,
+    ContentFolderState, ContentInventory, ContentRootState,
+};
 pub use folder::open_game_folder;
 pub use folders::{
     change_folders, folders, FolderAction, FolderEntry, FolderMember, FolderScope, FolderSnapshot,
