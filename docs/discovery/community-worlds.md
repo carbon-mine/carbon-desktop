@@ -61,7 +61,7 @@ endpoints.
    partial errors, offline startup, keyboard focus and narrow layout. Verify
    no response or image cache survives closing the view or restarting.
 3. **CDESK-125 — Play.** Resolve exact edition, world archive, game and loader
-   versions, Java, required mods, packs and supported settings. Review unknown
+   versions, Java, required mods, packs and supported settings. Block Play when the required Java runtime cannot be used. Review unknown
    dependencies or versions before acting. Reuse existing acquisition,
    [pack dependency](../pack-dependencies.md) and [world transfer](../worlds.md)
    services. Validate archive limits, supported save shape, path containment
