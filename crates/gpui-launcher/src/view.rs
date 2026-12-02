@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 use super::*;
+use crate::layout::{CONTEXT_WIDTH, LayoutStage, layout_stage, main_column_width};
 use accesskit::Role;
 use carbon_profiles::{FolderMember, MemberResolution};
 use carbon_runtime::RuntimeStatus;
@@ -37,6 +38,28 @@ fn content_fade(body: AnyElement, opacity: f32) -> AnyElement {
         .when(opacity < 1.0, |wrapper| wrapper.opacity(opacity))
         .child(body)
         .into_any_element()
+}
+/// Below this main-column width the instance task row stacks its action under
+/// the copy. It is independent of where the context column sits.
+const TASK_STACK_MIN_WIDTH: f32 = 620.;
+/// The resolved library stage and the width left for the main detail column.
+#[derive(Clone, Copy)]
+struct StagedDetail {
+    stage: LayoutStage,
+    main_width: f32,
+}
+
+impl StagedDetail {
+    /// Context is beside the main detail only in the wide split.
+    fn context_below(self) -> bool {
+        self.stage != LayoutStage::Wide
+    }
+
+    /// A single-pane detail keeps the original stacked task row even when its
+    /// width alone would fit the inline form.
+    fn stack_task(self) -> bool {
+        self.stage == LayoutStage::Single || self.main_width < TASK_STACK_MIN_WIDTH
+    }
 }
 /// Shown instead of the backing instance's Play control when an instance is
 /// embedded in a world detail. The staged foundation must never present the
@@ -877,7 +900,7 @@ impl Launcher {
         &self,
         p: Palette,
         narrow: bool,
-        stack_targets: bool,
+        staged_detail: StagedDetail,
         detail_opacity: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -1033,7 +1056,7 @@ impl Launcher {
                                 profile,
                                 p,
                                 narrow,
-                                stack_targets,
+                                staged_detail,
                                 detail_opacity,
                                 true,
                                 cx,
@@ -1053,7 +1076,7 @@ impl Launcher {
             }
         } else if let Some(profile) = self.selected_profile() {
             let detail = self.accessibility.group(
-                self.personal_detail(profile, p, narrow, stack_targets, detail_opacity, false, cx),
+                self.personal_detail(profile, p, narrow, staged_detail, detail_opacity, false, cx),
                 format!("profile-{}", profile.id),
                 &profile.name,
                 Role::Group,
@@ -1279,7 +1302,7 @@ impl Launcher {
         profile: &Profile,
         p: Palette,
         narrow: bool,
-        stack_targets: bool,
+        staged_detail: StagedDetail,
         detail_opacity: f32,
         world_backing: bool,
         cx: &Context<Self>,
@@ -1488,6 +1511,8 @@ impl Launcher {
             )
         });
         let show_world = self.tab == Tab::Overview && !world_backing;
+        let stack_task = staged_detail.stack_task();
+        let context_below = staged_detail.context_below();
         let main = {
             let task = row()
                 .id("profile-task")
@@ -1501,7 +1526,7 @@ impl Launcher {
                 .focus(|style| style.border_color(p.accent))
                 .px_4()
                 .py_4()
-                .when(stack_targets, |layout| layout.flex_col())
+                .when(stack_task, |layout| layout.flex_col())
                 .child(
                     col()
                         .min_w_0()
@@ -1702,15 +1727,22 @@ impl Launcher {
         };
         let body: AnyElement = match self.tab {
             Tab::Overview => {
-                let side = self.target_stack(profile, p, stack_targets, cx);
-                div()
-                    .flex()
-                    .items_start()
-                    .min_w_0()
-                    .when(stack_targets, |layout| layout.flex_col())
-                    .child(main.flex_1().min_w_0())
-                    .child(side)
-                    .into_any_element()
+                let side = self.target_stack(profile, p, context_below, cx);
+                if context_below {
+                    col()
+                        .min_w_0()
+                        .child(main)
+                        .child(side)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_start()
+                        .min_w_0()
+                        .child(main.flex_1().min_w_0())
+                        .child(side)
+                        .into_any_element()
+                }
             }
             Tab::Storage => main.into_any_element(),
             Tab::Settings => col()
@@ -2138,7 +2170,7 @@ impl Launcher {
         &self,
         profile: &Profile,
         p: Palette,
-        narrow: bool,
+        below: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         if profile.server_address.is_some() {
@@ -2146,10 +2178,10 @@ impl Launcher {
             return div().into_any_element();
         }
         let mut stack = col().flex_none().gap_3().px_3().py_4();
-        stack = if narrow {
+        stack = if below {
             stack.w_full()
         } else {
-            stack.w(px(264.))
+            stack.w(px(CONTEXT_WIDTH))
         };
         let panel = match self.targets.get(&profile.id) {
             Some(TargetsState::Ready(snapshot)) => {
@@ -2728,6 +2760,12 @@ impl Render for Launcher {
         }
         self.frame_ready(window);
         let narrow = is_narrow(window);
+        let content_width = f32::from(window.viewport_size().width);
+        let stage = layout_stage(content_width, self.rail_width);
+        let staged_detail = StagedDetail {
+            stage,
+            main_width: main_column_width(content_width, self.rail_width, stage),
+        };
         let account = self.account.read(cx);
         let account_name = account.active_account().map(|active| active.name.clone());
         let have_detail = if self.review {
@@ -2790,13 +2828,7 @@ impl Render for Launcher {
                     body.child(self.sidebar(p, narrow, cx))
                 })
                 .when(!narrow || self.show_detail, |body| {
-                    body.child(self.workspace(
-                        p,
-                        narrow,
-                        narrow || f32::from(window.viewport_size().width) - self.rail_width < 620.,
-                        detail_opacity,
-                        cx,
-                    ))
+                    body.child(self.workspace(p, narrow, staged_detail, detail_opacity, cx))
                 })
                 .into_any_element()
         };

@@ -2154,7 +2154,7 @@ fn pack_has_requirements(profile: &Profile) -> bool {
 }
 
 fn is_narrow(window: &Window) -> bool {
-    window.viewport_size().width < px(736.)
+    f32::from(window.viewport_size().width) < layout::COMPACT_MIN_WIDTH
 }
 
 /// Escape returns to the detail pane only when a keyboard search started there
