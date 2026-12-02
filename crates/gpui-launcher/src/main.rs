@@ -491,6 +491,7 @@ struct Launcher {
     fixture_task: Option<Task>,
     last_activity: Option<ActivityTarget>,
     setup: HashMap<Uuid, Setup>,
+    diagnostics: carbon_diagnostics::DiagnosticsBuffer,
     message: String,
     readiness: Option<(Instant, Option<PathBuf>)>,
 }
@@ -683,6 +684,7 @@ impl Launcher {
             fixture_task: None,
             last_activity: None,
             setup: HashMap::new(),
+            diagnostics: carbon_diagnostics::DiagnosticsBuffer::default(),
             message: initial_message,
             readiness: Some(readiness),
         };
@@ -1673,15 +1675,20 @@ impl Launcher {
         };
         let digest = report.metadata.metadata_sha1.clone();
         let id = profile.id;
+        let diagnostics = self.diagnostics.clone();
         self.work(
             Some(profile),
             "Preparing managed JDK",
             true,
             cx,
             move |path, activity| {
-                carbon_setup::prepare_managed_java(&path, id, &digest, |received, total| {
-                    activity.java_progress(received, total)
-                })
+                carbon_setup::prepare_managed_java_observed(
+                    &path,
+                    id,
+                    &digest,
+                    |received, total| activity.java_progress(received, total),
+                    &diagnostics,
+                )
                 .map(|report| Outcome::Inspected(report, "Managed JDK verified and selected."))
             },
         );
@@ -1707,6 +1714,7 @@ impl Launcher {
         };
         let Some(digest) = digest else { return };
         let id = profile.id;
+        let diagnostics = self.diagnostics.clone();
         self.work(
             Some(profile),
             if offline {
@@ -1717,7 +1725,8 @@ impl Launcher {
             true,
             cx,
             move |path, activity| {
-                let (receipt, refresh) = data::prepare(&path, id, &digest, offline, &activity)?;
+                let (receipt, refresh) =
+                    data::prepare(&path, id, &digest, offline, &activity, &diagnostics)?;
                 Ok(Outcome::Files(receipt, refresh))
             },
         );
