@@ -1,0 +1,883 @@
+//! Pure compatibility vocabulary shared by pack import, loader qualification,
+//! catalog review and dependency resolution.
+//!
+//! This crate deliberately performs no I/O, network access, filesystem writes,
+//! process execution or launch planning. It records exact identities so callers
+//! cannot silently turn a provider's compatibility claim into a Carbon
+//! qualification, or a range into an exact version.
+//!
+//! The central distinction is:
+//!
+//! * [`ProviderClaim`] is what an external provider declares.
+//! * [`CarbonQualification`] is what Carbon has actually qualified.
+//!
+//! [`assess_compatibility`] keeps those states separate. A provider claim alone
+//! never produces [`CompatibilityAssessment::Qualified`].
+
+use std::{collections::BTreeSet, error::Error, fmt};
+
+/// Maximum byte length of an exact game or loader version value.
+const MAX_IDENTITY_BYTES: usize = 128;
+/// Maximum byte length of a recorded file origin. The pack-index ceiling is
+/// 256 KiB, so this still admits every URL the existing importer can observe.
+const MAX_ORIGIN_BYTES: usize = 256 * 1024;
+/// Modrinth project and version identifiers are opaque eight-character base62
+/// values. A slug must not be accepted in their place.
+const PROVIDER_ID_BYTES: usize = 8;
+
+/// A typed reason an exact identity or compatibility value was rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompatibilityError {
+    /// A game version was empty, overlong or contained control/bidirectional text.
+    InvalidGameVersion,
+    /// A loader version was empty, overlong or contained control/bidirectional text.
+    InvalidLoaderVersion,
+    /// The pack dependency key or provider loader id is not a known family.
+    UnknownLoaderFamily,
+    /// A provider version id was not an exact eight-character alphanumeric value.
+    InvalidProviderVersionId,
+    /// A file origin was not an exact HTTPS source.
+    InvalidFileOrigin,
+    /// A file identity requires at least one origin.
+    EmptyFileOrigins,
+    /// A SHA-1 or SHA-512 value had the wrong shape.
+    InvalidDigest,
+    /// A provider claim did not contain any exact game version.
+    EmptyCompatibilityClaim,
+}
+
+impl fmt::Display for CompatibilityError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidGameVersion => {
+                "game version must be one exact non-empty value without surrounding whitespace of at most 128 bytes"
+            }
+            Self::InvalidLoaderVersion => {
+                "loader version must be one exact non-empty value without surrounding whitespace of at most 128 bytes"
+            }
+            Self::UnknownLoaderFamily => "loader family is not recognised",
+            Self::InvalidProviderVersionId => {
+                "provider version id must be eight ASCII alphanumeric characters"
+            }
+            Self::InvalidFileOrigin => "file origin must be one exact HTTPS source",
+            Self::EmptyFileOrigins => "file identity requires at least one origin",
+            Self::InvalidDigest => "file digest has the wrong length or is not hexadecimal",
+            Self::EmptyCompatibilityClaim => {
+                "provider compatibility claim requires at least one exact game version"
+            }
+        })
+    }
+}
+
+impl Error for CompatibilityError {}
+
+fn invalid_identity_text(value: &str) -> bool {
+    value.is_empty()
+        || value.trim() != value
+        || value.len() > MAX_IDENTITY_BYTES
+        || value.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+}
+
+fn digest(value: &str, length: usize) -> Result<String, CompatibilityError> {
+    if value.len() != length || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CompatibilityError::InvalidDigest);
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+/// An exact Minecraft version identity, such as `26.3`, `1.21.1` or `24w14a`.
+///
+/// The value is not a range, wildcard or provider query. Callers must pass the
+/// exact published identifier they intend to bind.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct GameVersion(String);
+
+impl GameVersion {
+    pub fn parse(value: &str) -> Result<Self, CompatibilityError> {
+        if invalid_identity_text(value) {
+            return Err(CompatibilityError::InvalidGameVersion);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for GameVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// An exact loader build identity, such as `0.16.10`.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct LoaderVersion(String);
+
+impl LoaderVersion {
+    pub fn parse(value: &str) -> Result<Self, CompatibilityError> {
+        if invalid_identity_text(value) {
+            return Err(CompatibilityError::InvalidLoaderVersion);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for LoaderVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// The loader families Carbon recognises as distinct identities.
+///
+/// Forge-family processor execution remains a separate qualification concern.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum LoaderFamily {
+    Fabric,
+    Quilt,
+    Forge,
+    NeoForge,
+}
+
+impl LoaderFamily {
+    pub const ALL: [Self; 4] = [Self::Fabric, Self::Quilt, Self::Forge, Self::NeoForge];
+
+    /// The dependency key used by Modrinth pack format v1.
+    pub const fn pack_key(self) -> &'static str {
+        match self {
+            Self::Fabric => "fabric-loader",
+            Self::Quilt => "quilt-loader",
+            Self::Forge => "forge",
+            Self::NeoForge => "neoforge",
+        }
+    }
+
+    /// The loader identifier used by the Modrinth catalog.
+    pub const fn provider_id(self) -> &'static str {
+        match self {
+            Self::Fabric => "fabric",
+            Self::Quilt => "quilt",
+            Self::Forge => "forge",
+            Self::NeoForge => "neoforge",
+        }
+    }
+
+    pub fn from_pack_key(key: &str) -> Option<Self> {
+        match key {
+            "fabric-loader" => Some(Self::Fabric),
+            "quilt-loader" => Some(Self::Quilt),
+            "forge" => Some(Self::Forge),
+            "neoforge" => Some(Self::NeoForge),
+            _ => None,
+        }
+    }
+
+    pub fn from_provider_id(id: &str) -> Option<Self> {
+        match id {
+            "fabric" => Some(Self::Fabric),
+            "quilt" => Some(Self::Quilt),
+            "forge" => Some(Self::Forge),
+            "neoforge" => Some(Self::NeoForge),
+            _ => None,
+        }
+    }
+}
+
+/// An exact loader family and build version.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct LoaderSpec {
+    family: LoaderFamily,
+    version: LoaderVersion,
+}
+
+impl LoaderSpec {
+    pub fn new(family: LoaderFamily, version: LoaderVersion) -> Self {
+        Self { family, version }
+    }
+
+    /// Map one Modrinth pack dependency entry into an exact loader identity.
+    ///
+    /// Unknown keys and malformed values fail closed. The display form stays
+    /// compatible with the existing pack review string, for example
+    /// `fabric-loader 0.16.10`.
+    pub fn from_pack_dependency(key: &str, value: &str) -> Result<Self, CompatibilityError> {
+        let family =
+            LoaderFamily::from_pack_key(key).ok_or(CompatibilityError::UnknownLoaderFamily)?;
+        Ok(Self::new(family, LoaderVersion::parse(value)?))
+    }
+
+    /// Map a provider loader family id and exact build value into a loader identity.
+    pub fn from_provider(family: &str, version: &str) -> Result<Self, CompatibilityError> {
+        let family = LoaderFamily::from_provider_id(family)
+            .ok_or(CompatibilityError::UnknownLoaderFamily)?;
+        Ok(Self::new(family, LoaderVersion::parse(version)?))
+    }
+
+    pub fn family(&self) -> LoaderFamily {
+        self.family
+    }
+
+    pub fn version(&self) -> &LoaderVersion {
+        &self.version
+    }
+}
+
+impl fmt::Display for LoaderSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} {}", self.family.pack_key(), self.version)
+    }
+}
+
+/// Typed provider content kinds. There is no catch-all variant: unknown values
+/// are rejected at the parsing boundary rather than guessed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum ContentKind {
+    Mod,
+    Modpack,
+    ResourcePack,
+    ShaderPack,
+    DataPack,
+    Plugin,
+}
+
+impl ContentKind {
+    pub const ALL: [Self; 6] = [
+        Self::Mod,
+        Self::Modpack,
+        Self::ResourcePack,
+        Self::ShaderPack,
+        Self::DataPack,
+        Self::Plugin,
+    ];
+
+    /// The identifier used by the Modrinth catalog.
+    pub const fn provider_type(self) -> &'static str {
+        match self {
+            Self::Mod => "mod",
+            Self::Modpack => "modpack",
+            Self::ResourcePack => "resourcepack",
+            Self::ShaderPack => "shader",
+            Self::DataPack => "datapack",
+            Self::Plugin => "plugin",
+        }
+    }
+
+    pub fn from_provider_type(value: &str) -> Option<Self> {
+        match value {
+            "mod" => Some(Self::Mod),
+            "modpack" => Some(Self::Modpack),
+            "resourcepack" => Some(Self::ResourcePack),
+            "shader" => Some(Self::ShaderPack),
+            "datapack" => Some(Self::DataPack),
+            "plugin" => Some(Self::Plugin),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ContentKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.provider_type())
+    }
+}
+
+/// A provider's stable version identifier.
+///
+/// Modrinth uses eight-character base62 ids. Requiring exactly that shape keeps
+/// a slug, project name or search result label from being mistaken for the
+/// exact version that must be re-checked before installation.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ProviderVersionId(String);
+
+impl ProviderVersionId {
+    pub fn parse(value: &str) -> Result<Self, CompatibilityError> {
+        if value.len() != PROVIDER_ID_BYTES
+            || !value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            return Err(CompatibilityError::InvalidProviderVersionId);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ProviderVersionId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// The exact declared HTTPS source of a file.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct FileOrigin(String);
+
+impl FileOrigin {
+    /// Record an exact source string that the caller has already validated
+    /// against its acquisition URL policy. Use [`Self::https`] when the source
+    /// has not been checked yet.
+    pub fn declared(value: &str) -> Result<Self, CompatibilityError> {
+        if value.is_empty() || value.len() > MAX_ORIGIN_BYTES || value.chars().any(char::is_control)
+        {
+            return Err(CompatibilityError::InvalidFileOrigin);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn https(value: &str) -> Result<Self, CompatibilityError> {
+        Self::declared(value)?;
+        if !value
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
+            return Err(CompatibilityError::InvalidFileOrigin);
+        }
+        let authority = value[8..].split(['/', '?', '#']).next().unwrap_or_default();
+        let (userinfo, host) = authority
+            .rsplit_once('@')
+            .map_or(("", authority), |(userinfo, host)| (userinfo, host));
+        if !userinfo.is_empty() || host.is_empty() || host.starts_with(':') {
+            return Err(CompatibilityError::InvalidFileOrigin);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for FileOrigin {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// An exact SHA-1 file digest, stored as lowercase hexadecimal.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Sha1Digest(String);
+
+impl Sha1Digest {
+    pub fn parse(value: &str) -> Result<Self, CompatibilityError> {
+        digest(value, 40).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Sha1Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// An exact SHA-512 file digest, stored as lowercase hexadecimal.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Sha512Digest(String);
+
+impl Sha512Digest {
+    pub fn parse(value: &str) -> Result<Self, CompatibilityError> {
+        digest(value, 128).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Sha512Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// The exact bytes expected at one or more declared origins.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileIdentity {
+    origins: Vec<FileOrigin>,
+    size: u64,
+    sha1: Sha1Digest,
+    sha512: Sha512Digest,
+}
+
+impl FileIdentity {
+    pub fn new(origin: FileOrigin, size: u64, sha1: Sha1Digest, sha512: Sha512Digest) -> Self {
+        Self {
+            origins: vec![origin],
+            size,
+            sha1,
+            sha512,
+        }
+    }
+
+    /// Record every declared origin for the same exact bytes. Origins keep
+    /// declaration order; duplicate origins are removed. An empty list is
+    /// refused rather than treated as an anonymous file.
+    pub fn with_origins(
+        origins: impl IntoIterator<Item = FileOrigin>,
+        size: u64,
+        sha1: Sha1Digest,
+        sha512: Sha512Digest,
+    ) -> Result<Self, CompatibilityError> {
+        let mut seen = BTreeSet::new();
+        let origins: Vec<_> = origins
+            .into_iter()
+            .filter(|origin| seen.insert(origin.clone()))
+            .collect();
+        if origins.is_empty() {
+            return Err(CompatibilityError::EmptyFileOrigins);
+        }
+        Ok(Self {
+            origins,
+            size,
+            sha1,
+            sha512,
+        })
+    }
+
+    /// The first declared origin. [`Self::with_origins`] guarantees it exists.
+    pub fn origin(&self) -> &FileOrigin {
+        &self.origins[0]
+    }
+
+    pub fn origins(&self) -> &[FileOrigin] {
+        &self.origins
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn sha1(&self) -> &Sha1Digest {
+        &self.sha1
+    }
+
+    pub fn sha512(&self) -> &Sha512Digest {
+        &self.sha512
+    }
+}
+
+/// A provider's declared compatibility for one exact version record.
+///
+/// This is a claim, not evidence. An empty loader list means the provider claims
+/// vanilla compatibility rather than naming a loader family.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderCompatibilityClaim {
+    game_versions: Vec<GameVersion>,
+    loader_families: Vec<LoaderFamily>,
+}
+
+impl ProviderCompatibilityClaim {
+    pub fn new(
+        game_versions: impl IntoIterator<Item = GameVersion>,
+        loader_families: impl IntoIterator<Item = LoaderFamily>,
+    ) -> Result<Self, CompatibilityError> {
+        let mut game_versions: Vec<_> = game_versions.into_iter().collect();
+        if game_versions.is_empty() {
+            return Err(CompatibilityError::EmptyCompatibilityClaim);
+        }
+        game_versions.sort();
+        game_versions.dedup();
+        let mut loader_families: Vec<_> = loader_families.into_iter().collect();
+        loader_families.sort();
+        loader_families.dedup();
+        Ok(Self {
+            game_versions,
+            loader_families,
+        })
+    }
+
+    pub fn game_versions(&self) -> &[GameVersion] {
+        &self.game_versions
+    }
+
+    pub fn loader_families(&self) -> &[LoaderFamily] {
+        &self.loader_families
+    }
+
+    /// Whether the claim names this exact game version and loader family.
+    /// `None` means vanilla, which is claimed only by an empty loader list.
+    pub fn covers(&self, game_version: &GameVersion, loader: Option<LoaderFamily>) -> bool {
+        self.game_versions.contains(game_version)
+            && match loader {
+                Some(family) => self.loader_families.contains(&family),
+                None => self.loader_families.is_empty(),
+            }
+    }
+}
+
+/// A provider claim is either absent or explicitly declared.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProviderClaim {
+    Missing,
+    Declared(ProviderCompatibilityClaim),
+}
+
+impl ProviderClaim {
+    pub fn covers(&self, game_version: &GameVersion, loader: Option<LoaderFamily>) -> bool {
+        matches!(
+            self,
+            Self::Declared(claim) if claim.covers(game_version, loader)
+        )
+    }
+}
+
+/// An exact runtime target: one game version and one optional exact loader build.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeTarget {
+    game_version: GameVersion,
+    loader: Option<LoaderSpec>,
+}
+
+impl RuntimeTarget {
+    pub fn new(game_version: GameVersion, loader: Option<LoaderSpec>) -> Self {
+        Self {
+            game_version,
+            loader,
+        }
+    }
+
+    pub fn game_version(&self) -> &GameVersion {
+        &self.game_version
+    }
+
+    pub fn loader(&self) -> Option<&LoaderSpec> {
+        self.loader.as_ref()
+    }
+
+    pub fn loader_family(&self) -> Option<LoaderFamily> {
+        self.loader.as_ref().map(LoaderSpec::family)
+    }
+}
+
+/// Carbon's own qualification state. A qualification is scoped to one exact
+/// runtime target; it is never inferred from a provider claim.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CarbonQualification {
+    Unqualified,
+    Qualified(RuntimeTarget),
+}
+
+impl CarbonQualification {
+    pub fn covers(&self, target: &RuntimeTarget) -> bool {
+        matches!(self, Self::Qualified(record) if record == target)
+    }
+
+    pub fn is_qualified(&self) -> bool {
+        matches!(self, Self::Qualified(_))
+    }
+}
+
+/// The result of comparing a provider claim with Carbon's actual qualification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompatibilityAssessment {
+    /// The provider made no compatibility claim for this record.
+    Unclaimed,
+    /// The provider explicitly claimed only other game versions or loader families.
+    Incompatible,
+    /// The provider claim covers the target, but Carbon has not qualified it.
+    ClaimedOnly,
+    /// An exact Carbon qualification exists for the target, and no declared
+    /// provider claim contradicts it.
+    Qualified,
+}
+
+impl CompatibilityAssessment {
+    pub const fn is_qualified(self) -> bool {
+        matches!(self, Self::Qualified)
+    }
+}
+
+/// Compare a provider claim and Carbon qualification without collapsing them.
+///
+/// An explicit provider contradiction is fail-closed even if a stale
+/// qualification record exists. A provider claim on its own never yields
+/// [`CompatibilityAssessment::Qualified`].
+pub fn assess_compatibility(
+    target: &RuntimeTarget,
+    claim: &ProviderClaim,
+    qualification: &CarbonQualification,
+) -> CompatibilityAssessment {
+    let claimed = claim.covers(target.game_version(), target.loader_family());
+    if matches!(claim, ProviderClaim::Declared(_)) && !claimed {
+        return CompatibilityAssessment::Incompatible;
+    }
+    if qualification.covers(target) {
+        return CompatibilityAssessment::Qualified;
+    }
+    if claimed {
+        CompatibilityAssessment::ClaimedOnly
+    } else {
+        CompatibilityAssessment::Unclaimed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA1: &str = "1405f71d09f4bb2ddec7ac1b1b86e4dc414a9fcb";
+    const SHA512: &str = "54e9cbff620dd44b88d61ae04859d808f6d21b5127b061343eb6928604d123d14432d051dd1783f263299e4f2b25a8ea9628967c837e6e10334eb251860bd524";
+
+    fn game(value: &str) -> GameVersion {
+        GameVersion::parse(value).unwrap()
+    }
+
+    fn fabric(version: &str) -> LoaderSpec {
+        LoaderSpec::from_provider("fabric", version).unwrap()
+    }
+
+    fn origin(value: &str) -> FileOrigin {
+        FileOrigin::https(value).unwrap()
+    }
+
+    fn file(size: u64) -> FileIdentity {
+        FileIdentity::new(
+            origin("https://example.invalid/forest.txt"),
+            size,
+            Sha1Digest::parse(SHA1).unwrap(),
+            Sha512Digest::parse(SHA512).unwrap(),
+        )
+    }
+
+    #[test]
+    fn exact_versions_reject_missing_control_and_overlong_values() {
+        for value in ["", "   ", " 1.21", "1.21 ", "1.21\n1", "1.21\u{202e}1"] {
+            assert_eq!(
+                GameVersion::parse(value),
+                Err(CompatibilityError::InvalidGameVersion)
+            );
+        }
+        assert_eq!(
+            GameVersion::parse(&"a".repeat(MAX_IDENTITY_BYTES + 1)),
+            Err(CompatibilityError::InvalidGameVersion)
+        );
+        assert_eq!(game("26.3").as_str(), "26.3");
+        assert_eq!(game("24w14a").as_str(), "24w14a");
+        assert_eq!(game("1.21.1-pre1").as_str(), "1.21.1-pre1");
+    }
+
+    #[test]
+    fn loader_identities_map_exact_pack_and_provider_names() {
+        assert_eq!(
+            LoaderFamily::from_pack_key("fabric-loader"),
+            Some(LoaderFamily::Fabric)
+        );
+        assert_eq!(
+            LoaderFamily::from_provider_id("neoforge"),
+            Some(LoaderFamily::NeoForge)
+        );
+        assert_eq!(LoaderFamily::from_pack_key("liteloader"), None);
+
+        let spec = LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10").unwrap();
+        assert_eq!(spec.family(), LoaderFamily::Fabric);
+        assert_eq!(spec.version().as_str(), "0.16.10");
+        assert_eq!(spec.to_string(), "fabric-loader 0.16.10");
+
+        let quilt = LoaderSpec::from_provider("quilt", "0.27.1-beta.1").unwrap();
+        assert_eq!(quilt.to_string(), "quilt-loader 0.27.1-beta.1");
+        assert_eq!(
+            LoaderSpec::from_pack_dependency("fabric-loader", " 0.16.10"),
+            Err(CompatibilityError::InvalidLoaderVersion)
+        );
+        assert_eq!(
+            LoaderSpec::from_provider("unknown", "1"),
+            Err(CompatibilityError::UnknownLoaderFamily)
+        );
+    }
+
+    #[test]
+    fn content_kinds_are_typed_and_provider_facing() {
+        assert_eq!(
+            ContentKind::from_provider_type("modpack"),
+            Some(ContentKind::Modpack)
+        );
+        assert_eq!(
+            ContentKind::from_provider_type("shader"),
+            Some(ContentKind::ShaderPack)
+        );
+        assert_eq!(ContentKind::from_provider_type("texture"), None);
+        assert_eq!(ContentKind::ShaderPack.provider_type(), "shader");
+    }
+
+    #[test]
+    fn provider_version_ids_are_stable_not_slugs() {
+        assert_eq!(
+            ProviderVersionId::parse("gd4s4XyZ").unwrap().as_str(),
+            "gd4s4XyZ"
+        );
+        assert_eq!(
+            ProviderVersionId::parse("12345678").unwrap().as_str(),
+            "12345678"
+        );
+        for value in ["", "sodium", "sodium-mod", "gd4s4XyZz", "gd4s4Xy-"] {
+            assert_eq!(
+                ProviderVersionId::parse(value),
+                Err(CompatibilityError::InvalidProviderVersionId)
+            );
+        }
+    }
+
+    #[test]
+    fn file_identity_binds_origin_size_and_both_hashes() {
+        let identity = file(14);
+        assert_eq!(identity.size(), 14);
+        assert_eq!(
+            identity.origin().as_str(),
+            "https://example.invalid/forest.txt"
+        );
+        assert_eq!(identity.sha1().as_str(), SHA1);
+        assert_eq!(identity.sha512().as_str(), SHA512);
+        assert_ne!(identity, file(15));
+
+        let uppercase = FileIdentity::new(
+            origin("https://example.invalid/forest.txt"),
+            14,
+            Sha1Digest::parse(&SHA1.to_ascii_uppercase()).unwrap(),
+            Sha512Digest::parse(&SHA512.to_ascii_uppercase()).unwrap(),
+        );
+        assert_eq!(identity, uppercase);
+
+        let duplicate = FileIdentity::with_origins(
+            [
+                origin("https://example.invalid/forest.txt"),
+                origin("https://example.invalid/forest.txt"),
+            ],
+            14,
+            Sha1Digest::parse(SHA1).unwrap(),
+            Sha512Digest::parse(SHA512).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(duplicate.origins().len(), 1);
+    }
+
+    #[test]
+    fn malformed_origins_and_digests_fail_closed() {
+        assert_eq!(
+            FileOrigin::declared("https://example.invalid/forest.txt")
+                .unwrap()
+                .as_str(),
+            "https://example.invalid/forest.txt"
+        );
+        assert_eq!(
+            FileOrigin::declared(""),
+            Err(CompatibilityError::InvalidFileOrigin)
+        );
+        for value in [
+            "",
+            "http://example.invalid/forest.txt",
+            "https:///forest.txt",
+            "https://user@example.invalid/forest.txt",
+        ] {
+            assert_eq!(
+                FileOrigin::https(value),
+                Err(CompatibilityError::InvalidFileOrigin)
+            );
+        }
+        assert_eq!(
+            Sha1Digest::parse("abcd"),
+            Err(CompatibilityError::InvalidDigest)
+        );
+        assert_eq!(
+            Sha512Digest::parse(SHA1),
+            Err(CompatibilityError::InvalidDigest)
+        );
+        assert_eq!(
+            FileIdentity::with_origins(
+                [],
+                14,
+                Sha1Digest::parse(SHA1).unwrap(),
+                Sha512Digest::parse(SHA512).unwrap()
+            ),
+            Err(CompatibilityError::EmptyFileOrigins)
+        );
+    }
+
+    #[test]
+    fn provider_claims_never_become_carbon_qualifications() {
+        let target = RuntimeTarget::new(game("1.21.1"), Some(fabric("0.16.10")));
+        let claim = ProviderClaim::Declared(
+            ProviderCompatibilityClaim::new([game("1.21.1")], [LoaderFamily::Fabric]).unwrap(),
+        );
+        assert_eq!(
+            assess_compatibility(&target, &claim, &CarbonQualification::Unqualified),
+            CompatibilityAssessment::ClaimedOnly
+        );
+        assert!(!CompatibilityAssessment::ClaimedOnly.is_qualified());
+
+        assert_eq!(
+            assess_compatibility(
+                &target,
+                &ProviderClaim::Missing,
+                &CarbonQualification::Unqualified
+            ),
+            CompatibilityAssessment::Unclaimed
+        );
+
+        let mismatched = ProviderClaim::Declared(
+            ProviderCompatibilityClaim::new([game("1.21.1")], [LoaderFamily::Forge]).unwrap(),
+        );
+        assert_eq!(
+            assess_compatibility(&target, &mismatched, &CarbonQualification::Unqualified),
+            CompatibilityAssessment::Incompatible
+        );
+    }
+
+    #[test]
+    fn qualification_requires_the_exact_game_and_loader_build() {
+        let target = RuntimeTarget::new(game("1.21.1"), Some(fabric("0.16.10")));
+        let exact = CarbonQualification::Qualified(target.clone());
+        let claim = ProviderClaim::Declared(
+            ProviderCompatibilityClaim::new([game("1.21.1")], [LoaderFamily::Fabric]).unwrap(),
+        );
+        assert_eq!(
+            assess_compatibility(&target, &claim, &exact),
+            CompatibilityAssessment::Qualified
+        );
+        assert_eq!(
+            assess_compatibility(&target, &ProviderClaim::Missing, &exact),
+            CompatibilityAssessment::Qualified
+        );
+        assert!(exact.covers(&target));
+
+        let nearby = RuntimeTarget::new(game("1.21.1"), Some(fabric("0.16.9")));
+        assert_eq!(
+            assess_compatibility(&nearby, &claim, &exact),
+            CompatibilityAssessment::ClaimedOnly
+        );
+        assert!(!exact.covers(&nearby));
+    }
+
+    #[test]
+    fn explicit_provider_contradiction_overrides_a_stale_qualification() {
+        let target = RuntimeTarget::new(game("1.21.1"), Some(fabric("0.16.10")));
+        let stale = CarbonQualification::Qualified(target.clone());
+        let contradictory = ProviderClaim::Declared(
+            ProviderCompatibilityClaim::new([game("1.20.1")], [LoaderFamily::Fabric]).unwrap(),
+        );
+        assert_eq!(
+            assess_compatibility(&target, &contradictory, &stale),
+            CompatibilityAssessment::Incompatible
+        );
+    }
+}
