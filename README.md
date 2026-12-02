@@ -71,6 +71,8 @@ On macOS, GPUI's File and View menus and native accessibility adapter are still 
 
 The [GPUI application](crates/gpui-launcher) is the sole active frontend. The former Svelte/Tauri shell is preserved as a historical design reference. Shared Rust code owns [profiles](crates/profiles), [Java runtime preparation](crates/runtime), [vanilla installation](crates/vanilla), and [pack import](crates/pack).
 
+See the [Carbon Desktop Privacy Policy](PRIVACY.md) and [Terms of Service](TERMS.md).
+
 ## License
 
 Carbon Desktop source is available under the [Mozilla Public License 2.0](LICENSE). Bundled and inherited material retains its own license and notices. See the [third-party notices](third_party) and [inherited design assets](design-system/inherited).
