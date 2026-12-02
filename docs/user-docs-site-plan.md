@@ -157,7 +157,8 @@ Files:
 
 - `scripts/build_site.py` (export, generate, build, sitemap, receipt, preview mode)
 - `docs-site/src/content/docs/reference/design-tokens.mdx` (imports the generated token JSON)
-- `docs-site/social/social-card.html` (template only; the PNG is produced in S6)
+- `docs-site/social/social-card.html`
+- `docs-site/public/social/og-docs.png` (1200x630, initial committed card so S5 metadata and IHDR checks can pass before S6 refinement)
 
 Behaviour:
 
@@ -202,9 +203,9 @@ Exit: `python scripts/check_site.py` passes on the built site, `python scripts/c
 
 Files:
 
-- `docs-site/social/social-card.html`
+- `docs-site/social/social-card.html` (present from S4; S6 may refine it)
 - `scripts/generate_social_cards.py`
-- `docs-site/public/social/og-docs.png` (1200x630, committed, reviewed)
+- `docs-site/public/social/og-docs.png` (1200x630, committed, reviewed; present from S4 so S5 can pass, updated deliberately here when the artwork changes)
 
 Exit: every page declares the same absolute PNG with a `?v=` cache token; the committed card passes the IHDR test; the card uses the seeded brand mark and self-hosted fonts and contains no personal data, instance name, path, or unshipped feature claim; `python scripts/generate_social_cards.py --html-only --html-dir .site-build/social-cards` reproduces the template without a browser, and the committed PNG is updated deliberately when its artwork changes.
 
@@ -235,7 +236,7 @@ One deployer, one artifact. In the same pull request: the documentation workflow
 2. Check out that exact SHA and require it to equal the tip of `origin/main`.
 3. Re-verify through the API that the `Desktop CI` run that triggered the screenshot run has event `push`, conclusion `success` and `head_sha` equal to that SHA, matching the screenshot workflow's own gate.
 4. Download `readme-screenshots-<sha>` from the resolved run with `gh run download`, using `actions: read` and a scoped token, then verify every PNG against the complete public manifest schema (`id`, file, alt, width, height, bytes, sha256). Reject unexpected schema changes unless deliberately versioned.
-5. Land the re-pin from S4 and S9 - a pin-only commit naming the last reviewed commit that changed published inputs - on `main` before the triggering capture run, so the tip check in step 2 still holds and the first deployment is built from a current pin. Build the docs from the contract pin, pass the resolved capture SHA as `deployment_revision`, and require `git diff --quiet <pin> <sha> -- docs-site design-system`. If the revisions differ, also enumerate every commit in `<pin>..<sha>` and require the range to be pin-only: each intervening commit changes only the `commit` field of `docs/site-source.json` (merge commits judged by their net diff from the first parent). Reject any intervening change to launcher behaviour, `crates/**`, `Cargo.*`, `home.rs`, or any other path even when the two published trees are identical.
+5. Land the re-pin from S4 and S9 on `main` before the triggering capture run, so the tip check in step 2 still holds and the first deployment is built from a current pin. The contract pin may name the latest reviewed `main` commit even when that commit changed no published inputs. Build the docs from the contract pin, pass the resolved capture SHA as `deployment_revision`, and require `git diff --quiet <pin> <sha> -- docs-site design-system`. If the revisions differ, enumerate every commit in `<pin>..<sha>` and require the range to be pin-only: each intervening commit changes only the `commit` field of `docs/site-source.json` (merge commits judged by their net diff from the first parent). Reject any intervening change to launcher behaviour, `crates/**`, `Cargo.*`, `home.rs`, or any other path even when the two published trees are identical.
 6. Assemble `.site-build/pages/`: screenshot PNG files and `manifest.json` at the root, the documentation under `docs/`, nothing else.
 7. `python scripts/check_site.py --assemble-root .site-build/pages` and the full docs check.
 8. Upload the Pages artifact and deploy with `actions/deploy-pages` in the `github-pages` environment. The job carries `group: carbon-desktop-pages`, `cancel-in-progress: false`.
@@ -248,7 +249,7 @@ Exit: exactly one workflow in the repository declares `pages: write`; the migrat
 
 Files: `docs/site-source.json`, `docs/documentation-site.md`.
 
-Runbook: after reviewing the site against a green `main` commit, open a pull request that changes only the `commit` field to name that reviewed commit, merge it, and let the next successful capture publish. Re-pin after any later change to `docs-site/` or `design-system/` and before the first deployment, as required in S4 and S8. Verify the two revisions separately: the banner and `source.json.revision` name the reviewed commit that changed published inputs, while the manifest `commit` and `source.json.deployment_revision` name the pin-only merge tip; do not require all four fields to name one SHA. On a publication with no intervening pin-only merge they coincide. Because a commit cannot contain its own hash, the pin deliberately names the last commit that changed published inputs, and the deploy gate checks both the commit range and the published trees to prove nothing was skipped. Add Stable or Nightly only with a new ADR, a contract `schema_version` bump, a channel selector, and a real release channel.
+Runbook: after reviewing the site against a green `main` commit, open a pull request that changes only the `commit` field to name that reviewed commit, merge it, and let the next successful capture publish. The pin may name the latest reviewed `main` commit, even when that commit changed no published inputs. Re-pin after any later change to `docs-site/` or `design-system/` and before the first deployment, as required in S4 and S8. Verify the two revisions separately: the banner and `source.json.revision` name the reviewed content pin, while the manifest `commit` and `source.json.deployment_revision` name the pin-only merge tip; do not require all four fields to name one SHA. On a publication with no intervening pin-only merge they coincide. Because a commit cannot contain its own hash, a re-pin commit cannot name itself; the pin may still name the latest reviewed `main` commit, and the deploy gate checks both the published-tree diff and the intervening commit range so that only pin-only commits follow that pin through the deployment tip. Add Stable or Nightly only with a new ADR, a contract `schema_version` bump, a channel selector, and a real release channel.
 
 ## Safety rules
 
@@ -271,7 +272,7 @@ Every row is unrun. Replace a cell only with a command, job or native observatio
 | A01 | Contract validates; short SHA, wrong route, second channel and unknown keys are rejected | `python scripts/build_site.py --check-source` and `scripts/check_site.py` negative tests | Pending (Not Run) |
 | A02 | Pin is reachable from `origin/main` and no published input changed after it | `python scripts/build_site.py --require-on-main`; `git diff --quiet <pin> origin/main -- docs-site design-system` | Pending (Not Run) |
 | A03 | Build is reproducible and independent of the working tree | two builds from the same pin compared by page set, `version-index.json` and `source.json` | Pending (Not Run) |
-| A04 | Working-tree edits cannot leak into a pinned build | edit a page without committing, rebuild, confirm unchanged output; then commit a change after the pin and confirm the `git diff --quiet <pin> origin/main -- docs-site design-system` gate fails (an uncommitted edit does not test this gate) | Pending (Not Run) |
+| A04 | Working-tree edits cannot leak into a pinned build | edit a page without committing, rebuild, confirm unchanged output (uncommitted edits do not exercise the diff gate); then in an isolated test repository, or after explicitly advancing the compared remote-tracking ref, commit a published-input change after the pin so the compared ref moves and confirm the `git diff --quiet <pin> <compared-ref> -- docs-site design-system` gate fails | Pending (Not Run) |
 | A05 | Preview builds are labelled and never claim a pin | `python scripts/build_site.py --preview` then inspect banner and `source.json` | Pending (Not Run) |
 | A06 | Every internal link, asset path and base-prefixed route resolves | `python scripts/check_site.py --dist .site-build/site/docs` | Pending (Not Run) |
 | A07 | Every `#fragment`, including cross-page anchors, resolves | checker anchor tests | Pending (Not Run) |
