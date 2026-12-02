@@ -542,7 +542,7 @@ impl SourceDir {
                 if entries.len() >= allowance {
                     return Ok((entries, true));
                 }
-                let name = OsStr::from_bytes(name);
+                let name = OsStr::from_bytes(&name);
                 match self.child(name)? {
                     Some(child) => entries.push((name.to_owned(), child)),
                     // Vanished: never dropped here. The caller decides whether
