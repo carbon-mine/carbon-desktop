@@ -21,6 +21,8 @@ const MAX_IDENTITY_BYTES: usize = 128;
 /// Maximum byte length of a recorded file origin. The pack-index ceiling is
 /// 256 KiB, so this still admits every URL the existing importer can observe.
 const MAX_ORIGIN_BYTES: usize = 256 * 1024;
+/// Maximum byte length of one safe ASCII path component.
+const MAX_PATH_COMPONENT_BYTES: usize = 240;
 /// Modrinth project and version identifiers are opaque eight-character base62
 /// values. A slug must not be accepted in their place.
 const PROVIDER_ID_BYTES: usize = 8;
@@ -32,6 +34,8 @@ pub enum CompatibilityError {
     InvalidGameVersion,
     /// A loader version was empty, overlong or contained control/bidirectional text.
     InvalidLoaderVersion,
+    /// A provider loader tag was empty, overlong or contained control/bidirectional text.
+    InvalidLoaderTag,
     /// The pack dependency key or provider loader id is not a known family.
     UnknownLoaderFamily,
     /// A provider version id was not an exact eight-character alphanumeric value.
@@ -54,6 +58,9 @@ impl fmt::Display for CompatibilityError {
             }
             Self::InvalidLoaderVersion => {
                 "loader version must be one exact non-empty value without surrounding whitespace of at most 128 bytes"
+            }
+            Self::InvalidLoaderTag => {
+                "loader tag must be one exact non-empty value without surrounding whitespace of at most 128 bytes"
             }
             Self::UnknownLoaderFamily => "loader family is not recognised",
             Self::InvalidProviderVersionId => {
@@ -93,6 +100,40 @@ fn digest(value: &str, length: usize) -> Result<String, CompatibilityError> {
         return Err(CompatibilityError::InvalidDigest);
     }
     Ok(value.to_ascii_lowercase())
+}
+
+fn reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|number| number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
+    })
+}
+
+/// Whether one path component is a safe ASCII leaf.
+///
+/// This is the neutral rule shared by pack entry paths and catalog file names.
+/// It refuses separators, control or bidirectional text, reserved DOS device
+/// names, trailing dots or spaces, and any non-ASCII byte. The allowed character
+/// set is deliberately conservative because the same name may later become a
+/// filesystem leaf.
+pub fn is_safe_path_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_PATH_COMPONENT_BYTES
+        && value.is_ascii()
+        && !value.ends_with(['.', ' '])
+        && !reserved_device_name(value)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+- ()[]".contains(&byte))
 }
 
 /// An exact Minecraft version identity, such as `26.3`, `1.21.1` or `24w14a`.
@@ -297,11 +338,12 @@ impl fmt::Display for ContentKind {
     }
 }
 
-/// A provider's stable version identifier.
+/// A provider's persistent opaque version identifier.
 ///
-/// Modrinth uses eight-character base62 ids. Requiring exactly that shape keeps
-/// a slug, project name or search result label from being mistaken for the
-/// exact version that must be re-checked before installation.
+/// Modrinth uses eight-character base62 ids. The value is an identity, not a
+/// release channel, display label or slug. Requiring exactly that shape keeps a
+/// slug, project name or search result label from being mistaken for the exact
+/// version that must be re-checked before installation.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ProviderVersionId(String);
 
@@ -494,17 +536,30 @@ impl FileIdentity {
 /// A provider's declared compatibility for one exact version record.
 ///
 /// This is a claim, not evidence. An empty loader list means the provider claims
-/// vanilla compatibility rather than naming a loader family.
+/// vanilla compatibility only when it also names no unknown loader tags. Unknown
+/// tags are preserved as descriptor data; they never become recognised families.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderCompatibilityClaim {
     game_versions: Vec<GameVersion>,
     loader_families: Vec<LoaderFamily>,
+    unknown_loader_tags: Vec<String>,
 }
 
 impl ProviderCompatibilityClaim {
     pub fn new(
         game_versions: impl IntoIterator<Item = GameVersion>,
         loader_families: impl IntoIterator<Item = LoaderFamily>,
+    ) -> Result<Self, CompatibilityError> {
+        Self::with_unknown_loader_tags(game_versions, loader_families, std::iter::empty())
+    }
+
+    /// Record recognised families alongside valid provider tags Carbon does not
+    /// recognise. Unknown tags remain bounded descriptor data and are never
+    /// treated as a recognised family or a qualification.
+    pub fn with_unknown_loader_tags(
+        game_versions: impl IntoIterator<Item = GameVersion>,
+        loader_families: impl IntoIterator<Item = LoaderFamily>,
+        unknown_loader_tags: impl IntoIterator<Item = String>,
     ) -> Result<Self, CompatibilityError> {
         let mut game_versions: Vec<_> = game_versions.into_iter().collect();
         if game_versions.is_empty() {
@@ -515,9 +570,19 @@ impl ProviderCompatibilityClaim {
         let mut loader_families: Vec<_> = loader_families.into_iter().collect();
         loader_families.sort();
         loader_families.dedup();
+        let mut unknown_loader_tags: Vec<_> = unknown_loader_tags.into_iter().collect();
+        if unknown_loader_tags
+            .iter()
+            .any(|tag| invalid_identity_text(tag))
+        {
+            return Err(CompatibilityError::InvalidLoaderTag);
+        }
+        unknown_loader_tags.sort();
+        unknown_loader_tags.dedup();
         Ok(Self {
             game_versions,
             loader_families,
+            unknown_loader_tags,
         })
     }
 
@@ -529,13 +594,20 @@ impl ProviderCompatibilityClaim {
         &self.loader_families
     }
 
+    /// Valid provider loader tags Carbon does not recognise. They remain
+    /// descriptor data and never contribute to [`Self::covers`].
+    pub fn unknown_loader_tags(&self) -> &[String] {
+        &self.unknown_loader_tags
+    }
+
     /// Whether the claim names this exact game version and loader family.
-    /// `None` means vanilla, which is claimed only by an empty loader list.
+    /// `None` means vanilla, which is claimed only by an empty loader list with
+    /// no unknown loader tags.
     pub fn covers(&self, game_version: &GameVersion, loader: Option<LoaderFamily>) -> bool {
         self.game_versions.contains(game_version)
             && match loader {
                 Some(family) => self.loader_families.contains(&family),
-                None => self.loader_families.is_empty(),
+                None => self.loader_families.is_empty() && self.unknown_loader_tags.is_empty(),
             }
     }
 }
@@ -837,6 +909,89 @@ mod tests {
                 Sha512Digest::parse(SHA512).unwrap()
             ),
             Err(CompatibilityError::EmptyFileOrigins)
+        );
+    }
+
+    #[test]
+    fn safe_path_components_match_the_pack_leaf_policy() {
+        for value in [
+            "forest.jar",
+            "forest 1.2.0 (1).jar",
+            "mod[client]+linux.txt",
+            "a_b-c.d",
+        ] {
+            assert!(is_safe_path_component(value), "{value}");
+        }
+        for value in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "forêt.jar",
+            "forest.",
+            "forest ",
+            "CON.jar",
+            "com1",
+            "x:y",
+            "forest\u{202e}.jar",
+        ] {
+            assert!(!is_safe_path_component(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn unknown_loader_tags_are_preserved_but_never_qualified() {
+        let game_version = game("1.21.1");
+        let target = RuntimeTarget::new(game_version.clone(), Some(fabric("0.16.10")));
+        let vanilla = RuntimeTarget::new(game_version, None);
+        let hybrid = ProviderClaim::Declared(
+            ProviderCompatibilityClaim::with_unknown_loader_tags(
+                [game("1.21.1")],
+                [LoaderFamily::Fabric],
+                ["iris".to_owned()],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            assess_compatibility(&target, &hybrid, &CarbonQualification::Unqualified),
+            CompatibilityAssessment::ClaimedOnly
+        );
+        let ProviderClaim::Declared(hybrid_claim) = &hybrid else {
+            unreachable!();
+        };
+        assert_eq!(
+            hybrid_claim
+                .unknown_loader_tags()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["iris"]
+        );
+
+        let unknown_only = ProviderClaim::Declared(
+            ProviderCompatibilityClaim::with_unknown_loader_tags(
+                [game("1.21.1")],
+                [],
+                ["iris".to_owned()],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            assess_compatibility(&vanilla, &unknown_only, &CarbonQualification::Unqualified),
+            CompatibilityAssessment::Incompatible
+        );
+        assert_eq!(
+            assess_compatibility(&target, &unknown_only, &CarbonQualification::Unqualified),
+            CompatibilityAssessment::Incompatible
+        );
+        assert_eq!(
+            ProviderCompatibilityClaim::with_unknown_loader_tags(
+                [game("1.21.1")],
+                [],
+                ["".to_owned()],
+            ),
+            Err(CompatibilityError::InvalidLoaderTag)
         );
     }
 
