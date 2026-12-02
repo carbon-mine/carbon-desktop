@@ -1,0 +1,72 @@
+---
+// SPDX-License-Identifier: MPL-2.0
+// The status callout for a page that is not fully shipped. It reads the page
+// lifecycle from the frontmatter and renders nothing for a shipped page, so a
+// page can include it unconditionally.
+//
+// A limited or in-development page must also pass `detail`, the specific bounds a
+// player will actually hit. A generic warning is not enough, so a missing detail
+// fails the build instead of publishing a vague notice.
+interface Props {
+	detail?: string;
+}
+
+const { detail } = Astro.props;
+const lifecycle = Astro.locals.starlightRoute.entry.data.lifecycle;
+
+const notices = {
+	limited: {
+		label: 'Limited availability',
+		text: 'This feature works in the current build, with the bounds this page states.',
+	},
+	'in-development': {
+		label: 'Not available yet',
+		text: 'This feature is not available in the current build. This page describes its planned state and does not give instructions that assume it works.',
+	},
+};
+
+const notice = lifecycle && lifecycle !== 'shipped' ? notices[lifecycle] : undefined;
+const bound = typeof detail === 'string' ? detail.trim() : '';
+
+if (notice && !bound) {
+	throw new Error(
+		`StatusNotice on a ${lifecycle} page requires a page-specific detail describing the bounds a player will hit.`,
+	);
+}
+---
+{
+	notice && (
+		<aside class="status-notice" data-lifecycle={lifecycle} role="note">
+			<p class="status-notice-label">{notice.label}</p>
+			<p class="status-notice-text">{notice.text}</p>
+			<p class="status-notice-detail">{bound}</p>
+		</aside>
+	)
+}
+
+<style>
+	.status-notice {
+		margin: 0 0 1.5rem;
+		padding: 0.75rem 1rem;
+		border: 1px solid var(--sl-color-gray-5);
+		border-radius: 0.25rem;
+		background: var(--sl-color-gray-6);
+		color: var(--sl-color-gray-2);
+		font-size: var(--sl-text-body-sm);
+	}
+
+	.status-notice-label {
+		margin: 0 0 0.25rem;
+		color: var(--sl-color-white);
+		font-weight: 600;
+	}
+
+	.status-notice-text {
+		margin: 0;
+	}
+
+	.status-notice-detail {
+		margin: 0.5rem 0 0;
+		color: var(--sl-color-gray-2);
+	}
+</style>

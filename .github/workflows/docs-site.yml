@@ -1,0 +1,190 @@
+name: Documentation site
+
+# Staged, preview-only validation for the user documentation site. `paths`
+# detects documentation inputs, `verify` builds and checks an unpublished
+# preview, and `gate` reports the aggregate result. There is deliberately no
+# publication or deployment job here: this candidate adds no Pages permission,
+# no deploy hook and no cutover. The publish/deploy chain is tracked separately
+# and requires its own review.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-site-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  paths:
+    name: Detect documentation changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      verify: ${{ steps.detect.outputs.verify }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Evaluate the documentation path condition
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          verify=false
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            verify=true
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            git fetch --no-tags origin "$BASE_REF"
+            changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+            while IFS= read -r path; do
+              [[ -z "$path" ]] && continue
+              case "$path" in
+                docs-site/*|docs/site-source.json|docs/documentation-site.md|scripts/build_site.py|scripts/check_site.py|scripts/assemble_pages.py|scripts/generate_social_cards.py|scripts/verify_published_site.py|design-system/*|.github/workflows/docs-site.yml)
+                  verify=true
+                  ;;
+              esac
+            done <<< "$changed"
+          else
+            echo "::error::Unexpected event $EVENT_NAME in the paths job."
+            exit 1
+          fi
+          echo "verify=$verify" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Documentation path condition"
+            echo ""
+            echo "- Event: \`$EVENT_NAME\`"
+            echo "- Documentation inputs changed: \`$verify\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    name: Verify documentation site
+    needs: paths
+    if: needs.paths.outputs.verify == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: docs-site/package-lock.json
+
+      - name: Check the Python toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+
+      - name: Install the documentation dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix docs-site --no-audit --no-fund
+
+      - name: Check the contract and checker
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_site.py --check-source
+          python3 scripts/check_site.py --self-test
+
+      - name: Check the pinned builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_site.py --self-test
+
+      - name: Check the social card
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_social_cards.py --self-test
+          python3 scripts/generate_social_cards.py --html-only --html-dir .site-build/social-cards
+          python3 scripts/generate_social_cards.py
+
+      - name: Check the assembly script
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/assemble_pages.py --self-test
+
+      - name: Build the preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/build_site.py --preview --build-root .site-build
+
+      - name: Check the preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_site.py --site .site-build/site --preview
+          python3 scripts/check_site.py --dist .site-build/site/docs --preview
+
+      - name: Upload the preview
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: docs-site-preview-${{ github.event.pull_request.head.sha || github.sha }}
+          path: .site-build/site/docs
+          retention-days: 14
+          if-no-files-found: error
+
+  gate:
+    name: Documentation site gate
+    needs: [paths, verify]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require verification for documentation changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PATHS_RESULT: ${{ needs.paths.result }}
+          PATH_CONDITION: ${{ needs.paths.outputs.verify }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Documentation site gate"
+            echo ""
+            echo "- Event: \`$EVENT_NAME\`"
+            echo "- Path condition: \`${PATH_CONDITION:-not evaluated}\`"
+            echo "- Verify result: \`${VERIFY_RESULT:-not run}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$PATHS_RESULT" != "success" ]]; then
+            echo "::error::Documentation path detection result: $PATHS_RESULT"
+            exit 1
+          fi
+          if [[ "$PATH_CONDITION" != "true" ]]; then
+            echo "No documentation inputs changed; verification was correctly skipped."
+            exit 0
+          fi
+          if [[ "$VERIFY_RESULT" != "success" ]]; then
+            echo "::error::Documentation verification result: $VERIFY_RESULT"
+            exit 1
+          fi
+          echo "Documentation verification passed."
