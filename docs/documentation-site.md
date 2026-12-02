@@ -35,11 +35,12 @@ served from the same Pages site. The design is fixed by
   command-line flag may override it.
 - **Captured tip** — the 40-hex commit a README screenshot run captured. The
   publisher passes it as `deployment_revision`.
-- **Receipt** — the built `docs/source.json`. It names both revisions, the
-  channel, the route, the seeded token and font hashes, and the capture
-  artifact.
+- **Receipt** — the built `docs/source.json`. A publication receipt names both
+  revisions, the channel, the route, the seeded token and font hashes, and the
+  capture artifact. A preview receipt makes no revision claim.
 - **Preview** — a working-tree build labelled `Unpublished preview`. It carries
-  no `revision`, no `deployment_revision` and no `pinned_url`.
+  no `revision`, no `deployment_revision` and no `pinned_url`, and it records
+  `inputs: working-tree` and `publishable: false`.
 
 ## Required checks
 
@@ -52,6 +53,12 @@ served from the same Pages site. The design is fixed by
   pull requests, and a required skipped check would block them.
 - **Desktop CI Gate** remains required and unchanged. Documentation work runs no
   Cargo or Rust job.
+- The pull-request `verify` job validates the contract with
+  `--check-preview-source`, which checks the shape and working-tree provenance
+  without requiring the pinned object. A clean clone of a pull request contains
+  only the branch and its base, so the reviewed pin may not be fetched yet.
+  `--check-source` and `--require-on-main` remain the strict publication-side
+  assertions.
 
 ## Sources of truth
 
@@ -68,6 +75,13 @@ The pin is written only in `docs/site-source.json`. Publication builds come from
 `git archive <pin>`; the working tree is never the source of a published page.
 A commit cannot contain its own hash, so the pin names a reviewed commit, not
 the commit that contains the pin change.
+
+On this preview-only branch the pin names the S1 slice commit from the
+integration branch. That commit is not yet reachable from `main`, so it is
+absent from a clean pull-request clone. Preview validation therefore asserts
+the contract shape and working-tree provenance, not the pin. The pinned build,
+`--check-source`, `--require-on-main` and the published-tree diff stay closed
+until the site merges and a re-pin names a reviewed `main` commit.
 
 ## Where the banner pin comes from
 

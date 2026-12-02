@@ -13,6 +13,13 @@ Slice S2 owns:
 * the pinned build (no mode flag): ``git archive <pin>`` export, seed gate,
   generated metadata, Astro build, sitemap and the ``source.json`` receipt.
 
+``--check-preview-source`` validates the same contract but deliberately does not
+probe the pinned object. A clean pull-request clone usually contains only the
+branch commit and its base, so the reviewed pin may not be fetched yet; an
+unpublished preview makes no pin claim and records working-tree provenance
+instead. ``--check-source`` and the pinned publication build keep the strict
+pin-presence, reachability and published-tree checks.
+
 Slice S4 adds:
 
 * the per-palette design-token maps that ``reference/design-tokens.mdx`` renders
@@ -168,12 +175,23 @@ def _require(mapping: dict, key: str, prefix: str = "") -> Any:
     return mapping[key]
 
 
-def load_and_validate_source(path: Any, *, git: Any = None, pin_tree: Any = None) -> Contract:
+def load_and_validate_source(
+    path: Any,
+    *,
+    git: Any = None,
+    pin_tree: Any = None,
+    require_pin: bool = True,
+) -> Contract:
     """Load and validate the contract. Raises :class:`ContractError` on the first rejection.
 
     ``git`` is a :class:`GitRunner` (or a test double) used only for the read-only
     pin-presence and source-existence probes. ``pin_tree`` is an optional directory
     standing in for the pinned tree; when given, existence is probed on disk.
+
+    ``require_pin=False`` is the explicit preview-only mode: the contract shape is
+    still validated, but the pinned object is not looked up or probed. Callers
+    must label the result as an unpublished preview; publication and local builds
+    keep ``require_pin=True``.
     """
     path = Path(path)
     try:
@@ -282,7 +300,10 @@ def load_and_validate_source(path: Any, *, git: Any = None, pin_tree: Any = None
         raise _fail("CONTRACT_UNKNOWN_KEY", f"unknown key: '{extra[0]}'")
 
     # Only the two probes below touch git; both are read-only local object lookups.
-    if pin_tree is not None:
+    # A preview-only contract check skips them deliberately: no pin is claimed.
+    if not require_pin:
+        pass
+    elif pin_tree is not None:
         root = Path(pin_tree)
         for source_path in SOURCES.values():
             if not (root / source_path).exists():
@@ -618,7 +639,10 @@ def make_source(
     if mode != "preview":
         receipt["revision"] = channel["commit"]
         receipt["pinned_url"] = f"{contract.repository}/commit/{channel['commit']}"
-    if mode == "local":
+    if mode in ("preview", "local"):
+        # Both working-tree modes are explicit about their provenance. A preview
+        # additionally makes no revision claim, so a publication checker can
+        # never mistake it for a pinned build.
         receipt["inputs"] = "working-tree"
         receipt["publishable"] = False
     if deployment_sha and mode == "publication":
@@ -1004,7 +1028,11 @@ def build(
     site_root = build_root / "site" / "docs"
 
     preview = mode == "preview"
-    contract = load_and_validate_source(contract_file, git=None if preview else git)
+    contract = load_and_validate_source(
+        contract_file,
+        git=None if preview else git,
+        require_pin=not preview,
+    )
     pin = contract.channel["commit"]
 
     _reset_dir(work)
@@ -1201,6 +1229,8 @@ USAGE = """usage: python scripts/build_site.py [MODE] [OPTIONS]
 
 MODES (mutually exclusive; exactly one):
   --check-source            validate docs/site-source.json (read-only), print a verdict
+  --check-preview-source    validate the contract shape for an unpublished preview;
+                            the pin object need not be present in this checkout
   --print-tip               print the content tip (newest commit that changed docs-site/)
   --print-pin               print the validated contract pin (40-hex)
   --preview                 build the working tree, labelled "Unpublished preview"
@@ -1221,6 +1251,7 @@ OPTIONS:
 
 MODE_FLAGS = {
     "--check-source": "check-source",
+    "--check-preview-source": "check-preview-source",
     "--print-tip": "print-tip",
     "--print-pin": "print-pin",
     "--preview": "preview",
@@ -1277,10 +1308,10 @@ def _parse_args(argv: Sequence[str]) -> dict:
     opts["mode"] = modes[0] if modes else None
     mode = opts["mode"]
 
-    if mode == "check-source" and (
+    if mode in ("check-source", "check-preview-source") and (
         opts["require_on_main"] or opts["deployment_sha"] or opts["print_origin_tip"]
     ):
-        raise UsageError("--check-source asserts a different set of facts than a build")
+        raise UsageError(f"--{mode} asserts a different set of facts than a build")
     if mode == "print-pin" and (
         opts["require_on_main"] or opts["deployment_sha"] or opts["print_origin_tip"]
     ):
@@ -1332,6 +1363,18 @@ def main(
         print(
             f"site-source.json: OK (channel={contract.channel['name']}, "
             f"pin={contract.channel['commit']})"
+        )
+        return 0
+
+    if mode == "check-preview-source":
+        try:
+            contract = load_and_validate_source(contract_path, require_pin=False)
+        except ContractError as exc:
+            print(exc.message, file=sys.stderr)
+            return 1
+        print(
+            f"site-source.json: OK (preview contract; channel={contract.channel['name']}, "
+            f"pin={contract.channel['commit']} not asserted)"
         )
         return 0
 
@@ -1790,6 +1833,14 @@ class TestContractValidation(_ContractTestCase):
         self.git.pin_present = False
         self.assertRejects(self.write_contract(), "CONTRACT_PIN_NOT_LOCAL")
 
+    def test_preview_validation_does_not_require_the_pin_object(self) -> None:
+        self.git.pin_present = False
+        contract = load_and_validate_source(
+            self.write_contract(), git=self.git, require_pin=False
+        )
+        self.assertEqual(contract.channel["commit"], PIN)
+        self.assertFalse(any(call[0] in ("rev_parse", "ls_tree") for call in self.git.calls))
+
     def test_message_does_not_name_the_contract_path(self) -> None:
         first = self.assertRejects(
             self.write_contract(_contract(**{"channel.route": "/guide/"}), name="site-source.json"),
@@ -1831,6 +1882,32 @@ class TestCheckSourceCli(_ContractTestCase):
             sys.stderr = previous
         self.assertEqual(code, 2)
         self.assertIn("USAGE_ERROR", err.getvalue())
+
+    def test_preview_source_check_passes_without_the_pin_object(self) -> None:
+        self.git.pin_present = False
+        path = self.write_contract()
+        out = io.StringIO()
+        previous = sys.stdout
+        sys.stdout = out
+        try:
+            code = main(["--check-preview-source", "--contract", str(path)], git=self.git)
+        finally:
+            sys.stdout = previous
+        self.assertEqual(code, 0)
+        self.assertIn("not asserted", out.getvalue())
+        self.assertFalse(any(call[0] in ("rev_parse", "ls_tree") for call in self.git.calls))
+
+    def test_preview_source_check_still_rejects_invalid_shape(self) -> None:
+        path = self.write_contract(_contract(**{"channel.route": "/guide/"}))
+        err = io.StringIO()
+        previous = sys.stderr
+        sys.stderr = err
+        try:
+            code = main(["--check-preview-source", "--contract", str(path)], git=self.git)
+        finally:
+            sys.stderr = previous
+        self.assertEqual(code, 1)
+        self.assertIn("channel.route must be '/docs/'", err.getvalue())
 
     def test_never_archives_or_builds(self) -> None:
         path = self.write_contract()
@@ -1971,11 +2048,13 @@ class TestGeneratedMetadata(_ContractTestCase):
             self.assertTrue(loc.startswith(f"{SITE_ORIGIN}{DOCS_BASE_PATH}"), loc)
             self.assertTrue(loc.startswith("https://"), loc)
 
-    def test_preview_receipt_makes_no_pin_claim(self) -> None:
+    def test_preview_receipt_makes_no_pin_claim_and_records_worktree_provenance(self) -> None:
         receipt = make_source(self.contract(), mode="preview")
         for key in ("revision", "deployment_revision", "pinned_url", "screenshots"):
             self.assertNotIn(key, receipt)
         self.assertEqual(receipt["build_mode"], "preview")
+        self.assertEqual(receipt["inputs"], "working-tree")
+        self.assertFalse(receipt["publishable"])
 
     def test_local_receipt_is_marked_unpublishable(self) -> None:
         receipt = make_source(self.contract(), mode="local")
@@ -2077,7 +2156,8 @@ class TestPublicationBuild(_ContractTestCase):
         self.assertEqual(result.deployment_revision, TIP)
 
     def test_preview_build_omits_the_revision(self) -> None:
-        # A working tree is enough for preview; the pin is never exported.
+        # A working tree is enough for preview; the pin is never exported or probed.
+        self.git.pin_present = False
         working = _materialise_pin_tree(self.root / "working")
         result = build(
             contract_path=self.write_contract(),
@@ -2093,6 +2173,8 @@ class TestPublicationBuild(_ContractTestCase):
         receipt = json.loads(result.source.read_text(encoding="utf-8"))
         self.assertNotIn("revision", receipt)
         self.assertEqual(receipt["build_mode"], "preview")
+        self.assertEqual(receipt["inputs"], "working-tree")
+        self.assertFalse(receipt["publishable"])
 
     def test_repin_required_when_a_published_input_changed(self) -> None:
         self.git.diff_paths = ["docs-site/src/content/docs/index.mdx"]

@@ -107,7 +107,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/check_site.py --check-source
+          # A clean pull-request clone contains only this branch and its base, so
+          # the reviewed pin may not be fetched. Preview validation checks the
+          # contract shape and working-tree provenance; it makes no pin claim.
+          # Publication keeps the strict --check-source and --require-on-main.
+          python3 scripts/check_site.py --check-preview-source
           python3 scripts/check_site.py --self-test
 
       - name: Check the pinned builder

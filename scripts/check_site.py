@@ -416,15 +416,36 @@ def check_source(
     *,
     git: Any = None,
     pin_tree: Any = None,
+    require_pin: bool = True,
+    require_on_main: bool = False,
 ) -> Report:
-    """Validate a contract file. Returns findings instead of raising."""
+    """Validate a contract file. Returns findings instead of raising.
+
+    ``require_pin=False`` is the explicit preview-only mode: the shape is still
+    checked, but the pin object need not exist in a clean pull-request clone.
+    ``require_on_main`` is only available with the strict pin check.
+    """
 
     path = Path(path)
     try:
-        if git is not None:
-            build_site.load_and_validate_source(path, git=git)
+        if not require_pin:
+            contract = build_site.load_and_validate_source(path, require_pin=False)
+        elif git is not None:
+            contract = build_site.load_and_validate_source(path, git=git)
         else:
-            build_site.load_and_validate_source(path, pin_tree=pin_tree)
+            contract = build_site.load_and_validate_source(path, pin_tree=pin_tree)
+        if require_on_main:
+            if not require_pin or git is None:
+                raise build_site.ContractError(
+                    "site-source.json: --require-on-main requires a strict pin check",
+                    code="CONTRACT_PIN_ON_MAIN_UNCHECKED",
+                )
+            pin = contract.channel["commit"]
+            if not git.is_ancestor(pin, "origin/main"):
+                raise build_site.ContractError(
+                    f"site-source.json: pinned commit {pin} is not reachable from origin/main",
+                    code="CONTRACT_PIN_NOT_ON_MAIN",
+                )
     except build_site.ContractError as exc:
         return Report([Finding(exc.code, exc.message)])
     return Report()
@@ -620,7 +641,36 @@ def _check_source_receipt(
                         f"preview source.json must not carry {key!r} (found {source.get(key)!r})",
                     )
                 )
+        if source.get("inputs") != "working-tree":
+            errors.append(
+                Finding(
+                    "SOURCE_PREVIEW_PROVENANCE",
+                    "preview source.json must record inputs == 'working-tree'",
+                )
+            )
+        if source.get("publishable") is not False:
+            errors.append(
+                Finding(
+                    "SOURCE_PREVIEW_PROVENANCE",
+                    "preview source.json must record publishable == false",
+                )
+            )
+    elif mode == "local":
+        if source.get("inputs") != "working-tree" or source.get("publishable") is not False:
+            errors.append(
+                Finding(
+                    "SOURCE_LOCAL_PROVENANCE",
+                    "local source.json must record working-tree inputs and publishable == false",
+                )
+            )
     else:
+        if "inputs" in source or "publishable" in source:
+            errors.append(
+                Finding(
+                    "SOURCE_PUBLICATION_PROVENANCE",
+                    "publication source.json must not carry working-tree provenance",
+                )
+            )
         if not isinstance(revision, str) or not COMMIT_RE.match(revision):
             errors.append(
                 Finding(
@@ -1934,6 +1984,9 @@ def make_source(
     if mode != "preview":
         receipt["revision"] = channel["commit"]
         receipt["pinned_url"] = f"{contract['repository']}/commit/{channel['commit']}"
+    if mode in ("preview", "local"):
+        receipt["inputs"] = "working-tree"
+        receipt["publishable"] = False
     if deployment_sha and mode == "publication":
         receipt["deployment_revision"] = deployment_sha
     return receipt
@@ -1971,6 +2024,8 @@ MODES (mutually exclusive; at most one):
   (no mode)                 run the unit suite, then check .site-build/site/docs
                             when it exists
   --check-source            validate docs/site-source.json only (read-only)
+  --check-preview-source    validate the contract shape for an unpublished preview;
+                            the pin object need not be present in this checkout
   --print-tip               print the content tip (newest commit touching docs-site/)
   --assemble-root DIR       validate the assembled Pages artifact root
   --self-test               run this file's unittest suite
@@ -1984,6 +2039,7 @@ TREE OPTIONS:
 CHECK-SOURCE OPTIONS:
   --contract PATH           contract to read (default: docs/site-source.json)
   --require-on-main         the pin must be reachable from origin/main
+                            (strict --check-source only; not preview validation)
 
   --help                    print this usage and exit 0
 """
@@ -2000,6 +2056,7 @@ def _parse_args(argv: Sequence[str]) -> dict:
         "site": None,
         "assemble_root": None,
         "check_source": False,
+        "check_preview_source": False,
         "print_tip": False,
         "self_test": False,
         "preview": False,
@@ -2020,9 +2077,15 @@ def _parse_args(argv: Sequence[str]) -> dict:
 
     while index < len(argv):
         argument = argv[index]
-        if argument in ("--check-source", "--print-tip", "--self-test"):
+        if argument in (
+            "--check-source",
+            "--check-preview-source",
+            "--print-tip",
+            "--self-test",
+        ):
             key = {
                 "--check-source": "check_source",
+                "--check-preview-source": "check_preview_source",
                 "--print-tip": "print_tip",
                 "--self-test": "self_test",
             }[argument]
@@ -2057,6 +2120,8 @@ def _parse_args(argv: Sequence[str]) -> dict:
         raise UsageError(f"modes are mutually exclusive: {', '.join(modes)}")
     if opts["preview"] and opts["local"]:
         raise UsageError("--preview and --local are mutually exclusive")
+    if opts["check_preview_source"] and opts["require_on_main"]:
+        raise UsageError("--require-on-main is not a preview assertion")
     if opts["site"] and opts["dist"]:
         raise UsageError("--site and --dist are mutually exclusive")
     return opts
@@ -2118,10 +2183,29 @@ def main(argv: Sequence[str] | None = None, *, git: Any = None) -> int:
             # An alternate contract cannot be probed against this checkout's pin.
             report = check_source(contract_path)
         else:
-            report = check_source(contract_path, git=git)
+            report = check_source(
+                contract_path,
+                git=git,
+                require_on_main=opts["require_on_main"],
+            )
         rc = _emit(report)
         if rc == 0:
             print(f"check_site.py: OK (check-source: {contract_path.as_posix()})")
+        return rc
+
+    if opts["check_preview_source"]:
+        contract_path = (
+            Path(opts["contract"])
+            if opts["contract"]
+            else build_site.REPO_ROOT / CONTRACT_REPO_PATH
+        )
+        report = check_source(contract_path, require_pin=False)
+        rc = _emit(report)
+        if rc == 0:
+            print(
+                "check_site.py: OK (check-preview-source: "
+                f"{contract_path.as_posix()}; pin not asserted)"
+            )
         return rc
 
     if opts["print_tip"]:
@@ -2459,6 +2543,8 @@ class Fixture:
             data.pop("revision", None)
             data.pop("deployment_revision", None)
             data.pop("pinned_url", None)
+            data["inputs"] = "working-tree"
+            data["publishable"] = False
         write_json(self.root / "docs" / "source.json", data)
 
     def _write_index(self):
@@ -2658,6 +2744,35 @@ class TestCheckSourceContracts(CheckerTestCase):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             rc = checker.main(["--check-source", "--contract", str(self.root / "contract.json")])
         self.assertEqual(rc, 0)
+
+    def test_preview_source_check_accepts_missing_pin_object(self):
+        write_json(self.root / "contract.json", contract())
+        report = checker.check_source(self.root / "contract.json", require_pin=False)
+        self.assertClean(report)
+
+    def test_preview_source_check_cli_passes_without_pin_object(self):
+        write_json(self.root / "contract.json", contract())
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            rc = checker.main(
+                ["--check-preview-source", "--contract", str(self.root / "contract.json")]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("pin not asserted", out.getvalue())
+
+    def test_preview_source_check_still_rejects_invalid_shape(self):
+        write_json(self.root / "contract.json", contract(**{"channel.route": "/guide/"}))
+        report = checker.check_source(self.root / "contract.json", require_pin=False)
+        self.assertFinds(report, "CONTRACT_ROUTE", "/docs/")
+
+    def test_require_on_main_rejects_unreachable_pin(self):
+        self._make_pin_tree()
+        write_json(self.root / "contract.json", contract())
+        report = checker.check_source(
+            self.root / "contract.json",
+            git=make_fake_git(on_main=False),
+            require_on_main=True,
+        )
+        self.assertFinds(report, "CONTRACT_PIN_NOT_ON_MAIN", "origin/main")
 
     def test_rejects_short_sha(self):
         self.assertFinds(
@@ -2910,6 +3025,8 @@ class TestPinAndReceipt(CheckerTestCase):
         self.assertEqual(src["build_mode"], "preview")
         self.assertNotIn("revision", src)
         self.assertNotIn("deployment_revision", src)
+        self.assertEqual(src["inputs"], "working-tree")
+        self.assertIs(src["publishable"], False)
 
     def test_banner_names_revision_not_deployment_tip(self):
         banner = checker.make_banner(contract(), mode="publication", revision=PIN)
@@ -3279,6 +3396,22 @@ class TestBannerByBuildMode(CheckerTestCase):
         src["revision"] = PIN
         write_json(fx.root / "docs" / "source.json", src)
         self.assertFinds(self.report(fx), "SOURCE_PREVIEW_REVISIONS_PRESENT", "revision")
+
+    def test_preview_source_must_record_working_tree_provenance(self):
+        fx = self.build_valid(mode="preview")
+        src = json.loads((fx.root / "docs" / "source.json").read_text())
+        src.pop("inputs")
+        src.pop("publishable")
+        write_json(fx.root / "docs" / "source.json", src)
+        self.assertFinds(self.report(fx), "SOURCE_PREVIEW_PROVENANCE", "working-tree")
+
+    def test_publication_source_must_not_record_working_tree_provenance(self):
+        fx = self.build_valid(mode="publication")
+        src = json.loads((fx.root / "docs" / "source.json").read_text())
+        src["inputs"] = "working-tree"
+        src["publishable"] = False
+        write_json(fx.root / "docs" / "source.json", src)
+        self.assertFinds(self.report(fx), "SOURCE_PUBLICATION_PROVENANCE", "working-tree")
 
     def test_invalid_build_mode_fails(self):
         fx = self.build_valid(mode="publication")

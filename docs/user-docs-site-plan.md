@@ -1,6 +1,8 @@
 # User documentation site implementation plan
 
-Status: decision recorded in [ADR 0004](adr/0004-user-documentation-site.md). Nothing in this plan is implemented yet; every acceptance row is `Pending (Not Run)`.
+Status: decision recorded in [ADR 0004](adr/0004-user-documentation-site.md). Slices S1-S6 are staged in this preview branch: the Starlight shell, contract and build script, authored pages, pinned-build path, checker and social-card generator exist but are not published. S7 adds preview-only pull-request validation; its required-gate setting is not enabled. S8 (assembly and the single deployer) and S9 (steady-state re-pin) are not implemented, and the README screenshot workflow still owns the only deployment. `/docs/` is not published.
+
+Every acceptance row remains `Pending (Not Run)` until a named command, job or native observation actually produced it on a commit. Local Python self-tests are implementation evidence only; they do not satisfy an acceptance row.
 
 ## Outcome
 
@@ -141,7 +143,7 @@ Files:
 - `scripts/build_site.py` (contract loading, schema validation, `--check-source`, `--print-tip` only)
 - `.gitignore` (add `/.site-build/` and `docs-site/src/generated/`)
 
-Exit: `python scripts/build_site.py --check-source` passes for the checked-in contract, which pins the merge commit of S1 - the first commit whose tree contains `docs-site/` - and fails with distinct messages for synthetic short-SHA, wrong-route, wrong-display, second-channel, unknown-key and missing-source-path contracts. The unit tests for those rejections are delivered with the checker in S5; S2 exercises them through `--check-source` so it does not depend on a file it has not created. Because S2 changes no published input, the pin still names the last commit that changed `docs-site/`; see the fixed-point rule in the ADR's Consequences.
+Exit: `python scripts/build_site.py --check-source` passes for the checked-in contract, which pins the merge commit of S1 - the first commit whose tree contains `docs-site/` - and fails with distinct messages for synthetic short-SHA, wrong-route, wrong-display, second-channel, unknown-key and missing-source-path contracts. The unit tests for those rejections are delivered with the checker in S5; S2 exercises them through `--check-source` so it does not depend on a file it has not created. Because S2 changes no published input, the pin still names the last commit that changed `docs-site/`; see the fixed-point rule in the ADR's Consequences. The S1 pin lives on the slice branch, not on `main`, so a clean pull-request clone may not contain it. That is why preview validation uses `--check-preview-source`; strict `--check-source` remains the publication-side assertion.
 
 ### S3 - User content
 
@@ -170,7 +172,7 @@ Behaviour:
 6. Write the generated version index, token JSON and `source.json` into the export; compute SHA-256 for the token and font stylesheets. The receipt records `revision` from the contract, adds `deployment_revision` only when the publisher supplies the captured deployment SHA, and makes the banner name `revision` rather than the deployment tip.
 7. Run `npm ci --no-audit --no-fund` and `npm run build` with the base and origin environment, with telemetry disabled.
 8. Copy `dist/` to `.site-build/site/docs/`; write `sitemap.xml` under `docs/` with `lastmod` taken from the pinned commit date, excluding `404.html` and `noindex` pages.
-9. `--preview` builds the working tree instead, forces `build_mode: preview`, omits both revisions, labels the banner `Unpublished preview` with no `Pinned to <sha7>` claim, and makes `source.json` say so. A preview build can never satisfy the publication check.
+9. `--preview` builds the working tree instead, forces `build_mode: preview`, omits both revisions, labels the banner `Unpublished preview` with no `Pinned to <sha7>` claim, and records `inputs: working-tree` plus `publishable: false` in `source.json`. A preview build can never satisfy the publication check. Preview validation also skips the pin-presence probe: a clean pull-request clone may contain only the branch and its base, so the reviewed pin object can be absent. `--check-preview-source` validates that case explicitly; `--check-source` and the pinned publication build still require the pin.
 
 Exit: two consecutive builds from the same pin produce the same page set, the same `version-index.json` bytes and the same `source.json`. Exported pages contain no working-tree-only edit. Removing the pin, replacing it with `main`, or adding a committed docs change after the pin each fail with a distinct message.
 
@@ -217,9 +219,9 @@ File: `.github/workflows/docs-site.yml` (a path-detection `paths` job, a path-co
 
 Triggers: `pull_request` on `main` for every pull request, with no workflow-level `paths` filter, plus `workflow_dispatch`. The `paths` job runs on every trigger and exposes the path condition as an output; `verify` depends on `paths` and runs only when the pull request changes `docs-site/**`, `docs/site-source.json`, `scripts/build_site.py`, `scripts/check_site.py`, `design-system/**`, or `.github/workflows/docs-site.yml`. The required `gate` depends on both `paths` and `verify` and runs with `if: always()` so it still reports after a failed or skipped `verify`. It uses the `paths` output to distinguish the cases: with the condition false it succeeds because verification was correctly skipped for an unrelated change; with the condition true it fails unless `verify` succeeded. A path-filtered required workflow never starts for an unrelated pull request, so `gate` - not `verify` - is the required check.
 
-Steps: `paths` evaluates the path condition without building; `verify` uses pinned `actions/checkout`, pinned `actions/setup-node` at 24.22.1, `npm ci --prefix docs-site`, `python scripts/check_site.py` unit tests, `python scripts/build_site.py --preview`, `python scripts/check_site.py --dist .site-build/site/docs`, and artifact upload of the preview for review; `gate` checks `needs.paths.outputs` and `needs.verify.result` and writes a short summary of which case it took. No Pages permission, no deploy, no pin claim.
+Steps: `paths` evaluates the path condition without building; `verify` uses pinned `actions/checkout`, pinned `actions/setup-node` at 24.22.1, `npm ci --prefix docs-site`, `python scripts/check_site.py --check-preview-source` (contract shape and working-tree provenance; the pin object need not be present in a clean clone), `python scripts/check_site.py --self-test`, `python scripts/build_site.py --preview`, `python scripts/check_site.py --dist .site-build/site/docs --preview`, and artifact upload of the preview for review; `gate` checks `needs.paths.outputs` and `needs.verify.result` and writes a short summary of which case it took. No Pages permission, no deploy, no pin claim.
 
-Exit: the `gate` check is required on the default branch; it succeeds for a Rust-only pull request (verification skipped by the path condition) and for a docs-only pull request whose `verify` succeeded, and it fails when `verify` fails for a docs-only pull request. A docs-only pull request never builds Rust; a preview build is visibly labelled and its `source.json` says `preview` with no pin claim.
+Exit: the `gate` check is required on the default branch; it succeeds for a Rust-only pull request (verification skipped by the path condition) and for a docs-only pull request whose `verify` succeeded, and it fails when `verify` fails for a docs-only pull request. A docs-only pull request never builds Rust; a preview build is visibly labelled and its `source.json` says `preview`, records `inputs: working-tree`, `publishable: false` and makes no pin claim. The preview workflow exists in this branch, but the repository-settings step that makes `gate` required is not done, so this exit is not yet met.
 
 ### S8 - Assembly and the single deployer
 
