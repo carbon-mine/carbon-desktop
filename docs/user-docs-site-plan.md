@@ -147,11 +147,11 @@ Exit: `python scripts/build_site.py --check-source` passes for the checked-in co
 
 Files: every page in the table above, under `docs-site/src/content/docs/`, with `index.mdx` replacing the S1 stub.
 
-Exit: every page has `title`, `description` and `lifecycle`; every `limited` and `in-development` page renders `StatusNotice`; `in-development` pages are `noindex` and excluded from Pagefind; no page links to an unpublished internal route; no page describes Tauri as current; every mechanism claim cites a shipped path verified on `origin/main`; every page was read end to end by a reviewer other than the author. S3 changes `docs-site/`, so it invalidates the S2 pin: a pin-only re-pin commit must land after S3 and before the S4 pinned-build check (see the S4 precondition and the S9 runbook). Any later slice that changes published inputs needs the same re-pin before the first deployment.
+Exit: every page has `title`, `description` and `lifecycle`; every `limited` and `in-development` page renders `StatusNotice`; `in-development` pages are `noindex` and excluded from Pagefind; no page links to an unpublished internal route; no page describes Tauri as current; every mechanism claim cites a shipped path verified on `origin/main`; every page was read end to end by a reviewer other than the author. S3 changes `docs-site/`, so it invalidates the S2 pin: a pin-only re-pin commit must land after S3 and before the S4 pinned-build check (see the S4 precondition and the S9 runbook). Any later slice that changes published inputs needs the same re-pin before its pinned-build or built-site check; S4 adds the initial social card, so a pin-only re-pin must land after S4 and before the S5 built-site check.
 
 ### S4 - Pinned build
 
-Precondition (re-pin): before the pinned-build check, land a pin-only commit that advances the contract `commit` to the S3 merge, the last commit that changed published inputs. `origin/main` then differs from the pin only in `docs/site-source.json`, so step 3 passes. The S2 pin cannot be used as-is because S3 changed `docs-site/`. The same re-pin is required after any later slice that changes `docs-site/` or `design-system/`, and again before the first deployment (S8, S9).
+Precondition (re-pin): before the pinned-build check, land a pin-only commit that advances the contract `commit` to the S3 merge, the last commit that changed published inputs. `origin/main` then differs from the pin only in `docs/site-source.json`, so step 3 passes. The S2 pin cannot be used as-is because S3 changed `docs-site/`. S4 adds `docs-site/public/social/og-docs.png`, a published input, after that pin; land another pin-only re-pin after the S4 merge and before the S5 built-site check so the exported tree contains the card that S5 requires. The same re-pin is required after any later slice that changes `docs-site/` or `design-system/`, and again before the first deployment (S8, S9).
 
 Files:
 
@@ -175,6 +175,8 @@ Behaviour:
 Exit: two consecutive builds from the same pin produce the same page set, the same `version-index.json` bytes and the same `source.json`. Exported pages contain no working-tree-only edit. Removing the pin, replacing it with `main`, or adding a committed docs change after the pin each fail with a distinct message.
 
 ### S5 - Checker
+
+Precondition (re-pin): before the built-site check, land a pin-only commit that advances the contract `commit` to the S4 merge, the last commit that changed published inputs. S4 adds the initial `og-docs.png` after the S4 pinned-build check; without this re-pin the exported site has no social card and the S5 `og:image` checks cannot pass.
 
 File: `scripts/check_site.py`, stdlib only, `unittest.TestCase` classes, runnable as `python scripts/check_site.py`; no pytest and no third-party dependency.
 
