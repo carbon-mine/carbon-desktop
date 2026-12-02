@@ -14,12 +14,8 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
 UNAVAILABLE_ACCOUNT = (
-    "Minecraft account sign-in is not configured. "
-    "Use account setup or the Minecraft Launcher."
-)
-LAUNCHER_FALLBACK = (
-    "Opens the installed Minecraft Launcher on Windows when available, "
-    "or the official download page."
+    "Minecraft account sign-in is not configured in this build. "
+    "No account can be added or changed here."
 )
 
 
@@ -139,17 +135,14 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                 wait(lambda: named(dialog, UNAVAILABLE_ACCOUNT),
                      "Account dialog did not explain unavailable sign-in.")
                 assert named(dialog, "Sign in with Microsoft", "push button") is None
-                wait(lambda: named(dialog, LAUNCHER_FALLBACK),
-                     "Account dialog did not describe the launcher fallback.")
-                assert named(dialog, "Open Minecraft Launcher", "push button") is not None
-                assert named(dialog, "Open Microsoft browser") is None
+                assert named(dialog, "Open Minecraft Launcher", "push button") is None
+                assert named(dialog, "Open in browser", "push button") is None
                 close = wait(lambda: named(dialog, "Close", "push button"),
                              "Unavailable account dialog has no Close action.")
                 activate(close)
                 wait(lambda: window("Minecraft account") is None, "Account dialog did not close.")
                 foreground("Carbon Desktop")
-                print("PASS unconfigured account button, explanation, "
-                      "launcher fallback, and Close.")
+                print("PASS unconfigured account button, neutral unavailable state, and Close.")
             search = wait(lambda: named(main, "Find an instance"), "Missing actual GPUI search.")
             main_count = describe(main, evidence / "linux-main-tree.json")
             assert main_count >= 100

@@ -331,12 +331,7 @@ impl Popup {
             }
             Kind::Account(panel) => {
                 focus.focus(window);
-                (
-                    None,
-                    None,
-                    None,
-                    Some(AccountDialog::new(panel, window, cx)),
-                )
+                (None, None, None, Some(AccountDialog::new(panel, cx)))
             }
             Kind::Settings(mode) => {
                 focus.focus(window);
