@@ -2,6 +2,8 @@
 mod disk;
 mod fixtures;
 #[cfg(test)]
+mod invariants;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
