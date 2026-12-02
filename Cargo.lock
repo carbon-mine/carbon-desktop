@@ -889,6 +889,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-compat"
+version = "0.0.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "carbon-desktop-gpui"
 version = "0.0.0"
 dependencies = [
@@ -945,6 +952,7 @@ dependencies = [
 name = "carbon-pack"
 version = "0.0.0"
 dependencies = [
+ "carbon-compat",
  "carbon-profiles",
  "hex",
  "libc",
