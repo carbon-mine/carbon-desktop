@@ -1,0 +1,47 @@
+---
+title: Copy, import, and export worlds
+description: World transfer is not implemented in Carbon Desktop; this page records the current status.
+lifecycle: in-development
+pagefind: false
+head:
+  - tag: meta
+    attrs:
+      name: robots
+      content: noindex
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="No world copy, archive import, or archive export action exists in this build. The behaviour on this page is a design contract, not a shipped operation, and no transfer bound is enforced today." />
+
+Carbon Desktop does not ship world copy, import, or export. There is no world-transfer command or UI action, and no transfer bound is enforced. The only world capability that ships is the read-only inventory described in <DocLink to="worlds/browse/">Browse local saves</DocLink>.
+
+## What does ship
+
+- The read-only world projection lists existing saves and sends no server request, starts no process, and records no visit.
+- Pack import writes only game-owned content directories. Personal worlds, launcher metadata, and launch configuration stay outside an archive's write scope.
+- The private instance tree separates the persistent player directory (saves, settings, logs) from the replaceable app-owned content tree.
+
+The library keeps its instance task, launch control, saved destinations, and local worlds available independently of map support.
+
+## The design contract
+
+A future transfer service is specified as a staged, synced, renamed, and verified publish with rollback. The contract describes intent only:
+
+- **Conflict modes.** `reject` is the default and stops before any write; `rename` publishes under a checked new directory name; `confirmed-replace` quarantines the existing directory until the new one verifies.
+- **Staging.** Content is prepared in a private stage outside the live saves folder, synced, verified, and published by rename.
+- **Refusals.** A transfer is refused when the destination instance is archived, being removed, running, or leased.
+- **Receipts.** A receipt names operations, instances, directories, counts, and bytes. It never carries an absolute path, account identifier, server address, token, or full file list.
+- **No mutation through metadata.** Folder membership and labels survive a copy, rename, or replace; a transfer never rewrites them.
+
+Any numeric bounds in that contract are proposed and unshipped. They are not published here because nothing enforces them yet.
+
+## What transfer will not prove
+
+Verification will not prove that a save loads. It would prove only that the destination is a complete, ordinary, structurally valid world directory. Version compatibility, downgrade safety, and the ability of a game to open the save are separate concerns, and Carbon does not parse `level.dat`.
+
+A verified world directory will not be launched by this service. Protected execution, Quick Play, and confirmed world entry remain separate.
+
+<SourceNote paths={['docs/worlds.md', 'docs/profiles.md', 'docs/instance-launch-targets.md']} />

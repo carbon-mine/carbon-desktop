@@ -1,0 +1,99 @@
+---
+// SPDX-License-Identifier: MPL-2.0
+// The banner names the published channel and the commit the page was built from.
+//
+// Its only input is `src/generated/version-index.json`, written by
+// `scripts/build_site.py` from `docs/site-source.json`. No environment variable may
+// supply or override the pin: a missing index fails the build instead of falling back
+// to a placeholder commit.
+//
+// Build modes:
+//   publication  pinned `git archive` export; names the pin
+//   local        working-tree verification build; names the pin it targets, unshippable
+//   preview      working-tree build; makes no pin claim
+type VersionIndex = {
+	repository: string;
+	build_mode: 'publication' | 'preview' | 'local';
+	versions: Array<{
+		channel: string;
+		display: string;
+		commit: string;
+		route: string;
+		default: boolean;
+	}>;
+};
+
+const generated = import.meta.glob<VersionIndex>('../generated/version-index.json', {
+	eager: true,
+	import: 'default',
+});
+const index = Object.values(generated)[0];
+
+if (!index) {
+	throw new Error(
+		'docs-site/src/generated/version-index.json is missing. Generate it with `python scripts/build_site.py --preview` (working tree) or `python scripts/build_site.py` (pinned build) before running the Astro build.',
+	);
+}
+
+const entry = index.versions.find((version) => version.default) ?? index.versions[0];
+if (!entry) {
+	throw new Error('version-index.json has no version entry. Re-run scripts/build_site.py.');
+}
+
+const mode = index.build_mode;
+const claimsPin = mode !== 'preview';
+const commit = entry.commit.trim();
+
+if (claimsPin && !/^[0-9a-f]{40}$/.test(commit)) {
+	throw new Error('The documentation banner requires a full 40-character lowercase hex commit.');
+}
+
+const pinnedHref = claimsPin ? `${index.repository}/commit/${commit}` : undefined;
+---
+<div class="version-banner" data-pagefind-ignore data-site-commit={claimsPin ? commit : undefined}>
+	<span class="version-label">{entry.display}</span>
+	{
+		claimsPin ? (
+			<a class="version-pin" href={pinnedHref}>
+				Pinned to {commit.slice(0, 7)} <span aria-hidden="true">&rarr;</span>
+			</a>
+		) : (
+			<span class="version-preview">Unpublished preview</span>
+		)
+	}
+	{
+		mode === 'local' && (
+			<span class="version-local">local build from the working tree; not a published site</span>
+		)
+	}
+</div>
+
+<style>
+	.version-banner {
+		display: flex;
+		justify-content: center;
+		flex-wrap: wrap;
+		gap: 8px 18px;
+		padding: 9px 20px;
+		background: var(--sl-color-gray-6);
+		color: var(--sl-color-gray-2);
+		font-size: 12px;
+		border-bottom: 1px solid var(--sl-color-gray-5);
+	}
+
+	.version-label {
+		color: var(--sl-color-white);
+		font-weight: 600;
+	}
+
+	.version-preview,
+	.version-local {
+		color: var(--sl-color-gray-2);
+		font-style: italic;
+	}
+
+	a {
+		color: var(--sl-color-white);
+		text-underline-offset: 3px;
+	}
+</style>

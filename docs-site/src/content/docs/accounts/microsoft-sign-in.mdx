@@ -1,0 +1,39 @@
+---
+title: Sign in with Microsoft
+description: The Microsoft device-code sign-in flow Carbon Desktop uses, and the approved application registration it requires.
+lifecycle: limited
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="Sign-in only works in a build configured with Carbon's approved Microsoft public-client registration and a Minecraft Game Service Access approval. This page describes the flow and never publishes a client ID, device code, token, account name, or account ID." />
+
+Carbon Desktop signs in to personal Microsoft accounts with the Microsoft device authorization flow. The app needs its own Microsoft public-client application registered for personal Microsoft accounts, with public client flows enabled, plus its own Minecraft Game Service Access approval.
+
+## The flow
+
+1. Carbon requests a device authorization with the `XboxLive.signin offline_access` scopes.
+2. The account window shows the short user code and status.
+3. When you choose to proceed, Carbon opens the validated Microsoft device-login page. **Copy code** copies the short code, and the password and consent interaction happen in your system browser.
+4. After authorization, Carbon exchanges the Microsoft access token for an Xbox User token, then an XSTS token for the Minecraft relying party. The Minecraft exchange uses the single-user hash from the XSTS reply.
+5. Carbon requests the Java entitlement list and profile from Minecraft Services.
+
+A recognized `game_minecraft` or `product_minecraft` item and a valid Java profile must both be present to publish a name and profile. This is an online check against the authenticated service responses. If the endpoint does not report the expected Java entitlement, sign-in stays unverified.
+
+Successful Microsoft sign-in alone does not establish Minecraft entitlement.
+
+## While it runs
+
+Carbon applies the advertised polling interval, `slow_down` responses, throttling delays, and bounded connection backoff. Cancellation takes effect before or after a network request and between exchanges. An in-flight request can take up to 12 seconds, so cancelling may take that long to settle.
+
+Provider URLs are fixed, HTTPS uses platform certificate verification, redirects are refused, and the transport limits response size. Error text uses fixed application copy.
+
+## Unconfigured builds
+
+A build without an approved registration shows the account feature as unavailable under the dialog title **Sign-in unavailable**. The explanation is neutral, and the dialog offers an **Open Minecraft Launcher** action that opens the installed Microsoft Store launcher on Windows when available, or the official download page otherwise.
+
+The repository contains no client ID value. An operator can opt in per install by entering a public client ID they control, with explicit confirmation that Minecraft approved it for sign-in from that deployment. That value is a public application ID, never a secret. See <DocLink to="accounts/manage-accounts/">Manage Microsoft accounts</DocLink> for what happens after a registration is saved.
+
+<SourceNote paths={['docs/account.md', 'crates/account/src/desktop.rs']} />

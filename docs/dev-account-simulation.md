@@ -79,8 +79,8 @@ shown; fixture instances remain honestly **Setup required**.
 ## Walkthrough
 
 1. **Sign in** — choose **Use Forest (test)** or **Use Coast (test)**, then
-   **Start simulated sign-in**. The dialog shows a synthetic code and the
-   simulated-browser message. No real browser opens.
+   **Start simulated sign-in** in the dialog body. The dialog shows a synthetic
+   code and the simulated-browser message. No real browser opens.
 2. **Pending** — leave it pending. No provider is contacted. **Cancel** (footer)
    removes the challenge and keeps the previous verified account.
 3. **Approve** — **Approve simulated sign-in** completes the ordinary device
@@ -93,8 +93,9 @@ shown; fixture instances remain honestly **Setup required**.
    buttons. A still-current verification switches without a provider call;
    refresh runs the simulated refresh exchange and rotates the synthetic token.
 6. **Decline / expiry** — start another sign-in and choose
-   **Decline simulated sign-in** or **Expire simulated sign-in**. The ordinary
-   typed error and recovery copy appear.
+   **Decline simulated sign-in** or **Expire simulated sign-in** in the footer.
+   The ordinary typed error and recovery copy appear, with
+   **Retry simulated sign-in** in the dialog body.
 7. **Entitlement denied** — select a persona, choose **Deny next sign-in**, then
    refresh that active account (the control refreshes it automatically when it
    is active). The state becomes an entitlement denial, and both play modes
@@ -159,7 +160,8 @@ account**:
 
 1. Build normally without `dev-account-simulation`, supplying the approved
    public client through the stock `CARBON_MICROSOFT_CLIENT_ID` compile-time
-   configuration or the existing per-install approved-client-ID flow. Do not
+   configuration. A public client ID saved by an earlier per-install build is
+   still read at startup, but the native window no longer edits it. Do not
    commit the ID or any credential.
 2. Use a disposable or dedicated developer root, never the owner's ordinary
    library or vault, and keep the tester account's consent explicit.
