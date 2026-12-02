@@ -22,14 +22,15 @@ The live Jira records read for this contract are:
   It covers a typed content-scope registry, local versus catalog provenance, and
   restart or world-reload signaling.
 
-Both live plans mark loader installation and qualification as **CDESK-34/35** work
-and as a gate for modded-instance operations. This document uses the requested
-lane labels **Fabric → CDESK-36** and **Quilt → CDESK-37** to hold the distinct
-qualification contracts that those two consumers need before their operations can
-be unblocked. It does not change Jira state or redefine either story's scope.
+Loader installation and qualification ownership is mapped to **CDESK-34** for
+Fabric and Quilt. **CDESK-35** remains the Forge and NeoForge loader ownership
+lane. Mod and content management (**CDESK-36** and **CDESK-37**) are downstream
+consumers gated by the loader contracts they depend on; this document does not
+change Jira state or redefine either story's scope.
 
-The two families are separate contracts. A result from one never qualifies the
-other, and no result here qualifies Forge, NeoForge, or legacy loaders.
+The two families covered here are separate contracts. A result from one never
+qualifies the other, and no result here qualifies Forge, NeoForge, or legacy
+loaders.
 
 ## Non-goals
 
@@ -49,6 +50,7 @@ other, and no result here qualifies Forge, NeoForge, or legacy loaders.
 | Trusted vanilla planning | `carbon_vanilla::launch::plan_launch` verifies metadata bytes against an audited SHA-256, borrows a prepared view and runtime lease, and returns a trusted argument vector plus a redactable `LaunchSummary`. | [launch-adapter.md](launch-adapter.md) sections "Trusted API and restrictions" and "Redacted sample plan" |
 | Unresolved launch requirements | Native search needs an immutable host-verified generation; JNA/LWJGL/Netty extraction properties remain unresolved and a runner must refuse admission while any extraction requirement is open. | [launch-adapter.md](launch-adapter.md) "Trusted API and restrictions" |
 | Loader as a pending requirement | `.mrpack` accepts at most one of `forge`, `neoforge`, `fabric-loader`, `quilt-loader`; import records it as a display string with pending files and performs no loader installation. | [roundtrip-mrpack.md](../roundtrip-mrpack.md), [pack-dependencies.md](../pack-dependencies.md) |
+| Shared compatibility vocabulary | `carbon_compat`, merged in `88cc2bc` (CDESK-34/CDESK-38), provides pure exact game/loader identity and provider-claim versus Carbon-qualification types. It is an existing pure prerequisite only; it does not install loaders, fetch artifacts, plan launches, or qualify runtime behavior. | `crates/compat/src/lib.rs` at `88cc2bc` |
 | Refusal before qualification | A profile whose imported pack has a loader or pending files is refused by vanilla preparation; review and server join apply the same refusal. | `crates/vanilla/src/lib.rs:152-164`, [launch-adapter.md](launch-adapter.md) "Review already installed inputs" |
 | Diagnostics phase | Loader metadata and pending loader/file failures map to the `Loader` phase; raw game output is out of scope. | [support-diagnostics.md](../support-diagnostics.md) |
 | Discovery starting point | Fabric metadata/profile spike and one 1.21.1 / Java 21 candidate; Quilt, Forge, NeoForge and legacy paths stay separately identified. S2 loader evidence requires exact loader build and file hashes plus a protected native run. | [discovery README](README.md) "Loaders" and "S2 · Loader and catalog adapters" |
@@ -205,12 +207,13 @@ preparing this document.
 
 ## Verification of this change
 
-- Adds this contract document only. No Rust file, lockfile, `home.rs`, or other
-  document is modified.
+- Updates this contract document only. No Rust file, lockfile, `home.rs`, or
+  other document is modified.
 - No Cargo command was executed; no code path changed, so no Desktop CI Gate,
   loader fetch, install, launch, or gameplay result is claimed here.
-- The working tree was checked with `git status --short` and contained only
-  `docs/discovery/fabric-quilt-loader-qualification.md` at the time of that check.
+- `git status --short` was checked before commit; only
+  `docs/discovery/fabric-quilt-loader-qualification.md` was in scope for this
+  narrow documentation fix.
 
 ## References
 
