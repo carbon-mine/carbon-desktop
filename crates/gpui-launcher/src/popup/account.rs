@@ -19,6 +19,35 @@ const SIMULATED_BROWSER_HELP: &str = "Waiting for simulated approval. Use the de
 #[cfg(feature = "dev-account-simulation")]
 const SIMULATION_PROVENANCE: &str = "Test account simulation. Synthetic identities only. No Microsoft, Minecraft, provider call, real credential or protected game launch is used.";
 
+/// Copy for the browser step. A challenge without a code has expired, but the
+/// provider result may still be pending, so it describes expiry only.
+#[derive(Clone, Copy)]
+struct BrowserCopy {
+    heading: &'static str,
+    instructions: Option<&'static str>,
+}
+
+fn browser_copy(simulated: bool, has_code: bool) -> BrowserCopy {
+    if !has_code {
+        return BrowserCopy {
+            heading: "Sign-in code expired",
+            instructions: None,
+        };
+    }
+    BrowserCopy {
+        heading: if simulated {
+            "Approve the simulated sign-in"
+        } else {
+            "Continue in your browser"
+        },
+        instructions: Some(if simulated {
+            SIMULATED_BROWSER_HELP
+        } else {
+            BROWSER_PROGRESS_HELP
+        }),
+    }
+}
+
 pub(super) struct AccountDialog {
     pub panel: Entity<AccountPanel>,
     confirm_sign_out: Option<Uuid>,
@@ -49,14 +78,13 @@ impl Popup {
         let simulated = panel.is_simulated();
         let confirmation = account.confirmation(cx);
         let awaiting = matches!(view.state, AccountState::AwaitingBrowser);
+        let browser = browser_copy(simulated, view.user_code.is_some());
+        #[cfg(feature = "dev-account-simulation")]
+        let expired = awaiting && view.user_code.is_none();
         let title = if confirmation.is_some() {
             "Sign out of Minecraft?"
         } else if awaiting {
-            if simulated {
-                "Approve the simulated sign-in"
-            } else {
-                "Continue in your browser"
-            }
+            browser.heading
         } else {
             "Minecraft account"
         };
@@ -119,7 +147,7 @@ impl Popup {
             );
         }
         #[cfg(feature = "dev-account-simulation")]
-        if simulated {
+        if simulated && !expired {
             content = content.child(self.account_simulation_content(panel, cx));
         }
         if awaiting {
@@ -186,22 +214,21 @@ impl Popup {
         cx: &Context<Self>,
     ) -> Div {
         let view = &panel.snapshot;
-        let instructions = if simulated {
-            SIMULATED_BROWSER_HELP
-        } else {
-            BROWSER_PROGRESS_HELP
-        };
-        let mut block = div().flex().flex_col().gap_2().child(
-            self.accessibility.text(
-                div()
-                    .text_sm()
-                    .text_color(self.palette.muted)
-                    .child(instructions),
-                "account-browser-progress",
-                instructions,
-                Role::Status,
-            ),
-        );
+        let step = browser_copy(simulated, view.user_code.is_some());
+        let mut block = div().flex().flex_col().gap_2();
+        if let Some(instructions) = step.instructions {
+            block = block.child(
+                self.accessibility.text(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette.muted)
+                        .child(instructions),
+                    "account-browser-progress",
+                    instructions,
+                    Role::Status,
+                ),
+            );
+        }
         if let Some(code) = &view.user_code {
             let copy = code.clone();
             let label = if simulated {
@@ -515,7 +542,9 @@ impl Popup {
         #[cfg(feature = "dev-account-simulation")]
         {
             let panel = account.panel.read(cx);
-            if panel.is_simulated() && matches!(panel.snapshot.state, AccountState::AwaitingBrowser)
+            if panel.is_simulated()
+                && panel.snapshot.user_code.is_some()
+                && matches!(panel.snapshot.state, AccountState::AwaitingBrowser)
             {
                 return bar
                     .child(self.account_button(
@@ -622,5 +651,29 @@ impl Popup {
             cx,
             action,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_browser_challenge_shows_expiry_copy_only() {
+        for simulated in [false, true] {
+            let copy = browser_copy(simulated, false);
+            assert_eq!(copy.heading, "Sign-in code expired");
+            assert!(
+                copy.instructions.is_none(),
+                "a missing code must not show waiting instructions"
+            );
+        }
+        assert_eq!(
+            BROWSER_CODE_EXPIRED,
+            "This sign-in code expired. Cancel and start sign-in again."
+        );
+        let live = browser_copy(false, true);
+        assert_eq!(live.heading, "Continue in your browser");
+        assert!(live.instructions.is_some());
     }
 }
