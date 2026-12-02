@@ -71,10 +71,14 @@ being followed. The scan does not open archives, parse pack metadata, read file
 contents or write inventory state. It does not inspect worlds, datapacks,
 configuration, mods or any folder outside the two named categories.
 
-At most 256 entries are returned per category. A `limited` flag distinguishes a
-complete short list from a bounded one. Display labels are direct entry names
-bounded to 120 characters, with path separators, control characters and
-directional formatting marks omitted. Results contain no directory path.
+At most 256 displayable entries are returned per category. `omitted` reports
+that more displayable entries were observed than are returned.
+`scan_limited` separately reports that the folder scan stopped at its
+observation limit, so the folder may hold entries that were never observed.
+The flags stay separate because a stopped scan can return every entry it
+observed. Display labels are direct entry names bounded to 120 characters,
+with path separators, control characters and directional formatting marks
+omitted. Results contain no directory path.
 
 ## Validation
 

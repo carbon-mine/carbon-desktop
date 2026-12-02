@@ -17,7 +17,8 @@ use uuid::Uuid;
 const MAX_CONTENT_ENTRIES: usize = 256;
 /// Display labels are bounded independently of the filesystem name limit.
 const MAX_CONTENT_NAME_CHARS: usize = 120;
-/// Stop observing after one extra entry so `limited` is exact for small folders.
+/// Read one entry past the display cap so a folder just over it is still
+/// fully observed; beyond this the scan reports itself as limited.
 const MAX_CONTENT_SCAN: usize = MAX_CONTENT_ENTRIES + 1;
 const PROFILE_UNAVAILABLE: &str =
     "This personal profile is unavailable. Reload the profile library.";
@@ -80,8 +81,10 @@ pub struct ContentFolder {
     pub category: ContentCategory,
     pub state: ContentFolderState,
     pub entries: Vec<ContentEntry>,
-    /// True when more entries exist than the bounded list reports.
-    pub limited: bool,
+    /// More displayable entries were observed than `entries` reports.
+    pub omitted: bool,
+    /// The scan stopped at its observation limit, so the folder may hold more.
+    pub scan_limited: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -116,7 +119,8 @@ impl ContentFolder {
             category,
             state,
             entries: Vec::new(),
-            limited: false,
+            omitted: false,
+            scan_limited: false,
         }
     }
 }
@@ -181,10 +185,10 @@ fn scan_folder(path: &Path, category: ContentCategory) -> ContentFolder {
     };
     let mut items = Vec::new();
     let mut observed = 0usize;
-    let mut limited = false;
+    let mut scan_limited = false;
     for entry in entries {
         if observed == MAX_CONTENT_SCAN {
-            limited = true;
+            scan_limited = true;
             break;
         }
         let Ok(entry) = entry else {
@@ -225,9 +229,9 @@ fn scan_folder(path: &Path, category: ContentCategory) -> ContentFolder {
         });
     }
     items.sort_by(|left, right| left.name.cmp(&right.name));
-    if items.len() > MAX_CONTENT_ENTRIES {
+    let omitted = items.len() > MAX_CONTENT_ENTRIES;
+    if omitted {
         items.truncate(MAX_CONTENT_ENTRIES);
-        limited = true;
     }
     ContentFolder {
         category,
@@ -237,7 +241,8 @@ fn scan_folder(path: &Path, category: ContentCategory) -> ContentFolder {
             ContentFolderState::Listed
         },
         entries: items,
-        limited,
+        omitted,
+        scan_limited,
     }
 }
 
@@ -269,6 +274,23 @@ mod tests {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect()
+    }
+
+    /// Create a directory link without requiring elevation. A junction is a
+    /// reparse point and is refused exactly like a symbolic link.
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
     }
 
     #[test]
@@ -321,6 +343,65 @@ mod tests {
         );
         assert_eq!(
             fs::read(outside.path().join("game/resourcepacks/Outside.zip")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_junction_instance_root_is_refused_without_following_it() {
+        use std::os::windows::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = profile(root);
+        fs::create_dir_all(outside.path().join("game/resourcepacks")).unwrap();
+        fs::write(
+            outside.path().join("game/resourcepacks/Outside.zip"),
+            b"outside",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("instances-v1")).unwrap();
+        let instance = root.join("instances-v1").join(id.to_string());
+        if !link_directory(&outside.path().join("game"), &instance) {
+            eprintln!("skipping Windows junction check: this host cannot create a junction");
+            return;
+        }
+        assert_ne!(
+            fs::symlink_metadata(&instance).unwrap().file_attributes() & 0x400,
+            0
+        );
+        assert!(content_inventory(root, id).is_err());
+        assert_eq!(
+            fs::read(outside.path().join("game/resourcepacks/Outside.zip")).unwrap(),
+            b"outside"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_junction_category_folder_is_unavailable_without_following_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = profile(root);
+        let game = game(root, id);
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(outside.path().join("packs")).unwrap();
+        fs::write(outside.path().join("packs/Outside.zip"), b"outside").unwrap();
+        let packs = game.join("resourcepacks");
+        if !link_directory(&outside.path().join("packs"), &packs) {
+            eprintln!("skipping Windows junction check: this host cannot create a junction");
+            return;
+        }
+        let inventory = content_inventory(root, id).unwrap();
+        let folder = &inventory.folders[0];
+        assert_eq!(folder.state, ContentFolderState::Unavailable);
+        assert!(folder.entries.is_empty());
+        assert!(!folder.omitted);
+        assert!(!folder.scan_limited);
+        assert_eq!(
+            fs::read(outside.path().join("packs/Outside.zip")).unwrap(),
             b"outside"
         );
     }
@@ -405,7 +486,8 @@ mod tests {
                 ContentEntryKind::Directory
             ]
         );
-        assert!(!packs.limited);
+        assert!(!packs.omitted);
+        assert!(!packs.scan_limited);
         let shaders = &first_inventory.folders[1];
         assert_eq!(shaders.category, ContentCategory::ShaderPacks);
         assert_eq!(names(shaders), ["Soft.ZIP"]);
@@ -454,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn bounds_entries_and_reports_that_the_list_is_limited() {
+    fn bounds_entries_and_reports_that_the_list_omits_the_rest() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let id = profile(root);
@@ -466,7 +548,9 @@ mod tests {
         let inventory = content_inventory(root, id).unwrap();
         let folder = &inventory.folders[0];
         assert_eq!(folder.state, ContentFolderState::Listed);
-        assert!(folder.limited);
+        assert!(folder.omitted);
+        // One entry beyond the display cap is still a complete observation.
+        assert!(!folder.scan_limited);
         assert_eq!(folder.entries.len(), MAX_CONTENT_ENTRIES);
         assert_eq!(folder.entries[0].name, "0000.zip");
         assert_eq!(
@@ -477,6 +561,27 @@ mod tests {
             .entries
             .iter()
             .all(|entry| entry.kind == ContentEntryKind::Zip));
+    }
+
+    #[test]
+    fn a_stopped_scan_is_distinct_from_omitted_display_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = profile(root);
+        let packs = game(root, id).join("resourcepacks");
+        fs::create_dir_all(&packs).unwrap();
+        // Every name exceeds the display bound, so the scan reaches its
+        // observation limit while nothing is omitted from the reported list.
+        let long = "n".repeat(MAX_CONTENT_NAME_CHARS);
+        for index in 0..=MAX_CONTENT_SCAN {
+            fs::write(packs.join(format!("{long}{index}")), b"contents").unwrap();
+        }
+        let inventory = content_inventory(root, id).unwrap();
+        let folder = &inventory.folders[0];
+        assert_eq!(folder.state, ContentFolderState::Listed);
+        assert!(!folder.omitted);
+        assert!(folder.scan_limited);
+        assert!(folder.entries.is_empty());
     }
 
     #[test]
