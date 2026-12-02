@@ -1,0 +1,35 @@
+/*
+ * SPDX-License-Identifier: MPL-2.0
+ * Structural overrides only.
+ *
+ * Colour, font and control values belong to the seeded design system. The
+ * seeded stylesheet is published by the pinned build and its bytes are checked
+ * against the seed, so no colour or font value may be copied into this file.
+ */
+
+:root {
+	--sl-content-width: 52rem;
+	--sl-sidebar-width: 16rem;
+}
+
+.sl-markdown-content a {
+	text-underline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.version-banner *,
+	.status-notice * {
+		animation: none !important;
+		transition: none !important;
+	}
+}
+
+@media (forced-colors: active) {
+	.version-banner {
+		border-bottom: 1px solid CanvasText;
+	}
+
+	.status-notice {
+		border: 1px solid CanvasText;
+	}
+}

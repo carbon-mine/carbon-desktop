@@ -10,7 +10,7 @@ The public channel vocabulary is exactly **Current**. `docs/site-source.json` is
 
 The site is authored in this repository under `docs-site/src/content/docs`. Only that tree is exported into the build. Internal documents - handoff, owner review, discovery, contract drafts, ADRs, CI and release notes - remain unpublished. A page may link to them only through an absolute repository URL (`${repository}/blob/<pin>/...` or `/tree/<pin>/...`), never as a site route; the leak check treats site routes and exported files as candidates and does not reject a permitted repository link.
 
-A `Current` build is produced from the exact pinned commit, not from the working tree: `scripts/build_site.py` exports `docs-site/` and `design-system/` with `git archive <commit>`, so an uncommitted edit cannot leak into a published page. The working-tree mode exists only for local preview and is labelled as unpublished.
+A `Current` build is produced from the exact pinned commit, not from the working tree: `scripts/build_site.py` exports `docs-site/` and `design-system/` with `git archive <commit>`, so an uncommitted edit cannot leak into a published page. The working-tree mode exists only for an unpublished preview and records that provenance; it makes no pin claim.
 
 Design-system tokens may be published only after `design-system/verify_seed.py` passes. The build aborts if the seeded-file provenance check fails, and the published `source.json` records the SHA-256 of the served token stylesheet so the checker can prove the served bytes are the checked-in seed.
 
@@ -70,7 +70,7 @@ Source references are in `athNdev/carbonpanel` at `fd854df88798ade726be54a0a75fb
 
 ## Verification
 
-Local, from a clean checkout with the pinned commit present:
+Local publication-side checks, from a clean checkout with the pinned commit present:
 
 ```sh
 python design-system/verify_seed.py
@@ -82,6 +82,22 @@ mkdir -p .site-build/serve
 ln -s ../site .site-build/serve/carbon-desktop
 python -m http.server 18765 --directory .site-build/serve
 ```
+
+A preview-only pull-request clone may contain only the branch and its base, so
+the pinned object can be absent. That clone can still validate the contract
+shape and build an unpublished preview:
+
+```sh
+python scripts/check_site.py --check-preview-source
+python scripts/build_site.py --preview
+python scripts/check_site.py --dist .site-build/site/docs --preview
+```
+
+The preview receipt records `inputs: working-tree` and `publishable: false` and
+makes no revision claim. Strict `--check-source`, `--require-on-main` and the
+published-tree diff remain fail-closed on the publication path; preview success
+is not evidence for any of them. The preview workflow's path condition does not
+publish and grants no Pages permission.
 
 The symlink maps the assembled root to the Pages project path; on Windows use `mklink /J .site-build\serve\carbon-desktop "%CD%\.site-build\site"` instead of `ln -s`. Open `http://localhost:18765/carbon-desktop/docs/`, `http://localhost:18765/carbon-desktop/docs/version-index.json` and `http://localhost:18765/carbon-desktop/library-wide.png`. The `/carbon-desktop/` prefix is required: Astro bases asset URLs and internal links at `/carbon-desktop/docs/`, so serving `.site-build/site/` from the server root makes those URLs 404. A passing local build is not a publication.
 
