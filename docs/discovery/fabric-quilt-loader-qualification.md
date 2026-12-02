@@ -82,9 +82,14 @@ selected family.
 4. **No execution.** The install path parses data only. No installer, processor,
    helper, or jar is opened as code; any future execution path must go through
    the protected runner with its own containment evidence.
-5. **Truthful state.** Until the full chain below is qualified, the instance
-   keeps its pending loader/files state and the existing refusal. An installed
-   file is not a playable loader.
+5. **Truthful state.** Until the full chain below is qualified, ordinary user
+   launch keeps the pending loader/files state and the existing preparation
+   refusal. An installed file is not a playable loader. A separately approved
+   protected qualification path may admit a disposable instance for first native
+   gameplay evidence only, after all reviewed pre-spawn checks pass and only
+   while using all reviewed protected launch and authorization controls. That
+   path requires explicit owner approval, is not a bulk unlock, and does not
+   make ordinary preparation or launch qualified.
 
 ### 2. Metadata resolution
 
@@ -211,8 +216,8 @@ preparing this document.
   other document is modified.
 - No Cargo command was executed; no code path changed, so no Desktop CI Gate,
   loader fetch, install, launch, or gameplay result is claimed here.
-- `git status --short` was checked before commit; only
-  `docs/discovery/fabric-quilt-loader-qualification.md` was in scope for this
+- `git status --short` and `git diff --check` were run before commit; only
+  `docs/discovery/fabric-quilt-loader-qualification.md` is in scope for this
   narrow documentation fix.
 
 ## References
