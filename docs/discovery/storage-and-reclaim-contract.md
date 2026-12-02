@@ -23,8 +23,14 @@ profile or remove shared content still in use." Two ticket comments supply the d
   pathname checks alone do not prove safe deletion traversal. No code, status change or data
   deletion accompanied that critique.
 
-This document turns those inputs into one reviewable contract. Where the contract cannot yet be
-met, it says so and marks qualification `Pending (Not Run)`.
+This document turns those inputs into one reviewable contract for **CDESK-31 profile
+removal, archive, Keep/Delete and related recovery boundaries**. It is distinct from
+`CDESK-51` unreferenced cache-object reclaim in [storage-repair.md](../storage-repair.md):
+CDESK-51 covers report-first reachability and opt-in reclaim of unreferenced app-owned cache
+objects, while this contract covers only the selected instance/profile lifecycle actions and
+their same-instance recovery fences. It is also separate from selective-clone work in
+`CDESK-32`; cloning/copying selected data classes is not defined here. Where the contract
+cannot yet be met, it says so and marks qualification `Pending (Not Run)`.
 
 ## Evidence classes
 
@@ -57,7 +63,10 @@ state that the crate does not back up data or delete profiles
 
 ## 1. Safe storage reclaim
 
-Reclaim is a narrow, owning recovery operation. It is not a general cleanup service.
+In this CDESK-31 contract, reclaim means narrow, owning **recovery of interrupted
+profile-removal artifacts** (tombstones, journals and staged scratch) for the selected
+instance. It is not the CDESK-51 unreferenced cache-object reclaim/report flow described in
+[storage-repair.md](../storage-repair.md), not a general cleanup service, and not a cache GC.
 
 - **Scope is generated names only.** A reclaim walk may touch only app-owned roots and exact
   generated name shapes: interrupted stage directories with the expected prefix, same-directory
@@ -91,9 +100,12 @@ The trust domains are separate and must stay separate:
    fence a live or recently lost run.
 
 Checking for a run or lease while holding only the profile lock is **not** a sufficient
-guard: a new run or lease can be acquired after that check and before the deletion completes. A
-reviewed cross-domain reservation and lock-lifetime protocol is required before removal can be
-implemented. The contract for that protocol is:
+guard: a new run or lease can be acquired after that check and before the deletion completes.
+This is an unresolved CDESK-31 dependency: a reviewed cross-domain reservation and
+lock-lifetime protocol, and the corresponding lifecycle convention for when removal may
+observe, reserve and release those domains, are required before removal can be implemented.
+Until that dependency is resolved and reviewed, removal/archive behavior remains unimplemented
+and `Pending (Not Run)`. The contract for that protocol is:
 
 - **Refuse on activity.** Refuse removal while a session/run reservation for the instance is
   live or unconfirmed, or while a content lease is held. A different instance holding its own
@@ -208,4 +220,9 @@ for this docs-only slice.
 - [Local fixture storage](../storage.md)
 - [Managed JDK and runtime contract](../runtime.md) (staged install, private-root checks and
   stale-stage cleanup conventions)
+- [Installation repair and unreferenced content reclamation](../storage-repair.md) — `CDESK-51`
+  report-only unreferenced cache-object reclaim contract; distinct from CDESK-31 profile
+  removal/archive/Keep/Delete lifecycle actions.
+- `CDESK-32` selective clone — separate lifecycle concern; no selective-clone behavior or data
+  class copy semantics are specified here.
 - [Launcher discovery handoff](README.md)
