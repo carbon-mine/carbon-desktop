@@ -1,9 +1,13 @@
 //! Parse and validate one exact provider version record.
+//!
+//! The parser records descriptor metadata only. It does not interpret release
+//! channels, moderation status, download policy or install authority, and it
+//! never creates a Carbon qualification.
 
 use carbon_compat::{
-    assess_compatibility, CarbonQualification, CompatibilityAssessment, FileIdentity, FileOrigin,
-    GameVersion, LoaderFamily, ProviderClaim, ProviderCompatibilityClaim, ProviderVersionId,
-    RuntimeTarget, Sha1Digest, Sha512Digest,
+    assess_compatibility, is_safe_path_component, CarbonQualification, CompatibilityAssessment,
+    FileIdentity, FileOrigin, GameVersion, LoaderFamily, ProviderClaim, ProviderCompatibilityClaim,
+    ProviderVersionId, RuntimeTarget, Sha1Digest, Sha512Digest,
 };
 use serde::Deserialize;
 use std::{
@@ -16,9 +20,9 @@ use std::{
 pub const MAX_VERSION_RESPONSE_BYTES: usize = 256 * 1024;
 
 const MAX_GAME_VERSIONS: usize = 256;
-const MAX_LOADER_FAMILIES: usize = 32;
+const MAX_LOADER_TAGS: usize = 32;
+const MAX_LOADER_TAG_BYTES: usize = 128;
 pub(crate) const MAX_VERSION_FILES: usize = 64;
-const MAX_FILE_NAME_BYTES: usize = 240;
 pub(crate) const MAX_FILE_BYTES: u64 = 1 << 40;
 const MAX_TOTAL_FILE_BYTES: u64 = 1 << 40;
 const PROVIDER_ID_BYTES: usize = 8;
@@ -48,9 +52,11 @@ pub enum ExactVersionError {
     TooManyGameVersions,
     /// An exact game version is empty, overlong or contains unsafe text.
     InvalidGameVersion,
-    /// A loader id is not one of the loader families Carbon recognises.
-    UnknownLoader,
-    /// The response declares more loader families than the bounded field allows.
+    /// A loader tag is empty, overlong or contains unsafe text.
+    ///
+    /// Unknown but well-formed tags are preserved instead of being rejected.
+    InvalidLoaderTag,
+    /// The response declares more loader tags than the bounded field allows.
     TooManyLoaders,
     /// The response does not declare any file.
     MissingFiles,
@@ -92,10 +98,8 @@ impl fmt::Display for ExactVersionError {
             Self::MissingGameVersions => "provider version declares no exact game version",
             Self::TooManyGameVersions => "provider version declares too many game versions",
             Self::InvalidGameVersion => "provider version contains an invalid exact game version",
-            Self::UnknownLoader => {
-                "provider version names a loader family Carbon does not recognise"
-            }
-            Self::TooManyLoaders => "provider version declares too many loader families",
+            Self::InvalidLoaderTag => "provider version contains an invalid loader tag",
+            Self::TooManyLoaders => "provider version declares too many loader tags",
             Self::MissingFiles => "provider version declares no file",
             Self::TooManyFiles => "provider version declares too many files",
             Self::InvalidFileUrl => "file source must be one exact HTTPS URL without credentials",
@@ -112,7 +116,12 @@ impl fmt::Display for ExactVersionError {
 
 impl Error for ExactVersionError {}
 
-/// A stable provider project id. Slugs and names are never accepted.
+/// A stable provider project id: a persistent opaque identity.
+///
+/// The value is the provider's identity string, not a slug, display name,
+/// search label or any value derived from them. Those labels may change while
+/// this identity stays fixed, so only the identity may be used to bind a later
+/// exact-version request.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ProviderProjectId(String);
 
@@ -137,7 +146,8 @@ impl fmt::Display for ProviderProjectId {
     }
 }
 
-/// The stable project and version ids a caller expects to receive back.
+/// The persistent opaque project and version ids a caller expects to receive
+/// back. Slugs and display names are never accepted in their place.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExactVersionRequest {
     project_id: ProviderProjectId,
@@ -163,6 +173,10 @@ impl ExactVersionRequest {
 }
 
 /// A validated, metadata-only file descriptor from one exact-version record.
+///
+/// The recorded origin is descriptor data: the exact HTTPS source the provider
+/// declared. The parser applies no acquisition policy, redirect, retry,
+/// credential or install decision to it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VersionFile {
     filename: String,
@@ -174,6 +188,8 @@ impl VersionFile {
         &self.filename
     }
 
+    /// The descriptor's declared identity. Its origin is recorded metadata, not
+    /// an acquisition or install approval.
     pub fn identity(&self) -> &FileIdentity {
         &self.identity
     }
@@ -183,7 +199,8 @@ impl VersionFile {
 ///
 /// The recorded loader values are families, not exact loader builds. The
 /// selected target's exact loader build is not compared here, and no loader is
-/// qualified by this record.
+/// qualified by this record. Release channels and moderation status are not
+/// interpreted, so this record never decides whether the version is installable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExactVersionRecord {
     project_id: ProviderProjectId,
@@ -202,6 +219,8 @@ impl ExactVersionRecord {
         &self.version_id
     }
 
+    /// The recognised provider claim. Unknown loader tags are available
+    /// separately and are never treated as a recognised family.
     pub fn claim(&self) -> &ProviderCompatibilityClaim {
         &self.claim
     }
@@ -212,6 +231,13 @@ impl ExactVersionRecord {
 
     pub fn loader_families(&self) -> &[LoaderFamily] {
         self.claim.loader_families()
+    }
+
+    /// Valid loader tags the provider declared that Carbon does not recognise.
+    /// They are preserved as descriptor data and never become a recognised
+    /// family or qualification.
+    pub fn unknown_loader_tags(&self) -> &[String] {
+        self.claim.unknown_loader_tags()
     }
 
     pub fn files(&self) -> &[VersionFile] {
@@ -226,8 +252,10 @@ impl ExactVersionRecord {
     /// Compare the provider's claim with the selected target using the shared
     /// compatibility vocabulary.
     ///
-    /// The record is always unqualified, so this returns only `ClaimedOnly` or
-    /// `Incompatible`. It never returns `Qualified`.
+    /// Recognised families in a mixed claim still match; unknown tags are only
+    /// preserved. A claim that names only unknown loader tags is incompatible,
+    /// not vanilla. The record is always unqualified, so this returns only
+    /// `ClaimedOnly` or `Incompatible`. It never returns `Qualified`.
     pub fn assessment(&self, target: &RuntimeTarget) -> CompatibilityAssessment {
         assess_compatibility(
             target,
@@ -240,8 +268,9 @@ impl ExactVersionRecord {
 /// The result of matching one exact-version record against a runtime target.
 ///
 /// Both variants carry the same validated metadata. Only [`Self::Compatible`]
-/// means the provider claim covers the target; it still grants no install
-/// authority and marks no loader qualified.
+/// means the provider claim covers the target; it still grants no acquisition
+/// or install authority, makes no release-channel or moderation decision and
+/// marks no loader qualified.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExactVersionMatch {
     /// The provider claim covers the target. This is metadata only and grants
@@ -287,53 +316,30 @@ struct RawFile {
     primary: bool,
 }
 
-fn reserved_device_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        stem.strip_prefix(prefix)
-            .is_some_and(|number| number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
-    })
-}
-
-fn valid_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_FILE_NAME_BYTES
-        && name.trim() == name
-        && name != "."
-        && name != ".."
-        && !name.ends_with(['.', ' '])
-        && !name.chars().any(|character| {
+fn valid_loader_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= MAX_LOADER_TAG_BYTES
+        && tag.trim() == tag
+        && !tag.chars().any(|character| {
             character.is_control()
                 || matches!(
                     character,
-                    '/' | '\\'
-                        | ':'
-                        | '*'
-                        | '?'
-                        | '"'
-                        | '<'
-                        | '>'
-                        | '|'
-                        | '\u{061c}'
+                    '\u{061c}'
                         | '\u{200e}'
                         | '\u{200f}'
                         | '\u{2028}'..='\u{202e}'
                         | '\u{2066}'..='\u{2069}'
                 )
         })
-        && !reserved_device_name(name)
 }
 
-/// Parse one exact-version response from bounded bytes and require the stable
-/// project and version ids to match the request.
+/// Parse one exact-version response from bounded bytes and require the
+/// persistent opaque project and version ids to match the request.
+///
+/// Unknown but well-formed loader tags are preserved as descriptor data. They
+/// do not become recognised loaders, and a claim with only unknown tags is not
+/// treated as vanilla. Release channels, moderation status and install policy
+/// are outside this parser.
 pub fn parse_exact_version(
     bytes: &[u8],
     request: &ExactVersionRequest,
@@ -372,16 +378,27 @@ pub fn parse_exact_version(
         .map(|value| GameVersion::parse(value).map_err(|_| ExactVersionError::InvalidGameVersion))
         .collect::<Result<Vec<_>, _>>()?;
 
-    if loaders.len() > MAX_LOADER_FAMILIES {
+    if loaders.len() > MAX_LOADER_TAGS {
         return Err(ExactVersionError::TooManyLoaders);
     }
-    let loader_families = loaders
-        .iter()
-        .map(|value| LoaderFamily::from_provider_id(value).ok_or(ExactVersionError::UnknownLoader))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut loader_families = Vec::new();
+    let mut unknown_loader_tags = Vec::new();
+    for value in &loaders {
+        if !valid_loader_tag(value) {
+            return Err(ExactVersionError::InvalidLoaderTag);
+        }
+        match LoaderFamily::from_provider_id(value) {
+            Some(family) => loader_families.push(family),
+            None => unknown_loader_tags.push(value.clone()),
+        }
+    }
 
-    let claim = ProviderCompatibilityClaim::new(game_versions, loader_families)
-        .map_err(|_| ExactVersionError::MissingGameVersions)?;
+    let claim = ProviderCompatibilityClaim::with_unknown_loader_tags(
+        game_versions,
+        loader_families,
+        unknown_loader_tags,
+    )
+    .map_err(|_| ExactVersionError::MissingGameVersions)?;
 
     if files.is_empty() {
         return Err(ExactVersionError::MissingFiles);
@@ -395,7 +412,7 @@ pub fn parse_exact_version(
     let mut primary_file = None;
     let mut parsed_files = Vec::with_capacity(files.len());
     for file in files {
-        if !valid_file_name(&file.filename) {
+        if !is_safe_path_component(&file.filename) {
             return Err(ExactVersionError::InvalidFileName);
         }
         if !names.insert(file.filename.to_ascii_lowercase()) {
