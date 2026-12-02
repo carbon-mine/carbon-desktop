@@ -19,10 +19,11 @@ The shell entry points stay read-only during search: `review_pack` (`crates/gpui
 
 ## Two-phase authority
 
-1. **Discovery is display only.** Facet search over `GET /search` returns rows carrying the provider's stable project and version IDs, typed provenance and a compatibility reason. A row, a cached copy, a slug or a username is never authority to write.
-2. **The exact version record is the write authority.** Every selected row is re-fetched as a single `GET /version/{id}` record and re-checked against the target instance before any write. Its game version and loaders must match the target. A disagreement rejects the install even when the search row matched.
-3. **Stable IDs only.** Store the provider's 8-character IDs, never slugs or usernames. The exact version record is re-fetched for the install; it is not reused from the search page.
-4. **Offline is a state, not a fallback.** A cache hit reports `Cache` and remains display only. A miss returns an explicit "prepare online once" error rather than installing from stale claims. Reuse the existing provenance vocabulary: `CatalogSource` (`network`, `cache`, `fixture`), `GapReason` and `VersionCatalog` with `knownGaps` and `fetchedAt` (`crates/vanilla/src/catalog.rs:48-55`, `:69-83`, `:96-106`). A fixture entry is never installable metadata.
+1. **Project search is discovery only.** Facet search over `GET /search` returns rows carrying the provider's stable project and version IDs, typed provenance and a compatibility reason. A row, a cached copy, a slug or a username is never authority to write.
+2. **A filtered project version list narrows the choice.** After the user selects a project, the client fetches `GET /project/{id}/version` filtered by the target loader and Minecraft game version. The returned version records are display and selection input only; they are not install authority until the user makes an explicit choice and the exact record is re-fetched.
+3. **The exact version record is the write authority.** After an explicit user choice, the selected version is re-fetched as a single `GET /version/{id}` record and re-checked against the target instance before any write. Its game version and loaders must match the target. A disagreement rejects the install even when the search row or filtered version list matched.
+4. **Stable IDs only.** Store the provider's 8-character IDs, never slugs or usernames. The exact version record is re-fetched for the install; it is not reused from the search page or filtered version list.
+5. **Offline is a state, not a fallback.** A cache hit reports `Cache` and remains display only. A miss returns an explicit "prepare online once" error rather than installing from stale claims. Reuse the existing provenance vocabulary: `CatalogSource` (`network`, `cache`, `fixture`), `GapReason` and `VersionCatalog` with `knownGaps` and `fetchedAt` (`crates/vanilla/src/catalog.rs:48-55`, `:69-83`, `:96-106`). A fixture entry is never installable metadata.
 
 ## Search request contract
 
@@ -33,7 +34,7 @@ The shell entry points stay read-only during search: `review_pack` (`crates/gpui
 
 ## Host allowlist and request budget
 
-- All requests are HTTPS only. Redirects that leave the reviewed host set are refused before a request is sent to the new target.
+- All requests are HTTPS only. Redirects that leave the reviewed host set are refused before a request is sent to the new target. A GitHub release-asset download that redirects outside the reviewed host set is refused and tracked as unsupported until an explicit qualification record admits that host; this contract adds no host to the allowlist.
 - The reviewed allowlist is the Modrinth CDN plus the GitHub and GitLab hosts documented by the mrpack format. Hosts must be enumerated explicitly and reviewed before 38-S2 ships. Use the exact-string approach in `crates/vanilla/src/provider.rs:7-13` and its redirect rule at `:15-23`. The second precedent at `crates/runtime/src/lib.rs:382-395` also rejects a non-default port and any user info in the URL.
 - This closes a real gap: `crates/pack/src/lib.rs:238-246` currently validates only the `https` scheme, the presence of a host and the absence of credentials. A record whose only download host is outside the allowlist is rejected before any request is attempted.
 - Every response is bounded by a declared size cap and reject non-200 statuses. Timeout, redirect and body precedents are `crates/vanilla/src/provider.rs:25-85` (15-second total budget, 5-second connect, at most two redirects, capped body, non-200 refused) and `crates/vanilla/src/game/transfer.rs:15-24` (HTTPS only, no redirects, 6-second connect, 120-second request, eight idle connections per host). A content-length mismatch is rejected before reading.
@@ -41,7 +42,7 @@ The shell entry points stay read-only during search: `review_pack` (`crates/gpui
 ## Rate limit and retry
 
 - Send one Carbon-identifying User-Agent on every request.
-- Modrinth documents 300 requests per minute per IP. Treat HTTP 429 and 5xx as temporary: honour `Retry-After` with explicit bounded floors — a 30-second rate-limit floor and a 60-second temporary delay limit (`crates/account/src/device.rs:11-16`). The classification precedent is `crates/account/src/transport.rs:150-164`, where 429 and 5xx are temporary and `Retry-After` is parsed once.
+- Modrinth documents 300 requests per minute per IP. Treat HTTP 429 and 5xx as temporary. Honour `Retry-After` when present and syntactically valid, but bound it by policy: HTTP 429 waits at least the 30-second rate-limit floor, and HTTP 5xx waits at least the 60-second minimum temporary delay. Missing or malformed `Retry-After` falls back to that bounded delay rather than an unbounded or zero wait. The classification and parsing precedent is `crates/account/src/transport.rs:150-164`, where 429 and 5xx are temporary and `Retry-After` is parsed once; malformed advertised syntax is not trusted as an immediate retry. The floor and delay-limit precedents are `crates/account/src/device.rs:11-16`.
 - Treat HTTP 410 as "client must be updated" and do not retry it.
 - A single retry on a 5xx or transport failure follows `crates/vanilla/src/game/transfer.rs:25-59`; it is not an unbounded backoff loop.
 - No live provider traffic belongs in this wave. Gate 38-G1 requires owner approval and a real authorized source record.
@@ -69,8 +70,10 @@ Every case uses inert fixtures and injected responses. No socket is opened and n
 
 - Facet search returns 100 rows at the page limit and refuses 101 with a named reason.
 - A row matching the game version and loader yields a version ID; a mismatch is shown with an explicit reason and cannot be installed.
-- The exact-version re-check rejects a record whose `game_versions` or `loaders` disagree with the target, even when the search row matched.
+- A filtered project version list is display and selection input only; no install proceeds until the user makes an explicit choice and the selected version is re-fetched as `GET /version/{id}` and re-checked.
+- The exact-version re-check rejects a record whose `game_versions` or `loaders` disagree with the target, even when the search row or filtered version list matched.
 - A record whose only download host is outside the allowlist is rejected before any request.
+- A GitHub release-asset download that redirects outside the reviewed host set is refused before the redirected request is sent, recorded as unsupported until explicit qualification, and does not widen the allowlist.
 - Malformed `sha512`, malformed `sha1` or a declared size above the ceiling fails before publish.
 - A truncated body and an over-long body fail with distinct typed reasons and leave the previous generation and `game/` intact.
 - A changed source archive between review and import is refused (`crates/pack/src/lib.rs:373-375`).
@@ -98,4 +101,4 @@ Non-goals: loader installation or metadata (CDESK-34); gameplay claims (38-G2) a
 
 **Gate 38-G1 (real authorized source) and gate 38-G2 (native gameplay) are not satisfied.** The sequencing study made no live provider request, performed no download and used no account, and this documentation slice does not change that.
 
-Sources: [Modrinth API](https://docs.modrinth.com/api/), [search projects](https://docs.modrinth.com/api/operations/searchprojects), [get version](https://docs.modrinth.com/api/operations/getversion), [Modrinth terms](https://modrinth.com/legal/terms), [mrpack format](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack).
+Sources: [Modrinth API](https://docs.modrinth.com/api/), [search projects](https://docs.modrinth.com/api/operations/searchprojects), [list project versions](https://docs.modrinth.com/api/operations/getprojectversions), [get version](https://docs.modrinth.com/api/operations/getversion), [Modrinth terms](https://modrinth.com/legal/terms), [mrpack format](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack).
