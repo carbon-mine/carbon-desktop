@@ -179,16 +179,17 @@ or crash result has been observed for this contract.
 | Q07 | Provider failure states (429/410, timeout, redirect, tampered metadata) | Typed reasons, no partial publish, deterministic retry | Pending (Not Run) |
 | Q08 | Offline synthetic metadata-resolution fixtures, Fabric | Bound inputs, fail-closed cases, normalized plan identity | Pending (Not Run) |
 | Q09 | Offline synthetic metadata-resolution fixtures, Quilt | Bound inputs, fail-closed cases, normalized plan identity | Pending (Not Run) |
-| Q10 | Launch-adapter plan with a verified loader profile | Audited SHA-256, classpath order, Java major, unresolved extraction reported | Pending (Not Run) |
-| Q11 | Protected launch admission with real runtime and private state lease | Ownership, account recheck, rehash, final spawn gate | Pending (Not Run) |
-| Q12 | Version-mismatch and crash fixtures | Structured typed reasons, no mutation, known state after failure | Pending (Not Run) |
-| Q13 | Native Windows gameplay, Fabric | Named build, exact pins, world entry, relevant mod active, redacted evidence | Pending (Not Run) |
-| Q14 | Native Windows gameplay, Quilt | Named build, exact pins, world entry, relevant mod active, redacted evidence | Pending (Not Run) |
-| Q15 | Native Linux gameplay, Fabric | Named build, exact pins, world entry, relevant mod active, redacted evidence | Pending (Not Run) |
-| Q16 | Native Linux gameplay, Quilt | Named build, exact pins, world entry, relevant mod active, redacted evidence | Pending (Not Run) |
-| Q17 | WSL/filesystem comparison only | Filesystem observations reported separately from native gameplay | Pending (Not Run) |
-| Q18 | Mod-inventory gate (CDESK-36 consumer) | Mod operations recheck the qualified loader identity before apply | Pending (Not Run) |
-| Q19 | Content-scope gate (CDESK-37 consumer) | Scope and restart/world-reload signaling verified on a qualified loader instance | Pending (Not Run) |
+| Q10 | Launch-adapter plan with a verified Fabric loader profile | Audited SHA-256, classpath order, Java major, unresolved extraction reported | Pending (Not Run) |
+| Q11 | Launch-adapter plan with a verified Quilt loader profile | Audited SHA-256, classpath order, Java major, unresolved extraction reported | Pending (Not Run) |
+| Q12 | Protected launch admission with real runtime and private state lease | Ownership, account recheck, rehash, final spawn gate | Pending (Not Run) |
+| Q13 | Version-mismatch and crash fixtures | Structured typed reasons, no mutation, known state after failure | Pending (Not Run) |
+| Q14 | Native Windows gameplay, Fabric | Named build, exact pins, world entry, relevant mod active, redacted evidence | Pending (Not Run) |
+| Q15 | Native Windows gameplay, Quilt | Named build, exact pins, world entry, relevant mod active, redacted evidence | Pending (Not Run) |
+| Q16 | Native Linux gameplay, Fabric | Named build, exact pins, world entry, relevant mod active, redacted evidence | Pending (Not Run) |
+| Q17 | Native Linux gameplay, Quilt | Named build, exact pins, world entry, relevant mod active, redacted evidence | Pending (Not Run) |
+| Q18 | WSL/filesystem comparison only | Filesystem observations reported separately from native gameplay | Pending (Not Run) |
+| Q19 | Mod-inventory gate (CDESK-36 consumer) | Mod operations recheck the qualified loader identity before apply | Pending (Not Run) |
+| Q20 | Content-scope gate (CDESK-37 consumer) | Scope and restart/world-reload signaling verified on a qualified loader instance | Pending (Not Run) |
 
 ## Evidence discipline
 
