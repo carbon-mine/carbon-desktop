@@ -1716,6 +1716,7 @@ impl Launcher {
         };
         let Some(digest) = digest else { return };
         let id = profile.id;
+        let diagnostics = self.diagnostics.clone();
         self.work(
             Some(profile),
             if offline {
@@ -1726,7 +1727,8 @@ impl Launcher {
             true,
             cx,
             move |path, activity| {
-                let (receipt, refresh) = data::prepare(&path, id, &digest, offline, &activity)?;
+                let (receipt, refresh) =
+                    data::prepare(&path, id, &digest, offline, &activity, &diagnostics)?;
                 Ok(Outcome::Files(receipt, refresh))
             },
         );
