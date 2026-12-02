@@ -9,71 +9,57 @@ use carbon_account::simulation::{EntitlementState, Persona, SimulationPhase};
 use gpui::{
     ClipboardItem, Context, Div, ElementId, Entity, SharedString, Window, div, prelude::*, px,
 };
-use gpui_component::{
-    Sizable, StyledExt,
-    input::{Input, InputEvent, InputState},
-};
+use gpui_component::StyledExt;
 use uuid::Uuid;
 
-const CLIENT_HELP: &str = "Enter a public client ID you control that Minecraft approved for sign-in from this Carbon Desktop deployment. This is a public application ID, not a client secret or token.";
-const CLIENT_HELP_LINES: [&str; 2] = [
-    "Enter the public client ID you control that Minecraft approved for sign-in from this deployment.",
-    "This is a public application ID, not a client secret or token.",
-];
-const CLIENT_CONFIRM: &str = "I confirm this public client ID is mine and is approved for Minecraft sign-in from this deployment.";
-const CLIENT_CONFIRM_LABEL: &str = "I control this ID and Minecraft approved it.";
-const CLIENT_CONFIRMED_LABEL: &str = "Confirmed: this ID is mine and approved.";
-const CLIENT_SCOPE: [&str; 2] = [
-    "Saved accounts stay with the public client ID they signed in with.",
-    "They appear again when Carbon Desktop uses that public client ID.",
-];
+const BROWSER_PROGRESS_HELP: &str = "Waiting for Microsoft approval. Open the browser, then enter the code below. Keep this window open; Carbon Desktop finishes the sign-in automatically.";
+const BROWSER_MANUAL_HELP: &str = "If the browser does not open, visit microsoft.com/devicelogin in a browser and enter the code above.";
+const BROWSER_CODE_EXPIRED: &str = "This sign-in code expired. Cancel and start sign-in again.";
+const SIMULATED_BROWSER_HELP: &str = "Waiting for simulated approval. Use the developer controls in this dialog; no real browser, code or provider call is used.";
 #[cfg(feature = "dev-account-simulation")]
 const SIMULATION_PROVENANCE: &str = "Test account simulation. Synthetic identities only. No Microsoft, Minecraft, provider call, real credential or protected game launch is used.";
+
+/// Copy for the browser step. A challenge without a code has expired, but the
+/// provider result may still be pending, so it describes expiry only.
+#[derive(Clone, Copy)]
+struct BrowserCopy {
+    heading: &'static str,
+    instructions: Option<&'static str>,
+}
+
+fn browser_copy(simulated: bool, has_code: bool) -> BrowserCopy {
+    if !has_code {
+        return BrowserCopy {
+            heading: "Sign-in code expired",
+            instructions: None,
+        };
+    }
+    BrowserCopy {
+        heading: if simulated {
+            "Approve the simulated sign-in"
+        } else {
+            "Continue in your browser"
+        },
+        instructions: Some(if simulated {
+            SIMULATED_BROWSER_HELP
+        } else {
+            BROWSER_PROGRESS_HELP
+        }),
+    }
+}
 
 pub(super) struct AccountDialog {
     pub panel: Entity<AccountPanel>,
     confirm_sign_out: Option<Uuid>,
-    client_input: Entity<InputState>,
-    client_entry: bool,
-    /// The exact entry the user confirmed, so an edited ID needs confirming again.
-    client_confirmed: Option<String>,
-    client_notice: Option<(String, bool)>,
 }
 
 impl AccountDialog {
-    pub(super) fn new(
-        panel: Entity<AccountPanel>,
-        window: &mut Window,
-        cx: &mut Context<Popup>,
-    ) -> Self {
+    pub(super) fn new(panel: Entity<AccountPanel>, cx: &mut Context<Popup>) -> Self {
         cx.observe(&panel, |_, _, cx| cx.notify()).detach();
         panel.update(cx, AccountPanel::dialog_opened);
-        let client_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Public client ID (UUID)"));
-        cx.subscribe_in(
-            &client_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.save_client_entry(window, cx),
-                InputEvent::Change => {
-                    if let Some(dialog) = &mut this.account
-                        && dialog.client_confirmed.take().is_some()
-                    {
-                        dialog.client_notice = None;
-                        cx.notify();
-                    }
-                }
-                InputEvent::Focus | InputEvent::Blur => {}
-            },
-        )
-        .detach();
         Self {
             panel,
             confirm_sign_out: None,
-            client_input,
-            client_entry: false,
-            client_confirmed: None,
-            client_notice: None,
         }
     }
 
@@ -91,14 +77,14 @@ impl Popup {
         let view = &panel.snapshot;
         let simulated = panel.is_simulated();
         let confirmation = account.confirmation(cx);
+        let awaiting = matches!(view.state, AccountState::AwaitingBrowser);
+        let browser = browser_copy(simulated, view.user_code.is_some());
+        #[cfg(feature = "dev-account-simulation")]
+        let expired = awaiting && view.user_code.is_none();
         let title = if confirmation.is_some() {
             "Sign out of Minecraft?"
-        } else if matches!(view.state, AccountState::AwaitingBrowser) {
-            if simulated {
-                "Approve the simulated sign-in"
-            } else {
-                "Continue in your browser"
-            }
+        } else if awaiting {
+            browser.heading
         } else {
             "Minecraft account"
         };
@@ -124,7 +110,26 @@ impl Popup {
                 Role::Label,
             ));
         }
-        if !view.message.is_empty() {
+        if panel.unavailable() {
+            let message = panel.unavailable_message();
+            content = content.child(
+                self.accessibility.text(
+                    div()
+                        .text_sm()
+                        .text_color(self.palette.muted)
+                        .child(message.to_owned()),
+                    "account-unavailable",
+                    message.to_owned(),
+                    Role::Status,
+                ),
+            );
+            #[cfg(feature = "dev-account-simulation")]
+            if simulated {
+                content = content.child(self.account_simulation_content(panel, cx));
+            }
+            return content;
+        }
+        if !awaiting && !view.message.is_empty() {
             content = content.child(
                 self.accessibility.text(
                     div()
@@ -141,34 +146,97 @@ impl Popup {
                 ),
             );
         }
-        if panel.custom_client_pending_restart() {
-            let restart = panel.restart_message();
+        #[cfg(feature = "dev-account-simulation")]
+        if simulated && !expired {
+            content = content.child(self.account_simulation_content(panel, cx));
+        }
+        if awaiting {
+            content = content.child(self.account_awaiting_content(panel, simulated, cx));
+        }
+        if let Some(error) = &panel.browser_error {
             content = content.child(
                 self.accessibility.text(
                     div()
                         .text_sm()
+                        .text_color(self.palette.warning)
+                        .child(error.clone()),
+                    "account-browser-error",
+                    error.clone(),
+                    Role::Alert,
+                ),
+            );
+            if view.user_code.is_some() {
+                content = content.child(
+                    self.accessibility.text(
+                        div()
+                            .text_sm()
+                            .text_color(self.palette.muted)
+                            .child(BROWSER_MANUAL_HELP),
+                        "account-browser-help",
+                        BROWSER_MANUAL_HELP,
+                        Role::Label,
+                    ),
+                );
+            }
+        }
+        if let Some(label) = panel.sign_in_label() {
+            content = content.child(self.account_button(
+                "account-begin",
+                label,
+                true,
+                cx,
+                |this, window, cx| {
+                    this.focus.focus(window);
+                    this.update_account(cx, AccountPanel::begin)
+                },
+            ));
+        }
+        if !view.accounts.is_empty() {
+            let list = div().flex().flex_col().gap_2().children(
+                view.accounts
+                    .iter()
+                    .map(|saved| self.account_row(saved, panel, cx)),
+            );
+            content = content.child(self.accessibility.group(
+                list,
+                "saved-accounts",
+                "Saved accounts",
+                Role::Group,
+            ));
+        }
+        content
+    }
+
+    fn account_awaiting_content(
+        &self,
+        panel: &AccountPanel,
+        simulated: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let view = &panel.snapshot;
+        let step = browser_copy(simulated, view.user_code.is_some());
+        let mut block = div().flex().flex_col().gap_2();
+        if let Some(instructions) = step.instructions {
+            block = block.child(
+                self.accessibility.text(
+                    div()
+                        .text_sm()
                         .text_color(self.palette.muted)
-                        .child(restart),
-                    "account-client-restart",
-                    restart,
+                        .child(instructions),
+                    "account-browser-progress",
+                    instructions,
                     Role::Status,
                 ),
             );
         }
-        #[cfg(feature = "dev-account-simulation")]
-        if simulated {
-            content = content.child(self.account_simulation_content(panel, cx));
-        }
-        if matches!(view.state, AccountState::AwaitingBrowser)
-            && let Some(code) = &view.user_code
-        {
+        if let Some(code) = &view.user_code {
             let copy = code.clone();
             let label = if simulated {
                 format!("Synthetic sign-in code {code}")
             } else {
                 format!("Sign-in code {code}")
             };
-            content = content.child(
+            block = block.child(
                 div()
                     .flex()
                     .items_center()
@@ -199,249 +267,29 @@ impl Popup {
                         ))
                     }),
             );
-        }
-        if let Some(error) = &panel.browser_error {
-            content = content.child(
-                self.accessibility.text(
-                    div()
-                        .text_sm()
-                        .text_color(self.palette.warning)
-                        .child(error.clone()),
-                    "account-browser-error",
-                    error.clone(),
-                    Role::Alert,
-                ),
-            );
-        }
-        if panel.custom_client_allowed() {
-            let p = self.palette;
-            if let Some((text, error)) = &account.client_notice {
-                content = content.child(
-                    self.accessibility.text(
-                        div()
-                            .text_sm()
-                            .text_color(if *error { p.warning } else { p.muted })
-                            .child(text.clone()),
-                        "account-client-notice",
-                        text.clone(),
-                        if *error { Role::Alert } else { Role::Status },
-                    ),
-                );
-            }
-            if account.client_entry {
-                let confirmed = account.client_confirmed.is_some();
-                let editable = panel.client_setting_editable();
-                content = content
-                    .child(
-                        self.accessibility.text(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .text_sm()
-                                .text_color(p.muted)
-                                .child(CLIENT_HELP_LINES[0])
-                                .child(CLIENT_HELP_LINES[1]),
-                            "account-client-help",
-                            CLIENT_HELP,
-                            Role::Label,
-                        ),
-                    )
-                    .child(self.accessibility.input(
-                        Input::new(&account.client_input).small().bordered(true),
-                        "Public client ID",
-                        Role::TextInput,
-                        &account.client_input,
-                        !editable,
-                        cx,
-                    ))
-                    .child(self.control(
-                        label(
-                            compact_action(
-                                "account-client-confirm-use",
-                                p,
-                                if confirmed {
-                                    Partition::Selected
-                                } else {
-                                    Partition::Neutral
-                                },
-                                false,
-                                cx,
-                            ),
-                            if confirmed {
-                                CLIENT_CONFIRMED_LABEL
-                            } else {
-                                CLIENT_CONFIRM_LABEL
-                            },
-                            p,
-                            if confirmed {
-                                Partition::Selected
-                            } else {
-                                Partition::Neutral
-                            },
-                            false,
-                        ),
-                        "account-client-confirm-use",
-                        CLIENT_CONFIRM,
-                        Role::CheckBox,
-                        false,
-                        Some(confirmed),
-                        cx,
-                        |this, _, cx| {
-                            if let Some(dialog) = &mut this.account {
-                                let value = dialog.client_input.read(cx).value().trim().to_owned();
-                                dialog.client_confirmed = if value.is_empty()
-                                    || dialog.client_confirmed.as_deref() == Some(value.as_str())
-                                {
-                                    None
-                                } else {
-                                    Some(value)
-                                };
-                                dialog.client_notice = None;
-                            }
-                            cx.notify();
-                        },
-                    ));
-                let disabled = !confirmed || !editable;
-                content = content.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(self.account_button(
-                            "account-client-cancel-entry",
-                            "Cancel",
-                            false,
-                            cx,
-                            |this, window, cx| this.close_client_entry(window, cx),
-                        ))
-                        .child(self.control(
-                            label(
-                                compact_action(
-                                    "account-client-save",
-                                    p,
-                                    Partition::Primary,
-                                    disabled,
-                                    cx,
-                                ),
-                                "Use client ID",
-                                p,
-                                Partition::Primary,
-                                disabled,
-                            ),
-                            "account-client-save",
-                            "Use client ID",
-                            Role::Button,
-                            disabled,
-                            None,
-                            cx,
-                            |this, window, cx| this.save_client_entry(window, cx),
-                        )),
-                );
-            } else {
-                let has_setting = panel.custom_client_configured();
-                let editable = panel.client_setting_editable();
-                if panel.custom_client_active() {
-                    content = content.child(
-                        self.accessibility.text(
-                            div()
-                                .text_sm()
-                                .text_color(p.muted)
-                                .child("Using a per-install public client ID."),
-                            "account-client-active",
-                            "Using a per-install public client ID.",
-                            Role::Status,
-                        ),
-                    );
-                }
-                content = content.child(
-                    self.accessibility.text(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .text_sm()
-                            .text_color(p.muted)
-                            .child(CLIENT_SCOPE[0])
-                            .child(CLIENT_SCOPE[1]),
-                        "account-client-scope",
-                        format!("{} {}", CLIENT_SCOPE[0], CLIENT_SCOPE[1]),
-                        Role::Label,
-                    ),
-                );
-                let (id, name) = if has_setting {
-                    ("account-client-change", "Change approved client ID…")
-                } else {
-                    ("account-client-open", "Use an approved client ID…")
-                };
-                content = content.child(self.account_button_when(
-                    id,
-                    name,
-                    false,
-                    !editable,
+            if !simulated {
+                block = block.child(self.account_button(
+                    "account-open-browser",
+                    "Open in browser",
+                    true,
                     cx,
-                    |this, window, cx| this.open_client_entry(window, cx),
+                    |this, _, cx| this.update_account(cx, AccountPanel::open_browser),
                 ));
-                if has_setting {
-                    content = content.child(self.account_button_when(
-                        "account-client-clear",
-                        "Clear approved client ID",
-                        false,
-                        !editable,
-                        cx,
-                        |this, window, cx| this.clear_client_setting(window, cx),
-                    ));
-                }
             }
-        }
-        if let Some(error) = &panel.launcher_error {
-            content = content.child(
+        } else {
+            block = block.child(
                 self.accessibility.text(
                     div()
                         .text_sm()
                         .text_color(self.palette.warning)
-                        .child(error.clone()),
-                    "account-launcher-error",
-                    error.clone(),
+                        .child(BROWSER_CODE_EXPIRED),
+                    "account-device-code-expired",
+                    BROWSER_CODE_EXPIRED,
                     Role::Alert,
                 ),
             );
         }
-        if panel.unavailable() {
-            content = content.child(
-                self.accessibility.text(
-                    div()
-                        .text_sm()
-                        .text_color(self.palette.muted)
-                        .child("Opens the installed Minecraft Launcher on Windows when available, or the official download page."),
-                "account-launcher-fallback",
-                "Opens the installed Minecraft Launcher on Windows when available, or the official download page.",
-                Role::Label,
-            ));
-        } else if !panel.is_simulated()
-            && (matches!(view.state, AccountState::Error) || view.accounts.is_empty())
-        {
-            content = content.child(self.account_button_when(
-                "account-open-minecraft-launcher",
-                "Open Minecraft Launcher",
-                false,
-                panel.launcher_opening,
-                cx,
-                |this, _, cx| this.update_account(cx, AccountPanel::open_minecraft_launcher),
-            ));
-        }
-        if !account.client_entry && !view.accounts.is_empty() {
-            let list = div().flex().flex_col().gap_2().children(
-                view.accounts
-                    .iter()
-                    .map(|saved| self.account_row(saved, panel, cx)),
-            );
-            content = content.child(self.accessibility.group(
-                list,
-                "saved-accounts",
-                "Saved accounts",
-                Role::Group,
-            ));
-        }
-        content
+        block
     }
 
     #[cfg(feature = "dev-account-simulation")]
@@ -633,9 +481,7 @@ impl Popup {
                 false,
                 cx,
                 move |this, window, cx| {
-                    if let Some(dialog) = &mut this.account
-                        && !dialog.client_entry
-                    {
+                    if let Some(dialog) = &mut this.account {
                         dialog.confirm_sign_out = Some(id);
                         this.focus.focus(window);
                         cx.notify();
@@ -670,127 +516,12 @@ impl Popup {
         )
     }
 
-    fn open_client_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.account else {
-            return;
-        };
-        if !dialog.panel.read(cx).client_setting_editable() {
-            return;
-        }
-        if let Some(dialog) = &mut self.account {
-            dialog.client_entry = true;
-            dialog.client_confirmed = None;
-            dialog.client_notice = None;
-            dialog
-                .client_input
-                .update(cx, |input, cx| input.focus(window, cx));
-        }
-        cx.notify();
-    }
-
-    fn close_client_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = &mut self.account {
-            dialog.client_entry = false;
-            dialog.client_confirmed = None;
-            dialog
-                .client_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            dialog.client_notice = None;
-        }
-        self.focus.focus(window);
-        cx.notify();
-    }
-
-    fn save_client_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.account else {
-            return;
-        };
-        if !dialog.panel.read(cx).client_setting_editable() {
-            return;
-        }
-        let value = dialog.client_input.read(cx).value().to_string();
-        let entered = value.trim();
-        if dialog.client_confirmed.as_deref() != Some(entered) {
-            if let Some(dialog) = &mut self.account {
-                dialog.client_notice = Some((
-                    "Confirm this public client ID again after editing it.".into(),
-                    true,
-                ));
-                dialog
-                    .client_input
-                    .update(cx, |input, cx| input.focus(window, cx));
-            }
-            cx.notify();
-            return;
-        }
-        let result = dialog
-            .panel
-            .update(cx, |panel, _| panel.set_custom_client(entered));
-        let mut invalid = false;
-        if let Some(dialog) = &mut self.account {
-            match result {
-                Ok(()) => {
-                    dialog.client_entry = false;
-                    dialog.client_confirmed = None;
-                    dialog
-                        .client_input
-                        .update(cx, |input, cx| input.set_value("", window, cx));
-                    dialog.client_notice = Some(("Public client ID saved.".into(), false));
-                }
-                Err(error) => {
-                    dialog.client_notice = Some((error, true));
-                    dialog
-                        .client_input
-                        .update(cx, |input, cx| input.focus(window, cx));
-                    invalid = true;
-                }
-            }
-        }
-        if !invalid {
-            self.focus.focus(window);
-        }
-        cx.notify();
-    }
-
-    fn clear_client_setting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.account else {
-            return;
-        };
-        if !dialog.panel.read(cx).client_setting_editable() {
-            return;
-        }
-        let result = dialog
-            .panel
-            .update(cx, |panel, _| panel.clear_custom_client());
-        if let Some(dialog) = &mut self.account {
-            match result {
-                Ok(()) => {
-                    dialog.client_entry = false;
-                    dialog.client_confirmed = None;
-                    dialog.client_input.update(cx, |input, cx| {
-                        input.set_value("", window, cx);
-                    });
-                    dialog.client_notice =
-                        Some(("Per-install public client ID cleared.".into(), false));
-                }
-                Err(error) => dialog.client_notice = Some((error, true)),
-            }
-        }
-        self.focus.focus(window);
-        cx.notify();
-    }
-
     pub(super) fn account_actions(
         &self,
         account: &AccountDialog,
         bar: Div,
         cx: &Context<Self>,
     ) -> Div {
-        if account.client_entry {
-            return bar;
-        }
-        let panel = account.panel.read(cx);
-        let view = &panel.snapshot;
         if let Some(selected) = account.confirmation(cx) {
             let id = selected.id;
             return bar.child(self.account_button(
@@ -808,98 +539,54 @@ impl Popup {
                 },
             ));
         }
-        if panel.can_add() {
-            let begin_label = if panel.is_simulated() {
-                "Start simulated sign-in"
-            } else if !account.client_entry && !view.accounts.is_empty() {
-                "Add Microsoft account"
-            } else if matches!(view.state, AccountState::Error) {
-                "Try again"
-            } else {
-                "Sign in with Microsoft"
-            };
-            return bar.child(self.account_button(
-                "account-begin",
-                begin_label,
-                true,
-                cx,
-                |this, window, cx| {
-                    this.focus.focus(window);
-                    this.update_account(cx, AccountPanel::begin)
-                },
-            ));
-        }
-        if panel.unavailable() && !panel.is_simulated() {
-            return bar.child(self.account_button_when(
-                "account-open-minecraft-launcher",
-                "Open Minecraft Launcher",
-                true,
-                panel.launcher_opening,
-                cx,
-                |this, _, cx| this.update_account(cx, AccountPanel::open_minecraft_launcher),
-            ));
-        }
-        match view.state {
-            AccountState::AwaitingBrowser => {
-                #[cfg(feature = "dev-account-simulation")]
-                if panel.is_simulated() {
-                    return bar
-                        .child(self.account_button(
-                            "account-sim-approve",
-                            "Approve simulated sign-in",
-                            true,
-                            cx,
-                            |this, window, cx| {
-                                this.focus.focus(window);
-                                this.update_account(cx, |panel, cx| {
-                                    let _ = panel.simulation_approve(cx);
-                                });
-                            },
-                        ))
-                        .child(self.account_button(
-                            "account-sim-expire",
-                            "Expire simulated sign-in",
-                            false,
-                            cx,
-                            |this, _, cx| {
-                                this.update_account(cx, |panel, cx| {
-                                    let _ = panel.simulation_expire(cx);
-                                });
-                            },
-                        ))
-                        .child(self.account_button(
-                            "account-sim-decline",
-                            "Decline simulated sign-in",
-                            false,
-                            cx,
-                            |this, _, cx| {
-                                this.update_account(cx, |panel, cx| {
-                                    let _ = panel.simulation_decline(cx);
-                                });
-                            },
-                        ));
-                }
-                bar.child(self.account_button(
-                    "account-open-browser",
-                    "Open Microsoft browser",
-                    true,
-                    cx,
-                    |this, _, cx| this.update_account(cx, AccountPanel::open_browser),
-                ))
+        #[cfg(feature = "dev-account-simulation")]
+        {
+            let panel = account.panel.read(cx);
+            if panel.is_simulated()
+                && panel.snapshot.user_code.is_some()
+                && matches!(panel.snapshot.state, AccountState::AwaitingBrowser)
+            {
+                return bar
+                    .child(self.account_button(
+                        "account-sim-approve",
+                        "Approve simulated sign-in",
+                        true,
+                        cx,
+                        |this, window, cx| {
+                            this.focus.focus(window);
+                            this.update_account(cx, |panel, cx| {
+                                let _ = panel.simulation_approve(cx);
+                            });
+                        },
+                    ))
+                    .child(self.account_button(
+                        "account-sim-expire",
+                        "Expire simulated sign-in",
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.update_account(cx, |panel, cx| {
+                                let _ = panel.simulation_expire(cx);
+                            });
+                        },
+                    ))
+                    .child(self.account_button(
+                        "account-sim-decline",
+                        "Decline simulated sign-in",
+                        false,
+                        cx,
+                        |this, _, cx| {
+                            this.update_account(cx, |panel, cx| {
+                                let _ = panel.simulation_decline(cx);
+                            });
+                        },
+                    ));
             }
-            _ => bar,
         }
+        bar
     }
 
     pub(super) fn account_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .account
-            .as_ref()
-            .is_some_and(|dialog| dialog.client_entry)
-        {
-            self.close_client_entry(window, cx);
-            return;
-        }
         if let Some(dialog) = &mut self.account
             && dialog.confirmation(cx).is_some()
         {
@@ -964,5 +651,29 @@ impl Popup {
             cx,
             action,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_browser_challenge_shows_expiry_copy_only() {
+        for simulated in [false, true] {
+            let copy = browser_copy(simulated, false);
+            assert_eq!(copy.heading, "Sign-in code expired");
+            assert!(
+                copy.instructions.is_none(),
+                "a missing code must not show waiting instructions"
+            );
+        }
+        assert_eq!(
+            BROWSER_CODE_EXPIRED,
+            "This sign-in code expired. Cancel and start sign-in again."
+        );
+        let live = browser_copy(false, true);
+        assert_eq!(live.heading, "Continue in your browser");
+        assert!(live.instructions.is_some());
     }
 }

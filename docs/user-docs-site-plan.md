@@ -85,7 +85,7 @@ Every page declares `lifecycle` in frontmatter, extended in `docs-site/src/conte
 | `docs-site/src/content/docs/play/prepare.mdx` | `/docs/play/prepare/` | limited | Review download size, prepare game files and the managed JDK, cancel, verify offline | `README.md`, `docs/gpui-parity.md`, `docs/runtime.md` |
 | `docs-site/src/content/docs/play/launch-status.mdx` | `/docs/play/launch-status/` | in-development | Why Play and Join are unavailable at this checkpoint | `docs/play-authorization.md`, `docs/account.md` |
 | `docs-site/src/content/docs/accounts/microsoft-sign-in.mdx` | `/docs/accounts/microsoft-sign-in/` | limited | Device-code sign-in, entitlement check, what a build without an approved client ID shows | `docs/account.md` |
-| `docs-site/src/content/docs/accounts/manage-accounts.mdx` | `/docs/accounts/manage-accounts/` | limited | Up to 16 profiles, switch, refresh, sign out, restart after changing the client ID | `docs/account.md` |
+| `docs-site/src/content/docs/accounts/manage-accounts.mdx` | `/docs/accounts/manage-accounts/` | limited | Up to 16 profiles, switch, refresh and sign out in the one account dialog | `docs/account.md` |
 | `docs-site/src/content/docs/worlds/browse.mdx` | `/docs/worlds/browse/` | shipped | Read-only world inventory, local save targets, labels and conflicts | `docs/instance-launch-targets.md`, `docs/worlds.md` |
 | `docs-site/src/content/docs/worlds/transfer.mdx` | `/docs/worlds/transfer/` | in-development | Copy, import and export are contracted but not available | `docs/worlds.md` |
 | `docs-site/src/content/docs/multiplayer/join.mdx` | `/docs/multiplayer/join/` | in-development | Saved destinations, bound instances, why Join is unavailable | `docs/multiplayer-join.md`, `docs/instance-launch-targets.md` |
@@ -98,7 +98,7 @@ Every page declares `lifecycle` in frontmatter, extended in `docs-site/src/conte
 Claims that must appear, because they are the current truth:
 
 - Play, offline single-player, and online multiplayer are unavailable (`docs/play-authorization.md`). No page may tell a player to launch a world or join a server.
-- Sign-in requires a build configured with an approved Microsoft public client ID; a build without one shows the feature as unavailable and offers the official launcher (`docs/account.md`).
+- Sign-in requires a build configured with an approved Microsoft public client ID; a build without one shows the account feature as one neutral unavailable state with no sign-in action (`docs/account.md`).
 - `.mrpack` import resolves no remote dependencies and no loaders; it records what is still required (`docs/gpui-parity.md`).
 - World browsing is read-only; copy, import and export are not implemented (`docs/worlds.md`).
 - No signed installer is published; install means building from source (`README.md`, `docs/release-gates.md`).
