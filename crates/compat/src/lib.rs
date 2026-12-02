@@ -351,13 +351,23 @@ impl FileOrigin {
             return Err(CompatibilityError::InvalidFileOrigin);
         }
         let authority = value[8..].split(['/', '?', '#']).next().unwrap_or_default();
-        let (userinfo, host) = authority
-            .rsplit_once('@')
-            .map_or(("", authority), |(userinfo, host)| (userinfo, host));
-        if !userinfo.is_empty()
+        let parsed = url::Url::parse(value).map_err(|_| CompatibilityError::InvalidFileOrigin)?;
+        let Some(host) = parsed.host_str() else {
+            return Err(CompatibilityError::InvalidFileOrigin);
+        };
+        if parsed.scheme() != "https"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || authority.contains('@')
+            || authority.is_empty()
+            || authority.starts_with(':')
+            || authority
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
             || host.is_empty()
-            || host.starts_with(':')
-            || host.chars().any(char::is_whitespace)
+            || host
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
         {
             return Err(CompatibilityError::InvalidFileOrigin);
         }
@@ -792,13 +802,25 @@ mod tests {
             "http://example.invalid/forest.txt",
             "https:///forest.txt",
             "https://user@example.invalid/forest.txt",
+            "https://@example.invalid/forest.txt",
             "https://example .invalid/forest.txt",
+            "https://example%20.invalid/forest.txt",
+            "https://example%09.invalid/forest.txt",
+            "https://example%0a.invalid/forest.txt",
+            "https://example.invalid:bad/forest.txt",
+            "https://[::1/forest.txt",
         ] {
             assert_eq!(
                 FileOrigin::https(value),
                 Err(CompatibilityError::InvalidFileOrigin)
             );
         }
+        assert_eq!(
+            FileOrigin::https("https://example.invalid/forest%20file.txt")
+                .unwrap()
+                .as_str(),
+            "https://example.invalid/forest%20file.txt"
+        );
         assert_eq!(
             Sha1Digest::parse("abcd"),
             Err(CompatibilityError::InvalidDigest)

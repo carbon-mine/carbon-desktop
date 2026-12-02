@@ -891,6 +891,9 @@ dependencies = [
 [[package]]
 name = "carbon-compat"
 version = "0.0.0"
+dependencies = [
+ "url",
+]
 
 [[package]]
 name = "carbon-desktop-gpui"
