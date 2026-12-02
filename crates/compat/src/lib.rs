@@ -354,7 +354,11 @@ impl FileOrigin {
         let (userinfo, host) = authority
             .rsplit_once('@')
             .map_or(("", authority), |(userinfo, host)| (userinfo, host));
-        if !userinfo.is_empty() || host.is_empty() || host.starts_with(':') {
+        if !userinfo.is_empty()
+            || host.is_empty()
+            || host.starts_with(':')
+            || host.chars().any(char::is_whitespace)
+        {
             return Err(CompatibilityError::InvalidFileOrigin);
         }
         Ok(Self(value.to_owned()))
@@ -788,6 +792,7 @@ mod tests {
             "http://example.invalid/forest.txt",
             "https:///forest.txt",
             "https://user@example.invalid/forest.txt",
+            "https://example .invalid/forest.txt",
         ] {
             assert_eq!(
                 FileOrigin::https(value),
