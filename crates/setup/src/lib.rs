@@ -1,6 +1,7 @@
 //! Framework-neutral instance inspection and selection of verified Java runtimes.
 mod java;
 mod validate;
+use carbon_diagnostics::{DiagnosticCode, DiagnosticsBuffer};
 use carbon_profiles::{JavaChoice, VanillaVersion};
 use carbon_vanilla::launch::{preview_launch_inputs, LaunchMode, LaunchSummary, PlanError};
 pub use java::RuntimeReport;
@@ -161,14 +162,55 @@ pub fn prepare_managed_java(
     metadata_sha1: &str,
     on_progress: impl FnMut(u64, u64) -> bool,
 ) -> Result<SetupReport, String> {
+    prepare_managed_java_with(root, profile_id, metadata_sha1, on_progress, None)
+}
+
+/// Managed-Java preparation that also records typed failures for a session
+/// diagnostics ring.
+///
+/// Only the typed `RuntimeError::Download` boundary is reported, before it is
+/// stringified for callers. The error payload is never forwarded: one
+/// [`DiagnosticCode::DownloadFailed`] event is recorded per terminal failed
+/// invocation, and retries are recorded again rather than deduplicated.
+///
+/// [`prepare_managed_java`] shares this implementation and keeps its signature
+/// and messages, recording nothing.
+pub fn prepare_managed_java_observed(
+    root: &Path,
+    profile_id: Uuid,
+    metadata_sha1: &str,
+    on_progress: impl FnMut(u64, u64) -> bool,
+    diagnostics: &DiagnosticsBuffer,
+) -> Result<SetupReport, String> {
+    prepare_managed_java_with(
+        root,
+        profile_id,
+        metadata_sha1,
+        on_progress,
+        Some(diagnostics),
+    )
+}
+
+fn prepare_managed_java_with(
+    root: &Path,
+    profile_id: Uuid,
+    metadata_sha1: &str,
+    on_progress: impl FnMut(u64, u64) -> bool,
+    diagnostics: Option<&DiagnosticsBuffer>,
+) -> Result<SetupReport, String> {
     let meta = carbon_vanilla::prepare(root, profile_id, true)?;
     if meta.metadata_sha1 != metadata_sha1 {
         return Err("The reviewed Minecraft version has changed. Review the installation again before downloading a JDK.".into());
     }
     let (version, _) = expected_choice(root, &meta)?;
     let major = required_java(&meta)?;
-    let prepared =
-        carbon_runtime::prepare_with(root, major, on_progress).map_err(|e| e.to_string())?;
+    let prepared = match carbon_runtime::prepare_with(root, major, on_progress) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            record_managed_java_failure(diagnostics, ManagedJavaFailure::classify(&error));
+            return Err(error.to_string());
+        }
+    };
     if prepared.java_home().is_none() {
         return Err("A managed runtime is unavailable for this Java version and platform.".into());
     }
@@ -182,6 +224,54 @@ pub fn prepare_managed_java(
             "Managed Java is prepared and selected. Recheck setup to refresh this view. {reason}"
         )
     })
+}
+
+/// The managed-Java terminal failures this slice can report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedJavaFailure {
+    /// The approved runtime download could not be reached or read.
+    Download,
+    /// Any other typed runtime failure. It has no truthful code in this slice
+    /// and must not be reported as a download.
+    Other,
+}
+
+impl ManagedJavaFailure {
+    fn classify(error: &carbon_runtime::RuntimeError) -> Self {
+        match error {
+            carbon_runtime::RuntimeError::Download(_) => Self::Download,
+            _ => Self::Other,
+        }
+    }
+
+    const fn code(self) -> Option<DiagnosticCode> {
+        match self {
+            Self::Download => Some(DiagnosticCode::DownloadFailed),
+            Self::Other => None,
+        }
+    }
+}
+
+/// Record one classified terminal failure against the session ring.
+///
+/// The typed error is deliberately not accepted here. Only the closed
+/// classification crosses the boundary, so a URL, path or transport detail
+/// cannot reach the buffer.
+fn record_managed_java_failure(
+    diagnostics: Option<&DiagnosticsBuffer>,
+    failure: ManagedJavaFailure,
+) {
+    let (Some(diagnostics), Some(code)) = (diagnostics, failure.code()) else {
+        return;
+    };
+    diagnostics.record_code(unix_ms(), code);
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -534,6 +624,82 @@ mod setup_invariants {
         assert!(calls[0].1 > 0);
         assert!(!has_runtime_generation(&root));
         assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
+    }
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn observed_managed_java_cancellation_records_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let meta = carbon_vanilla::prepare(&root, id, true).unwrap();
+        let diagnostics = DiagnosticsBuffer::default();
+        let error = prepare_managed_java_observed(
+            &root,
+            id,
+            &meta.metadata_sha1,
+            |_, _| false,
+            &diagnostics,
+        )
+        .err()
+        .expect("a cancelled preparation must be reported");
+        assert_eq!(
+            error,
+            "Java preparation was cancelled. You can retry from the profile."
+        );
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn managed_java_download_failures_record_one_event_per_attempt() {
+        let diagnostics = DiagnosticsBuffer::default();
+
+        // Two separate terminal invocations must produce two events. There is
+        // no deduplication by code, timestamp or session.
+        record_managed_java_failure(Some(&diagnostics), ManagedJavaFailure::Download);
+        record_managed_java_failure(Some(&diagnostics), ManagedJavaFailure::Download);
+
+        let snapshot = diagnostics.snapshot();
+        assert_eq!(snapshot.accepted(), 2);
+        assert_eq!(snapshot.events().len(), 2);
+        assert_eq!(snapshot.dropped_oldest(), 0);
+        assert_eq!(snapshot.rejected_oversize(), 0);
+        assert!(!snapshot.has_loss());
+        for event in snapshot.events() {
+            assert_eq!(event.code(), DiagnosticCode::DownloadFailed);
+            assert_eq!(event.phase(), carbon_diagnostics::DiagnosticPhase::Download);
+            assert_eq!(event.level(), carbon_diagnostics::DiagnosticLevel::Error);
+            assert_eq!(event.detail(), carbon_diagnostics::DiagnosticDetail::None);
+            assert!(event.estimated_bytes() <= carbon_diagnostics::DEFAULT_MAX_EVENT_BYTES);
+        }
+    }
+
+    #[test]
+    fn non_download_managed_java_failures_never_reach_the_ring() {
+        // Payload-bearing variants carry values that must never be forwarded.
+        let errors = [
+            carbon_runtime::RuntimeError::Busy,
+            carbon_runtime::RuntimeError::Cancelled,
+            carbon_runtime::RuntimeError::UnsafeStorage,
+            carbon_runtime::RuntimeError::Storage(std::io::Error::other(
+                r"C:\Users\canary\jdk.zip",
+            )),
+            carbon_runtime::RuntimeError::SourceRejected,
+            carbon_runtime::RuntimeError::Integrity,
+            carbon_runtime::RuntimeError::Unavailable,
+            carbon_runtime::RuntimeError::Archive("https://canary.invalid/jdk.tar.gz"),
+        ];
+        let diagnostics = DiagnosticsBuffer::default();
+        for error in errors {
+            let failure = ManagedJavaFailure::classify(&error);
+            assert_eq!(failure, ManagedJavaFailure::Other, "{error:?}");
+            record_managed_java_failure(Some(&diagnostics), failure);
+            // The existing caller still receives the unchanged message.
+            assert!(!error.to_string().is_empty());
+        }
+        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics.snapshot().accepted(), 0);
     }
 
     /// Platforms without a pinned runtime must refuse the same call instead of

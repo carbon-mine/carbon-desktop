@@ -17,6 +17,7 @@ accesskit = "=0.25.2"
 async-channel = "=2.5.0"
 futures = "0.3"
 carbon-account = { path = "../account" }
+carbon-diagnostics = { path = "../diagnostics" }
 carbon-profiles = { path = "../profiles" }
 carbon-pack = { path = "../pack" }
 carbon-store = { path = "../store" }
