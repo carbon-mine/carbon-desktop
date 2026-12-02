@@ -2632,6 +2632,26 @@ mod tests {
     }
 
     #[test]
+    fn late_content_completion_preserves_a_newer_profile_result() {
+        let obsolete = Uuid::new_v4();
+        let current = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let inventory = ContentInventory {
+            game_root: carbon_profiles::ContentRootState::Missing,
+            folders: Vec::new(),
+        };
+        let mut entry = ContentState::Loading {
+            profile: current,
+            request,
+        };
+        assert!(!entry.complete(obsolete, request, Err("old profile".into())));
+        assert!(!entry.complete(current, Uuid::new_v4(), Err("old request".into())));
+        assert!(entry.complete(current, request, Ok(inventory)));
+        assert!(!entry.complete(current, request, Err("late read".into())));
+        assert!(matches!(entry, ContentState::Ready { profile, .. } if profile == current));
+    }
+
+    #[test]
     fn compact_search_returns_to_detail_only_from_its_origin() {
         assert!(back_returns_to_detail(true, false, true));
         assert!(!back_returns_to_detail(true, false, false));

@@ -2354,11 +2354,14 @@ impl Launcher {
         match self.content.as_ref() {
             Some(ContentState::Ready { inventory, .. }) => {
                 if inventory.game_root == ContentRootState::Missing {
-                    panel = panel.child(self.content_status(
-                        "content-root",
-                        "This instance has no game folder yet.",
-                        p,
-                    ));
+                    panel = panel.child(
+                        self.content_status(
+                            "content-root",
+                            "This instance has no game folder yet, so there is no content to list."
+                                .to_owned(),
+                            p,
+                        ),
+                    );
                 }
                 for folder in &inventory.folders {
                     panel = panel.child(self.content_folder(folder, p));
@@ -2367,14 +2370,14 @@ impl Launcher {
             Some(ContentState::Error { .. }) => {
                 panel = panel.child(self.content_status(
                     "content-error",
-                    "Content is unavailable. Reload the library.",
+                    "Content could not be read. Refresh content to try again.".to_owned(),
                     p,
                 ));
             }
             Some(ContentState::Loading { .. }) | None => {
                 panel = panel.child(self.content_status(
                     "content-loading",
-                    "Reading content folders…",
+                    "Reading content folders…".to_owned(),
                     p,
                 ));
             }
@@ -2392,10 +2395,10 @@ impl Launcher {
             .into_any_element()
     }
 
-    fn content_status(&self, id: impl Into<String>, text: &'static str, p: Palette) -> AnyElement {
+    fn content_status(&self, id: impl Into<String>, text: String, p: Palette) -> AnyElement {
         self.accessibility
             .text(
-                div().text_sm().text_color(p.muted).child(text),
+                div().text_sm().text_color(p.muted).child(text.clone()),
                 id,
                 text,
                 Role::Status,
@@ -2412,11 +2415,13 @@ impl Launcher {
             ContentFolderState::Missing => "Not present".to_owned(),
             ContentFolderState::Empty => "Empty".to_owned(),
             ContentFolderState::Unavailable => "Unavailable".to_owned(),
-            ContentFolderState::Listed => format!(
-                "{}{} listed",
-                folder.entries.len(),
-                if folder.limited { "+" } else { "" }
-            ),
+            ContentFolderState::Listed if folder.scan_limited && folder.entries.is_empty() => {
+                "Incomplete listing".to_owned()
+            }
+            ContentFolderState::Listed if folder.omitted || folder.scan_limited => {
+                format!("{}+ listed", folder.entries.len())
+            }
+            ContentFolderState::Listed => format!("{} listed", folder.entries.len()),
         };
         let mut section = col().gap_1().py_2().child(
             self.accessibility.text(
@@ -2431,11 +2436,34 @@ impl Launcher {
                 Role::Heading,
             ),
         );
+        match folder.state {
+            ContentFolderState::Missing => {
+                section = section.child(self.content_status(
+                    format!("content-{key}-missing"),
+                    "This folder is not in the instance's game folder. Carbon did not create it."
+                        .to_owned(),
+                    p,
+                ));
+            }
+            ContentFolderState::Unavailable => {
+                section = section.child(self.content_status(
+                    format!("content-{key}-unavailable"),
+                    "This folder could not be read safely. Carbon does not follow linked folders."
+                        .to_owned(),
+                    p,
+                ));
+            }
+            _ => {}
+        }
         if folder.state == ContentFolderState::Listed {
             if folder.entries.is_empty() {
                 section = section.child(self.content_status(
                     format!("content-{key}-unsupported"),
-                    "No supported items.",
+                    if folder.scan_limited {
+                        "No supported items were found before the scan stopped.".to_owned()
+                    } else {
+                        "No supported items.".to_owned()
+                    },
                     p,
                 ));
             }
@@ -2469,15 +2497,18 @@ impl Launcher {
                     ),
                 );
             }
-            if folder.limited {
-                section = section.child(self.accessibility.text(
-                    div().text_xs().text_color(p.muted).child(format!(
-                        "Showing the first {} entries.",
-                        folder.entries.len()
-                    )),
-                    format!("content-{key}-limited"),
-                    format!("Showing the first {} entries", folder.entries.len()),
-                    Role::Label,
+            if folder.omitted {
+                section = section.child(self.content_status(
+                    format!("content-{key}-omitted"),
+                    format!("Only the first {} entries are shown.", folder.entries.len()),
+                    p,
+                ));
+            }
+            if folder.scan_limited {
+                section = section.child(self.content_status(
+                    format!("content-{key}-scan-limited"),
+                    "The scan stopped at its entry limit; more entries may exist.".to_owned(),
+                    p,
                 ));
             }
         }
