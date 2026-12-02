@@ -8,9 +8,13 @@ Cargo, `home.rs`, UI, other document or Jira state was changed, no build or test
 request was made to any Mojang host. This record makes **no live Mojang network qualification
 claim**.
 
-**Anchor base:** `origin/main` = `2d80d7abff754028d9fd82e687d232867e5215e0`. Every `path:line`
-citation below was read back with `git show origin/main:<path>` against that tree. Citations
-describe code and previously written documents; they are not new observations of Mojang services.
+**Provenance anchor:** current `origin/main` at review is
+`c175562eea5617bfcbb05390b2b1e7a2b6bbb9d8` (CDESK-119, #202). Every `path:line` citation below was
+read back against historical anchor `2d80d7abff754028d9fd82e687d232867e5215e0` with
+`git show 2d80d7abff754028d9fd82e687d232867e5215e0:<path>`; `git diff --name-only 2d80d7ab... c175562 -- <cited files>`
+reported no changes to the cited source or doc files. Citations describe code and previously
+written documents at that anchor; they are not new observations of Mojang services and do not claim
+current-main behavior beyond the unchanged-file check above.
 
 CDESK-28 covers which client, library, asset, native and logging artifacts are resolved from
 official manifests, how size and digest verification works, and cold, warm and interrupted
@@ -22,7 +26,7 @@ owner decision before any extraction code is written.
 | Option | What it means | Change surface | Status in this record |
 | --- | --- | --- | --- |
 | **A — typed, tested refusal (current shipped behavior)** | Keep refusal of legacy layouts. Report a typed, per-version outcome naming the version, the unsupported layout and the next action, instead of a generic string. Extract no archives. | Tests and a typed outcome at the existing layout gate; no change to the store lock, cache publication, receipt semantics or approved hosts. | Recommended for this slice; owner sign-off still required. |
-| **B — modern-layout extraction only** | Add extraction of host-selected native archives for plans whose metadata uses the supported modern classifier layout, while declaring classifier-only legacy libraries permanently unsupported. | Changes the private-view contract (`crates/vanilla/src/game/view.rs:546-554`, `crates/vanilla/src/game/view.rs:592-610`) and the private native directory described in `docs/vanilla.md:149`. Must not change the store lock or receipt semantics. | Not approved. Requires a separate code slice, owner sign-off and its own qualification. |
+| **B — modern-layout extraction only** | Add extraction of host-selected native archives for plans whose metadata uses the supported modern classifier layout; classifier-only legacy native metadata remains a separate open G2 support/refusal decision pending owner policy. | Changes the private-view contract (`crates/vanilla/src/game/view.rs:546-554`, `crates/vanilla/src/game/view.rs:592-610`) and the private native directory described in `docs/vanilla.md:149`. Must not change the store lock or receipt semantics. | Not approved. Requires a separate code slice, owner sign-off and its own qualification. |
 
 **Recommendation:** take Option A for CDESK-28. It can be delivered as a typed, tested outcome
 without touching the transfer, lock or receipt paths (`crates/vanilla/src/game/mod.rs:307-344`),
@@ -30,10 +34,12 @@ introducing no new host or executable handling. Option B should remain a distinc
 an exact definition of which classifier layout is "modern", a bounded extraction path for
 reviewed archives only, a revised private-view contract and a new verification matrix.
 
-**Explicitly outside both options:** extracting classifier-only legacy native libraries;
-preparing `oldBeta`, `oldAlpha` or `unknown` versions; adding a version id to the supported list
-(`crates/profiles/src/lib.rs:37-67`); adding a download host; loader or modded-pack preparation
-(`crates/vanilla/src/lib.rs:157-163`); and any gameplay, entitlement or launch claim.
+**Explicitly outside both options as scoped here:** preparing `oldBeta`, `oldAlpha` or `unknown`
+versions; adding a version id to the supported list (`crates/profiles/src/lib.rs:37-67`); adding a
+download host; loader or modded-pack preparation (`crates/vanilla/src/lib.rs:157-163`); and any
+gameplay, entitlement or launch claim. Classifier-only legacy native metadata support/refusal is an
+open G2 owner decision; no extraction or refusal implementation is selected by this record until the
+discrimination test and owner policy are recorded.
 
 ## 2. Verified current behavior (code, not qualification)
 
@@ -74,15 +80,20 @@ preparing `oldBeta`, `oldAlpha` or `unknown` versions; adding a version id to th
 
 ## 3. Audit findings that the decision must resolve
 
-1. **Classifier-only legacy handling is not explicitly refused by the current planner.**
+1. **Classifier-only legacy native metadata handling is unresolved and remains an open option.**
    Native selection only reads `lib.natives` (`crates/vanilla/src/game/plan.rs:370-378`); a library
    that declares only `downloads.classifiers` contributes no `native_archives` entry and therefore
    does not reach the private-view refusal (`crates/vanilla/src/game/view.rs:550-552`). The
    missing-classifier message fires only when a `natives` entry names a classifier that is absent.
    The ticket planning text describes classifier-only libraries as failing with that message; the
-   verified code does not. The owner decision must state whether such metadata is refused by a new
-   check or kept out of scope. The fixture helper named `with_legacy_natives(false)` removes the
-   `natives` map and is used by the ARM64 platform test
+   verified code does not. The owner decision must state whether such metadata is explicitly refused
+   with a typed outcome or supported by a bounded extraction path; neither option is implemented or
+   selected in this record. **Discrimination test (classifier-only native metadata):** add a synthetic
+   fixture where a library has host-selected `downloads.classifiers` entries but no `natives` key,
+   then assert the selected policy outcome explicitly: either a typed refusal naming the classifier-
+   only legacy layout, or a typed selected-native/archive result. The test must also assert that the
+   library is not silently treated as an ordinary classpath-only library. The fixture helper named
+   `with_legacy_natives(false)` removes the `natives` map and is used by the ARM64 platform test
    (`crates/vanilla/src/game/tests.rs:34-58`, `crates/vanilla/src/game/tests.rs:274-280`), so it does
    not establish classifier-only refusal.
 2. **Document and code describe different native layouts.** `docs/vanilla.md:149` describes an
@@ -109,7 +120,7 @@ preparing `oldBeta`, `oldAlpha` or `unknown` versions; adding a version id to th
 | ID | Gap | Evidence | Status | Next action |
 | --- | --- | --- | --- | --- |
 | G1 | Legacy-native policy has no owner choice; the shipped behavior is a string refusal, not a typed per-version outcome. | `crates/vanilla/src/game/view.rs:546-554`; `crates/vanilla/src/game/tests.rs:858-871` | Open — awaiting owner decision | Owner selects A or B; A is the recommended scope. |
-| G2 | Classifier-only legacy metadata is neither explicitly refused nor extracted; ticket text and code disagree. | `crates/vanilla/src/game/plan.rs:363-379`; `crates/vanilla/src/game/tests.rs:274-280` | Open | Resolve discrepancy, then add one typed outcome. |
+| G2 | Classifier-only legacy native metadata is neither explicitly refused nor extracted; ticket text and code disagree. Support/refusal remains an open owner option, not implemented or selected here. | `crates/vanilla/src/game/plan.rs:363-379`; `crates/vanilla/src/game/tests.rs:274-280` | Open | Run the classifier-only native metadata discrimination test (synthetic classifiers without `natives`); record owner choice as typed refusal or bounded support path. |
 | G3 | Native layout gate sits at private activation, not at shared-cache acquisition. | `crates/vanilla/src/game/mod.rs:228-248`, `crates/vanilla/src/game/mod.rs:252-264`; `crates/vanilla/src/game/view.rs:252`, `crates/vanilla/src/game/view.rs:605` | Open | State where the typed outcome is reported. |
 | G4 | Release/snapshot type is derived from a hard-coded id rather than the manifest. | `crates/vanilla/src/lib.rs:80-82`, `crates/vanilla/src/lib.rs:167-173`; `crates/vanilla/src/catalog.rs:20-45` | Open | Separate CDESK-28 slice; keep `OldBeta`, `OldAlpha` and `Unknown` refused. |
 | G5 | No per-version cold, warm and interrupted preparation matrix; existing cross-version tests are synthetic. | `crates/vanilla/src/game/tests.rs:360-553`, `crates/vanilla/src/game/tests.rs:573-596` | Open | Add named tests; never report a fixture as a prepared version. |
