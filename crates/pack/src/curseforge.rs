@@ -344,7 +344,7 @@ mod tests {
         value["name"] = "  ".into();
         assert_eq!(parse(&value), Err(ManifestError::InvalidLabel));
 
-        value["name"] = format!(" name\u{202e} ").into();
+        value["name"] = " name\u{202e} ".into();
         assert_eq!(parse(&value), Err(ManifestError::InvalidLabel));
     }
 
