@@ -889,6 +889,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-catalog"
+version = "0.0.0"
+dependencies = [
+ "carbon-compat",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "carbon-compat"
 version = "0.0.0"
 dependencies = [
