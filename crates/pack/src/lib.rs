@@ -1,6 +1,9 @@
 //! Review and import a bounded client-side subset of Modrinth pack format v1.
 pub mod curseforge;
-use carbon_compat::{FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest, Sha512Digest};
+use carbon_compat::{
+    is_safe_path_component, FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest,
+    Sha512Digest,
+};
 use carbon_profiles::{ImportedPack, Profile, VanillaVersion};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -60,27 +63,7 @@ fn valid_path(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
         && name.is_ascii()
-        && name.split('/').all(|part| {
-            let stem = part
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .trim_end()
-                .to_ascii_uppercase();
-            let device = matches!(
-                stem.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
-            ) || ["COM", "LPT"].iter().any(|prefix| {
-                stem.strip_prefix(prefix)
-                    .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
-            });
-            !part.is_empty()
-                && !part.ends_with(['.', ' '])
-                && !device
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._+- ()[]".contains(&c))
-        })
+        && name.split('/').all(is_safe_path_component)
 }
 
 fn label(s: &str) -> bool {
