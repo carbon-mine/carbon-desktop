@@ -56,6 +56,8 @@ impl Error for SearchDescriptorError {}
 pub struct SearchDescriptor {
     url: String,
     facets: String,
+    offset: u64,
+    limit: u64,
 }
 
 impl SearchDescriptor {
@@ -104,7 +106,12 @@ impl SearchDescriptor {
             encode_component(query),
             encode_component(&facets)
         );
-        Ok(Self { url, facets })
+        Ok(Self {
+            url,
+            facets,
+            offset,
+            limit,
+        })
     }
 
     /// The complete canonical HTTPS request URL.
@@ -115,6 +122,16 @@ impl SearchDescriptor {
     /// The unencoded, deterministic facet JSON sent by this descriptor.
     pub fn facets(&self) -> &str {
         &self.facets
+    }
+
+    /// The non-negative page offset encoded in this descriptor.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// The page size encoded in this descriptor.
+    pub fn limit(&self) -> u64 {
+        self.limit
     }
 }
 

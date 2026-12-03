@@ -9,8 +9,11 @@
 //! an empty query is valid for browsing. The descriptor only encodes the
 //! caller-owned page offset and does not advance or own pagination state.
 //! Search page parsing reads one bounded Modrinth search response into typed
-//! hits and paging metadata. Both seams are metadata-only and grant no network
-//! or install authority.
+//! hits and paging metadata. The search-response companion maps one
+//! already-received status and bounded body to a typed page, rate limit,
+//! provider-unavailable, client-update or rejection outcome and checks the
+//! returned paging against the descriptor. All three seams are metadata-only
+//! and grant no network or install authority.
 //!
 //! The exact-version seam parses one already-fetched provider exact-version
 //! response, checking requested identities and file metadata while leaving
@@ -25,6 +28,7 @@ pub mod community_worlds;
 
 mod provider;
 mod search;
+mod search_response;
 mod version;
 
 pub use provider::{SearchDescriptor, SearchDescriptorError, MAX_SEARCH_QUERY_BYTES};
@@ -32,6 +36,10 @@ pub use provider::{SearchDescriptor, SearchDescriptorError, MAX_SEARCH_QUERY_BYT
 pub use search::{
     parse_search_page, SearchError, SearchHit, SearchHitCompatibility, SearchPage, MAX_SEARCH_HITS,
     MAX_SEARCH_RESPONSE_BYTES,
+};
+
+pub use search_response::{
+    handle_search_response, SearchResponse, SearchResponseError, SearchResponseInput,
 };
 
 pub use version::{
