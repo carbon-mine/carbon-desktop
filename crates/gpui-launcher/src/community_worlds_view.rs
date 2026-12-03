@@ -440,6 +440,7 @@ impl Render for CommunityWorldsView {
             .py_3()
             .border_b_1()
             .border_color(p.stroke)
+            .when(compact, |header| header.py_2().gap_1())
             .child(
                 div()
                     .flex()
@@ -471,17 +472,19 @@ impl Render for CommunityWorldsView {
                         Role::Label,
                     )),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .whitespace_normal()
-                    .child(if self.fixture {
-                        "Synthetic fixture offers. This view writes nothing and does not download, connect, install or launch."
-                    } else {
-                        "Merged provider offers. This view writes nothing and does not download, connect, install or launch."
-                    }),
-            )
+            // The fixture badge below is the single synthetic status line. Only
+            // a real merged catalog needs the longer read-only description, so
+            // a compact fixture review does not print the same review message
+            // twice above the selected result.
+            .when(!self.fixture, |header| {
+                header.child(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .whitespace_normal()
+                        .child("Merged provider offers. This view writes nothing and does not download, connect, install or launch."),
+                )
+            })
             .when(self.fixture, |header| {
                 header.child(self.accessibility.text(
                     div()
@@ -512,15 +515,20 @@ impl Render for CommunityWorldsView {
                     .gap_1()
                     .w_full()
                     .max_w(px(520.))
-                    .child(self.accessibility.text(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child("Search community worlds"),
-                        "community-worlds-search-label",
-                        "Search community worlds",
-                        Role::Label,
-                    ))
+                    // The input's accessible name still carries "Search
+                    // community worlds"; in the compact pane the visible label
+                    // would only consume height above the selected result.
+                    .when(!compact, |field| {
+                        field.child(self.accessibility.text(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Search community worlds"),
+                            "community-worlds-search-label",
+                            "Search community worlds",
+                            Role::Label,
+                        ))
+                    })
                     .child(self.accessibility.input(
                         Input::new(&self.search)
                             .small()
@@ -625,8 +633,7 @@ impl CommunityWorldsView {
     ) -> Semantic {
         let p = self.palette;
         let title = clipped(offer.title(), MAX_TITLE_CHARS);
-        let creator = clipped(offer.creator(), MAX_ATTRIBUTION_CHARS);
-        let source = clipped(offer.source(), MAX_ATTRIBUTION_CHARS);
+        let (creator, source) = row_attribution(offer);
         let kind = offer_kind_label(offer.kind());
         let label = row_label(offer);
         let element_id = SharedString::from(format!("community-world-{}", offer.id()));
@@ -708,12 +715,33 @@ impl CommunityWorldsView {
             )
             .child(
                 div()
-                    .w_full()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .gap_2()
                     .min_w_0()
                     .text_xs()
                     .text_color(p.muted)
-                    .truncate()
-                    .child(format!("Creator: {creator} · Source: {source}")),
+                    // Give each attribution its own flexed slot with a definite
+                    // width. A single 100%-wide truncated line can be measured
+                    // at zero inside this flex column and then cache a bare
+                    // ellipsis; real flex slots keep short creator and source
+                    // names intact and truncate only a slot that overflows.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("by {creator}")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .child(format!("from {source}")),
+                    ),
             );
 
         let weak = cx.weak_entity();
@@ -854,6 +882,16 @@ fn clipped(value: &str, max_chars: usize) -> String {
         text.push('…');
     }
     text
+}
+
+/// Visible row attribution keeps creator and source as distinct values. Each is
+/// pre-bounded so a pathological provider string cannot grow the semantic row
+/// without limit; the row's flex slots handle the final pixel truncation.
+fn row_attribution(offer: &CommunityWorldOffer) -> (String, String) {
+    (
+        clipped(offer.creator(), MAX_ATTRIBUTION_CHARS),
+        clipped(offer.source(), MAX_ATTRIBUTION_CHARS),
+    )
 }
 
 fn result_summary(total: usize, matched: usize, query: &str) -> String {
@@ -1030,64 +1068,58 @@ fn partial_banner(
         label.push_str(&format!(" and {remaining} more rejected provider pages."));
     }
     let label = clipped(&label, MAX_SEMANTIC_CHARS);
-    Some(accessibility.text(
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .max_h(px(160.))
-            .gap_1()
-            .px_4()
-            .py_3()
-            .id("community-worlds-partial-scroll")
-            .overflow_y_scroll()
-            .bg(p.layer)
-            .border_b_1()
-            .border_color(p.stroke)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(6.)).bg(p.warning))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child("Partial provider result"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .whitespace_normal()
-                    .child(
-                        "Some supplied provider pages were rejected. Their offers are not shown; offers below come only from valid pages.",
-                    ),
-            )
-            .children(reasons.into_iter().map(|reason| {
-                div()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .whitespace_normal()
-                    .child(reason)
-            }))
-            .when(remaining > 0, |banner| {
-                banner.child(
+    let banner = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .max_h(px(160.))
+        .gap_1()
+        .px_4()
+        .py_3()
+        .id("community-worlds-partial-scroll")
+        .overflow_y_scroll()
+        .bg(p.layer)
+        .border_b_1()
+        .border_color(p.stroke)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(6.)).bg(p.warning))
+                .child(
                     div()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .whitespace_normal()
-                        .child(format!(
-                            "and {remaining} more rejected provider pages.",
-                        )),
-                )
-            }),
-        "community-worlds-partial",
-        label,
-        Role::Status,
-    ))
+                        .text_sm()
+                        .font_semibold()
+                        .child("Partial provider result"),
+                ),
+        )
+        // The heading and the bounded reasons carry the state; one short
+        // sentence avoids restating the rejected-page rule twice.
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.muted)
+                .whitespace_normal()
+                .child("Only valid provider pages contribute offers below."),
+        )
+        .children(reasons.into_iter().map(|reason| {
+            div()
+                .text_xs()
+                .text_color(p.muted)
+                .whitespace_normal()
+                .child(reason)
+        }))
+        .when(remaining > 0, |banner| {
+            banner.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .whitespace_normal()
+                    .child(format!("and {remaining} more rejected provider pages.",)),
+            )
+        });
+    Some(accessibility.text(banner, "community-worlds-partial", label, Role::Status))
 }
 
 fn empty_list(
@@ -1441,6 +1473,21 @@ mod tests {
         assert_eq!(clipped("short", 8), "short");
         assert_eq!(clipped("abcdefghij", 4), "abcd…");
         assert_eq!(clipped("abcdefghij", 4).chars().count(), 5);
+    }
+
+    #[test]
+    fn short_row_attribution_keeps_creator_and_source_intact() {
+        let catalog = synthetic_catalog();
+        let offer = catalog
+            .offers()
+            .iter()
+            .find(|offer| offer.title() == "Forest Walk")
+            .expect("the synthetic catalog contains Forest Walk");
+        let (creator, source) = row_attribution(offer);
+        assert_eq!(creator, "Alder Studio");
+        assert_eq!(source, "Alpha Worlds");
+        assert!(!creator.ends_with('…'));
+        assert!(!source.ends_with('…'));
     }
 
     #[test]
