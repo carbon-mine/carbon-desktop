@@ -1,4 +1,5 @@
 //! Review and import a bounded client-side subset of Modrinth pack format v1.
+pub mod curseforge;
 use carbon_compat::{
     is_safe_path_component, FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest,
     Sha512Digest,
