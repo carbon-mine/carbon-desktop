@@ -4,6 +4,14 @@
 //! filesystem, credential, archive, install or process work, and it grants no
 //! download, connection, install, launch or compatibility authority.
 //!
+//! Search descriptor construction builds one canonical, fixed-origin Modrinth
+//! `/v2/search` request URL and deterministic facets from bounded, typed input;
+//! an empty query is valid for browsing. The descriptor only encodes the
+//! caller-owned page offset and does not advance or own pagination state.
+//! Search page parsing reads one bounded Modrinth search response into typed
+//! hits and paging metadata. Both seams are metadata-only and grant no network
+//! or install authority.
+//!
 //! The exact-version seam parses one already-fetched provider exact-version
 //! response, checking requested identities and file metadata while leaving
 //! acquisition policy to later seams.
@@ -15,8 +23,11 @@
 
 pub mod community_worlds;
 
+mod provider;
 mod search;
 mod version;
+
+pub use provider::{SearchDescriptor, SearchDescriptorError, MAX_SEARCH_QUERY_BYTES};
 
 pub use search::{
     parse_search_page, SearchError, SearchHit, SearchHitCompatibility, SearchPage, MAX_SEARCH_HITS,
