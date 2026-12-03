@@ -8,15 +8,15 @@ This document defines the qualification contract for Forge and NeoForge loader f
 
 Forge and NeoForge support is **unshipped**. Carbon does not currently install, execute, or launch qualified Forge or NeoForge instances. Any loader-bearing imported pack remains outside the qualified launch path until the contract below is satisfied and native evidence is recorded.
 
-CDESK-35 tracks the implementation and qualification work for this contract. This document is the contract slice only; it does not authorize processor execution, provider downloads, or gameplay claims.
+CDESK-35 tracks the Forge and NeoForge implementation and qualification work for this contract; Fabric and Quilt loader qualification is tracked separately under CDESK-34. This document is the contract slice only; it does not authorize processor execution, provider downloads, or gameplay claims.
 
 ## Current refusal behavior
 
 Carbon currently treats loader-bearing packs as unqualified:
 
-- **Server join readiness** reports `UnqualifiedPack` when an imported pack has a loader or pending files. The message is: "Join server is unavailable. This local pack still needs supported client files or a qualified loader." See [`crates/profiles/src/server.rs`](../crates/profiles/src/server.rs).
-- **Vanilla preparation** refuses imported packs whose loader is present or whose pending file count is non-zero before vanilla preparation can complete. See [`crates/vanilla/src/lib.rs`](../crates/vanilla/src/lib.rs).
-- **Launch planning and input review** reject imported packs and unsupported/legacy launch shapes fail closed. The setup launch-input review reports that imported packs require their own launch preparation. See [`crates/setup/src/lib.rs`](../crates/setup/src/lib.rs), [`crates/vanilla/src/game/launch.rs`](../crates/vanilla/src/game/launch.rs), and [`crates/vanilla/src/game/view.rs`](../crates/vanilla/src/game/view.rs).
+- **Server join readiness** reports `UnqualifiedPack` when an imported pack has a loader or pending files. The message is: "Join server is unavailable. This local pack still needs supported client files or a qualified loader." See [`crates/profiles/src/server.rs`](../../crates/profiles/src/server.rs).
+- **Vanilla preparation** refuses imported packs whose loader is present or whose pending file count is non-zero before vanilla preparation can complete. See [`crates/vanilla/src/lib.rs`](../../crates/vanilla/src/lib.rs).
+- **Launch planning and input review** reject imported packs and unsupported/legacy launch shapes fail closed. The setup launch-input review reports that imported packs require their own launch preparation. See [`crates/setup/src/lib.rs`](../../crates/setup/src/lib.rs), [`crates/vanilla/src/game/launch.rs`](../../crates/vanilla/src/game/launch.rs), and [`crates/vanilla/src/game/view.rs`](../../crates/vanilla/src/game/view.rs).
 - **Pack import** may record reviewed Forge/NeoForge dependency metadata as display/import metadata, but it does not make the pack launchable. Loader installation remains pending and unqualified.
 
 These refusals are intentional fail-closed boundaries. They must remain in place for any pack or loader family that is not explicitly qualified.
@@ -39,14 +39,14 @@ Carbon separates loader metadata handling from code execution:
 | --- | --- | --- |
 | Metadata/profile parsing | Parse reviewed metadata as data with schema/size/digest/host checks. Build deterministic install/launch plans. | No execution of installer code, processors, scripts, or embedded hooks during parsing. |
 | Artifact acquisition | Only through reviewed, allowlisted, digest-pinned sources with offline re-verification. | No floating latest resolver, no unreviewed mirror, no arbitrary URL from pack metadata. |
-| Processor execution | Not allowed in the current unshipped state. | Gated on the protected runner / isolated execution boundary required by CDESK-31 before any Forge or NeoForge processor execution ships. Processors run only through that qualified boundary with declared inputs, outputs, hashes, and recovery state. |
+| Processor execution | Not allowed in the current unshipped state. | Gated on a qualified protected runner / isolated execution boundary before any Forge or NeoForge processor execution ships. Processors run only through that qualified boundary with declared inputs, outputs, hashes, and recovery state. |
 | Launch | Not allowed for unqualified Forge/NeoForge packs. | Only after qualified install outputs, protected launch planning, account/entitlement gates, and native qualification evidence exist. |
 
-A Forge-family processor must use the protected runner before its own instructions. PortableMC's direct processor execution path is a comparison-only observation and is not an acceptable Carbon execution model. See [Vanilla launch adapter comparison](discovery/launch-adapter.md) and [ADR 0003](adr/0003-vanilla-launch-planning.md).
+A Forge-family processor must use the protected runner before its own instructions. PortableMC's direct processor execution path is a comparison-only observation and is not an acceptable Carbon execution model. See [Vanilla launch adapter comparison](launch-adapter.md) and [ADR 0003](../adr/0003-vanilla-launch-planning.md).
 
 ## Protected runner gate
 
-Untrusted installer and processor execution is gated on the protected runner boundary. CDESK-31 is the lifecycle/removal planning dependency referenced by adjacent retention and lifecycle work; CDESK-35 qualification planning also identifies a protected-runner gate that must be satisfied before processor execution ships. Implementation must not conflate these tracks: processor execution remains blocked until the isolated runner boundary is qualified for this use, regardless of metadata parsing progress.
+Untrusted installer and processor execution is gated on the protected runner boundary. CDESK-35 qualification planning identifies this protected-runner gate, which must be satisfied before processor execution ships. Implementation must not conflate metadata parsing progress with processor execution readiness: processor execution remains blocked until the isolated runner boundary is qualified for this use, regardless of metadata parsing progress.
 
 The protected runner gate requires, at minimum:
 
@@ -66,7 +66,7 @@ Before Carbon can claim Forge or NeoForge support, every applicable gate below m
 - **Processor isolation:** Required processors execute only through the qualified protected runner, with verified outputs and recovery evidence.
 - **Launch integration:** Qualified launch plans flow through the existing protected launch path without weakening vanilla/imported-pack refusals for unqualified cases.
 - **Native evidence:** Representative real-pack gameplay and recovery evidence on native Windows and native Linux, with approved provider access/User-Agent and qualification records. Hosted or virtual runs do not replace native hardware qualification.
-- **Release gates:** Any release claim follows [Release promotion gates](release-gates.md). PR CI and merge into `main` are not release promotion.
+- **Release gates:** Any release claim follows [Release promotion gates](../release-gates.md). PR CI and merge into `main` are not release promotion.
 - **Honest status:** User-visible surfaces must report unqualified/blocked states clearly until qualification is complete.
 
 ## Verification
@@ -75,14 +75,14 @@ This is a contract/documentation slice. There is no shipped Forge/NeoForge runti
 
 Current code anchors for the refusal contract:
 
-- `ServerJoinReadiness::UnqualifiedPack` in [`crates/profiles/src/server.rs`](../crates/profiles/src/server.rs).
-- Imported-pack launch input refusal in [`crates/setup/src/lib.rs`](../crates/setup/src/lib.rs).
-- Vanilla imported-pack refusal in [`crates/vanilla/src/lib.rs`](../crates/vanilla/src/lib.rs).
-- Launch/view imported-pack and fail-closed checks in [`crates/vanilla/src/game/launch.rs`](../crates/vanilla/src/game/launch.rs) and [`crates/vanilla/src/game/view.rs`](../crates/vanilla/src/game/view.rs).
+- `ServerJoinReadiness::UnqualifiedPack` in [`crates/profiles/src/server.rs`](../../crates/profiles/src/server.rs).
+- Imported-pack launch input refusal in [`crates/setup/src/lib.rs`](../../crates/setup/src/lib.rs).
+- Vanilla imported-pack refusal in [`crates/vanilla/src/lib.rs`](../../crates/vanilla/src/lib.rs).
+- Launch/view imported-pack and fail-closed checks in [`crates/vanilla/src/game/launch.rs`](../../crates/vanilla/src/game/launch.rs) and [`crates/vanilla/src/game/view.rs`](../../crates/vanilla/src/game/view.rs).
 
 Related discovery and decision records:
 
-- [Launcher discovery and first-build handoff](discovery/README.md) — loader and Forge-family processor containment notes.
-- [Vanilla launch adapter comparison](discovery/launch-adapter.md) — Forge installer/processor comparison is data-only; processor qualification remains open.
-- [ADR 0003](adr/0003-vanilla-launch-planning.md) — launch planning keeps processor execution outside the audited planning boundary.
-- [Data retention contract](retention.md) — lifecycle/removal constraints relevant to instance-owned data preservation.
+- [Launcher discovery and first-build handoff](README.md) — loader and Forge-family processor containment notes.
+- [Vanilla launch adapter comparison](launch-adapter.md) — Forge installer/processor comparison is data-only; processor qualification remains open.
+- [ADR 0003](../adr/0003-vanilla-launch-planning.md) — launch planning keeps processor execution outside the audited planning boundary.
+- [Data retention contract](../retention.md) — lifecycle/removal constraints relevant to instance-owned data preservation.
