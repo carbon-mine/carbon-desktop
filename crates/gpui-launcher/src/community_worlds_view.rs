@@ -181,10 +181,32 @@ impl CommunityWorldsView {
         self.select(id, cx);
         if self.compact {
             self.compact_detail = true;
-            let target = self.back_focus.clone();
-            window.on_next_frame(move |window, _| target.focus(window));
+            self.queue_back_focus(window, cx);
             cx.notify();
         }
+    }
+
+    /// Queue focus for the compact Back control, applying it only while the
+    /// same offer's descriptor is still the open compact surface. A catalog
+    /// refresh can withdraw the selection, or a stage change can collapse the
+    /// pane, before the queued frame runs. Focusing the now-absent Back control
+    /// would strand focus on an unrendered element, so a stale request is
+    /// dropped and the current control keeps focus.
+    fn queue_back_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.back_focus.clone();
+        let weak = cx.weak_entity();
+        let expected = self.selected.clone();
+        window.on_next_frame(move |window, cx| {
+            let Some(expected) = expected else {
+                return;
+            };
+            let _ = weak.update(cx, |this, _| {
+                let current = this.selected.as_ref();
+                if back_focus_still_applies(this.compact, this.compact_detail, current, &expected) {
+                    target.focus(window);
+                }
+            });
+        });
     }
 
     /// Return from the compact descriptor pane to the results list without
@@ -262,15 +284,17 @@ impl Render for CommunityWorldsView {
         });
         if self.pending_focus_repair || stale_focus {
             self.pending_focus_repair = false;
-            let target = if showing_detail {
-                self.back_focus.clone()
+            if showing_detail {
+                // The descriptor can still be withdrawn before this focus
+                // lands, so the same guard as activation applies.
+                self.queue_back_focus(window, cx);
             } else {
-                focus
+                let target = focus
                     .get(roving)
                     .cloned()
-                    .unwrap_or_else(|| self.search.read(cx).focus_handle(cx))
-            };
-            window.on_next_frame(move |window, _| target.focus(window));
+                    .unwrap_or_else(|| self.search.read(cx).focus_handle(cx));
+                window.on_next_frame(move |window, _| target.focus(window));
+            }
         }
 
         let mut rows = Vec::with_capacity(rendered);
@@ -354,7 +378,7 @@ impl Render for CommunityWorldsView {
                         &self.accessibility,
                         total,
                         &query_text,
-                        !self.catalog.source_errors().is_empty(),
+                        self.catalog.source_errors().len(),
                         p,
                     ));
                 }
@@ -636,7 +660,7 @@ impl CommunityWorldsView {
         let (creator, source) = row_attribution(offer);
         let kind = offer_kind_label(offer.kind());
         let label = row_label(offer);
-        let element_id = SharedString::from(format!("community-world-{}", offer.id()));
+        let element_id = SharedString::from(offer_element_id(offer.id()));
         let click_id = offer.id().clone();
         let key_id = offer.id().clone();
 
@@ -795,6 +819,34 @@ fn accepts_generation(current: Generation, expected: Generation, incoming: Gener
     incoming == expected && incoming >= current
 }
 
+/// Whether a queued focus for the compact Back control still targets the
+/// surface on screen. A withdrawn selection, a collapsed detail pane or a
+/// switch back to the split stage all invalidate the request.
+fn back_focus_still_applies(
+    compact: bool,
+    compact_detail: bool,
+    selected: Option<&OfferId>,
+    expected: &OfferId,
+) -> bool {
+    compact && compact_detail && selected == Some(expected)
+}
+
+/// A deterministic, collision-free element id for one offer.
+///
+/// The provider and item identities are length-prefixed, so a delimiter inside
+/// either value cannot produce the same id as a different pair. Formatting raw
+/// `provider:item` would collide for provider `a:b` with item `c` and provider
+/// `a` with item `b:c`, which would merge two rows into one semantic node.
+fn offer_element_id(id: &OfferId) -> String {
+    let provider = id.provider().as_str();
+    let item = id.item().as_str();
+    format!(
+        "community-world-{}-{provider}-{}-{item}",
+        provider.len(),
+        item.len(),
+    )
+}
+
 /// The row's accessible name keeps the supplied text (bounded separately from
 /// the visual row clip) and includes the kind-specific fact.
 fn row_label(offer: &CommunityWorldOffer) -> String {
@@ -819,10 +871,10 @@ fn row_label(offer: &CommunityWorldOffer) -> String {
 fn kind_fact(kind: &CommunityWorldOfferKind) -> (&'static str, String) {
     match kind {
         CommunityWorldOfferKind::DownloadableJavaMap { origin } => {
-            ("Archive host", origin_host(origin.as_str()).to_owned())
+            ("Archive host", display_authority(origin.as_str()))
         }
         CommunityWorldOfferKind::HostedJavaDestination { address } => {
-            ("Declared address", hosted_authority(address))
+            ("Declared address", display_authority(address))
         }
         CommunityWorldOfferKind::InformationOnly => {
             ("Descriptor", "Provider metadata only".to_owned())
@@ -830,35 +882,56 @@ fn kind_fact(kind: &CommunityWorldOfferKind) -> (&'static str, String) {
     }
 }
 
-fn origin_host(origin: &str) -> &str {
-    let value = origin
-        .get(..8)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        .map_or(origin, |_| &origin[8..]);
-    value.split(['/', '?', '#']).next().unwrap_or_default()
-}
-
-/// Reduce an unvalidated hosted address to a display-safe authority.
+/// Reduce an unvalidated URL-like string to a display-safe authority.
 ///
-/// The catalog model treats the address as opaque provider text, so the view
-/// strips any scheme, userinfo, path, query or fragment and removes control
-/// characters before display. Ports remain part of the authority.
-fn hosted_authority(address: &str) -> String {
-    let trimmed = address.trim();
-    let without_scheme = trimmed
-        .find("://")
-        .map_or(trimmed, |index| &trimmed[index + 3..]);
-    let authority = without_scheme
+/// Only a scheme at the very start of the value is recognised, so a `://`
+/// later in a path or query cannot choose a different host. The catalog model
+/// treats the value as opaque provider text, so the view also drops userinfo,
+/// path, query and fragment, and removes control characters before display.
+/// Ports remain part of the authority.
+fn display_authority(value: &str) -> String {
+    let trimmed = value.trim();
+    let authority = strip_leading_scheme(trimmed)
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
-    let authority = authority.rsplit('@').next().unwrap_or_default();
-    authority
-        .chars()
+    // Userinfo is everything before the last `@` in the authority; dropping it
+    // keeps credentials out of every rendered and semantic string.
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    host.chars()
         .filter(|character| !character.is_control())
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+/// Strip a leading `scheme://` only.
+///
+/// A scheme is ASCII alpha followed by ASCII alphanumerics, `+`, `-` or `.`.
+/// Anything after the authority is path data and is never inspected for a
+/// scheme.
+fn strip_leading_scheme(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let Some(first) = bytes.first() else {
+        return value;
+    };
+    if !first.is_ascii_alphabetic() {
+        return value;
+    }
+    let mut index = 1;
+    while index < bytes.len()
+        && (bytes[index].is_ascii_alphanumeric() || matches!(bytes[index], b'+' | b'-' | b'.'))
+    {
+        index += 1;
+    }
+    if bytes.get(index) == Some(&b':')
+        && bytes.get(index + 1) == Some(&b'/')
+        && bytes.get(index + 2) == Some(&b'/')
+    {
+        &value[index + 3..]
+    } else {
+        value
+    }
 }
 
 fn kind_note(kind: &CommunityWorldOfferKind) -> &'static str {
@@ -1047,6 +1120,27 @@ fn partial_reasons(errors: &[SourceError]) -> (Vec<String>, usize) {
     (lines, errors.len().saturating_sub(MAX_PARTIAL_REASONS))
 }
 
+/// The bounded semantic text for the partial banner.
+///
+/// The omitted-page count is placed before the named reasons so the
+/// `MAX_SEMANTIC_CHARS` clip can never remove it: the reasons are the only
+/// variable-length part after it.
+fn partial_label(reasons: &[String], remaining: usize) -> String {
+    let mut label = String::from(
+        "Partial provider result. Some supplied provider pages were rejected. Their offers are not shown; offers below come only from valid pages.",
+    );
+    if remaining > 0 {
+        label.push_str(&format!(
+            " {remaining} more rejected provider pages are not named."
+        ));
+    }
+    for reason in reasons {
+        label.push(' ');
+        label.push_str(reason);
+    }
+    clipped(&label, MAX_SEMANTIC_CHARS)
+}
+
 fn partial_banner(
     accessibility: &Accessibility,
     catalog: &CommunityWorldCatalog,
@@ -1057,17 +1151,7 @@ fn partial_banner(
         return None;
     }
     let (reasons, remaining) = partial_reasons(errors);
-    let mut label = String::from(
-        "Partial provider result. Some supplied provider pages were rejected. Their offers are not shown; offers below come only from valid pages.",
-    );
-    for reason in &reasons {
-        label.push(' ');
-        label.push_str(reason);
-    }
-    if remaining > 0 {
-        label.push_str(&format!(" and {remaining} more rejected provider pages."));
-    }
-    let label = clipped(&label, MAX_SEMANTIC_CHARS);
+    let label = partial_label(&reasons, remaining);
     let banner = div()
         .flex()
         .flex_col()
@@ -1122,20 +1206,24 @@ fn partial_banner(
     Some(accessibility.text(banner, "community-worlds-partial", label, Role::Status))
 }
 
-fn empty_list(
-    accessibility: &Accessibility,
-    total: usize,
-    query: &str,
-    has_source_errors: bool,
-    p: Palette,
-) -> Semantic {
+/// The heading and detail for an empty result set.
+///
+/// The catalog reports rejected pages but not how many accepted pages were
+/// supplied, so an empty offer list with rejections cannot be proven to mean
+/// "every page was rejected". The message therefore reports the rejection count
+/// and the absence of accepted offers without claiming which case occurred.
+fn empty_list_text(total: usize, query: &str, rejected: usize) -> (String, String) {
     let query = clipped(query, MAX_QUERY_CHARS);
-    let (heading, detail) = if total == 0 {
-        if has_source_errors {
+    if total == 0 {
+        if rejected > 0 {
+            let rejected = if rejected == 1 {
+                "1 provider page was rejected".to_owned()
+            } else {
+                format!("{rejected} provider pages were rejected")
+            };
             (
-                "No valid provider offers".to_owned(),
-                "Every supplied provider page was rejected. Valid pages still appear here when one is supplied."
-                    .to_owned(),
+                "No offers from supplied pages".to_owned(),
+                format!("{rejected}; accepted pages, if any, supplied no offers."),
             )
         } else {
             (
@@ -1151,7 +1239,17 @@ fn empty_list(
             "This local search covers title, creator, source and offer type. Clear the search to see every offered descriptor."
                 .to_owned(),
         )
-    };
+    }
+}
+
+fn empty_list(
+    accessibility: &Accessibility,
+    total: usize,
+    query: &str,
+    rejected: usize,
+    p: Palette,
+) -> Semantic {
+    let (heading, detail) = empty_list_text(total, query, rejected);
     accessibility.text(
         div()
             .flex()
@@ -1390,7 +1488,7 @@ pub fn synthetic_long_name_catalog() -> CommunityWorldCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carbon_catalog::community_worlds::PageError;
+    use carbon_catalog::community_worlds::{MAX_PROVIDER_PAGES, PageError};
 
     #[test]
     fn query_matches_real_descriptor_fields() {
@@ -1646,5 +1744,196 @@ mod tests {
         assert!(label.contains("play.delta.example.invalid:25566"));
         assert!(!label.contains("secret"));
         assert!(!label.contains("token"));
+    }
+
+    #[test]
+    fn queued_back_focus_requires_the_same_open_compact_detail() {
+        let catalog = synthetic_catalog();
+        let first = catalog.offers()[0].id().clone();
+        let second = catalog.offers()[1].id().clone();
+
+        assert!(back_focus_still_applies(true, true, Some(&first), &first));
+        // A withdrawn or replaced selection invalidates the request.
+        assert!(!back_focus_still_applies(true, true, None, &first));
+        assert!(!back_focus_still_applies(true, true, Some(&second), &first));
+        // Collapsing the detail pane or leaving the compact stage does too.
+        assert!(!back_focus_still_applies(true, false, Some(&first), &first));
+        assert!(!back_focus_still_applies(false, true, Some(&first), &first));
+    }
+
+    #[test]
+    fn element_ids_do_not_collide_across_provider_item_delimiters() {
+        let generation = Generation::new(1);
+        let pages = [
+            ProviderPage::new(
+                ProviderId::new("a:b"),
+                generation,
+                "Synthetic",
+                vec![ProviderOffer::new(
+                    ItemId::new("c"),
+                    "First",
+                    "Maker",
+                    CommunityWorldOfferKind::InformationOnly,
+                )],
+            ),
+            ProviderPage::new(
+                ProviderId::new("a"),
+                generation,
+                "Synthetic",
+                vec![ProviderOffer::new(
+                    ItemId::new("b:c"),
+                    "Second",
+                    "Maker",
+                    CommunityWorldOfferKind::InformationOnly,
+                )],
+            ),
+        ];
+        let catalog = merge_provider_pages(generation, &pages).unwrap();
+        assert_eq!(catalog.offers().len(), 2);
+        // Raw `provider:item` display is ambiguous for these identities.
+        assert_eq!(
+            catalog.offers()[0].id().to_string(),
+            catalog.offers()[1].id().to_string()
+        );
+
+        let ids = catalog
+            .offers()
+            .iter()
+            .map(|offer| offer_element_id(offer.id()))
+            .collect::<Vec<_>>();
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids.iter().all(|id| id.starts_with("community-world-")));
+    }
+
+    #[test]
+    fn download_host_never_renders_url_userinfo() {
+        let kind = CommunityWorldOfferKind::DownloadableJavaMap {
+            origin: FileOrigin::declared(
+                "ftp://reviewer:secret@alpha.example.invalid/map.zip?token=synthetic",
+            )
+            .unwrap(),
+        };
+        let (label, value) = kind_fact(&kind);
+        assert_eq!(label, "Archive host");
+        assert_eq!(value, "alpha.example.invalid");
+        assert!(!value.contains("reviewer"));
+        assert!(!value.contains("secret"));
+        assert!(!value.contains("token"));
+    }
+
+    #[test]
+    fn authority_uses_only_a_leading_scheme() {
+        assert_eq!(
+            display_authority("HTTPS://play.example.invalid:25566/join"),
+            "play.example.invalid:25566"
+        );
+        assert_eq!(
+            display_authority("reviewer:secret@play.example.invalid"),
+            "play.example.invalid"
+        );
+        // A `://` later in the path or query must not choose the host, and its
+        // userinfo must never reach the rendered authority.
+        assert_eq!(
+            display_authority("play.example.invalid/redirect://reviewer:secret@evil.example"),
+            "play.example.invalid"
+        );
+        assert_eq!(
+            display_authority("play.example.invalid?next=https://reviewer:secret@evil.example"),
+            "play.example.invalid"
+        );
+    }
+
+    #[test]
+    fn partial_label_keeps_the_omitted_count_when_clipped() {
+        let pages = (0..MAX_PROVIDER_PAGES)
+            .map(|index| {
+                ProviderPage::new(
+                    ProviderId::new(format!("provider-{index}-{}", "x".repeat(80))),
+                    Generation::new(1),
+                    "Synthetic",
+                    vec![
+                        ProviderOffer::new(
+                            ItemId::new("same"),
+                            "One",
+                            "Maker",
+                            CommunityWorldOfferKind::InformationOnly,
+                        ),
+                        ProviderOffer::new(
+                            ItemId::new("same"),
+                            "Two",
+                            "Maker",
+                            CommunityWorldOfferKind::InformationOnly,
+                        ),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>();
+        let catalog = merge_provider_pages(Generation::new(1), &pages).unwrap();
+        let (reasons, remaining) = partial_reasons(catalog.source_errors());
+        assert_eq!(remaining, MAX_PROVIDER_PAGES - MAX_PARTIAL_REASONS);
+
+        let label = partial_label(&reasons, remaining);
+        assert!(label.starts_with("Partial provider result."));
+        assert!(
+            label.contains(&format!(
+                "{remaining} more rejected provider pages are not named."
+            )),
+            "the omitted-page count must survive clipping: {label}"
+        );
+        assert!(label.chars().count() <= MAX_SEMANTIC_CHARS + 1);
+    }
+
+    #[test]
+    fn empty_state_distinguishes_accepted_empty_pages_from_rejections() {
+        // One accepted page supplies no offers and another page is rejected.
+        // The catalog cannot prove that every page was rejected, so the empty
+        // message must not claim it.
+        let generation = Generation::new(3);
+        let accepted_empty = ProviderPage::new(
+            ProviderId::new("empty"),
+            generation,
+            "Empty Worlds",
+            Vec::new(),
+        );
+        let rejected = ProviderPage::new(
+            ProviderId::new("rejected"),
+            generation,
+            "Rejected Worlds",
+            vec![
+                ProviderOffer::new(
+                    ItemId::new("same"),
+                    "One",
+                    "Maker",
+                    CommunityWorldOfferKind::InformationOnly,
+                ),
+                ProviderOffer::new(
+                    ItemId::new("same"),
+                    "Two",
+                    "Maker",
+                    CommunityWorldOfferKind::InformationOnly,
+                ),
+            ],
+        );
+        let catalog = merge_provider_pages(generation, &[accepted_empty, rejected]).unwrap();
+        assert!(catalog.offers().is_empty());
+        assert_eq!(catalog.source_errors().len(), 1);
+
+        let (heading, detail) = empty_list_text(0, "", catalog.source_errors().len());
+        let message = format!("{heading}. {detail}");
+        assert_eq!(heading, "No offers from supplied pages");
+        assert!(detail.contains("1 provider page was rejected"));
+        assert!(detail.contains("accepted pages, if any, supplied no offers"));
+        assert!(!message.contains("Every supplied provider page was rejected"));
+        assert!(!message.contains("No valid provider offers"));
+
+        let (_, no_rejections) = empty_list_text(0, "", 0);
+        assert_eq!(
+            no_rejections,
+            "The supplied provider pages contained no offers."
+        );
+        assert_ne!(detail, no_rejections);
+
+        let (filtered, _) = empty_list_text(5, "missing", 0);
+        assert_eq!(filtered, "No offers match “missing”");
     }
 }
