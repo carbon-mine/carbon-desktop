@@ -214,6 +214,9 @@ jobs:
       - name: Test the developer account simulation
         run: cargo test --locked -p carbon-account --features dev-simulation && cargo test --locked -p carbon-desktop-gpui --features dev-account-simulation
 
+      - name: Test the community world review component
+        run: cargo test --locked -p carbon-desktop-gpui --features dev-community-worlds-review
+
       - name: Report native Home scenery decode times
         run: cargo test --locked -p carbon-desktop-gpui --lib scenery::tests::report_bundled_decode_timing -- --exact --ignored --nocapture
 
@@ -222,6 +225,9 @@ jobs:
 
       - name: Lint the developer account simulation
         run: cargo clippy --locked -p carbon-account --all-targets --features dev-simulation -- -D warnings && cargo clippy --locked -p carbon-desktop-gpui --all-targets --features dev-account-simulation -- -D warnings
+
+      - name: Lint the community world review component
+        run: cargo clippy --locked -p carbon-desktop-gpui --all-targets --features dev-community-worlds-review -- -D warnings
 
       - name: Verify build inputs stayed unchanged
         run: git diff --exit-code -- Cargo.lock design-system
