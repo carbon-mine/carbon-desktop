@@ -383,7 +383,8 @@ mod tests {
             .all(|entry| !entry.file.contains(['/', '\\'])));
     }
 
-    #[cfg(unix)]
+    // macOS filesystems reject invalid UTF-8 filenames before the inventory scan can run.
+    #[cfg(target_os = "linux")]
     #[test]
     fn unrepresentable_png_name_reports_an_incomplete_list() {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
