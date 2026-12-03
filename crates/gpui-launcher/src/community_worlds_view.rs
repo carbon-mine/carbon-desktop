@@ -60,6 +60,10 @@ pub struct CommunityWorldsView {
     /// Set when a catalog rebuild removed the row that owned keyboard focus.
     /// The next render moves focus to the new roving row or the search field.
     pending_focus_repair: bool,
+    /// The exact handle an accepted refresh withdrew before pruning its row.
+    /// Kept for one repair so focus ownership survives the prune; a route
+    /// change or another refresh clears it.
+    abandoned_focus: Option<FocusHandle>,
 }
 
 impl CommunityWorldsView {
@@ -89,6 +93,7 @@ impl CommunityWorldsView {
             compact_detail: false,
             fixture,
             pending_focus_repair: false,
+            abandoned_focus: None,
         }
     }
 
@@ -111,12 +116,15 @@ impl CommunityWorldsView {
             .selected
             .as_ref()
             .is_some_and(|selected| !present(selected));
-        let lost_focus = self
-            .row_focus
-            .iter()
-            .any(|(id, handle)| !present(id) && handle.is_focused(window))
+        // Capture the focused row this refresh is about to prune. Afterwards
+        // the view cannot tell its own withdrawn row from unrelated external
+        // focus, so repair could strand focus on an unmounted row.
+        let focused = window.focused(cx);
+        let abandoned = withdrawn_row_focus(focused.as_ref(), &self.row_focus, present);
+        let lost_focus = abandoned.is_some()
             || (selection_withdrawn
                 && (self.back_focus.is_focused(window) || self.detail_focus.is_focused(window)));
+        self.abandoned_focus = abandoned;
         if selection_withdrawn {
             self.selected = None;
             self.compact_detail = false;
@@ -138,6 +146,7 @@ impl CommunityWorldsView {
         }
         self.compact = compact;
         self.compact_detail = false;
+        self.abandoned_focus = None;
         self.pending_focus_repair = true;
         cx.notify();
     }
@@ -214,6 +223,7 @@ impl CommunityWorldsView {
     /// to the search field when the filter no longer shows it.
     fn leave_compact_detail(&mut self, cx: &mut Context<Self>) {
         self.compact_detail = false;
+        self.abandoned_focus = None;
         self.pending_focus_repair = true;
         cx.notify();
     }
@@ -274,26 +284,102 @@ impl Render for CommunityWorldsView {
             .as_ref()
             .and_then(|id| self.catalog.offers().iter().find(|offer| offer.id() == id));
         let has_selection = selected_offer.is_some();
-        let showing_detail = compact && self.compact_detail && has_selection;
+        let showing_detail = shows_compact_detail(compact, self.compact_detail, has_selection);
 
         // A withdrawn, filtered-out or rebuilt row can take the focused handle
-        // with it. Move focus on the next frame to the roving row, the compact
-        // Back control, or the search field when the result set is empty.
+        // with it. Repair focus on the next frame only when focus was lost or
+        // still sits on that abandoned handle, landing on the roving row, the
+        // compact Back control, or the search field.
         let stale_focus = self.row_focus.iter().any(|(id, handle)| {
             !visible_ids.iter().any(|visible| visible == id) && handle.is_focused(window)
         });
         if self.pending_focus_repair || stale_focus {
             self.pending_focus_repair = false;
+            // Consume the handle captured by refresh exactly once. If the
+            // callback is held because focus moved elsewhere, the stale
+            // ownership must not authorize a later repair.
+            let abandoned = self.abandoned_focus.take();
             if showing_detail {
                 // The descriptor can still be withdrawn before this focus
                 // lands, so the same guard as activation applies.
                 self.queue_back_focus(window, cx);
             } else {
-                let target = focus
-                    .get(roving)
-                    .cloned()
-                    .unwrap_or_else(|| self.search.read(cx).focus_handle(cx));
-                window.on_next_frame(move |window, _| target.focus(window));
+                // Capture the offer identity and roving handle rather than
+                // trusting them until the callback. A refresh can withdraw the
+                // offer and drop its handle after this frame, and a later query
+                // can hide the row, so both are revalidated before focus moves.
+                let expected_generation = self.catalog.generation();
+                let expected = visible_ids.get(roving).cloned();
+                let target = focus.get(roving).cloned();
+                let weak = cx.weak_entity();
+                window.on_next_frame(move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let has_selection = this.selected.as_ref().is_some_and(|selected| {
+                            this.catalog
+                                .offers()
+                                .iter()
+                                .any(|offer| offer.id() == selected)
+                        });
+                        let query = this.search.read(cx).value().trim().to_lowercase();
+                        let showing_detail =
+                            shows_compact_detail(this.compact, this.compact_detail, has_selection);
+                        let search = this.search.read(cx).focus_handle(cx);
+                        let current = window.focused(cx);
+                        let current_is_owned = current.as_ref().is_some_and(|current| {
+                            focus_is_owned(
+                                current,
+                                abandoned.as_ref(),
+                                &search,
+                                &this.detail_focus,
+                                &this.back_focus,
+                                &this.row_focus,
+                            )
+                        });
+                        let current_is_mounted = current.as_ref().is_some_and(|current| {
+                            focus_is_mounted(
+                                current,
+                                &search,
+                                &this.detail_focus,
+                                &this.back_focus,
+                                this.compact,
+                                showing_detail,
+                                &this.row_focus,
+                                &this.catalog,
+                                &query,
+                            )
+                        });
+                        if !may_repair_row_focus(
+                            current.as_ref(),
+                            current_is_owned,
+                            current_is_mounted,
+                        ) {
+                            return;
+                        }
+                        let target_applies = match (expected.as_ref(), target.as_ref()) {
+                            (Some(expected), Some(target)) => {
+                                !showing_detail
+                                    && row_focus_still_applies(
+                                        expected_generation,
+                                        &this.catalog,
+                                        &this.row_focus,
+                                        expected,
+                                        target,
+                                        &query,
+                                    )
+                            }
+                            _ => false,
+                        };
+                        if target_applies {
+                            if let Some(target) = target.as_ref() {
+                                target.focus(window);
+                            }
+                        } else if showing_detail {
+                            this.back_focus.focus(window);
+                        } else {
+                            search.focus(window);
+                        }
+                    });
+                });
             }
         }
 
@@ -804,6 +890,17 @@ fn offer_matches(offer: &CommunityWorldOffer, query: &str) -> bool {
     .any(|value| value.to_lowercase().contains(query))
 }
 
+/// Whether the current query and render cap still include this offer, so its
+/// row is mounted when a queued focus callback runs.
+fn offer_is_rendered(catalog: &CommunityWorldCatalog, query: &str, expected: &OfferId) -> bool {
+    catalog
+        .offers()
+        .iter()
+        .filter(|offer| offer_matches(offer, query))
+        .take(MAX_RENDERED_ROWS)
+        .any(|offer| offer.id() == expected)
+}
+
 fn offer_kind_label(kind: &CommunityWorldOfferKind) -> &'static str {
     match kind {
         CommunityWorldOfferKind::DownloadableJavaMap { .. } => "Downloadable Java map",
@@ -819,7 +916,103 @@ fn accepts_generation(current: Generation, expected: Generation, incoming: Gener
     incoming == expected && incoming >= current
 }
 
-/// Whether a queued focus for the compact Back control still targets the
+/// Whether the single compact pane is showing a descriptor instead of results.
+fn shows_compact_detail(compact: bool, compact_detail: bool, has_selection: bool) -> bool {
+    compact && compact_detail && has_selection
+}
+
+/// The focused row handle an accepted refresh is about to prune, if any.
+///
+/// This is read before withdrawn rows are pruned. Afterwards the view no
+/// longer owns that handle in `row_focus`, so it could not distinguish the
+/// abandoned row from unrelated external focus.
+fn withdrawn_row_focus<H: PartialEq + Clone>(
+    focused: Option<&H>,
+    row_focus: &[(OfferId, H)],
+    present: impl Fn(&OfferId) -> bool,
+) -> Option<H> {
+    let focused = focused?;
+    row_focus
+        .iter()
+        .any(|(id, handle)| !present(id) && handle == focused)
+        .then(|| H::clone(focused))
+}
+
+/// Whether a queued row-focus repair may move focus. Focus that was lost or
+/// still sits on an owned, unmounted handle belongs to the repair. A mounted
+/// control and any handle outside this view keep focus.
+fn may_repair_row_focus<H: ?Sized>(
+    current: Option<&H>,
+    current_is_owned: bool,
+    current_is_mounted: bool,
+) -> bool {
+    current.is_none() || (current_is_owned && !current_is_mounted)
+}
+
+/// Whether this view owns a focus handle, mounted or not. `abandoned` is the
+/// handle a refresh withdrew before pruning its row; including it here is what
+/// lets the single repair recognize its own focus after the prune.
+fn focus_is_owned(
+    handle: &FocusHandle,
+    abandoned: Option<&FocusHandle>,
+    search: &FocusHandle,
+    detail: &FocusHandle,
+    back: &FocusHandle,
+    row_focus: &[(OfferId, FocusHandle)],
+) -> bool {
+    abandoned == Some(handle)
+        || handle == search
+        || handle == detail
+        || handle == back
+        || row_focus.iter().any(|(_, row)| row == handle)
+}
+
+/// Whether a focus handle still belongs to an element mounted in this frame.
+/// The search field is in the header on every stage, the detail pane is hidden
+/// only in compact results, Back exists only while the descriptor is open, and
+/// a row is mounted only while the results list replaces that descriptor and
+/// still passes the current query and render cap.
+#[allow(clippy::too_many_arguments)]
+fn focus_is_mounted(
+    handle: &FocusHandle,
+    search: &FocusHandle,
+    detail: &FocusHandle,
+    back: &FocusHandle,
+    compact: bool,
+    showing_detail: bool,
+    row_focus: &[(OfferId, FocusHandle)],
+    catalog: &CommunityWorldCatalog,
+    query: &str,
+) -> bool {
+    handle == search
+        || ((!compact || showing_detail) && handle == detail)
+        || (showing_detail && handle == back)
+        || (!showing_detail
+            && row_focus
+                .iter()
+                .any(|(id, row)| row == handle && offer_is_rendered(catalog, query, id)))
+}
+
+/// Whether a queued row focus still targets the generation, rendered offer and
+/// tracked roving handle that asked for it. A refresh can withdraw the offer
+/// and drop its handle between rendering and the callback, and a query can hide
+/// the row, so neither captured value is trusted without this check.
+fn row_focus_still_applies<H: PartialEq>(
+    expected_generation: Generation,
+    catalog: &CommunityWorldCatalog,
+    row_focus: &[(OfferId, H)],
+    expected: &OfferId,
+    expected_handle: &H,
+    query: &str,
+) -> bool {
+    catalog.generation() >= expected_generation
+        && offer_is_rendered(catalog, query, expected)
+        && row_focus
+            .iter()
+            .any(|(id, handle)| id == expected && handle == expected_handle)
+}
+
+/// Whether the queued focus for the compact Back control still targets the
 /// surface on screen. A withdrawn selection, a collapsed detail pane or a
 /// switch back to the split stage all invalidate the request.
 fn back_focus_still_applies(
@@ -1490,6 +1683,30 @@ mod tests {
     use super::*;
     use carbon_catalog::community_worlds::{MAX_PROVIDER_PAGES, PageError};
 
+    // These tests cover the refresh capture and the queued repair decisions.
+    // GPUI's `Window` is not constructed here, so the end-to-end caller
+    // sequence (focus a row, swap in a catalog without it, wait a frame) still
+    // needs a native review run with `--states`; the crate has no GPUI test
+    // fixture to drive frames.
+
+    /// The synthetic offers relabelled to another generation, as a later
+    /// accepted refresh would deliver them.
+    fn synthetic_catalog_at(generation: Generation) -> CommunityWorldCatalog {
+        let (_, pages) = synthetic_pages();
+        let pages = pages
+            .into_iter()
+            .map(|page| {
+                ProviderPage::new(
+                    page.provider().clone(),
+                    generation,
+                    page.source().to_owned(),
+                    page.offers().to_vec(),
+                )
+            })
+            .collect::<Vec<_>>();
+        merge_provider_pages(generation, &pages).expect("synthetic pages merge")
+    }
+
     #[test]
     fn query_matches_real_descriptor_fields() {
         let catalog = synthetic_catalog();
@@ -1759,6 +1976,178 @@ mod tests {
         // Collapsing the detail pane or leaving the compact stage does too.
         assert!(!back_focus_still_applies(true, false, Some(&first), &first));
         assert!(!back_focus_still_applies(false, true, Some(&first), &first));
+    }
+
+    #[test]
+    fn refresh_captures_withdrawn_row_focus_before_pruning() {
+        let catalog = synthetic_catalog();
+        let beta = catalog
+            .offers()
+            .iter()
+            .find(|offer| offer.id().item().as_str() == "beta-ridge")
+            .expect("the synthetic catalog contains beta-ridge")
+            .id()
+            .clone();
+        let first = catalog.offers()[0].id().clone();
+        let tracked = vec![(first.clone(), "row"), (beta.clone(), "beta")];
+        let present = |id: &OfferId| catalog.offers().iter().any(|offer| offer.id() == id);
+        let without_beta = |id: &OfferId| present(id) && id != &beta;
+
+        // The focused row is about to be pruned, so its exact handle survives
+        // in the repair state even though `row_focus` will forget it.
+        assert_eq!(
+            withdrawn_row_focus(Some(&"beta"), &tracked, without_beta),
+            Some("beta")
+        );
+        // A row this refresh retains is not abandoned.
+        assert_eq!(
+            withdrawn_row_focus(Some(&"row"), &tracked, without_beta),
+            None
+        );
+        // Unrelated external focus is never captured, even while a row goes.
+        assert_eq!(
+            withdrawn_row_focus(Some(&"outside"), &tracked, without_beta),
+            None
+        );
+    }
+
+    #[test]
+    fn queued_row_focus_revalidates_generation_catalog_rendered_row_and_handle() {
+        let catalog = synthetic_catalog();
+        let withdrawn = synthetic_catalog_without("beta-ridge");
+        let generation = catalog.generation();
+        let first = catalog.offers()[0].id().clone();
+        let second = catalog.offers()[1].id().clone();
+        let withdrawn_id = catalog
+            .offers()
+            .iter()
+            .find(|offer| offer.id().item().as_str() == "beta-ridge")
+            .expect("the synthetic catalog contains beta-ridge")
+            .id()
+            .clone();
+        let tracked = vec![
+            (first.clone(), "handle-first"),
+            (second.clone(), "handle-second"),
+            (withdrawn_id.clone(), "handle-withdrawn"),
+        ];
+
+        assert!(row_focus_still_applies(
+            generation,
+            &catalog,
+            &tracked,
+            &first,
+            &"handle-first",
+            "",
+        ));
+        // A same-generation refresh withdrew the offer and dropped its handle
+        // after the frame queued focus. The captured handle must not land.
+        assert!(!row_focus_still_applies(
+            generation,
+            &withdrawn,
+            &tracked,
+            &withdrawn_id,
+            &"handle-withdrawn",
+            "",
+        ));
+        // A retained identity paired with a different tracked handle is stale.
+        assert!(!row_focus_still_applies(
+            generation,
+            &catalog,
+            &tracked,
+            &first,
+            &"handle-second",
+            "",
+        ));
+        // A retained offer whose row handle was dropped is stale as well.
+        assert!(!row_focus_still_applies(
+            generation,
+            &catalog,
+            &[],
+            &first,
+            &"handle-first",
+            "",
+        ));
+        // A query change can hide the destination before the callback.
+        assert!(
+            !row_focus_still_applies(
+                generation,
+                &catalog,
+                &tracked,
+                &first,
+                &"handle-first",
+                "beta",
+            ),
+            "beta should hide Forest Walk while keeping Beta Ridge rendered"
+        );
+        assert!(
+            offer_is_rendered(&catalog, "beta", &withdrawn_id),
+            "beta should keep a different row rendered"
+        );
+        // A retained offer and handle survive a later accepted generation.
+        let newer = synthetic_catalog_at(Generation::new(generation.get() + 1));
+        assert!(row_focus_still_applies(
+            generation,
+            &newer,
+            &tracked,
+            &first,
+            &"handle-first",
+            "",
+        ));
+        // A request queued for a generation the catalog has not reached yet
+        // does not follow an older catalog.
+        assert!(!row_focus_still_applies(
+            Generation::new(generation.get() + 1),
+            &catalog,
+            &tracked,
+            &first,
+            &"handle-first",
+            "",
+        ));
+    }
+
+    #[test]
+    fn queued_row_repair_holds_mounted_and_external_focus() {
+        // Focus was lost while the repair was queued, so the repair owns it.
+        assert!(may_repair_row_focus(None::<&str>, false, false));
+        // The refresh withdrew the focused row; the captured handle is owned
+        // even though `row_focus` no longer tracks it.
+        assert!(may_repair_row_focus(Some("withdrawn"), true, false));
+        // Any mounted control now owns focus, including the user's later
+        // choice after the repair was queued.
+        assert!(!may_repair_row_focus(Some("search"), true, true));
+        assert!(!may_repair_row_focus(Some("row"), true, true));
+        // An unmounted handle outside this view is not this repair's to move.
+        assert!(!may_repair_row_focus(Some("outside"), false, false));
+        assert!(!may_repair_row_focus(Some("outside"), false, true));
+    }
+
+    #[test]
+    fn queued_row_focus_requires_the_row_to_still_render() {
+        let catalog = synthetic_catalog();
+        let forest = catalog
+            .offers()
+            .iter()
+            .find(|offer| offer.title() == "Forest Walk")
+            .expect("the synthetic catalog contains Forest Walk")
+            .id()
+            .clone();
+
+        assert!(offer_is_rendered(&catalog, "", &forest));
+        assert!(offer_is_rendered(&catalog, "forest", &forest));
+        // The query changed before the callback, so the row is no longer
+        // mounted and focus must use the fallback instead.
+        assert!(!offer_is_rendered(&catalog, "harbour", &forest));
+    }
+
+    #[test]
+    fn compact_detail_only_shows_with_a_selection() {
+        // Results in the compact or split stage use the always-mounted search.
+        assert!(!shows_compact_detail(true, false, true));
+        assert!(!shows_compact_detail(false, true, true));
+        // Open compact descriptor: Back replaces the results list.
+        assert!(shows_compact_detail(true, true, true));
+        // A detail flag without a selection does not mount that pane.
+        assert!(!shows_compact_detail(true, true, false));
     }
 
     #[test]
