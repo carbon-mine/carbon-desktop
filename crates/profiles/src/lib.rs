@@ -3,6 +3,7 @@ mod folder;
 mod folders;
 pub mod icons;
 mod library;
+mod media;
 mod server;
 mod storage;
 mod targets;
@@ -17,6 +18,7 @@ pub use library::{
     library_mode, set_library_mode, world_library, LibraryMode, LibraryWorld, WorldBacking,
     WorldId, WorldIssue, WorldLaunch, WorldLibrary,
 };
+pub use media::{screenshot_inventory, MediaEntry, MediaInventory, MediaKind};
 pub use server::{
     server_profile, set_server_address, ServerAddress, ServerBindingUpdate, ServerJoinReadiness,
 };
