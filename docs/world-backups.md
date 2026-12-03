@@ -8,12 +8,20 @@ into a save directory only through an explicit, verified operation. It is a
 
 The plan this contract formalizes is the 2026-11-29 comment on
 [CDESK-47](https://carbonpanel.atlassian.net/browse/CDESK-47). Every code anchor
-below was re-verified with `git show`/`git grep` against `origin/main`
-`03bef540b6a6e7e2d07bef5e3fe76db53ee1a5c5`. No Rust, Cargo, CI or GPUI change is
+below was re-verified with `git show`/`git grep` against local `origin/main`
+`172d3bc75c1c792735ef8d64e8f32bc2eca3a6ba`. No Rust, Cargo, CI or GPUI change is
 part of this slice. At that baseline `crates/profiles/src/world_backup.rs` and
-`crates/profiles/src/world_ops.rs` are absent, and no `world-backups-v1` root
-exists in source: the service, its manifest and its UI are all planned, not
-implemented. Where behavior is not shipped, this document says so.
+`crates/profiles/src/world_ops.rs` are absent; `world-backups-v1` appears in
+docs as a reserved/protected name, but no `world-backups-v1` implementation or
+app-owned runtime root exists in source. The service, its manifest and its UI
+are all planned, not implemented. Where behavior is not shipped, this document
+says so.
+
+Merged #186 (`a37e65c1cfdcf59a1431a1babd83d6b125c74b51`, in `172d3bc`) added
+store fixture path-containment and backup-atomicity invariants in
+`crates/store/src/invariants.rs`. It covers those fixture/store invariants only;
+it does not implement the `world-backups-v1` world-backup service, add restore
+behavior, or change this contract.
 
 Related contracts: [Data retention contract](retention.md),
 [Local fixture storage](storage.md), [Personal vanilla profiles](profiles.md),
@@ -22,46 +30,57 @@ Related contracts: [Data retention contract](retention.md),
 
 ## Status and ownership
 
-| Layer | Owner at `03bef540` | Mutation | Evidence |
+| Layer | Owner at `172d3bc` | Mutation | Evidence |
 | --- | --- | --- | --- |
 | World projection | `carbon_profiles::world_library` (`crates/profiles/src/library.rs:196`) over `world_snapshot` (`crates/profiles/src/targets.rs:464`) | None. Reads only. | "Nothing in this module moves, copies, deletes or reinterprets user data" (`crates/profiles/src/library.rs:5`) |
 | Save inventory | `inventory` / `inspect` (`crates/profiles/src/targets.rs:99`, `:163`) | None. Bounded, link-refusing scan. | `level.dat` presence check at `crates/profiles/src/targets.rs:139` |
 | Shared profile lock and journal publish | `storage::open`, `import`, `recover_import`, `publish` (`crates/profiles/src/storage.rs:121`, `:206`, `:263`, `:350`) | Writes app-owned index/stage files under lock | Stage/sync/rename at `crates/profiles/src/storage.rs:243`; conservative recovery at `:285` |
 | Installed-view lease | `prepare_instance_view`, `lease_installed_view` (`crates/vanilla/src/game/view.rs:187`, `:213`) | Cooperative lock on `view.lock` (`:229`) | Content lease row in [retention.md](retention.md#data-class-inventory) |
-| World backup service | **Absent at `03bef540`** | Planned: `world_backup.rs` using `WorldId` | CDESK-47 comment `12949` |
-| Backup/restore UI | **Absent at `03bef540`** | Planned: minimal "Create restore point" and restore chooser | Queued behind the service |
+| World backup service | **Absent at `172d3bc`** | Planned: `world_backup.rs` using `WorldId` | CDESK-47 comment `12949` |
+| Backup/restore UI | **Absent at `172d3bc`** | Planned: minimal "Create restore point" and restore chooser | Queued behind the service |
 
-Two earlier local-contract commits inform the boundaries below but are **not on
-this baseline**: `docs/worlds.md` at `3ea1994` (CDESK-46 transfer contract) and
-`docs/storage-repair.md` at `feaad56` (CDESK-51 repair/reclaim contract). Their
-clauses are summarized here; no line number from those files is claimed as an
-`03bef540` anchor. `docs/discovery/library-modes-worlds.md:90` on this baseline
-already lists CDESK-46 as browse/transfer and CDESK-47 as backup/restore.
+Related contract docs on this baseline include `docs/worlds.md` (CDESK-46
+transfer contract) and `docs/storage-repair.md` (CDESK-51 repair/reclaim
+contract). Their clauses are summarized here where relevant; line numbers from
+those files are not claimed as `172d3bc` anchors unless listed in the anchor
+index. `docs/discovery/library-modes-worlds.md:90` on this baseline lists
+CDESK-46 as browse/transfer and CDESK-47 as backup/restore.
 
 ## Scope
 
-**In scope**
+**Agreed non-restoring initial slice**
 
 - The reserved `world-backups-v1` root, its identity layout and manifest fields.
-- `create`, `list` and `restore` semantics, including the default copy restore
-  and the exact-match in-place replace with quarantine and rollback.
-- Stage / fsync / rename / verify / quarantine / rollback discipline shared with
-  world transfers.
-- Active lease and run refusal; no mutation of a live save.
-- An honest, recorded compatibility delta with no `level.dat` parsing.
-- The pre-change restore-point prompt for version/loader edits.
+- `create`, `list` and `verify` semantics for immutable backup snapshots: publish
+  a backup, report manifests/integrity, and re-check a backup without mutating
+  the source save.
+- Stage / fsync / rename / verify / quarantine / rollback discipline for backup
+  publication, shared with world transfers where the code can be common.
+- `create` safety preflight: refuse when the instance is archived/being removed
+  or when a content lease or run cannot be ruled out; take no write into a live
+  save.
 - Integrity states, redaction, bounds and a synthetic verification matrix.
+
+**Unresolved live-save lease/restore scope**
+
+- `restore` semantics, including default copy restore into `game/saves` and the
+  exact-match in-place replace with quarantine and rollback.
+- Active lease/run refusal and per-instance mutation coordination for restore and
+  any operation that publishes into a live-save namespace.
+- The honest, recorded compatibility delta and the `ready` / `unverified`
+  restore gate, with no `level.dat` parsing.
+- The pre-change restore-point prompt for version/loader edits. This contract
+  describes the intended behavior, but live-save publish, lease coordination and
+  restore UX remain unresolved implementation scope.
 
 **Out of scope** (owned elsewhere or explicitly deferred)
 
 - Rust, Cargo, GPUI, CI or design changes; test results; release. This slice is
   prose only.
 - World copy, import, export, browse, labels and folders: CDESK-46. Its transfer
-  contract lives in `docs/worlds.md` at earlier local commit `3ea1994`, which is
-  not on this baseline.
+  contract lives in `docs/worlds.md` on this baseline.
 - Cache verification and unreferenced-content reclaim: CDESK-51. Its repair and
-  reclaim contract lives in `docs/storage-repair.md` at earlier local commit
-  `feaad56`, which is not on this baseline.
+  reclaim contract lives in `docs/storage-repair.md` on this baseline.
 - Managed world create/copy/delete and direct launch: CDESK-101/CDESK-106.
   `WorldLaunch::Unavailable` (`crates/profiles/src/library.rs:90`) stays.
 - Parsing or rewriting `level.dat`, decoding region files, map previews, chunk
@@ -130,13 +149,16 @@ A change to any bound is a contract change requiring its own review.
 
 All operations are named operations called by the UI. No operation accepts a raw
 source path; the world is named by `WorldId`, the instance by UUID, and the
-service resolves paths itself.
+service resolves paths itself. The agreed non-restoring initial slice covers
+`create`, `list` and `verify`; `restore` and live-save lease/publish
+coordination are described here as unresolved scope, not as shipped or agreed
+initial implementation behavior.
 
 | Operation | Input | Effect |
 | --- | --- | --- |
 | `create` | `WorldId`, optional label for the restore point | Publishes a new immutable backup and its manifest; source unchanged |
 | `list` | `WorldId` | Reads manifests and reports size, date, recorded version/loader and integrity state, including issues |
-| `restore` | `WorldId`, backup ID, destination mode | Publishes a new save directory or an exact-match in-place replacement; backup never deleted |
+| `restore` | `WorldId`, backup ID, destination mode | **Unresolved live-save lease/restore scope.** Publishes a new save directory or an exact-match in-place replacement; backup never deleted |
 | `verify` | backup ID or restore journal | Re-checks the published tree or backup against its manifest |
 
 ### `create`
@@ -186,7 +208,7 @@ missing, corrupt or incomplete backup is shown as an issue and is **preserved**,
 not silently deleted, following the corrupt-index preservation rule at
 `docs/retention.md:29`. A stale backup is reported; no flow auto-deletes it.
 
-### `restore`
+### `restore` (unresolved live-save lease/restore scope)
 
 Default **Restore as copy**: publish a new directory
 `instances-v1/<instance UUID>/game/saves/<name> (restored)` derived from the
@@ -208,7 +230,7 @@ never deleted. Replacement is directory-granular: no file merge, no region
 union, no `level.dat` rewrite, and no change to labels or folder membership
 beyond what the directory name already implies.
 
-### Compatibility before a version or loader change
+### Compatibility before a version or loader change (unresolved live-save lease/restore scope)
 
 Compatibility is an honest **recorded delta**, not a parse of `level.dat`:
 
@@ -304,7 +326,7 @@ separately.
 
 ## Anchor index
 
-All anchors re-verified at `origin/main` `03bef540b6a6e7e2d07bef5e3fe76db53ee1a5c5`.
+All anchors re-verified at local `origin/main` `172d3bc75c1c792735ef8d64e8f32bc2eca3a6ba`.
 
 | Anchor | What it establishes |
 | --- | --- |
@@ -338,9 +360,10 @@ All anchors re-verified at `origin/main` `03bef540b6a6e7e2d07bef5e3fe76db53ee1a5
 Re-verify before relying on an anchor:
 
 ```sh
-git show 03bef540:crates/profiles/src/storage.rs | sed -n '243,260p'
-git grep -n "world-backups-v1" 03bef540 -- .
+git show 172d3bc:crates/profiles/src/storage.rs | sed -n '243,260p'
+git grep -n "world-backups-v1" 172d3bc -- .
 ```
 
-The second command is expected to find nothing at this baseline; the root is
-reserved by this contract, not implemented.
+At this baseline the second command reports doc references to the reserved
+`world-backups-v1` name (for example in `docs/storage-repair.md`); no
+`world-backups-v1` implementation or app-owned runtime root exists in source.
