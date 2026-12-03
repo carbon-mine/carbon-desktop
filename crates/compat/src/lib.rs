@@ -14,6 +14,8 @@
 //! [`assess_compatibility`] keeps those states separate. A provider claim alone
 //! never produces [`CompatibilityAssessment::Qualified`].
 
+pub mod content_target;
+
 use std::{collections::BTreeSet, error::Error, fmt};
 
 /// Maximum byte length of an exact game or loader version value.
