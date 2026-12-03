@@ -20,8 +20,10 @@
 //!   that extra byte arrives, so the buffer never exceeds the cap in memory;
 //! - map DNS, connect, TLS, timeout and truncated-read failures to provider
 //!   unavailability, since those never produce an HTTP status here;
-//! - decide `Retry-After`, rate-limit floor, retry and cache policy. This module
-//!   carries no retry schedule and no credential.
+//! - carry any provider `Retry-After` header as a typed value through the
+//!   one-attempt transport boundary. The caller's orchestration layer owns the
+//!   rate-limit floor, fallback, retry and cache policy; this module carries no
+//!   retry schedule and no credential.
 
 use crate::{
     parse_search_page, SearchDescriptor, SearchError, SearchPage, MAX_SEARCH_RESPONSE_BYTES,

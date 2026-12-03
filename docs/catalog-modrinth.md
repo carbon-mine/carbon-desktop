@@ -41,6 +41,7 @@ The shell entry points stay read-only during search: `review_pack` (`crates/gpui
 
 ## Rate limit and retry
 
+- The one-attempt transport performs no sleep or retry. It carries a typed `Retry-After` value across its boundary, and the orchestration layer owns the floor, fallback, retry and cache policy below.
 - Send one Carbon-identifying User-Agent on every request.
 - Modrinth documents 300 requests per minute per IP. Treat HTTP 429 and 5xx as temporary. Honour `Retry-After` when present and syntactically valid, but bound it by policy: HTTP 429 waits at least the 30-second rate-limit floor, and HTTP 5xx waits at least the 60-second minimum temporary delay. Missing or malformed `Retry-After` falls back to that bounded delay rather than an unbounded or zero wait. The classification and parsing precedent is `crates/account/src/transport.rs:150-164`, where 429 and 5xx are temporary and `Retry-After` is parsed once; malformed advertised syntax is not trusted as an immediate retry. The floor and delay-limit precedents are `crates/account/src/device.rs:11-16`.
 - Treat HTTP 410 as "client must be updated" and do not retry it.

@@ -893,6 +893,7 @@ name = "carbon-catalog"
 version = "0.0.0"
 dependencies = [
  "carbon-compat",
+ "reqwest",
  "serde",
  "serde_json",
 ]
