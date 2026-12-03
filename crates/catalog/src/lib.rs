@@ -15,7 +15,13 @@
 
 pub mod community_worlds;
 
+mod search;
 mod version;
+
+pub use search::{
+    parse_search_page, SearchError, SearchHit, SearchHitCompatibility, SearchPage, MAX_SEARCH_HITS,
+    MAX_SEARCH_RESPONSE_BYTES,
+};
 
 pub use version::{
     match_exact_version, parse_exact_version, ExactVersionError, ExactVersionMatch,
