@@ -118,8 +118,8 @@ Each backup directory contains a versioned manifest plus the copied tree. The
 manifest records only:
 
 - instance UUID and exact save directory name;
-- display label at backup time (user-authored text, not a path);
-- recorded profile version and loader at backup time;
+- recorded display label at backup time (display text only): use the custom label when it is safe; otherwise use the exact save directory name only when it is safe; if neither candidate is safe, use the fixed neutral fallback label `World backup`. An unsafe label is empty or contains or resembles an absolute path, drive letter, UNC path, credential, token, account identifier, or server address; never record an unsafe value. The exact save directory name remains the private folder identity recorded above and is not used as a display or public report default when unsafe;
+- recorded profile version and loader at backup time, or an explicit unknown value when not known;
 - creation time, file count and total byte count;
 - per-file relative path, byte size and SHA-256 digest.
 
@@ -156,7 +156,7 @@ initial implementation behavior.
 
 | Operation | Input | Effect |
 | --- | --- | --- |
-| `create` | `WorldId`, optional label for the restore point | Publishes a new immutable backup and its manifest; source unchanged |
+| `create` | `WorldId`, optional custom label for the restore point | Publishes a new immutable backup and its manifest; source unchanged; the recorded display label uses the custom label when safe, otherwise the exact save directory name when safe, otherwise the fixed neutral fallback `World backup`; the exact save directory name remains private folder identity, not a display or public report default when unsafe |
 | `list` | `WorldId` | Reads manifests and reports size, date, recorded version/loader and integrity state, including issues |
 | `restore` | `WorldId`, backup ID, destination mode | **Unresolved live-save lease/restore scope.** Publishes a new save directory or an exact-match in-place replacement; backup never deleted |
 | `verify` | backup ID or restore journal | Re-checks the published tree or backup against its manifest |
@@ -191,7 +191,8 @@ The source is exactly `instances-v1/<instance UUID>/game/saves/<save directory>`
 6. **fsync.** Sync every file, then every stage directory from deepest upward,
    then the stage itself (`crates/profiles/src/storage.rs:51`, `:243`).
 7. **Verify the stage.** Recheck the tree against the plan and the digests, then
-   write and sync the manifest. A failure removes only the recorded stage.
+   write and sync the manifest, then fsync the stage directory so the manifest
+   entry is durable before publish. A failure removes only the recorded stage.
 8. **Publish.** Rename the stage to the final `BACKUP_ID` directory with a
    same-volume rename and sync the parent (`crates/profiles/src/storage.rs:350`).
    Clear the journal only after the published backup verifies.
@@ -203,7 +204,8 @@ is untouched. Cleanup is retryable and removes only journal-recorded names.
 
 `list` reads manifests for one `WorldId` and reports size, creation date,
 recorded version and loader, and an integrity state: `verified`, `missing`,
-`damaged`/incomplete, `unverified` (compatibility), or `lease-blocked`. A
+`damaged`/incomplete, `published-unverified` (post-rename recovery), `unverified`
+(compatibility), or `lease-blocked`. A
 missing, corrupt or incomplete backup is shown as an issue and is **preserved**,
 not silently deleted, following the corrupt-index preservation rule at
 `docs/retention.md:29`. A stale backup is reported; no flow auto-deletes it.
@@ -217,8 +219,8 @@ and the backup are untouched, and the restored world is a new `WorldId`.
 
 An **in-place replace** is permitted only when both conditions hold:
 
-1. the recorded version **and** loader exactly match the instance's current
-   values (the `ready` state below); and
+1. the recorded and current version and loader are all known and exactly match
+   (the `ready` state below); and
 2. the user explicitly confirms, with the confirmation naming the instance, the
    exact directory, the existing byte count and the incoming byte count.
 
@@ -236,8 +238,8 @@ Compatibility is an honest **recorded delta**, not a parse of `level.dat`:
 
 | State | Condition | Allowed restore |
 | --- | --- | --- |
-| `ready` | Recorded version and loader both match the current profile exactly | Copy or explicitly confirmed in-place replace |
-| `unverified` | Any version or loader difference, including an unknown value | Copy only; in-place replace is refused |
+| `ready` | Recorded and current version and loader are all known and exactly match | Copy or explicitly confirmed in-place replace |
+| `unverified` | Any version or loader difference, or any unknown version or loader on either side | Copy only; in-place replace is refused |
 
 Carbon does not parse `level.dat`, so the instance's pinned version is not
 evidence about the save's data version. A verification that a tree is complete
@@ -264,7 +266,7 @@ publishes it. The discipline mirrors `stage_import`/`recover_import`
 | During stage, fsync, copy or hash | Remove only the recorded stage; source untouched |
 | Duplicate ID, traversal/alias input, reparse point, over-limit or read-only source | Fail closed before any publish; no manifest |
 | During the in-place rename sequence | Keep the journal; restore the `.pre-restore` tree if the staged tree is not valid |
-| After publish, before receipt | Verify the published tree; if valid, finish the journal and report a completed operation |
+| After publish, before receipt | Verify the published tree. If valid, finish the journal and report a completed operation. If the tree is published but cannot be verified, distinguish it as `published-unverified` (post-rename recovery): preserve the published backup and journal, report the issue, and delete no backup data |
 | Damaged or inconsistent manifest/journal | Preserve everything and report; never guess which side is authoritative |
 
 Rollback never deletes an unrecognized directory. Only exact journal-recorded
@@ -281,7 +283,7 @@ library before retrying, not by guessing.
 | No write into a live save | `create` only reads the source; all staging is under `world-backups-v1`. Restore stages outside `game/saves` and publishes by rename. |
 | No link or reparse follow | `symlink_metadata` plus the shared `ordinary` predicate (`crates/profiles/src/storage.rs:18`, `:29`, `:40`) in enumeration, copy, verification and restore. Refuse links, junctions, reparse points and special files; see `docs/retention.md:59`. |
 | Source and backup preservation | A failed create never touches the source; a failed restore leaves the original untouched; no flow deletes a backup. |
-| Redaction | Manifests, receipts, progress, errors and UI name instances, directories, counts and the recorded label/version/loader only. No absolute path, credential, account identity or server address; see `docs/retention.md:61`. |
+| Redaction | Manifests, receipts, progress, errors and UI name instances, directories, counts and the recorded display label/version/loader only. The exact save directory name is private folder identity; public reports and UI defaults use the recorded display label and must not fall back to the raw folder identity when it is unsafe. No absolute path, credential, account identity or server address; see `docs/retention.md:61`. |
 | No second identity | Reuse `WorldId` (`crates/profiles/src/library.rs:44`); do not invent a parallel world key or parse `level.dat`. |
 | Platform honesty | Lease and lock behavior differs across Windows, Linux and macOS. No platform-specific claim is made until it is natively verified; see `docs/retention.md:62`. |
 
