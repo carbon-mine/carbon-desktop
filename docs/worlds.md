@@ -9,7 +9,7 @@ service exists.
 Two layers are deliberately separate:
 
 - a **read-only projection** of worlds that already ships in the profiles crate,
-  plus the media inventory specified here but not yet implemented;
+  plus the implemented metadata-only media inventory;
 - a **transactional world-operation service** that does not exist yet and is
   specified here for Slices 1–3, with the browser UI queued behind `CDESK-60`
   and `CDESK-114`/`115` as Slice 5.
@@ -61,7 +61,7 @@ used here as the planned owner of the mutation service, not as existing code.
 | --- | --- | --- | --- |
 | World projection | `carbon_profiles::world_library` (`crates/profiles/src/library.rs:196`) over `crate::targets::world_snapshot` (`crates/profiles/src/targets.rs:464`) | None. Reads only. | `docs/profiles.md` "Library mode and world projection" (`docs/profiles.md:54`) |
 | Instance target inventory | `crate::targets::inventory` (`crates/profiles/src/targets.rs:99`) and `inspect` (`crates/profiles/src/targets.rs:163`) | None. Bounded scan. | Existing target chooser, `docs/instance-launch-targets.md` |
-| Media inventory | None at `16d802c0` | None | Absent: no `screenshots` reference exists in `crates/` |
+| Media inventory | `carbon_profiles::screenshot_inventory` (`crates/profiles/src/media.rs`) | None. Reads entry metadata only. | Implemented passive listing; see [Screenshot entries](#screenshot-entries) |
 | World operations | None at `16d802c0`; planned `world_ops` module | Stage and publish under a journal | This document |
 | Reveal in file manager | `carbon_profiles::open_game_folder` (`crates/profiles/src/folder.rs:18`) | Spawns the OS file manager; creates the game directory if absent | Existing **Open folder** action |
 | Labels, folders, selections | `targets-<id>.json`, `personal/folders.json` | App-owned metadata only | `docs/instance-launch-targets.md`, `docs/library-folders.md` |
@@ -121,13 +121,14 @@ join behaviour.
 
 ### Screenshot entries
 
-Media is new in this slice and has no code at `16d802c0`. The contract is
-metadata-only and deliberately narrow:
+Media is implemented by `screenshot_inventory` (`crates/profiles/src/media.rs`).
+The contract is metadata-only and deliberately narrow:
 
 | Field | Meaning |
 | --- | --- |
 | `instance` | The backing profile UUID |
 | `file` | The exact direct child file name under `game/screenshots` |
+| `display` | The presentation label: `file` with control, bidirectional and separator characters removed; a stable `Screenshot` label when nothing else remains |
 | `bytes` | File length from `symlink_metadata` |
 | `modified_ms` | Last modification time when the filesystem supplies it |
 | `kind` | `MediaKind::Screenshot` |
@@ -135,17 +136,35 @@ metadata-only and deliberately narrow:
 - Only direct ordinary files with a case-insensitive `png` extension are listed,
   because that is what the game writes. Other ordinary entries are ignored
   without an error. Links, reparse points and special files produce a reported
-  scan issue and are skipped, never followed.
+  scan issue and are skipped, never followed. Child lookup or stat failures and
+  enumeration denial also make the scan incomplete rather than complete or a hard
+  error.
+- An otherwise eligible direct ordinary PNG whose name cannot be represented as
+  Unicode cannot be addressed by the DTO. The scan reports an incomplete issue
+  instead of silently omitting it; the file is neither renamed nor read.
 - The filename is not validated as a display label. It reaches the UI as data,
   never as a path, and any control or bidirectional formatting characters are
-  stripped for display only; the underlying name is preserved so the entry stays
-  addressable.
+  stripped for display only; the underlying `file` is preserved so the entry
+  stays addressable. The UI renders `display`, not the raw name.
 - No image is decoded and no thumbnail cache is written in this slice. Pixel
   dimensions, capture date and in-game coordinates are not claimed because
   reading them would require decoding or parsing the PNG.
 - The media DTO carries no absolute path, no instance root and no account or
   server identifier. A reveal or copy-out request names the instance and file,
   and the service resolves the path itself.
+
+Path resolution is deliberately stricter than the leaf scan. `instances-v1`, the
+instance directory and `game` must each be an ordinary directory. A missing
+component is an empty complete list, the same as an absent `screenshots` folder.
+An existing parent component whose stat/type check fails or shows it is linked,
+a reparse point or otherwise not an ordinary directory is refused as an error,
+because the result cannot be attributed to the requested instance. By contrast,
+when game metadata is accessible but checking the `screenshots` child or its
+entries fails with a stat/type failure, ambiguous permission or child
+lookup/enumeration denial, the scan reports an incomplete list: entries that did
+pass are reported and nothing is followed. The implementation uses the existing
+`storage::ordinary_directory` distinction between absent and not-ordinary; it
+does not introduce a second parent-chain resolver.
 
 ### Bounds
 
@@ -156,12 +175,12 @@ complete.
 | Limit | Value | Status |
 | --- | --- | --- |
 | Save directory entries per instance | 4,096 (`MAX_WORLD_ENTRIES`, `crates/profiles/src/targets.rs:15`) | Existing |
-| Screenshot entries per instance | 4,096 | Proposed |
+| Screenshot entries per instance | 4,096 (`MAX_SCREENSHOT_ENTRIES`, `crates/profiles/src/media.rs`) | Implemented |
 | Entries in one world transfer or archive | 4,096 | Proposed; matches the save-entry bound |
 | Bytes in one world file | 1 GiB | Proposed |
 | Total bytes in one world transfer | 8 GiB | Proposed |
-| Total bytes of one screenshot | 64 MiB | Proposed |
-| Total screenshot bytes per instance | 2 GiB | Proposed |
+| Total bytes of one screenshot | 64 MiB (`MAX_SCREENSHOT_BYTES`, `crates/profiles/src/media.rs`) | Implemented |
+| Total screenshot bytes per instance | 2 GiB (`MAX_SCREENSHOT_TOTAL_BYTES`, `crates/profiles/src/media.rs`) | Implemented |
 | Archive bytes on disk | 8 GiB | Proposed |
 | Expanded archive bytes | 16 GiB | Proposed |
 
@@ -173,9 +192,10 @@ Changing one is a contract change and needs its own review.
 ### Ordering and presentation
 
 Worlds sort by case-insensitive display name, then instance name, then `WorldId`
-(`crates/profiles/src/library.rs:247-253`). Media sorts by file name. Both lists
-are stable across refresh. A scan issue is shown once per instance and does not
-hide the entries that did pass the checks.
+(`crates/profiles/src/library.rs:247-253`). Media sorts by the raw `file` name;
+the UI renders `display` while `file` remains the addressable identity. Both
+lists are stable across refresh. A scan issue is shown once per instance and
+does not hide the entries that did pass the checks.
 
 ## Operations
 
