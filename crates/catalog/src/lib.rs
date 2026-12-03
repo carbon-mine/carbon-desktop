@@ -18,9 +18,10 @@
 //! fixed descriptor to that parser through an injected transport; the concrete
 //! HTTPS transport refuses redirects, bounds connect/read time and body size,
 //! preserves a non-`200` status before reading its body, and carries a typed
-//! `Retry-After` value without retrying or applying rate-limit policy. A
-//! separate orchestration layer owns that policy. These seams grant no install
-//! authority.
+//! `Retry-After` value (numeric seconds or an HTTP-date resolved against receipt
+//! time) without retrying or applying rate-limit policy. A separate
+//! orchestration layer owns that policy and must bound every advisory before
+//! use. These seams grant no install authority.
 //!
 //! The exact-version seam parses one already-fetched provider exact-version
 //! response, checking requested identities and file metadata while leaving

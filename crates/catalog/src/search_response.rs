@@ -22,8 +22,9 @@
 //!   unavailability, since those never produce an HTTP status here;
 //! - carry any provider `Retry-After` header as a typed value through the
 //!   one-attempt transport boundary. The caller's orchestration layer owns the
-//!   rate-limit floor, fallback, retry and cache policy; this module carries no
-//!   retry schedule and no credential.
+//!   rate-limit floor, deadline bound, fallback, retry and cache policy and
+//!   must bound every advisory before use; this module carries no retry
+//!   schedule and no credential.
 
 use crate::{
     parse_search_page, SearchDescriptor, SearchError, SearchPage, MAX_SEARCH_RESPONSE_BYTES,
@@ -64,7 +65,8 @@ impl<'a> SearchResponseInput<'a> {
 pub enum SearchResponse {
     /// HTTP 200 with one page whose offset and limit match the request.
     Page(SearchPage),
-    /// HTTP 429. The adapter applies the rate-limit floor before any retry.
+    /// HTTP 429. The adapter applies the rate-limit floor and deadline bound
+    /// before any retry.
     RateLimited,
     /// HTTP 5xx. The adapter may treat this as a temporary provider failure.
     ProviderUnavailable,

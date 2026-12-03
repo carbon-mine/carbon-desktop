@@ -19,14 +19,29 @@
 //! ## Retry and rate-limit ownership
 //!
 //! This module performs exactly one transport attempt. It does not sleep,
-//! retry, back off or cache, and it applies no rate-limit floor. It does carry
-//! a typed, already-parsed `Retry-After` value on [`SearchTransportResponse`]
-//! and through [`SearchAttempt`] so a caller can apply policy. That policy is
-//! owned outside this one-attempt seam: the 30-second HTTP 429 floor, the
-//! 60-second HTTP 5xx delay, the bounded fallback for missing or malformed
-//! `Retry-After`, the single 5xx retry and the no-retry rule for HTTP 410 (see
-//! `docs/catalog-modrinth.md`). Keeping the policy out of this seam prevents
-//! one transport attempt from silently becoming a retry loop.
+//! retry, back off or cache, and it applies no rate-limit floor or ceiling. It
+//! does carry a typed, already-parsed `Retry-After` value on
+//! [`SearchTransportResponse`] and through [`SearchAttempt`] so orchestration
+//! can apply policy. Numeric seconds and all three RFC 9110 HTTP-date forms
+//! (the preferred `IMF-fixdate` plus the obsolete RFC 850 and asctime
+//! spellings) are accepted through the vetted, zero-dependency `httpdate`
+//! parser. `httpdate` resolves an RFC 850 two-digit year with a fixed
+//! 1970..=2069 window: `70..=99` means `1970..=1999` and `00..=69` means
+//! `2000..=2069`. RFC 9110 instead uses a sliding 50-year window anchored to
+//! receipt time, so the two rules can resolve the same two-digit year to
+//! different dates; this parser follows the fixed window rather than
+//! re-implementing the sliding rule. A date is resolved against the instant the
+//! response headers were received, and that instant is a parameter of the
+//! parser rather than a clock read, so tests are deterministic. A valid date
+//! at or before receipt time is represented deliberately as `Duration::ZERO`,
+//! keeping "expired" distinct from "unusable syntax", which stays `None`.
+//! Every advisory value, numeric or dated, is input to the caller's policy and
+//! must be bounded before use: the policy is owned outside this one-attempt
+//! seam, including the 30-second HTTP
+//! 429 floor, the 60-second HTTP 5xx minimum, the bounded fallback for missing
+//! or malformed `Retry-After`, the single 5xx retry and the no-retry rule for
+//! HTTP 410 (see `docs/catalog-modrinth.md`). Keeping the policy out of this
+//! seam prevents one transport attempt from silently becoming a retry loop.
 //!
 //! It performs no cache, credential, install or compatibility work. Failures
 //! never include the query, URL, response body or provider text.
@@ -36,7 +51,12 @@ use crate::{
     SearchResponseInput, MAX_SEARCH_RESPONSE_BYTES,
 };
 use reqwest::header::{HeaderMap, ACCEPT, RETRY_AFTER};
-use std::{error::Error, fmt, io::Read, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    io::Read,
+    time::{Duration, SystemTime},
+};
 
 /// The maximum time allowed to establish the HTTPS connection.
 pub const SEARCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,8 +106,8 @@ impl SearchTransportResponse {
     /// `Retry-After` advice.
     ///
     /// The value is advisory. Neither this response nor the one-attempt service
-    /// sleeps or applies the rate-limit floor; that policy belongs to the
-    /// caller's orchestration layer.
+    /// sleeps or applies a rate-limit floor or ceiling; the caller's
+    /// orchestration layer owns that policy and must bound the value before use.
     pub fn with_retry_after(status: u16, body: Vec<u8>, retry_after: Option<Duration>) -> Self {
         Self {
             status,
@@ -104,11 +124,14 @@ impl SearchTransportResponse {
         &self.body
     }
 
-    /// Provider `Retry-After` advice in seconds, already parsed from the header.
+    /// Provider `Retry-After` advice, already parsed from the header.
     ///
-    /// `None` means the header was absent or malformed; the policy owner
-    /// supplies the bounded fallback. A syntactically valid value is preserved
-    /// unchanged, even when the caller's floor will later raise it.
+    /// `None` means the header was absent or syntactically unusable; the policy
+    /// owner supplies the bounded fallback. A syntactically valid value is
+    /// preserved unchanged, even when the caller's floor later raises it or its
+    /// deadline bound later lowers it. A valid HTTP-date already in the past at
+    /// receipt time is still valid and becomes `Duration::ZERO` rather than
+    /// `None`, so it is never treated as the fallback.
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
     }
@@ -193,6 +216,7 @@ impl SearchAttempt {
     }
 
     /// Provider `Retry-After` advice, preserved unchanged from the transport.
+    /// Orchestration must bound it before use.
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
     }
@@ -218,8 +242,9 @@ impl<T: SearchTransport> SearchService<T> {
     /// Perform exactly one transport request and one parse.
     ///
     /// The returned [`SearchAttempt`] preserves any provider `Retry-After`
-    /// advice. Apply the rate-limit floor, fallback and retry policy outside
-    /// this type so one attempt cannot become an unbounded retry loop.
+    /// advice. Apply the rate-limit floor, deadline bound, fallback and retry
+    /// policy outside this type so one attempt cannot become an unbounded retry
+    /// loop.
     pub fn attempt(&self, request: &SearchDescriptor) -> Result<SearchAttempt, SearchServiceError> {
         let response = self
             .transport
@@ -293,8 +318,11 @@ impl SearchTransport for HttpSearchTransport {
             .request(request, timeout)
             .send()
             .map_err(|_| SearchTransportError::Unavailable)?;
+        // The header instant, not the request start, anchors an HTTP-date
+        // `Retry-After`; measuring after `send` excludes network latency.
+        let received_at = SystemTime::now();
         let status = response.status().as_u16();
-        let retry_after = parse_retry_after(response.headers());
+        let retry_after = parse_retry_after(response.headers(), received_at);
         let declared = response.content_length();
         finish_response(status, retry_after, declared, response)
     }
@@ -321,12 +349,34 @@ fn finish_response(
     ))
 }
 
-fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
+/// Parse one `Retry-After` value against the instant its headers arrived.
+///
+/// Only an all-digit `delay-seconds` value is treated as numeric; signs,
+/// fractions and surrounding text fall through to the date parser and then to
+/// `None`. Any of the three RFC 9110 HTTP-date forms is resolved to the delay
+/// from `received_at`, so an expired date is a valid zero wait rather than an
+/// unusable value. `httpdate` uses a fixed RFC 850 two-digit-year window:
+/// `70..=99` maps to `1970..=1999` and `00..=69` maps to `2000..=2069`. RFC
+/// 9110 instead uses a sliding 50-year window anchored to receipt time, so the
+/// two rules can resolve the same two-digit year to different dates; this
+/// parser follows the fixed window, and a value it produces may still be
+/// decades in the future. Every parsed value is advisory and must be bounded by
+/// orchestration before use. The receipt instant is a parameter, never a clock
+/// read, so tests stay deterministic.
+fn parse_retry_after(headers: &HeaderMap, received_at: SystemTime) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse::<u64>().ok().map(Duration::from_secs);
+    }
+    let retry_at = httpdate::parse_http_date(value).ok()?;
+    // A date at or before receipt is valid but already expired. Represent it as
+    // zero instead of discarding it, so the policy owner's floor alone decides
+    // the wait and "expired" never collapses into "malformed".
+    Some(
+        retry_at
+            .duration_since(received_at)
+            .unwrap_or(Duration::ZERO),
+    )
 }
 
 fn read_bounded(reader: impl Read, declared: Option<u64>) -> Result<Vec<u8>, SearchTransportError> {
@@ -353,6 +403,7 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         io,
+        time::UNIX_EPOCH,
     };
 
     fn descriptor(offset: u64, limit: u64) -> SearchDescriptor {
@@ -602,20 +653,132 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retry_after_is_typed_and_malformed_values_become_none() {
+    /// `Sun, 06 Nov 1994 08:49:37 GMT` as whole seconds since the epoch.
+    const SAMPLE_AT: u64 = 784_111_777;
+
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    fn retry_after_header(value: &'static str) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        assert_eq!(parse_retry_after(&headers), None);
+        headers.insert(RETRY_AFTER, HeaderValue::from_static(value));
+        headers
+    }
 
-        headers.insert(RETRY_AFTER, HeaderValue::from_static("42"));
-        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(42)));
+    #[test]
+    fn numeric_retry_after_is_typed_and_malformed_values_become_none() {
+        let received_at = at(SAMPLE_AT);
 
-        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
-        assert_eq!(parse_retry_after(&headers), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(&HeaderMap::new(), received_at), None);
 
-        for malformed in ["later", "-1", "1.5", ""] {
-            headers.insert(RETRY_AFTER, HeaderValue::from_static(malformed));
-            assert_eq!(parse_retry_after(&headers), None, "{malformed:?}");
+        assert_eq!(
+            parse_retry_after(&retry_after_header("42"), received_at),
+            Some(Duration::from_secs(42))
+        );
+
+        assert_eq!(
+            parse_retry_after(&retry_after_header("0"), received_at),
+            Some(Duration::ZERO)
+        );
+
+        for malformed in [
+            "later",
+            "-1",
+            "+1",
+            "1.5",
+            "",
+            "18446744073709551616", // all digits, but wider than `u64`
+        ] {
+            assert_eq!(
+                parse_retry_after(&retry_after_header(malformed), received_at),
+                None,
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_date_retry_after_accepts_every_rfc9110_form() {
+        for value in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",  // IMF-fixdate
+            "Sunday, 06-Nov-94 08:49:37 GMT", // obsolete RFC 850
+            "Sun Nov  6 08:49:37 1994",       // ANSI C asctime
+        ] {
+            assert_eq!(
+                parse_retry_after(&retry_after_header(value), at(SAMPLE_AT - 10)),
+                Some(Duration::from_secs(10)),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc850_two_digit_years_use_the_fixed_1970_to_2069_window() {
+        // `httpdate` maps 70..=99 to 1970..=1999 and 00..=69 to 2000..=2069.
+        // Assert the resolved delay from the epoch so a `None` parse cannot
+        // stand in for a value; both sides of the 69/70 boundary are covered.
+        for (obsolete, expected) in [
+            ("Friday, 06-Nov-70 08:49:37 GMT", 26_729_377), // 1970
+            ("Sunday, 06-Nov-77 08:49:37 GMT", 247_654_177), // 1977
+            ("Sunday, 06-Nov-94 08:49:37 GMT", 784_111_777), // 1994
+            ("Wednesday, 06-Nov-69 08:49:37 GMT", 3_150_953_377), // 2069
+        ] {
+            assert_eq!(
+                parse_retry_after(&retry_after_header(obsolete), at(0)),
+                Some(Duration::from_secs(expected)),
+                "{obsolete:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_date_retry_after_is_relative_to_the_injected_receipt_time() {
+        let headers = retry_after_header("Sun, 06 Nov 1994 08:49:37 GMT");
+
+        // Ten seconds before the advertised instant: exactly ten seconds remain.
+        assert_eq!(
+            parse_retry_after(&headers, at(SAMPLE_AT - 10)),
+            Some(Duration::from_secs(10))
+        );
+
+        // The receipt instant keeps sub-second precision.
+        assert_eq!(
+            parse_retry_after(
+                &headers,
+                UNIX_EPOCH + Duration::from_millis(SAMPLE_AT * 1000 - 10_500),
+            ),
+            Some(Duration::from_millis(10_500))
+        );
+
+        // At the advertised instant the date is expired: a deliberate zero wait.
+        assert_eq!(
+            parse_retry_after(&headers, at(SAMPLE_AT)),
+            Some(Duration::ZERO)
+        );
+
+        // A date already in the past stays valid and zero, never `None`.
+        assert_eq!(
+            parse_retry_after(&headers, at(SAMPLE_AT + 3_600)),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn unusable_http_dates_stay_none() {
+        let received_at = at(SAMPLE_AT);
+
+        for malformed in [
+            "Sun, 06 Nov 1994 08:49:37",     // no zone
+            "Sun, 31 Feb 1994 08:49:37 GMT", // impossible date
+            "1994-11-06T08:49:37Z",          // not an HTTP-date
+            "soon",
+        ] {
+            assert_eq!(
+                parse_retry_after(&retry_after_header(malformed), received_at),
+                None,
+                "{malformed:?}"
+            );
         }
     }
 
