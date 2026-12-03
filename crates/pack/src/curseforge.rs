@@ -175,12 +175,13 @@ impl Error for ManifestError {}
 pub enum ArchiveError {
     /// The local file could not be opened under the shared read discipline.
     Unreadable,
-    /// The ZIP directory is malformed, oversized or contains duplicate or
-    /// overlapping entries.
+    /// The ZIP directory is malformed, oversized, contains duplicate or
+    /// overlapping entries, or an entry could not be opened for reading.
     InvalidArchive,
-    /// An entry path, encoding, mode or case alias is unsafe.
+    /// An entry path, encoding, mode, encryption flag or case alias is unsafe.
     UnsafeEntry,
-    /// No root `manifest.json` entry was found.
+    /// No root `manifest.json` file entry was found. An entry that exists but
+    /// cannot be opened is never reported this way.
     MissingManifest,
     /// The manifest entry exceeds the shared metadata size ceiling.
     OversizedManifest,
@@ -341,22 +342,35 @@ pub fn parse_manifest(data: &[u8]) -> Result<CurseForgeManifest, ManifestError> 
 /// The archive must carry `manifest.json` at its root; a nested manifest or a
 /// Modrinth index is refused. The ZIP directory, entry names, declared
 /// overrides and the manifest document all pass the same bounds and path
-/// checks used by the existing pack path. The result keeps every listed file
-/// unresolved.
+/// checks used by the existing pack path. An encrypted manifest is refused as an
+/// unsafe entry rather than mistaken for a missing one, and only a genuinely
+/// absent root entry is reported as `MissingManifest`. The result keeps every
+/// listed file unresolved.
 pub fn preview_archive(data: &[u8]) -> Result<ArchivePreview, ArchiveError> {
     let mut zip = open_archive(data).map_err(|_| ArchiveError::InvalidArchive)?;
-    let entry = zip
-        .by_name(MANIFEST)
-        .map_err(|_| ArchiveError::MissingManifest)?;
-    archive_entry_name(&entry).map_err(|_| ArchiveError::UnsafeEntry)?;
-    if !entry.is_file() {
-        return Err(ArchiveError::MissingManifest);
-    }
-    if entry.size() > MAX_INDEX {
+    // Resolve the root manifest through the raw central-directory metadata, the
+    // same way the Modrinth loop inspects entries. Opening by name would fail on
+    // an encrypted entry before its flag could be classified, collapsing that
+    // refusal into `MissingManifest`.
+    let manifest_index = zip
+        .index_for_name(MANIFEST)
+        .ok_or(ArchiveError::MissingManifest)?;
+    let manifest_size = {
+        let entry = zip
+            .by_index_raw(manifest_index)
+            .map_err(|_| ArchiveError::InvalidArchive)?;
+        archive_entry_name(&entry).map_err(|_| ArchiveError::UnsafeEntry)?;
+        if !entry.is_file() {
+            return Err(ArchiveError::MissingManifest);
+        }
+        entry.size()
+    };
+    if manifest_size > MAX_INDEX {
         return Err(ArchiveError::OversizedManifest);
     }
     let mut manifest_data = Vec::new();
-    entry
+    zip.by_index(manifest_index)
+        .map_err(|_| ArchiveError::InvalidArchive)?
         .take(MAX_INDEX + 1)
         .read_to_end(&mut manifest_data)
         .map_err(|_| ArchiveError::InvalidArchive)?;
@@ -799,6 +813,41 @@ mod tests {
             preview_archive(&archive(&value.to_string(), &[])),
             Err(ArchiveError::Manifest(ManifestError::WrongManifestType))
         );
+    }
+
+    #[test]
+    fn archive_preview_refuses_unopenable_manifest_entries_without_calling_them_missing() {
+        // ZipWriter emits the manifest entry first, so its local header starts at
+        // offset zero: magic(4) + version(2), then the general-purpose flags.
+        let mut encrypted = archive(SAMPLE, &[]);
+        encrypted[6] |= 1;
+        let central = central_directory_entry(&encrypted, MANIFEST);
+        encrypted[central + 8] |= 1;
+        assert_eq!(preview_archive(&encrypted), Err(ArchiveError::UnsafeEntry));
+
+        // A declared but unsupported compression method leaves the raw metadata
+        // readable while the entry itself cannot be opened for reading.
+        let mut unsupported = archive(SAMPLE, &[]);
+        unsupported[8..10].copy_from_slice(&12u16.to_le_bytes());
+        let central = central_directory_entry(&unsupported, MANIFEST);
+        unsupported[central + 10..central + 12].copy_from_slice(&12u16.to_le_bytes());
+        assert_eq!(
+            preview_archive(&unsupported),
+            Err(ArchiveError::InvalidArchive)
+        );
+    }
+
+    fn central_directory_entry(archive: &[u8], name: &str) -> usize {
+        let start = archive
+            .windows(4)
+            .rposition(|window| window == b"PK\x01\x02")
+            .expect("archive ends with a central directory");
+        assert_eq!(
+            &archive[start + 46..start + 46 + name.len()],
+            name.as_bytes(),
+            "unexpected central directory entry"
+        );
+        start
     }
 
     #[test]
