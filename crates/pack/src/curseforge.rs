@@ -1,20 +1,31 @@
-//! Bounded, pure parsing of a CurseForge `manifest.json`.
+//! Bounded offline parsing and read-only preview of a CurseForge manifest.
 //!
-//! This module deliberately performs no archive access, filesystem or profile
-//! writes, provider requests, download resolution or loader installation. It
-//! validates the local manifest document and reports every listed file as an
-//! unresolved requirement. Nothing here can acquire, verify or install content.
+//! `parse_manifest` validates the local manifest document. `preview_archive`
+//! additionally inspects a supplied ZIP under the shared archive bounds and
+//! path rules. Neither performs filesystem or profile writes, provider requests,
+//! download resolution or loader installation, and every listed file remains
+//! an unresolved requirement. Nothing here can acquire, verify or install
+//! content.
 //!
 //! The loader policy is deliberately narrow: only exact Fabric, Quilt, Forge
 //! and NeoForge provider ids are accepted. A valid CurseForge manifest naming
 //! another loader is outside this offline parser's supported scope and is
 //! refused explicitly rather than guessed.
 
-use super::{label, valid_path, MAX_ENTRIES, MAX_INDEX};
+use super::{
+    archive_entry_name, check_game_path, label, open_archive, read_archive, register_path,
+    valid_path, MAX_ENTRIES, MAX_INDEX, MAX_UNPACKED,
+};
 use carbon_compat::{GameVersion, LoaderSpec};
 use carbon_profiles::VanillaVersion;
 use serde::Deserialize;
-use std::{collections::BTreeSet, error::Error, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+    io::Read,
+    path::Path,
+};
 
 /// The only CurseForge manifest type this offline boundary accepts.
 pub const MANIFEST_TYPE: &str = "minecraftModpack";
@@ -28,6 +39,8 @@ pub const MANIFEST_VERSION: u64 = 1;
 pub const MAX_PROVIDER_ID: u64 = i32::MAX as u64;
 /// The format default when the manifest does not declare an overrides leaf.
 pub const DEFAULT_OVERRIDES: &str = "overrides";
+/// The manifest document must be at the archive root under this exact name.
+pub const MANIFEST: &str = "manifest.json";
 
 /// One manifest `files` entry. It remains unresolved because the offline
 /// manifest carries no verified digest, download URL or distribution decision.
@@ -64,6 +77,20 @@ pub struct CurseForgeManifest {
     pub requirements: Vec<UnresolvedRequirement>,
     /// Explicitly unresolved even when `requirements` is empty.
     pub resolution: ResolutionState,
+}
+
+/// A read-only preview of one local CurseForge manifest archive.
+///
+/// The preview parses the root `manifest.json` and counts declared override
+/// files that passed the shared archive path and size checks. It never
+/// extracts content, writes a profile, resolves provider files or downloads
+/// anything.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchivePreview {
+    /// The validated manifest, including its explicit unresolved state.
+    pub manifest: CurseForgeManifest,
+    /// Files under the manifest's declared overrides leaf, not yet copied.
+    pub override_files: usize,
 }
 
 /// A typed refusal for an input that the offline manifest boundary will not
@@ -141,6 +168,55 @@ impl fmt::Display for ManifestError {
 }
 
 impl Error for ManifestError {}
+
+/// A typed refusal for a CurseForge archive that the read-only preview will
+/// not accept. No variant implies extraction, resolution or installation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArchiveError {
+    /// The local file could not be opened under the shared read discipline.
+    Unreadable,
+    /// The ZIP directory is malformed, oversized or contains duplicate or
+    /// overlapping entries.
+    InvalidArchive,
+    /// An entry path, encoding, mode or case alias is unsafe.
+    UnsafeEntry,
+    /// No root `manifest.json` entry was found.
+    MissingManifest,
+    /// The manifest entry exceeds the shared metadata size ceiling.
+    OversizedManifest,
+    /// A declared override path is outside the allowed game-content scope.
+    InvalidOverridePath,
+    /// Declared override sizes exceed the shared unpacked-size ceiling.
+    OversizedOverrides,
+    /// The root manifest document was refused by the offline parser.
+    Manifest(ManifestError),
+}
+
+impl fmt::Display for ArchiveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Unreadable => "The CurseForge archive could not be read safely",
+            Self::InvalidArchive => "The CurseForge archive has an invalid ZIP directory",
+            Self::UnsafeEntry => "The CurseForge archive contains an unsafe entry",
+            Self::MissingManifest => "The CurseForge archive has no root manifest.json",
+            Self::OversizedManifest => "The CurseForge manifest exceeds the 256 KiB metadata limit",
+            Self::InvalidOverridePath => {
+                "The CurseForge archive contains an unsupported override path"
+            }
+            Self::OversizedOverrides => "The CurseForge overrides exceed the 64 MiB unpacked limit",
+            Self::Manifest(error) => return error.fmt(formatter),
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl Error for ArchiveError {}
+
+impl From<ManifestError> for ArchiveError {
+    fn from(error: ManifestError) -> Self {
+        Self::Manifest(error)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -260,6 +336,76 @@ pub fn parse_manifest(data: &[u8]) -> Result<CurseForgeManifest, ManifestError> 
     })
 }
 
+/// Preview a supplied CurseForge archive without writing or extracting.
+///
+/// The archive must carry `manifest.json` at its root; a nested manifest or a
+/// Modrinth index is refused. The ZIP directory, entry names, declared
+/// overrides and the manifest document all pass the same bounds and path
+/// checks used by the existing pack path. The result keeps every listed file
+/// unresolved.
+pub fn preview_archive(data: &[u8]) -> Result<ArchivePreview, ArchiveError> {
+    let mut zip = open_archive(data).map_err(|_| ArchiveError::InvalidArchive)?;
+    let entry = zip
+        .by_name(MANIFEST)
+        .map_err(|_| ArchiveError::MissingManifest)?;
+    archive_entry_name(&entry).map_err(|_| ArchiveError::UnsafeEntry)?;
+    if !entry.is_file() {
+        return Err(ArchiveError::MissingManifest);
+    }
+    if entry.size() > MAX_INDEX {
+        return Err(ArchiveError::OversizedManifest);
+    }
+    let mut manifest_data = Vec::new();
+    entry
+        .take(MAX_INDEX + 1)
+        .read_to_end(&mut manifest_data)
+        .map_err(|_| ArchiveError::InvalidArchive)?;
+    if manifest_data.len() as u64 > MAX_INDEX {
+        return Err(ArchiveError::OversizedManifest);
+    }
+    let manifest = parse_manifest(&manifest_data)?;
+    let overrides_prefix = format!("{}/", manifest.overrides);
+    let mut names = BTreeSet::new();
+    let mut overrides = BTreeMap::new();
+    let mut override_files = 0;
+    let mut expanded = 0u64;
+    for index in 0..zip.len() {
+        let entry = zip
+            .by_index_raw(index)
+            .map_err(|_| ArchiveError::InvalidArchive)?;
+        let name = archive_entry_name(&entry).map_err(|_| ArchiveError::UnsafeEntry)?;
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err(ArchiveError::UnsafeEntry);
+        }
+        if !entry.is_file() {
+            continue;
+        }
+        let Some(path) = name.strip_prefix(&overrides_prefix) else {
+            continue;
+        };
+        check_game_path(path).map_err(|_| ArchiveError::InvalidOverridePath)?;
+        register_path(&mut overrides, path).map_err(|_| ArchiveError::InvalidOverridePath)?;
+        expanded = expanded
+            .checked_add(entry.size())
+            .ok_or(ArchiveError::OversizedOverrides)?;
+        if expanded > MAX_UNPACKED {
+            return Err(ArchiveError::OversizedOverrides);
+        }
+        override_files += 1;
+    }
+    Ok(ArchivePreview {
+        manifest,
+        override_files,
+    })
+}
+
+/// Preview a local CurseForge archive using the shared regular-file and
+/// bounded-read discipline. Only `.zip` inputs are accepted.
+pub fn preview_file(path: &Path) -> Result<ArchivePreview, ArchiveError> {
+    let data = read_archive(path, "zip", "archive").map_err(|_| ArchiveError::Unreadable)?;
+    preview_archive(&data)
+}
+
 /// Mirror profile-name handling: reject control and directional formatting
 /// characters before trimming, then require 1 to 80 Unicode scalar values.
 /// The trimmed value is what callers must persist.
@@ -297,8 +443,22 @@ fn bounded_id(value: &serde_json::Value) -> Option<u32> {
 mod tests {
     use super::*;
     use carbon_compat::LoaderFamily;
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipWriter};
 
     const SAMPLE: &str = include_str!("../../../fixtures/curseforge-manifest.json");
+
+    fn archive(manifest: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(MANIFEST, SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(manifest.as_bytes()).unwrap();
+        for (name, bytes) in extra {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
 
     fn sample() -> serde_json::Value {
         serde_json::from_str(SAMPLE).unwrap()
@@ -568,5 +728,141 @@ mod tests {
                 "{data:?}"
             );
         }
+    }
+
+    #[test]
+    fn archive_preview_keeps_requirements_unresolved_and_counts_only_allowed_overrides() {
+        let preview = preview_archive(&archive(
+            SAMPLE,
+            &[
+                ("overrides/config/forest.txt", b"config".as_slice()),
+                ("overrides/mods/example.jar", b"mod".as_slice()),
+                ("other/ignored.txt", b"ignored".as_slice()),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            preview.manifest.requirements,
+            vec![
+                UnresolvedRequirement {
+                    project_id: 1001,
+                    file_id: 2002,
+                    required: true,
+                },
+                UnresolvedRequirement {
+                    project_id: 3003,
+                    file_id: 4004,
+                    required: false,
+                },
+            ]
+        );
+        assert_eq!(preview.manifest.resolution, ResolutionState::Unresolved);
+        assert_eq!(preview.override_files, 2);
+
+        let mut empty = sample();
+        empty["files"] = serde_json::json!([]);
+        let empty = preview_archive(&archive(&empty.to_string(), &[])).unwrap();
+        assert!(empty.manifest.requirements.is_empty());
+        assert_eq!(empty.manifest.resolution, ResolutionState::Unresolved);
+
+        let mut value = sample();
+        value["overrides"] = "client-overrides".into();
+        let custom = preview_archive(&archive(
+            &value.to_string(),
+            &[
+                ("client-overrides/config/included.txt", b"in".as_slice()),
+                ("overrides/config/not-counted.txt", b"out".as_slice()),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(custom.manifest.overrides, "client-overrides");
+        assert_eq!(custom.override_files, 1);
+    }
+
+    #[test]
+    fn archive_preview_requires_the_root_manifest_schema() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("pack/manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(SAMPLE.as_bytes()).unwrap();
+        let nested = zip.finish().unwrap().into_inner();
+        assert_eq!(preview_archive(&nested), Err(ArchiveError::MissingManifest));
+
+        assert_eq!(
+            preview_archive(&archive("not json", &[])),
+            Err(ArchiveError::Manifest(ManifestError::InvalidJson))
+        );
+
+        let mut value = sample();
+        value["manifestType"] = "minecraftWorld".into();
+        assert_eq!(
+            preview_archive(&archive(&value.to_string(), &[])),
+            Err(ArchiveError::Manifest(ManifestError::WrongManifestType))
+        );
+    }
+
+    #[test]
+    fn archive_preview_refuses_unsafe_or_personal_override_entries() {
+        for (name, expected) in [
+            ("overrides/../config/x", ArchiveError::UnsafeEntry),
+            ("overrides/config/con.txt", ArchiveError::UnsafeEntry),
+            ("overrides/config/trailing.", ArchiveError::UnsafeEntry),
+            (
+                "overrides/saves/world/level.dat",
+                ArchiveError::InvalidOverridePath,
+            ),
+            ("overrides/options.txt", ArchiveError::InvalidOverridePath),
+        ] {
+            assert_eq!(
+                preview_archive(&archive(SAMPLE, &[(name, b"x".as_slice())])),
+                Err(expected),
+                "{name}"
+            );
+        }
+
+        assert_eq!(
+            preview_archive(&archive(
+                SAMPLE,
+                &[
+                    ("overrides/config/a.txt", b"a".as_slice()),
+                    ("overrides/config/A.txt", b"b".as_slice()),
+                ],
+            )),
+            Err(ArchiveError::UnsafeEntry)
+        );
+    }
+
+    #[test]
+    fn archive_preview_bounds_the_archive_and_manifest_before_trusting_them() {
+        assert_eq!(
+            preview_archive(&vec![0; crate::MAX_ARCHIVE as usize + 1]),
+            Err(ArchiveError::InvalidArchive)
+        );
+        assert_eq!(
+            preview_archive(b"not a zip"),
+            Err(ArchiveError::InvalidArchive)
+        );
+        assert_eq!(
+            preview_archive(&archive(&" ".repeat(MAX_INDEX as usize + 1), &[])),
+            Err(ArchiveError::OversizedManifest)
+        );
+    }
+
+    #[test]
+    fn local_preview_accepts_only_a_zip_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("fixture.zip");
+        std::fs::write(&source, archive(SAMPLE, &[])).unwrap();
+        assert_eq!(
+            preview_file(&source).unwrap().manifest.resolution,
+            ResolutionState::Unresolved
+        );
+
+        let wrong_extension = temp.path().join("fixture.mrpack");
+        std::fs::write(&wrong_extension, archive(SAMPLE, &[])).unwrap();
+        assert_eq!(
+            preview_file(&wrong_extension),
+            Err(ArchiveError::Unreadable)
+        );
     }
 }
