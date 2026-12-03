@@ -87,12 +87,15 @@ impl MediaInventory {
 /// A missing game directory or screenshots folder is an empty list, not an
 /// error and not a directory to create. `instances-v1`, the instance directory
 /// and `game` must each be ordinary directories: a missing component yields the
-/// same empty list, while an existing linked, reparse-point, unreadable or
-/// otherwise non-directory component is refused with an error so a different
-/// tree cannot be mistaken for this instance. By contrast, an unsafe
-/// `screenshots` folder or child entry is an incomplete scan issue: the entries
-/// that passed the checks stay listed and nothing unsafe is followed. Links,
-/// reparse points and special entries do not hide neighboring files.
+/// same empty list, while an existing component whose stat/type check fails or
+/// shows it is linked, a reparse point or otherwise not an ordinary directory is
+/// refused as an error so a different tree cannot be mistaken for this
+/// instance. By contrast, when game metadata is accessible but the `screenshots`
+/// child or its entries cannot be checked or enumerated safely - for example a
+/// stat/type failure, ambiguous permission or child lookup/enumeration denial -
+/// the scan is incomplete: entries that passed the checks stay listed and
+/// nothing unsafe is followed. Links, reparse points and special entries do not
+/// hide neighboring files.
 pub fn screenshot_inventory(root: &Path, instance: Uuid) -> Result<MediaInventory, String> {
     // Read only an initialized library under its shared read lock. This
     // operation never creates the root, personal directory, game directory,
@@ -107,8 +110,9 @@ pub fn screenshot_inventory(root: &Path, instance: Uuid) -> Result<MediaInventor
     match storage::ordinary_directory(&folder) {
         Ok(true) => Ok(scan_screenshots(instance, &folder)),
         Ok(false) => Ok(MediaInventory::empty()),
-        // A link, reparse point, non-directory or unreadable folder is never
-        // followed and never replaced by an empty complete list.
+        // A child lookup/stat/type failure or an unsafe screenshots folder
+        // (link, reparse point or non-directory) is never followed and never
+        // reported as a complete empty list while game metadata is accessible.
         Err(_) => Ok(MediaInventory::incomplete(Vec::new(), SCAN_INCOMPLETE)),
     }
 }

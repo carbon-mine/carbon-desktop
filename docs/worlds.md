@@ -136,7 +136,9 @@ The contract is metadata-only and deliberately narrow:
 - Only direct ordinary files with a case-insensitive `png` extension are listed,
   because that is what the game writes. Other ordinary entries are ignored
   without an error. Links, reparse points and special files produce a reported
-  scan issue and are skipped, never followed.
+  scan issue and are skipped, never followed. Child lookup or stat failures and
+  enumeration denial also make the scan incomplete rather than complete or a hard
+  error.
 - An otherwise eligible direct ordinary PNG whose name cannot be represented as
   Unicode cannot be addressed by the DTO. The scan reports an incomplete issue
   instead of silently omitting it; the file is neither renamed nor read.
@@ -154,11 +156,13 @@ The contract is metadata-only and deliberately narrow:
 Path resolution is deliberately stricter than the leaf scan. `instances-v1`, the
 instance directory and `game` must each be an ordinary directory. A missing
 component is an empty complete list, the same as an absent `screenshots` folder.
-An existing linked, reparse-point, unreadable or otherwise non-directory
-component in that parent chain is refused as an error, because the result cannot
-be attributed to the requested instance. By contrast, an unsafe `screenshots`
-folder or child entry is an incomplete list issue: the scan reports the entries
-that did pass and follows nothing. The implementation uses the existing
+An existing parent component whose stat/type check fails or shows it is linked,
+a reparse point or otherwise not an ordinary directory is refused as an error,
+because the result cannot be attributed to the requested instance. By contrast,
+when game metadata is accessible but checking the `screenshots` child or its
+entries fails with a stat/type failure, ambiguous permission or child
+lookup/enumeration denial, the scan reports an incomplete list: entries that did
+pass are reported and nothing is followed. The implementation uses the existing
 `storage::ordinary_directory` distinction between absent and not-ordinary; it
 does not introduce a second parent-chain resolver.
 
