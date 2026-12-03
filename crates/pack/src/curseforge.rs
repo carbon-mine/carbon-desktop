@@ -144,9 +144,14 @@ impl Error for ManifestError {}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawManifest {
+struct RawHeader {
     manifest_type: String,
     manifest_version: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawManifest {
     name: String,
     version: String,
     minecraft: RawMinecraft,
@@ -187,13 +192,14 @@ pub fn parse_manifest(data: &[u8]) -> Result<CurseForgeManifest, ManifestError> 
     if data.len() as u64 > MAX_INDEX {
         return Err(ManifestError::OversizedInput);
     }
-    let raw: RawManifest = serde_json::from_slice(data).map_err(|_| ManifestError::InvalidJson)?;
-    if raw.manifest_type != MANIFEST_TYPE {
+    let header: RawHeader = serde_json::from_slice(data).map_err(|_| ManifestError::InvalidJson)?;
+    if header.manifest_type != MANIFEST_TYPE {
         return Err(ManifestError::WrongManifestType);
     }
-    if raw.manifest_version != MANIFEST_VERSION {
+    if header.manifest_version != MANIFEST_VERSION {
         return Err(ManifestError::UnsupportedManifestVersion);
     }
+    let raw: RawManifest = serde_json::from_slice(data).map_err(|_| ManifestError::InvalidJson)?;
     let name = pack_name(&raw.name).ok_or(ManifestError::InvalidLabel)?;
     if !label(&raw.version) {
         return Err(ManifestError::InvalidLabel);
@@ -420,6 +426,27 @@ mod tests {
         let mut value = sample();
         value["minecraft"]["version"] = " 1.21.1".into();
         assert_eq!(parse(&value), Err(ManifestError::InvalidGameVersion));
+    }
+
+    #[test]
+    fn wrong_manifest_type_envelope_without_payload_is_refused() {
+        let value = serde_json::json!({
+            "manifestType": "minecraftWorld",
+            "manifestVersion": 1,
+        });
+        assert_eq!(parse(&value), Err(ManifestError::WrongManifestType));
+    }
+
+    #[test]
+    fn future_manifest_version_envelope_without_payload_is_refused() {
+        let value = serde_json::json!({
+            "manifestType": "minecraftModpack",
+            "manifestVersion": 2,
+        });
+        assert_eq!(
+            parse(&value),
+            Err(ManifestError::UnsupportedManifestVersion)
+        );
     }
 
     #[test]
