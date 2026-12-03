@@ -450,6 +450,10 @@ fn unsupported_requests_report_status_without_creating_storage() {
         installed(&root, 0).unwrap(),
         RuntimeStatus::Unsupported { major: 0 }
     ));
+    assert_eq!(
+        observe_presence(&root, 22).unwrap(),
+        RuntimePresence::Unsupported
+    );
     assert!(matches!(
         prepare_with(&root, 8, |_, _| panic!(
             "unsupported request reported progress"
@@ -916,4 +920,48 @@ fn presence_check_reports_repair_for_partial_generations_offline() {
         installed_pinned(&root, 17, &pinned).unwrap().java_home(),
         ready.java_home()
     );
+}
+
+#[test]
+fn presence_observation_accepts_a_same_length_corrupt_archive_until_verification() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let bytes = fixture_zip(&[]);
+    let pinned = spec(&bytes, Format::Zip);
+
+    assert_eq!(
+        presence_pinned(&root, 17, &pinned).unwrap(),
+        RuntimePresence::Missing
+    );
+    assert!(!root.exists());
+
+    install(&root, &bytes, &pinned);
+    assert_eq!(
+        presence_pinned(&root, 17, &pinned).unwrap(),
+        RuntimePresence::PresentUnverified
+    );
+
+    let generation = root.join(cache_name(17, &pinned));
+    let archive = generation.join("source.archive");
+    let mut corrupt = fs::read(&archive).unwrap();
+    corrupt[0] ^= 0xff;
+    assert_eq!(corrupt.len() as u64, pinned.archive_bytes);
+    fs::write(&archive, corrupt).unwrap();
+
+    // The cheap path sees the expected file and length but does not hash or
+    // read the archive bytes, so the corruption remains invisible.
+    assert_eq!(
+        presence_pinned(&root, 17, &pinned).unwrap(),
+        RuntimePresence::PresentUnverified
+    );
+
+    // The existing full verification hashes the same archive and refuses it.
+    assert!(matches!(
+        verify_cache(&generation, &pinned, &mut |_, _| true),
+        Err(RuntimeError::Integrity)
+    ));
+    assert!(matches!(
+        inspect_supported(&root, 17, &pinned).unwrap(),
+        RuntimeStatus::RepairNeeded { .. }
+    ));
 }
