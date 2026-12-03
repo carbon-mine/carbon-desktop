@@ -18,6 +18,7 @@ mod library_folders;
 mod motion;
 mod popup;
 mod progress;
+mod screenshot_inventory_panel;
 mod shell;
 mod theme;
 mod view;
@@ -421,6 +422,18 @@ impl Task {
     }
 }
 
+/// The visible screenshot subject and its single bounded scan. A new selection
+/// made while a scan is running replaces `pending`; stale results are rejected
+/// by the panel's ticket and never retarget the visible panel.
+#[derive(Default)]
+struct ScreenshotSync {
+    subject: Option<Uuid>,
+    label: String,
+    preference: Preference,
+    in_flight: bool,
+    pending: Option<(Uuid, String)>,
+}
+
 struct Launcher {
     #[cfg(target_os = "linux")]
     reduced_motion: bool,
@@ -459,6 +472,8 @@ struct Launcher {
     world_previews:
         carbon_profiles::world_preview::WorldPreviews<std::sync::Arc<gpui::RenderImage>>,
     targets: HashMap<Uuid, TargetsState>,
+    screenshot_panel: Option<Entity<screenshot_inventory_panel::ScreenshotInventoryPanel>>,
+    screenshot_sync: ScreenshotSync,
     search_back_to_detail: bool,
     review: bool,
     personal: Option<Uuid>,
@@ -651,6 +666,8 @@ impl Launcher {
             rail_drag: None,
             world_previews: Default::default(),
             targets: HashMap::new(),
+            screenshot_panel: None,
+            screenshot_sync: ScreenshotSync::default(),
             search_back_to_detail: false,
             review: false,
             personal,
@@ -1090,6 +1107,149 @@ impl Launcher {
         };
         self.targets.remove(&id);
         self.load_targets(id, cx);
+    }
+
+    /// The personal instance whose Overview is currently on screen. Review
+    /// fixtures and the world-empty state have no backing instance to inspect.
+    fn screenshot_subject(&self) -> Option<Uuid> {
+        if self.review {
+            return None;
+        }
+        match self.library_mode {
+            LibraryMode::Instances => self
+                .selected_profile()
+                .filter(|profile| profile.server_address.is_none())
+                .map(|profile| profile.id),
+            LibraryMode::Worlds => {
+                let instance = self.selected_world()?.id.instance;
+                self.profiles
+                    .iter()
+                    .find(|profile| profile.id == instance)
+                    .filter(|profile| profile.server_address.is_none())
+                    .map(|profile| profile.id)
+            }
+        }
+    }
+
+    /// Whether the visible screenshot panel differs from what is on screen.
+    /// Render only compares state; the actual sync and filesystem handoff run
+    /// in one queued post-paint effect.
+    fn screenshot_sync_needed(&self, visible: bool) -> bool {
+        if self.screenshot_panel.is_some() && self.screenshot_sync.preference != self.preference {
+            return true;
+        }
+        let subject = visible.then(|| self.screenshot_subject()).flatten();
+        match subject {
+            Some(id) => {
+                self.screenshot_sync.subject != Some(id)
+                    || self
+                        .profiles
+                        .iter()
+                        .find(|profile| profile.id == id)
+                        .is_none_or(|profile| self.screenshot_sync.label != profile.name)
+            }
+            None => self.screenshot_sync.subject.is_some(),
+        }
+    }
+
+    /// Apply the visible screenshot state after paint. A rename updates the
+    /// label without another scan. A retarget starts at most one bounded
+    /// metadata scan; later selections wait in `pending` until it finishes.
+    /// Leaving the view invalidates any in-flight ticket.
+    fn sync_screenshot_inventory(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let preference = self.preference;
+        self.screenshot_sync.preference = preference;
+        if let Some(panel) = self.screenshot_panel.clone() {
+            panel.update(cx, |panel, cx| panel.set_preference(preference, cx));
+        }
+        let subject = visible.then(|| self.screenshot_subject()).flatten();
+        let Some(id) = subject else {
+            self.clear_screenshot_inventory(cx);
+            return;
+        };
+        let Some(name) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| profile.name.clone())
+        else {
+            self.clear_screenshot_inventory(cx);
+            return;
+        };
+        if self.screenshot_sync.subject != Some(id) {
+            self.screenshot_sync.subject = Some(id);
+            self.screenshot_sync.label = name.clone();
+            self.screenshot_sync.pending = None;
+            let accessibility = self.accessibility.clone();
+            let panel = if let Some(panel) = self.screenshot_panel.clone() {
+                panel
+            } else {
+                let panel = cx.new(|_| {
+                    screenshot_inventory_panel::ScreenshotInventoryPanel::new(
+                        id,
+                        name.clone(),
+                        preference,
+                        accessibility,
+                    )
+                });
+                self.screenshot_panel = Some(panel.clone());
+                cx.notify();
+                panel
+            };
+            panel.update(cx, |panel, cx| panel.set_instance(id, name.clone(), cx));
+            self.request_screenshot_scan(id, name, cx);
+        } else if self.screenshot_sync.label != name {
+            self.screenshot_sync.label = name.clone();
+            if let Some(panel) = self.screenshot_panel.clone() {
+                panel.update(cx, |panel, cx| panel.set_label(name, cx));
+            }
+        }
+    }
+
+    fn clear_screenshot_inventory(&mut self, cx: &mut Context<Self>) {
+        if self.screenshot_sync.subject.take().is_none() {
+            return;
+        }
+        self.screenshot_sync.label.clear();
+        self.screenshot_sync.pending = None;
+        if let Some(panel) = self.screenshot_panel.clone() {
+            panel.update(cx, |panel, cx| panel.reset(cx));
+        }
+    }
+
+    /// Start one metadata scan or keep only the latest waiting selection.
+    fn request_screenshot_scan(&mut self, id: Uuid, name: String, cx: &mut Context<Self>) {
+        if self.screenshot_sync.in_flight {
+            self.screenshot_sync.pending = Some((id, name));
+            return;
+        }
+        let Some(panel) = self.screenshot_panel.clone() else {
+            return;
+        };
+        self.screenshot_sync.in_flight = true;
+        let ticket = panel.update(cx, |panel, cx| panel.begin_load(cx));
+        let path = self.root.path.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { carbon_profiles::screenshot_inventory(&path, id) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = panel.update(cx, |panel, cx| panel.complete_load(ticket, result, cx));
+            let _ = this.update(cx, |this, cx| this.finish_screenshot_scan(cx));
+        })
+        .detach();
+    }
+
+    /// Release the in-flight slot and start the latest selection only while it
+    /// is still the visible one.
+    fn finish_screenshot_scan(&mut self, cx: &mut Context<Self>) {
+        self.screenshot_sync.in_flight = false;
+        let Some((id, name)) = self.screenshot_sync.pending.take() else {
+            return;
+        };
+        if self.screenshot_sync.subject == Some(id) {
+            self.request_screenshot_scan(id, name, cx);
+        }
     }
 
     /// Start a content settle for an explicit selection or tab change. A
