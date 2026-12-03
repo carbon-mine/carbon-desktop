@@ -1,4 +1,9 @@
 //! Review and import a bounded client-side subset of Modrinth pack format v1.
+pub mod curseforge;
+use carbon_compat::{
+    is_safe_path_component, FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest,
+    Sha512Digest,
+};
 use carbon_profiles::{ImportedPack, Profile, VanillaVersion};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -58,27 +63,7 @@ fn valid_path(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
         && name.is_ascii()
-        && name.split('/').all(|part| {
-            let stem = part
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .trim_end()
-                .to_ascii_uppercase();
-            let device = matches!(
-                stem.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
-            ) || ["COM", "LPT"].iter().any(|prefix| {
-                stem.strip_prefix(prefix)
-                    .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
-            });
-            !part.is_empty()
-                && !part.ends_with(['.', ' '])
-                && !device
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._+- ()[]".contains(&c))
-        })
+        && name.split('/').all(is_safe_path_component)
 }
 
 fn label(s: &str) -> bool {
@@ -220,21 +205,32 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
     {
         return Err("Unsupported pack version, game, name or file count.".into());
     }
-    let game_version = index
-        .dependencies
-        .get("minecraft")
-        .filter(|v| label(v))
-        .ok_or("Missing Minecraft version.")?
-        .clone();
+    let game_version = GameVersion::parse(
+        index
+            .dependencies
+            .get("minecraft")
+            .filter(|v| label(v))
+            .ok_or("Missing Minecraft version.")?,
+    )
+    .map_err(|_| "Missing Minecraft version.")?;
     let mut paths = BTreeSet::new();
     let mut total = 0u64;
     let mut pending = 0;
     for f in &index.files {
-        let hashes_ok = [("sha1", 40), ("sha512", 128)].iter().all(|(key, len)| {
-            f.hashes
-                .get(*key)
-                .is_some_and(|h| h.len() == *len && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
+        let Some(sha1) = f
+            .hashes
+            .get("sha1")
+            .and_then(|hash| Sha1Digest::parse(hash).ok())
+        else {
+            return Err("Invalid or duplicate file descriptor in the pack index.".into());
+        };
+        let Some(sha512) = f
+            .hashes
+            .get("sha512")
+            .and_then(|hash| Sha512Digest::parse(hash).ok())
+        else {
+            return Err("Invalid or duplicate file descriptor in the pack index.".into());
+        };
         let urls_ok = !f.downloads.is_empty()
             && f.downloads.iter().all(|u| {
                 url::Url::parse(u).is_ok_and(|v| {
@@ -244,13 +240,19 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
                         && v.password().is_none()
                 })
             });
-        if !valid_path(&f.path)
-            || !paths.insert(f.path.to_ascii_lowercase())
-            || !hashes_ok
-            || !urls_ok
-        {
+        let Ok(origins) = f
+            .downloads
+            .iter()
+            .map(|origin| FileOrigin::declared(origin.as_str()))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return Err("Invalid or duplicate file descriptor in the pack index.".into());
+        };
+        if !valid_path(&f.path) || !paths.insert(f.path.to_ascii_lowercase()) || !urls_ok {
             return Err("Invalid or duplicate file descriptor in the pack index.".into());
         }
+        let identity = FileIdentity::with_origins(origins, f.file_size, sha1, sha512)
+            .map_err(|_| "Invalid or duplicate file descriptor in the pack index.")?;
         if !f.env.iter().all(|(k, v)| {
             matches!(k.as_str(), "client" | "server")
                 && matches!(v.as_str(), "required" | "optional" | "unsupported")
@@ -266,7 +268,7 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
             pending += 1;
         }
         total = total
-            .checked_add(f.file_size)
+            .checked_add(identity.size())
             .ok_or("Declared download size is too large.")?;
         if total > (1u64 << 40) {
             return Err("Declared payload is outside the pack limits.".into());
@@ -274,7 +276,7 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
     }
     let version = VanillaVersion::ALL
         .into_iter()
-        .find(|v| v.id() == game_version)
+        .find(|v| v.id() == game_version.as_str())
         .ok_or_else(|| {
             format!(
                 "Minecraft {game_version} is outside this launcher's supported version catalogue."
@@ -288,16 +290,15 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
         if kind == "minecraft" {
             continue;
         }
-        if !matches!(
-            kind.as_str(),
-            "forge" | "neoforge" | "fabric-loader" | "quilt-loader"
-        ) || !label(value)
-            || loader.is_some()
-        {
+        if loader.is_some() {
             return Err("Unsupported or ambiguous pack loader requirement.".into());
         }
-        loader = Some(format!("{kind} {value}"));
+        loader = Some(
+            LoaderSpec::from_pack_dependency(kind, value)
+                .map_err(|_| "Unsupported or ambiguous pack loader requirement.")?,
+        );
     }
+    let loader = loader.map(|spec| spec.to_string());
     let overrides = common.len();
     let mut description = format!(
         "{name}\nMinecraft {game_version} · Pack {pack_version}\nLoader: {loader_name}\n\
@@ -313,7 +314,7 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
         review: PackReview {
             import_id: uuid::Uuid::new_v4(),
             name: index.name,
-            game_version,
+            game_version: game_version.as_str().to_owned(),
             sha256: hex::encode(Sha256::digest(data)),
             description,
             loader,
@@ -591,5 +592,38 @@ mod tests {
         }
         assert!(inspect(&archive(SAMPLE, Some("../outside"))).is_err());
         assert!(inspect(&archive(&" ".repeat(MAX_INDEX as usize + 1), None)).is_err());
+    }
+
+    #[test]
+    fn ambiguous_or_incompatible_compatibility_metadata_fails_before_preview() {
+        let variants = [
+            {
+                let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+                index["dependencies"]["liteloader"] = "0.1".into();
+                index
+            },
+            {
+                let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+                index["dependencies"]["fabric-loader"] = "0.16.10".into();
+                index["dependencies"]["quilt-loader"] = "0.27.1".into();
+                index
+            },
+            {
+                let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+                index["dependencies"]["minecraft"] = "1.20.2".into();
+                index
+            },
+            {
+                let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+                index["dependencies"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("minecraft");
+                index
+            },
+        ];
+        for index in variants {
+            assert!(inspect(&archive(&index.to_string(), None)).is_err());
+        }
     }
 }

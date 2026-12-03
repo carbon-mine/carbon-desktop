@@ -671,3 +671,126 @@ fn binding_and_icon_changes_preserve_each_other_and_restore_the_automatic_sprite
         .profile;
     assert_eq!(bound.icon_id.as_deref(), Some("fox"));
 }
+
+fn validation_profile() -> Profile {
+    Profile {
+        icon_id: None,
+        imported_pack: None,
+        server_address: None,
+        id: Uuid::new_v4(),
+        name: "Valid survival".into(),
+        version: VanillaVersion::Release26_3,
+        memory_mib: 2048,
+        window_width: 1280,
+        window_height: 720,
+    }
+}
+
+#[test]
+fn static_validation_accepts_inclusive_bounds_without_issues() {
+    for (memory_mib, window_width, window_height) in [(512, 320, 240), (16384, 7680, 4320)] {
+        let mut profile = validation_profile();
+        profile.memory_mib = memory_mib;
+        profile.window_width = window_width;
+        profile.window_height = window_height;
+        let result = validation::validate(&profile);
+        assert_eq!(result.state, validation::ValidationState::Valid);
+        assert!(result.issues.is_empty());
+        assert_eq!(result.effective.memory_mib, memory_mib);
+        assert_eq!(result.effective.window_width, window_width);
+        assert_eq!(result.effective.window_height, window_height);
+        assert!(result.effective.memory_bounds.contains("512"));
+        assert!(result.effective.memory_bounds.contains("16384"));
+        assert_eq!(result.effective.launch_mode, "Offline single player");
+    }
+}
+
+#[test]
+fn static_validation_reports_one_issue_per_out_of_range_field() {
+    let mut profile = validation_profile();
+    profile.memory_mib = 511;
+    profile.window_width = 319;
+    profile.window_height = 4321;
+    let result = validation::validate(&profile);
+    assert_eq!(result.state, validation::ValidationState::Invalid);
+    assert_eq!(result.issues.len(), 3);
+    let fields: Vec<_> = result.issues.iter().map(|issue| issue.field).collect();
+    assert_eq!(
+        fields,
+        vec![
+            validation::SettingField::MemoryMib,
+            validation::SettingField::WindowWidth,
+            validation::SettingField::WindowHeight,
+        ]
+    );
+    assert!(result.issues.iter().all(|issue| {
+        issue.severity == validation::Severity::Error
+            && !issue.effective.is_empty()
+            && !issue.remediation.is_empty()
+    }));
+    assert!(result.issues[0].reason.contains("512 to 16384 MiB"));
+    assert!(result.issues[1].reason.contains("320 to 7680"));
+    assert!(result.issues[2].reason.contains("240 to 4320"));
+}
+
+#[test]
+fn static_validation_refuses_unsafe_or_unnormalized_names() {
+    let long = "x".repeat(81);
+    for name in ["Bad\u{202e}Name", "A\nB", "", long.as_str()] {
+        let mut profile = validation_profile();
+        profile.name = name.into();
+        let result = validation::validate(&profile);
+        assert_eq!(result.state, validation::ValidationState::Invalid);
+        assert_eq!(result.issues.len(), 1);
+        assert_eq!(result.issues[0].field, validation::SettingField::Name);
+        assert!(!result.issues[0].selected.contains('\u{202e}'));
+    }
+    let mut spaced = validation_profile();
+    spaced.name = " padded ".into();
+    let result = validation::validate(&spaced);
+    assert_eq!(result.issues[0].field, validation::SettingField::Name);
+    assert!(result.issues[0].reason.contains("whitespace"));
+}
+
+#[test]
+fn static_validation_reports_pack_and_server_constraints_without_a_launch_claim() {
+    let mut packed = validation_profile();
+    packed.imported_pack = Some(review_pack());
+    let result = validation::validate(&packed);
+    assert_eq!(result.state, validation::ValidationState::Blocked);
+    assert_eq!(result.issues.len(), 1);
+    assert_eq!(
+        result.issues[0].field,
+        validation::SettingField::ImportedPack
+    );
+    assert_eq!(result.issues[0].severity, validation::Severity::Warning);
+    assert!(result.effective.launch_mode.contains("Imported pack"));
+    assert!(!result.issues[0].reason.contains("launchable"));
+
+    let mut bound = validation_profile();
+    bound.server_address = Some(ServerAddress::parse("play.example.org:25565").unwrap());
+    let result = validation::validate(&bound);
+    assert_eq!(result.state, validation::ValidationState::Blocked);
+    assert_eq!(
+        result.issues[0].field,
+        validation::SettingField::ServerBinding
+    );
+    assert!(result.effective.server_bound);
+    assert!(!result.issues[0].reason.contains("play.example.org"));
+}
+
+#[test]
+fn validation_issue_contract_is_camel_case_and_rejects_unknown_fields() {
+    let mut profile = validation_profile();
+    profile.memory_mib = 1;
+    let issue = validation::validate(&profile)
+        .issues
+        .into_iter()
+        .next()
+        .unwrap();
+    let mut json = serde_json::to_value(&issue).unwrap();
+    assert!(json.get("remediation").is_some());
+    assert!(json.get("field").is_some());
+    json["unexpected"] = json!(true);
+    assert!(serde_json::from_value::<validation::SettingIssue>(json).is_err());
+}

@@ -1,0 +1,52 @@
+---
+title: Browse local saves
+description: How Carbon Desktop lists the local saves of an instance, the launcher-only labels you can attach, and the destinations you can choose from.
+lifecycle: shipped
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+
+World browsing is read-only. Carbon lists the saves that already exist in an instance and records a launcher preference; it does not open, copy, rename, delete, or launch a world.
+
+## Where worlds appear
+
+The library's default **Worlds** presentation projects worlds from every saved instance. Each world's identity is the owning instance plus the exact save directory, not a display name or a path, so two worlds with the same name stay distinct.
+
+A world shows:
+
+- Its display name: the launcher label when one exists, otherwise the directory name.
+- The backing instance's name, Minecraft version, and optional loader.
+- Whether it is the instance's selected target.
+- A scan issue, when the save inventory could not be read completely.
+
+An explicit unavailable launch state is attached to every world. Direct world launch is not available until protected execution and confirmed world entry are qualified.
+
+Imported and server-bound instances are projected for inspection only. Their saves stay inside the imported instance, and server-bound instances keep their restricted join behaviour.
+
+## What the scan accepts
+
+Carbon lists only direct ordinary directories inside the instance's saves folder that contain an ordinary `level.dat` file. It refuses links and Windows reparse points, never follows them, and never parses `level.dat`.
+
+The scan is bounded at 4,096 entries. When it cannot inspect every entry, the launcher says so and locks local save selection while saved server destinations remain usable. Status text includes:
+
+- "Some local saves could not be checked safely. Refresh before choosing a local save."
+- "This instance has too many save directory entries to list safely."
+
+## Targets and labels
+
+**Targets…** opens an owned window. Choose a local save, choose a saved destination, or return to **No specific target**. Choosing updates only a launcher preference: it sends no server request, starts no process, and records no visit.
+
+**Label…** sets a launcher-only name of 1–80 characters. The chooser shows the directory alongside each custom label, so matching names remain distinguishable. Each instance supports up to 64 saved destinations and 64 custom save labels, and its stored preference file is limited to 256 KiB.
+
+When Carbon can confirm that a labelled save folder is absent, **Forget label** removes only the launcher label. A partial scan leaves the stored preference and labels intact.
+
+Updates use the shared profile lock and a revision check. If another window changes a destination, the chooser keeps your draft and reports: "Launch targets changed in another window. Refresh the list and try again."
+
+## One instance's preference at a time
+
+Each instance owns its target preferences. New profiles and independent clones begin with no saved destinations or chosen target. A saved server has its own identity, display name, and validated address; the chooser shows each address on its own line and offers **Copy server address** as the manual fallback.
+
+Copying an address is not a connection. Real Play, Join, last-played state, maps, thumbnails, and visit history remain separate.
+
+<SourceNote paths={['docs/instance-launch-targets.md', 'docs/worlds.md', 'crates/profiles/src/targets.rs']} />

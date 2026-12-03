@@ -353,6 +353,206 @@ fn malformed_source_rules_paths_aliases_and_oversize_are_refused() {
     assert!(plan.add_assets(dup.as_bytes()).is_err());
 }
 
+// Synthetic only: exercises Plan::version/add_assets contract shapes. These fixtures
+// do not validate real Mojang manifests, versions, or production downloads.
+#[test]
+fn synthetic_supported_version_plan_contract_and_negative_cases() {
+    let platform = fixture_platform();
+    let platform_label = platform.label();
+    let (os, _arch) = platform_label.split_once('-').unwrap();
+    for version in VanillaVersion::ALL {
+        let version_id = version.id();
+        let release_type = if version == VanillaVersion::Snapshot24w14a {
+            "snapshot"
+        } else {
+            "release"
+        };
+        let client = format!("client-{version_id}").into_bytes();
+        let library = format!("lib-{version_id}").into_bytes();
+        let native = format!("native-{version_id}").into_bytes();
+        let log = format!("log-{version_id}").into_bytes();
+        let asset = format!("asset-{version_id}").into_bytes();
+        let index = serde_json::to_vec(&json!({
+            "objects": {
+                "a/one": {"hash": digest(&asset), "size": asset.len()},
+                "b/two": {"hash": digest(&asset), "size": asset.len()}
+            }
+        }))
+        .unwrap();
+        let doc = json!({
+            "id": version_id,
+            "type": release_type,
+            "javaVersion": {"majorVersion": 17},
+            "downloads": {"client": file(&client, "client.jar", "data")},
+            "assetIndex": file(&index, "index", "index"),
+            "logging": {"client": {"file": file(&log, "client.xml", "data")}},
+            "libraries": [
+                {"downloads": {"artifact": file(&library, "com/example/lib/1/lib-1.jar", "library")}},
+                {
+                    "rules": [{"action": "allow", "os": {"name": os}}],
+                    "downloads": {
+                        "artifact": file(&library, "com/example/base/1/base-1.jar", "library"),
+                        "classifiers": {
+                            "native-64": file(&native, "com/example/native/1/native-1-native.jar", "library"),
+                            "native-32": file(&native, "com/example/native/1/native-1-native.jar", "library")
+                        }
+                    },
+                    "natives": {os: "native-${arch}"}
+                },
+                {
+                    "rules": [{"action": "allow", "os": {"name": "osx"}}],
+                    "downloads": {"artifact": file(b"mac-only", "com/example/mac/1/mac-1.jar", "library")}
+                }
+            ]
+        });
+        let raw = serde_json::to_vec(&doc).unwrap();
+        let info = PreparedVersion {
+            profile_id: Uuid::nil(),
+            version: version_id.to_owned(),
+            release_type: release_type.to_owned(),
+            java_major: 17,
+            client_bytes: client.len() as u64,
+            client_sha1: digest(&client),
+            asset_index_bytes: index.len() as u64,
+            library_count: 3,
+            metadata_sha1: digest(&raw),
+            origin: crate::Origin::Cache,
+        };
+
+        let mut plan = Plan::version(&info, &raw, platform).unwrap();
+        plan.add_assets(&index).unwrap();
+
+        let client_path = format!("versions/{version_id}/{version_id}.jar");
+        let lib_path = "libraries/com/example/lib/1/lib-1.jar";
+        let base_path = "libraries/com/example/base/1/base-1.jar";
+        let native_path = "libraries/com/example/native/1/native-1-native.jar";
+        let log_path = "assets/log_configs/client.xml";
+        let index_path = "assets/indexes/index.json";
+        let asset_hash = digest(&asset);
+        let asset_path = format!("assets/objects/{}/{asset_hash}", &asset_hash[..2]);
+
+        assert_eq!(plan.client_sha1, digest(&client), "{version_id}");
+        assert_eq!(plan.asset_index_id, "index", "{version_id}");
+        assert_eq!(plan.logging_path.as_deref(), Some(log_path), "{version_id}");
+        assert_eq!(plan.classpath, [lib_path, base_path], "{version_id}");
+        assert_eq!(plan.native_archives, [native_path], "{version_id}");
+        assert_eq!(
+            plan.paths.get(&client_path),
+            Some(&digest(&client)),
+            "{version_id}"
+        );
+        assert_eq!(
+            plan.paths.get(index_path),
+            Some(&digest(&index)),
+            "{version_id}"
+        );
+        assert_eq!(
+            plan.paths.get(log_path),
+            Some(&digest(&log)),
+            "{version_id}"
+        );
+        assert_eq!(
+            plan.paths.get(lib_path),
+            Some(&digest(&library)),
+            "{version_id}"
+        );
+        assert_eq!(
+            plan.paths.get(native_path),
+            Some(&digest(&native)),
+            "{version_id}"
+        );
+        assert_eq!(
+            plan.paths.get(&asset_path),
+            Some(&digest(&asset)),
+            "{version_id}"
+        );
+        assert!(
+            !plan
+                .paths
+                .contains_key("libraries/com/example/mac/1/mac-1.jar"),
+            "{version_id}"
+        );
+
+        let s = &plan.summary;
+        assert_eq!(s.version, version_id, "{version_id}");
+        assert_eq!(s.library_files, 3, "{version_id}");
+        assert_eq!(s.asset_objects, 1, "{version_id}");
+        assert_eq!(s.asset_names, 2, "{version_id}");
+        assert_eq!(s.logging_files, 1, "{version_id}");
+        assert_eq!(s.unique_files, 6, "{version_id}");
+        let expected_total = client.len() as u64
+            + index.len() as u64
+            + log.len() as u64
+            + library.len() as u64
+            + native.len() as u64
+            + asset.len() as u64;
+        assert_eq!(s.total_bytes, expected_total, "{version_id}");
+
+        // Negative cases per artifact class (synthetic, plan-level).
+        let mut bad_digest = doc.clone();
+        bad_digest["downloads"]["client"]["sha1"] = json!("not-a-sha1");
+        let err =
+            Plan::version(&info, &serde_json::to_vec(&bad_digest).unwrap(), platform).unwrap_err();
+        assert!(
+            err.contains("Unsupported Mojang object origin, size or digest."),
+            "{version_id} bad digest: {err}"
+        );
+
+        let mut conflicting_size_index: Value = serde_json::from_slice(&index).unwrap();
+        conflicting_size_index["objects"]["a/one"]["size"] = json!(asset.len() as u64 + 1);
+        let mut conflicting_size_plan = Plan::version(&info, &raw, platform).unwrap();
+        let err = conflicting_size_plan
+            .add_assets(&serde_json::to_vec(&conflicting_size_index).unwrap())
+            .unwrap_err();
+        assert!(
+            err.contains("Conflicting sizes for the same Mojang object digest."),
+            "{version_id} size mismatch/conflict: {err}"
+        );
+
+        let mut wrong_host = doc.clone();
+        wrong_host["assetIndex"]["url"] = json!(format!(
+            "https://example.invalid/v1/packages/{}/index.json",
+            digest(&index)
+        ));
+        let err =
+            Plan::version(&info, &serde_json::to_vec(&wrong_host).unwrap(), platform).unwrap_err();
+        assert!(
+            err.contains("Unsupported Mojang asset index or library count."),
+            "{version_id} wrong host: {err}"
+        );
+
+        let mut missing_classifier = doc.clone();
+        missing_classifier["libraries"][1]["downloads"]["classifiers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("native-64");
+        missing_classifier["libraries"][1]["downloads"]["classifiers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("native-32");
+        let err = Plan::version(
+            &info,
+            &serde_json::to_vec(&missing_classifier).unwrap(),
+            platform,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("missing a required native library classifier"),
+            "{version_id}: {err}"
+        );
+
+        let mut legacy_layout = Plan::version(&info, &raw, platform).unwrap();
+        let legacy_index = json!({
+            "objects": {"a/one": {"hash": digest(&asset), "size": asset.len()}},
+            "virtual": true
+        });
+        let err = legacy_layout
+            .add_assets(&serde_json::to_vec(&legacy_index).unwrap())
+            .unwrap_err();
+        assert!(err.contains("legacy asset layout"), "{version_id}: {err}");
+    }
+}
+
 fn create(root: &Path, version: VanillaVersion) -> Uuid {
     carbon_profiles::change(
         root,

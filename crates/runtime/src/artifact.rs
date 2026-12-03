@@ -31,10 +31,20 @@ impl Artifact {
 }
 
 pub(crate) fn artifact(major: u16) -> Option<&'static Artifact> {
-    if !cfg!(target_arch = "x86_64") {
+    artifact_for(major, std::env::consts::ARCH, std::env::consts::OS)
+}
+
+/// Pin lookup for an explicit architecture and OS pair.
+///
+/// `artifact` passes the compiled-in host triple here, so behaviour is
+/// unchanged. Splitting the table out lets tests prove that unsupported
+/// architectures, platforms and majors are refused without depending on the
+/// host that builds the crate.
+pub(crate) fn artifact_for(major: u16, arch: &str, os: &str) -> Option<&'static Artifact> {
+    if arch != "x86_64" {
         return None;
     }
-    match (major, std::env::consts::OS) {
+    match (major, os) {
         (17, "windows") => Some(&Artifact {
             release: "17.0.21.1+2",
             format: Format::Zip,

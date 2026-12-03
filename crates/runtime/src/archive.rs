@@ -340,7 +340,7 @@ impl Tree<'_> {
     }
 }
 
-fn safe_component(part: &str) -> bool {
+pub(crate) fn safe_component(part: &str) -> bool {
     if part.is_empty()
         || part.ends_with('.')
         || !part
@@ -357,7 +357,7 @@ fn safe_component(part: &str) -> bool {
         })
 }
 
-fn legal_link(path: &str, target: &str) -> Option<String> {
+pub(crate) fn legal_link(path: &str, target: &str) -> Option<String> {
     let mut parts = path.split('/');
     if parts.next()? != "legal" || parts.next()? == "java.base" {
         return None;

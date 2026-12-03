@@ -889,6 +889,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-catalog"
+version = "0.0.0"
+dependencies = [
+ "carbon-compat",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "carbon-compat"
+version = "0.0.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "carbon-desktop-gpui"
 version = "0.0.0"
 dependencies = [
@@ -928,6 +944,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-diagnostics"
+version = "0.0.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "carbon-isolation-probe"
 version = "0.0.0"
 dependencies = [
@@ -938,6 +961,7 @@ dependencies = [
 name = "carbon-pack"
 version = "0.0.0"
 dependencies = [
+ "carbon-compat",
  "carbon-profiles",
  "hex",
  "libc",
@@ -995,6 +1019,7 @@ dependencies = [
 name = "carbon-setup"
 version = "0.0.0"
 dependencies = [
+ "carbon-compat",
  "carbon-profiles",
  "carbon-runtime",
  "carbon-session",
@@ -1023,6 +1048,7 @@ version = "0.0.0"
 dependencies = [
  "carbon-profiles",
  "carbon-runtime",
+ "carbon-store",
  "hex",
  "libc",
  "reqwest",
