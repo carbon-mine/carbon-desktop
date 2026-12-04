@@ -22,6 +22,10 @@ profile, target, storage and pack anchors cited there still resolve at
 UI line is cited here. Every code anchor in this document is the re-verified
 one. `crates/profiles/src/world_ops.rs` is absent at `16d802c0`; the name is
 used here as the planned owner of the mutation service, not as existing code.
+`CDESK-47` is specified by [World backup and restore](world-backups.md) and
+[Per-instance run lease and backup publication](world-backup-lease.md). Those
+documents use their own `0ad4b79` code-anchor baseline; this document keeps
+`16d802c0` and links to them by section, not line.
 
 ## Scope
 
@@ -429,20 +433,24 @@ actually enters it.
 | No write into a live save | All staging is under the destination instance root outside `game/saves`; publish is a rename |
 | Path containment | Every archive entry is rejected before writing if it is absolute, drive-qualified, UNC, contains `..`, is a device name, or collides case-insensitively |
 | Bounds are refusals | Entry, per-file, total and expansion limits are checked before and during the write; over-limit never truncates |
-| Running or leased instance | Transfer refuses when the source or destination instance is running or holds a lease; reuse the lease concept in `crates/vanilla/src/game/view.rs:213-236` and the exclusive preparation lock at `:387-399`, plus the per-instance run reservation in [Protected sample run reservation](session-reservation.md) |
+| Running or leased instance | Transfer refuses when the source or destination instance is running or holds the per-instance lease. Use the exclusive `instance.lock` in [Per-instance run lease and backup publication](world-backup-lease.md); `view.lock` (`crates/vanilla/src/game/view.rs:213-236`, `:387-399`) only protects content. A busy lock is `lease-blocked`; a `run.json` record whose membership and drain cannot be proven is `recovery-required`, not `lease-blocked`. The sample reservation is a pattern, not a production lease. |
 | Shared content untouched | `game-files-v1` is never written, deduped or deleted by a world operation; see the shared-object row in [Data retention contract](retention.md) |
 | Folder and label integrity | No transfer writes `folders.json` or `targets-<id>.json`; folder membership and preferences survive copy, rename and replace |
 | Redaction | Receipts, errors, progress and accessibility text name instances, directories and counts only |
 | Conservative recovery | Only journal-recorded stage and quarantine names are removable; unrecognized data is preserved and reported |
 
-Concurrency: a transfer holds the shared profile lock while planning, journaling
-and publishing, and is serialized against profile and target writes
-(`crates/profiles/src/storage.rs:121`, `:350`). The same lock discipline already
-covers a multi-megabyte pack import, so a large copy blocking a library write is
-a known cost, not a new class of stall. If measurement shows the copy itself must
-run outside the lock, the publish step must revalidate the plan immediately
-before the rename; that change needs its own review because it widens the window
-between plan and publish.
+Concurrency: a transfer that touches one instance takes that `instance.lock`
+first, then the shared profile lock while planning, journaling and publishing,
+and is serialized against profile and target writes
+(`crates/profiles/src/storage.rs:121`, `:350`). A transfer between two instances
+takes both instance locks in ascending instance-UUID order before the profile
+lock and releases them in reverse; it never holds the higher UUID while waiting
+for the lower one. No path holds the profile lock while waiting for an instance
+lock. The same lock discipline already covers a multi-megabyte pack import, so a
+large copy blocking a library write is a known cost, not a new class of stall.
+If measurement shows the copy itself must run outside the lock, the publish step
+must revalidate the plan immediately before the rename; that change needs its own
+review because it widens the window between plan and publish.
 
 ## Separation from adjacent work
 

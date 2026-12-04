@@ -8,14 +8,20 @@ into a save directory only through an explicit, verified operation. It is a
 
 The plan this contract formalizes is the 2026-11-29 comment on
 [CDESK-47](https://carbonpanel.atlassian.net/browse/CDESK-47). Every code anchor
-below was re-verified with `git show`/`git grep` against local `origin/main`
-`172d3bc75c1c792735ef8d64e8f32bc2eca3a6ba`. No Rust, Cargo, CI or GPUI change is
-part of this slice. At that baseline `crates/profiles/src/world_backup.rs` and
-`crates/profiles/src/world_ops.rs` are absent; `world-backups-v1` appears in
-docs as a reserved/protected name, but no `world-backups-v1` implementation or
-app-owned runtime root exists in source. The service, its manifest and its UI
-are all planned, not implemented. Where behavior is not shipped, this document
-says so.
+below was re-verified with `git show`/`git grep` against `origin/main`
+`0ad4b79` (`CDESK-47: define bounded private world backup manifests (#223)`),
+the same CDESK-47 anchor baseline as [Per-instance run lease and backup
+publication](world-backup-lease.md). The non-manifest anchors in this document
+also resolve unchanged at `172d3bc`; `docs/worlds.md` keeps its own CDESK-46
+baseline and is linked by section. No Rust, Cargo, CI or GPUI change is part of
+this slice. At `0ad4b79` `crates/profiles/src/world_backup.rs` contains manifest,
+bound, validation and display types only; it never reads, creates, copies,
+publishes, lists or restores a backup or save directory and takes no lock.
+`crates/profiles/src/world_ops.rs` is absent. `world-backups-v1` appears in docs
+as a reserved/protected name, but no `world-backups-v1` implementation or
+app-owned runtime root exists in source. The service, its publisher, its lease
+and its UI are all planned, not implemented. Where behavior is not shipped, this
+document says so.
 
 Merged #186 (`a37e65c1cfdcf59a1431a1babd83d6b125c74b51`, in `172d3bc`) added
 store fixture path-containment and backup-atomicity invariants in
@@ -24,27 +30,30 @@ it does not implement the `world-backups-v1` world-backup service, add restore
 behavior, or change this contract.
 
 Related contracts: [Data retention contract](retention.md),
+[Worlds transfer](worlds.md), [Storage repair](storage-repair.md),
 [Local fixture storage](storage.md), [Personal vanilla profiles](profiles.md),
 [Protected sample run reservation](session-reservation.md),
+[Per-instance run lease and backup publication](world-backup-lease.md),
 [Discovery launcher matrix](discovery/README.md).
 
 ## Status and ownership
 
-| Layer | Owner at `172d3bc` | Mutation | Evidence |
+| Layer | Owner at `0ad4b79` | Mutation | Evidence |
 | --- | --- | --- | --- |
 | World projection | `carbon_profiles::world_library` (`crates/profiles/src/library.rs:196`) over `world_snapshot` (`crates/profiles/src/targets.rs:464`) | None. Reads only. | "Nothing in this module moves, copies, deletes or reinterprets user data" (`crates/profiles/src/library.rs:5`) |
 | Save inventory | `inventory` / `inspect` (`crates/profiles/src/targets.rs:99`, `:163`) | None. Bounded, link-refusing scan. | `level.dat` presence check at `crates/profiles/src/targets.rs:139` |
 | Shared profile lock and journal publish | `storage::open`, `import`, `recover_import`, `publish` (`crates/profiles/src/storage.rs:121`, `:206`, `:263`, `:350`) | Writes app-owned index/stage files under lock | Stage/sync/rename at `crates/profiles/src/storage.rs:243`; conservative recovery at `:285` |
 | Installed-view lease | `prepare_instance_view`, `lease_installed_view` (`crates/vanilla/src/game/view.rs:187`, `:213`) | Cooperative lock on `view.lock` (`:229`) | Content lease row in [retention.md](retention.md#data-class-inventory) |
-| World backup service | **Absent at `172d3bc`** | Planned: `world_backup.rs` using `WorldId` | CDESK-47 comment `12949` |
-| Backup/restore UI | **Absent at `172d3bc`** | Planned: minimal "Create restore point" and restore chooser | Queued behind the service |
+| World backup service | **Absent at `0ad4b79`** | Planned: service over the existing `world_backup.rs` types, using `WorldId` | CDESK-47 comment `12949` |
+| Backup/restore UI | **Absent at `0ad4b79`** | Planned: minimal "Create restore point" and restore chooser | Queued behind the service |
 
-Related contract docs on this baseline include `docs/worlds.md` (CDESK-46
-transfer contract) and `docs/storage-repair.md` (CDESK-51 repair/reclaim
-contract). Their clauses are summarized here where relevant; line numbers from
-those files are not claimed as `172d3bc` anchors unless listed in the anchor
-index. `docs/discovery/library-modes-worlds.md:90` on this baseline lists
-CDESK-46 as browse/transfer and CDESK-47 as backup/restore.
+Related contract docs include `docs/worlds.md` (CDESK-46 transfer contract, at
+its own baseline), `docs/storage-repair.md` (CDESK-51 repair/reclaim contract)
+and `docs/world-backup-lease.md` (the CDESK-47 per-instance lease and
+reserve-and-commit design, at the same `0ad4b79` baseline). Their clauses are
+summarized here where relevant; line numbers from `docs/worlds.md` are not
+claimed as `0ad4b79` anchors unless listed in the anchor index. `docs/discovery/library-modes-worlds.md:90` on this baseline
+lists CDESK-46 as browse/transfer and CDESK-47 as backup/restore.
 
 ## Scope
 
@@ -52,13 +61,15 @@ CDESK-46 as browse/transfer and CDESK-47 as backup/restore.
 
 - The reserved `world-backups-v1` root, its identity layout and manifest fields.
 - `create`, `list` and `verify` semantics for immutable backup snapshots: publish
-  a backup, report manifests/integrity, and re-check a backup without mutating
-  the source save.
-- Stage / fsync / rename / verify / quarantine / rollback discipline for backup
-  publication, shared with world transfers where the code can be common.
+  a backup, report manifests and structural state, and re-check a backup without
+  mutating the source save.
+- Reserve / fsync / manifest-last / verify / conservative recovery for backup
+  publication. Bounded copy, hashing and verification may be shared with world
+  transfers, but the publish step differs and stays separate.
 - `create` safety preflight: refuse when the instance is archived/being removed
-  or when a content lease or run cannot be ruled out; take no write into a live
-  save.
+  or when a run cannot be ruled out by the per-instance lease in
+  [Per-instance run lease and backup publication](world-backup-lease.md); take
+  no write into a live save.
 - Integrity states, redaction, bounds and a synthetic verification matrix.
 
 **Unresolved live-save lease/restore scope**
@@ -89,6 +100,18 @@ CDESK-46 as browse/transfer and CDESK-47 as backup/restore.
 - Deleting a backup through any other flow; profile-shaped archive export
   (CDESK-45); instance removal (CDESK-31) and retention modes (CDESK-48).
 
+**Writable implementation gate**
+
+Nothing here unblocks a writable implementation. The contract below is a
+process-crash contract; it makes no power-loss or platform-durability claim.
+`create` stays blocked until the persist/durability evidence in [Per-instance
+run lease and backup publication](world-backup-lease.md#what-must-land-before-a-writable-service)
+(G15) is recorded: the no-replace file-persist behavior, Unix parent-directory
+sync, and Windows name durability. Until a membership/drain witness exists,
+`create` refuses every `run.json` record rather than retiring it. `list` and
+`verify` are read-only and are not gated by G15; `create` and `restore` are.
+Synthetic tests do not substitute for that evidence.
+
 ## Reserved root and identity
 
 The backup service owns one reserved root under the app-owned library/data root:
@@ -100,8 +123,9 @@ world-backups-v1/<instance UUID>/<SHA-256 of save directory>/<backup ID>/
 - `<instance UUID>` is the backing instance; `<SHA-256 of save directory>` is the
   hex digest of the exact save directory name, so two instances with the same
   folder label never collide and no display label is reinterpreted as a path.
-- `<backup ID>` is a fresh, unique identifier allocated with `create_new`
-  semantics. A duplicate ID is a refusal, not an overwrite.
+- `<backup ID>` is a fresh, unique identifier reserved with `create_dir`
+  no-replace semantics. A duplicate ID is a refusal, not an overwrite. The
+  reserved directory is the stage; there is no second stage directory to rename.
 - The keyed identity of the backed-up world remains `WorldId { instance,
   directory }` (`crates/profiles/src/library.rs:44`): the exact save directory,
   not a label and not a path. There is no second world identity.
@@ -179,9 +203,9 @@ A change to any bound is a contract change requiring its own review.
 
 ## Operations
 
-All operations are named operations called by the UI. No operation accepts a raw
-source path; the world is named by `WorldId`, the instance by UUID, and the
-service resolves paths itself. The agreed non-restoring initial slice covers
+All user-facing operations are named operations called by the UI. No operation
+accepts a raw source path; the world is named by `WorldId`, the instance by
+UUID, and the service resolves paths itself. The agreed non-restoring initial slice covers
 `create`, `list` and `verify`; `restore` and live-save lease/publish
 coordination are described here as unresolved scope, not as shipped or agreed
 initial implementation behavior.
@@ -189,55 +213,83 @@ initial implementation behavior.
 | Operation | Input | Effect |
 | --- | --- | --- |
 | `create` | `WorldId`, optional custom label for the restore point | Publishes a new immutable backup and its manifest; source unchanged; the recorded display label uses the custom label when safe, otherwise the exact save directory name when safe, otherwise the fixed neutral fallback `World backup`; the exact save directory name remains private folder identity, not a display or public report default when unsafe |
-| `list` | `WorldId` | Reads manifests and reports recorded display label, size, date, recorded version/loader and integrity state, including issues; public/shared output never exposes an unsafe canonical folder/relative name |
+| `list` | `WorldId` | Reads manifests and reports recorded display label, size, date, recorded version/loader and structural state, including issues; public/shared output never exposes an unsafe canonical folder/relative name |
 | `restore` | `WorldId`, backup ID, destination mode | **Unresolved live-save lease/restore scope.** Publishes a new save directory or an exact-match in-place replacement; backup never deleted |
-| `verify` | backup ID or restore journal | Re-checks the published tree or backup against its manifest |
+| `verify` | backup ID | Read-only; re-checks the published tree against its manifest; takes no lease and never mutates a journal or reservation |
+
+Journal recovery is a separate internal step performed under `instance.lock`;
+`list` and `verify` never clear a journal or remove a reservation. See the
+lease-held recovery rules in [Per-instance run lease and backup
+publication](world-backup-lease.md#lease-held-journal-recovery).
 
 ### `create`
 
 The source is exactly `instances-v1/<instance UUID>/game/saves/<save directory>`.
 
-1. **Plan.** Under the shared profile lock (`crates/profiles/src/storage.rs:121`),
-   resolve and check the instance, `game` and `saves` as ordinary directories.
-   Run the existing bounded inventory (`crates/profiles/src/targets.rs:99`): an
-   absent saves directory is empty, an incomplete scan is a refusal, and
-   `level.dat` is checked for presence as an ordinary file only
-   (`crates/profiles/src/targets.rs:139`). Compute entry and byte counts; refuse
-   over a bound.
-2. **Preflight safety.** Refuse if the instance is archived or being removed
-   (CDESK-31), or if a content lease or run cannot be ruled out (see
-   [Safety invariants](#safety-invariants)). Take an exclusive per-instance
-   mutation lease for the snapshot.
-3. **Journal.** Record the operation id, instance, exact save directory,
-   allocated backup ID, stage name and plan counts *before* writing content,
-   following the `import` journal precedent at
-   `crates/profiles/src/storage.rs:206`. Names and counts only; no absolute
-   path, file list or secret.
-4. **Stage.** Create a fresh dot-prefixed stage **under `world-backups-v1`**, on
-   the same volume as the final backup, never inside `game/saves` or a live save.
-   An existing reserved name is a refusal, not a reuse.
+1. **Lease.** Take the exclusive `instance.lock` defined in [Per-instance run
+   lease and backup publication](world-backup-lease.md) first, for the snapshot,
+   journal, publish and recovery. Do not acquire it while holding the profile
+   lock; if the caller already holds the profile lock, release it and retry.
+2. **Plan and preflight.** Refuse if the instance is archived or being removed
+   (CDESK-31), or if a run cannot be ruled out (see
+   [Safety invariants](#safety-invariants)). Then, under the shared profile lock
+   (`crates/profiles/src/storage.rs:121`), resolve and check the instance, `game`
+   and `saves` as ordinary directories. Run the existing bounded inventory
+   (`crates/profiles/src/targets.rs:99`): an absent saves directory is empty, an
+   incomplete scan is a refusal, and `level.dat` is checked for presence as an
+   ordinary file only (`crates/profiles/src/targets.rs:139`). That inventory
+   lists direct save directories; it is not a recursive tree walker. Compute
+   entry and byte counts with a bounded recursive walker over the selected world,
+   refusing links, reparse points, special files and any over-limit result before
+   writing.
+3. **Journal.** Publish a no-clobber journal *before* reserving or writing
+   content: create and validate `world-backups-v1/<instance>/journals/` as an
+   ordinary directory, write bounded bytes to a temporary file there, sync the
+   file, `persist_noclobber` it to `<operation id>.json`, then sync
+   `journals/` on Unix. The journal records the operation id, instance, exact
+   save directory, allocated backup ID, reserved directory name and plan counts.
+   Names and counts only; no absolute path, file list or secret.
+   `persist_noclobber` is a same-directory file no-clobber step, not a directory
+   reservation and not a universal atomic-or-durable publish; see
+   [Durability boundary](#durability-boundary).
+4. **Reserve.** Create the final
+   `world-backups-v1/<instance>/<save hash>/<backup ID>/` directory with
+   `create_dir`, never inside `game/saves` or a live save. `EEXIST` is a
+   refusal, not a reuse. The reserved directory is the stage; there is no second
+   directory and no directory rename. Create `tree/` inside it for the copied
+   world so a source `manifest.json` cannot collide with the app-owned manifest.
 5. **Copy and hash.** Walk with `symlink_metadata` only. Copy ordinary files and
-   directories, refuse links, Windows reparse points and special files, enforce
-   the file and byte ceilings, and hash each file while copying. Never open a
-   source file for write.
-6. **fsync.** Sync every file, then every stage directory from deepest upward,
-   then the stage itself (`crates/profiles/src/storage.rs:51`, `:243`).
-7. **Verify the stage.** Recheck the tree against the plan and the digests, then
-   write and sync the manifest, then fsync the stage directory so the manifest
-   entry is durable before publish. A failure removes only the recorded stage.
-8. **Publish.** Rename the stage to the final `BACKUP_ID` directory with a
-   same-volume rename and sync the parent (`crates/profiles/src/storage.rs:350`).
-   Clear the journal only after the published backup verifies.
+   directories into `tree/`, refuse links, Windows reparse points and special
+   files, enforce the file and byte ceilings, and hash each file while copying.
+   Never open a source file for write.
+6. **fsync.** Sync every file, then every directory bottom-up, then `tree/` and
+   the reserved directory (`crates/profiles/src/storage.rs:51`, `:243`).
+7. **Verify the staged tree.** Recheck `tree/` against the plan and the digests.
+   A failure removes only the journal-recorded reservation.
+8. **Commit the manifest last.** Write `manifest.next` with `create_new`, sync
+   it, publish it to `manifest.json` with the same no-clobber file persist used
+   for the journal, then sync the reserved directory on Unix. An existing
+   `manifest.json` is a refusal, not an overwrite. The manifest is the last
+   artifact written and is the commit marker; this is a file no-clobber
+   operation, not a directory rename or a directory no-replace claim, and it
+   does not by itself prove power-loss durability. Re-read the manifest and
+   re-hash `tree/`; clear the journal only after that verification succeeds.
 
-A failed `create` leaves a stage only: no manifest is published and the source
-is untouched. Cleanup is retryable and removes only journal-recorded names.
+A failed `create` leaves at most a journal-recorded reservation: no manifest is
+committed and the source is untouched. Cleanup is retryable, lease-held and
+removes only journal-recorded names. An ambiguous reservation is preserved.
 
 ### `list`
 
 `list` reads manifests for one `WorldId` and reports the recorded display label,
-size, creation date, recorded version and loader, and an integrity state:
-`verified`, `missing`, `damaged`/incomplete, `published-unverified`
-(post-rename recovery), `unverified` (compatibility), or `lease-blocked`.
+size, creation date, recorded version and loader, and a structural state:
+`present`, `incomplete` (no committed manifest), or `damaged`/unreadable. A
+restore compatibility state (`ready`/`unverified`) is separate from that
+structural state. `list` takes no `instance.lock`, so it reports no
+`lease-blocked` state; that outcome belongs to `create` and `restore`. `list`
+does not re-hash the tree, so it never claims byte-level `verified`; `verify`
+supplies that evidence and is read-only. A backup exists only when
+`manifest.json` is present and valid.
 Public/shared output identifies the save by the recorded display label or neutral
 redaction; it must not expose an unsafe canonical folder or relative name. A
 missing, corrupt or incomplete backup is shown as an issue and is **preserved**,
@@ -292,39 +344,61 @@ profile edit, and it must not mutate any save bytes itself.
 
 ## Stage, fsync, rename, quarantine, rollback
 
-The backup service and the CDESK-46 transfer service may share one staging and
-verification helper so the crash-safety code exists once, but the product
-semantics stay separate: a transfer produces a second live world, while a
-backup produces a restorable copy that is not listed as a world until a restore
-publishes it. The discipline mirrors `stage_import`/`recover_import`
+The backup service and the CDESK-46 transfer service may share one bounded
+copy/hash/verify helper, but their publish steps differ: a transfer renames a
+stage into a live namespace, while a backup reserves its final directory and
+commits with a manifest. The product semantics stay separate: a transfer
+produces a second live world, while a backup produces a restorable copy that is
+not listed as a world until a restore publishes it. The conservative recovery
+discipline mirrors `stage_import`/`recover_import`
 (`crates/profiles/src/storage.rs:243`, `:263`).
+
+### Durability boundary
+
+The publication sequence is ordered for process-crash recovery, not for
+power-loss durability. `persist_noclobber` guarantees that an existing
+destination name is not replaced; it does not guarantee a universal
+atomic-and-durable publish. In the locked `tempfile` 3.27, Linux uses
+`renameat2(RENAME_NOREPLACE)` and macOS uses the equivalent
+`renameatx_np(RENAME_EXCL)` where the kernel and filesystem support it;
+otherwise it falls back to `link` then `unlink`. Windows uses `MoveFileExW`
+without replace. On Unix, durability requires a successful parent-directory sync; a
+filesystem that does not honor directory fsync has no proven durability here.
+On Windows Carbon has no reviewed primitive that proves the name binding
+survives power loss. A crash between a successful persist and the parent sync
+can therefore leave a name that is visible now but absent after a power loss.
+This contract claims only that a process crash at a recorded step leaves a
+resolvable journal and either no committed manifest or a complete one; it does
+not claim that a committed backup survives power loss.
 
 | Failure point | Recovery |
 | --- | --- |
-| Before the journal is published | Nothing written; no stage, no visible change |
-| During stage, fsync, copy or hash | Remove only the recorded stage; source untouched |
+| Before the journal is published | Nothing written; no reservation or stage, no visible change |
+| During reserve, fsync, copy or hash | Remove only the journal-recorded reservation or stage; source untouched |
 | Duplicate ID, traversal/alias input, reparse point, over-limit or read-only source | Fail closed before any publish; no manifest |
-| During the in-place rename sequence | Keep the journal; restore the `.pre-restore` tree if the staged tree is not valid |
-| After publish, before receipt | Verify the published tree. If valid, finish the journal and report a completed operation. If the tree is published but cannot be verified, distinguish it as `published-unverified` (post-rename recovery): preserve the published backup and journal, report the issue, and delete no backup data |
+| During the in-place rename sequence (restore only) | Keep the journal; restore the `.pre-restore` tree if the staged tree is not valid |
+| After manifest commit, before receipt | Verify the committed backup. If valid, finish the journal and report a completed operation. If the committed tree cannot be verified, preserve the backup, manifest and journal, report the issue, and delete no backup data |
 | Damaged or inconsistent manifest/journal | Preserve everything and report; never guess which side is authoritative |
 
 Rollback never deletes an unrecognized directory. Only exact journal-recorded
-stage and `.pre-restore` names are removable, following the conservative rule at
-`crates/profiles/src/storage.rs:285`. A lost result is resolved by reloading the
-library before retrying, not by guessing.
+reservation, stage and `.pre-restore` names are removable, following the
+conservative rule at `crates/profiles/src/storage.rs:285`. If ownership or shape
+cannot be proven, preserve the entry and report it. A lost result is resolved by
+reloading the library before retrying, not by guessing.
 
 ## Safety invariants
 
 | Invariant | Enforcement |
 | --- | --- |
-| Active lease/run refusal | Refuse `create` and `restore` when a content lease or running game/process tree may still use the save. Reuse the installed-view lease (`crates/vanilla/src/game/view.rs:213`, `:229`) and the per-instance run reservation ([session-reservation.md](session-reservation.md)). Never terminate a game or break a lock. This extends the retention rule at `docs/retention.md:58`. |
-| Exclusive per-instance mutation | Hold an exclusive per-instance mutation lease for the snapshot and publish; serialize against profile/target writes through the shared lock (`crates/profiles/src/storage.rs:121`, `:350`). A lease that cannot be excluded refuses the operation. |
-| No write into a live save | `create` only reads the source; all staging is under `world-backups-v1`. Restore stages outside `game/saves` and publishes by rename. |
+| Active lease/run refusal | Refuse `create` and `restore` when a run may still use the save. Use the exclusive `instance.lock` and the `run.json` membership-and-drain fence defined in [Per-instance run lease and backup publication](world-backup-lease.md); the installed-view `view.lock` is not a save lease (`crates/vanilla/src/game/view.rs:155`). A busy lock is `lease-blocked`. A record whose membership or drain cannot be proven is `recovery-required` (verification unable), never `lease-blocked`. Never terminate a game or break a lock. This extends the retention rule at `docs/retention.md:58`. |
+| Exclusive per-instance mutation | Take `instance.lock` before the shared profile lock (`crates/profiles/src/storage.rs:121`, `:350`) and before `view.lock`; a single-instance operation holds only that one. A multi-instance operation takes all of its instance locks in ascending instance-UUID order and never holds a higher UUID while waiting for a lower one. A lease that cannot be excluded refuses the operation. |
+| No write into a live save | `create` only reads the source; its reservation is under `world-backups-v1`. Restore stages outside `game/saves` and publishes by rename. |
+| Preserve on ambiguity | If a journal, reservation, manifest or directory shape cannot be proven to be the app-owned one, preserve it and report; never delete or overwrite it. |
 | No link or reparse follow | `symlink_metadata` plus the shared `ordinary` predicate (`crates/profiles/src/storage.rs:18`, `:29`, `:40`) in enumeration, copy, verification and restore. Refuse links, junctions, reparse points and special files; see `docs/retention.md:59`. |
 | Source and backup preservation | A failed create never touches the source; a failed restore leaves the original untouched; no flow deletes a backup. |
 | Redaction | Local private records (manifests and journals) may retain canonical private identity needed for verification/restore: instance UUID, exact save directory name, and exact per-file relative paths. Those canonical names are not display text and may themselves resemble a path, credential or endpoint; recorded display text is checked only by the conservative marker heuristic under Manifest, which is not a general sanitizer. Public/shared outputs (reports, receipts, progress, errors, logs, accessibility text, and UI defaults) expose only safe fields: instance identity as permitted by existing policy, counts, dates, sizes, hashes/digests where appropriate, recorded version/loader, and the recorded display label. The local summary's instance UUID, exact creation time and directory-derived label remain local metadata and need a separate privacy decision before shared or off-device use. When a canonical folder/relative name is unsafe, public/shared outputs must use neutral redaction or the recorded display label and must never fall back to the unsafe canonical name; the unsafe case is refused or redacted without mutating, renaming, quarantining, or deleting the save/backup or destroying restore identity. See `docs/retention.md:61`. |
 | No second identity | Reuse `WorldId` (`crates/profiles/src/library.rs:44`); do not invent a parallel world key or parse `level.dat`. |
-| Platform honesty | Lease and lock behavior differs across Windows, Linux and macOS. No platform-specific claim is made until it is natively verified; see `docs/retention.md:62`. |
+| Platform honesty | Lease and lock behavior differs across Windows, Linux and macOS. The no-replace file persist, Unix parent-directory sync, Windows durable name binding, and membership/drain witness are not proven until natively verified; see [Platform honesty](world-backup-lease.md#platform-honesty). No power-loss guarantee is made. See `docs/retention.md:62`. |
 
 ## Separation from adjacent work
 
@@ -347,14 +421,14 @@ results; this slice runs no Cargo command.
 | Case | Assertion |
 | --- | --- |
 | Create | Synthetic `level.dat` plus nested region files: manifest and copied bytes match; source tree is byte-identical |
-| List across restart | Manifests survive a reopen; size, date, version, loader and integrity are reported |
+| List across restart | Manifests survive a reopen; size, date, version, loader and structural state are reported |
 | Restore as copy | New world is byte-identical; original and backup untouched; new `WorldId` |
 | Exact-match replace | In-place replace succeeds; injected failure leaves the original and the `.pre-restore` tree recoverable |
 | `unverified` delta | Different version or loader is copy-only; in-place replace is refused |
 | Pre-change prompt | Version edit with saves offers a backup; cancel and explicit no-backup paths do not mutate data |
-| Failure per stage | Disk full, read-only source, locked file, partial copy and injected rename/verify failure leave a resolvable journal |
+| Failure per stage | Disk full, read-only source, locked file, partial copy and injected persist/verify failure leave a resolvable journal |
 | Unsafe input | Missing/incomplete scan, corrupt manifest, duplicate ID, link/reparse, traversal or alias input is refused or isolated; no foreign file changes |
-| Lease/run canary | A second instance or leased/running world is isolated; no cross-instance writes |
+| Lease/run canary | A second instance or leased/running world is isolated; a busy lease reports `lease-blocked`, an unprovable record reports `recovery-required`, and no cross-instance writes occur |
 | Redaction | Private manifests retain identity, per-file paths and digests for verification. Local manifest summaries and UI omit those separate private fields and never fall back to an unsafe name. Logs and shared receipts use neutral redaction. The marker check is not a general sanitizer. |
 
 The eventual Rust verification belongs in the backup service's own test module
@@ -367,10 +441,14 @@ separately.
 
 ## Anchor index
 
-All anchors re-verified at local `origin/main` `172d3bc75c1c792735ef8d64e8f32bc2eca3a6ba`.
+All code anchors re-verified at `origin/main` `0ad4b79`; the non-manifest
+anchors also resolve at `172d3bc`. Companion document references are by section.
 
 | Anchor | What it establishes |
 | --- | --- |
+| `crates/profiles/src/world_backup.rs:5` | Manifest module is pure data; it takes no lock and touches no backup |
+| `crates/profiles/src/world_backup.rs:50` | Manifest and backup bounds |
+| `crates/profiles/src/world_backup.rs:112` | `BackupManifest` |
 | `crates/profiles/src/library.rs:5` | Projection moves, copies, deletes and reinterprets nothing |
 | `crates/profiles/src/library.rs:44` | `WorldId { instance, directory }`; the single world identity |
 | `crates/profiles/src/library.rs:90` | `WorldLaunch::Unavailable` |
@@ -388,7 +466,7 @@ All anchors re-verified at local `origin/main` `172d3bc75c1c792735ef8d64e8f32bc2
 | `crates/profiles/src/storage.rs:243` | Stage, sync, rename publish sequence |
 | `crates/profiles/src/storage.rs:263` | `recover_import` journal recovery |
 | `crates/profiles/src/storage.rs:285` | Only journal-recorded names are removable |
-| `crates/profiles/src/storage.rs:350` | Bounded, synced, atomic `publish` |
+| `crates/profiles/src/storage.rs:350` | Bounded, synced file `publish` sequence |
 | `crates/vanilla/src/game/view.rs:213` | Installed-view lease |
 | `crates/vanilla/src/game/view.rs:229` | `view.lock` lease path |
 | `docs/retention.md:14` | `game/` is preserved player data |
@@ -401,8 +479,8 @@ All anchors re-verified at local `origin/main` `172d3bc75c1c792735ef8d64e8f32bc2
 Re-verify before relying on an anchor:
 
 ```sh
-git show 172d3bc:crates/profiles/src/storage.rs | sed -n '243,260p'
-git grep -n "world-backups-v1" 172d3bc -- .
+git show 0ad4b79:crates/profiles/src/storage.rs | sed -n '243,260p'
+git grep -n "world-backups-v1" 0ad4b79 -- .
 ```
 
 At this baseline the second command reports doc references to the reserved
