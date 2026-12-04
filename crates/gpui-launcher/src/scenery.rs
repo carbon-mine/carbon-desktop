@@ -462,6 +462,118 @@ fn after_present(step: usize, due: Instant, now: Instant, period: Duration) -> (
     )
 }
 
+/// Why Home scenery is not decoding. Keeping the reason named makes every
+/// suspension explicit at the view boundary instead of collapsing it into one
+/// boolean that cannot distinguish a pause from a hidden window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SuspendReason {
+    Hidden,
+    Minimized,
+    Popup,
+    ReducedMotion,
+    Paused,
+    PersonalWorld,
+}
+
+impl SuspendReason {
+    pub const ALL: [Self; 6] = [
+        Self::Hidden,
+        Self::Minimized,
+        Self::Popup,
+        Self::ReducedMotion,
+        Self::Paused,
+        Self::PersonalWorld,
+    ];
+}
+
+/// The single playback state applied to a `SceneView`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaybackState {
+    Playing,
+    Suspended(SuspendReason),
+}
+
+impl PlaybackState {
+    pub fn is_playing(self) -> bool {
+        matches!(self, Self::Playing)
+    }
+
+    /// A suspended view must not retain a packaged movie reader or its queued
+    /// frames. A retained reader is only valid while visible playback continues.
+    fn releases_reader(self) -> bool {
+        !self.is_playing()
+    }
+
+    /// Still posters may load while Home is visible but not animating. Hidden
+    /// and minimized windows do not start new image work.
+    fn decodes_poster(self) -> bool {
+        !matches!(
+            self,
+            Self::Suspended(SuspendReason::Hidden | SuspendReason::Minimized)
+        )
+    }
+}
+
+/// Which parts of a `SceneView` transition changed. Combining both lets a
+/// rotation that lands on a suspension schedule one decode for the final state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SceneTransition {
+    landscape: bool,
+    playback: bool,
+}
+
+impl SceneTransition {
+    fn between(
+        current: (Landscape, PlaybackState),
+        next: (Landscape, PlaybackState),
+    ) -> Option<Self> {
+        let landscape = current.0 != next.0;
+        let playback = current.1 != next.1;
+        (landscape || playback).then_some(Self {
+            landscape,
+            playback,
+        })
+    }
+}
+
+/// How much of the one allowed packaged-decode retry remains. A timeout shows
+/// the poster and retries once; a second timeout keeps bundled playback until a
+/// deliberate visibility or scene transition starts a fresh budget. This
+/// prevents a pathological frame from re-decoding forever while still treating
+/// a single blocked decode as transient.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TimeoutRetry {
+    #[default]
+    Ready,
+    Retried,
+    Exhausted,
+}
+
+impl TimeoutRetry {
+    /// Consumes a retry. Returns `false` once the bound is reached, including
+    /// on every later call, so a fallback state cannot oscillate.
+    fn retry(&mut self) -> bool {
+        match self {
+            Self::Ready => {
+                *self = Self::Retried;
+                true
+            }
+            Self::Retried | Self::Exhausted => {
+                *self = Self::Exhausted;
+                false
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::Ready;
+    }
+
+    fn exhausted(self) -> bool {
+        matches!(self, Self::Exhausted)
+    }
+}
+
 #[derive(Default)]
 struct Decoded {
     image: Option<Arc<RenderImage>>,
@@ -470,6 +582,8 @@ struct Decoded {
     video_failed: bool,
     movie: Option<motion::Reader>,
     movie_failed: bool,
+    cancelled: bool,
+    timed_out: bool,
 }
 
 pub struct SceneView {
@@ -478,6 +592,7 @@ pub struct SceneView {
     decoder_cancel: review_video::Cancellation,
     video_failed: bool,
     movie: Option<motion::Reader>,
+    movie_cancel: motion::Cancellation,
     movie_failed: bool,
     image: Option<Arc<RenderImage>>,
     blurred: Option<Arc<RenderImage>>,
@@ -489,7 +604,8 @@ pub struct SceneView {
     poster_pending: bool,
     interrupt: Option<hi_res::Interrupt>,
     next_due: Option<Instant>,
-    playing: bool,
+    state: PlaybackState,
+    timeout_retry: TimeoutRetry,
     busy: bool,
     motion_failed: bool,
     poster_failed: bool,
@@ -497,9 +613,16 @@ pub struct SceneView {
 }
 
 impl SceneView {
-    pub fn new(landscape: Landscape, initial_viewport: (u32, u32), cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        landscape: Landscape,
+        initial_viewport: (u32, u32),
+        state: PlaybackState,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.on_release(|view, app| {
             view.decoder_cancel.cancel();
+            view.movie_cancel.cancel();
+            view.movie.take();
             retire(view.image.take(), app);
             retire(view.blurred.take(), app);
         })
@@ -510,6 +633,7 @@ impl SceneView {
             decoder_cancel: Default::default(),
             video_failed: false,
             movie: None,
+            movie_cancel: Default::default(),
             movie_failed: false,
             image: None,
             blurred: None,
@@ -519,7 +643,8 @@ impl SceneView {
             poster_pending: true,
             interrupt: None,
             next_due: None,
-            playing: false,
+            state,
+            timeout_retry: TimeoutRetry::Ready,
             busy: false,
             motion_failed: false,
             poster_failed: false,
@@ -544,36 +669,58 @@ impl SceneView {
         self.shown
     }
     pub fn set_landscape(&mut self, landscape: Landscape, cx: &mut Context<Self>) {
-        if self.landscape == landscape {
-            return;
-        }
-        self.interrupt.take();
-        self.generation = self.generation.wrapping_add(1);
-        std::mem::take(&mut self.decoder_cancel).cancel();
-        self.video.take();
-        self.video_failed = false;
-        self.movie.take();
-        self.movie_failed = false;
-        self.landscape = landscape;
-        self.motion_failed = false;
-        self.poster_failed = false;
-        self.step = 0;
-        self.next_due = None;
-        self.poster_pending = true;
-        self.schedule(cx);
-        cx.notify();
+        self.set_landscape_and_playback(landscape, self.state, cx);
     }
-    pub fn set_playing(&mut self, playing: bool, cx: &mut Context<Self>) {
-        if self.playing == playing {
+    /// Apply a named lifecycle state. Every transition retires the previous
+    /// generation immediately; a decode that was already in flight then drops
+    /// its reader, image and queue instead of publishing them into the view.
+    pub fn set_playback(&mut self, state: PlaybackState, cx: &mut Context<Self>) {
+        self.set_landscape_and_playback(self.landscape, state, cx);
+    }
+    /// Apply a landscape and playback state as one transition. A rotation that
+    /// coincides with a suspension schedules the new poster under the final
+    /// state instead of starting a decode that the suspension immediately
+    /// cancels.
+    pub fn set_landscape_and_playback(
+        &mut self,
+        landscape: Landscape,
+        state: PlaybackState,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(change) =
+            SceneTransition::between((self.landscape, self.state), (landscape, state))
+        else {
             return;
-        }
+        };
         self.interrupt.take();
         self.generation = self.generation.wrapping_add(1);
         std::mem::take(&mut self.decoder_cancel).cancel();
+        std::mem::take(&mut self.movie_cancel).cancel();
         self.video.take();
-        self.playing = playing;
+        if change.landscape {
+            self.video_failed = false;
+            self.movie.take();
+            self.movie_failed = false;
+            self.landscape = landscape;
+            self.motion_failed = false;
+            self.poster_failed = false;
+            self.step = 0;
+            self.poster_pending = true;
+        }
+        if change.playback {
+            self.state = state;
+        }
+        // Any deliberate visibility or scene change starts a fresh bounded
+        // retry budget, even when the previous generation had fallen back.
+        self.timeout_retry.reset();
+        if state.releases_reader() {
+            self.movie.take();
+        }
         self.next_due = None;
         self.schedule(cx);
+        if change.landscape {
+            cx.notify();
+        }
     }
     fn schedule(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.poster_failed {
@@ -585,7 +732,8 @@ impl SceneView {
         // A view that has a packaged movie never falls through to the local
         // FFmpeg experiment, even after a packaged decode failure.
         let packaged = package::discover().and_then(|package| package.view(scene.id));
-        let movie = packaged.filter(|_| !self.movie_failed);
+        let movie =
+            packaged.filter(|_| !self.movie_failed && !self.timeout_retry.exhausted());
         let video_source = if packaged.is_some() {
             None
         } else {
@@ -602,9 +750,12 @@ impl SceneView {
             |movie| movie.fps,
         );
         let (bytes, due, step) = if poster {
+            if !self.state.decodes_poster() {
+                return;
+            }
             (scene.poster, now, 0)
         } else {
-            if !self.playing || self.motion_failed {
+            if !self.state.is_playing() || self.motion_failed {
                 return;
             }
             let Some(pack) = scene.motion else { return };
@@ -626,12 +777,14 @@ impl SceneView {
             (self.viewport_px.0 > 0 && self.viewport_px.1 > 0).then_some(self.viewport_px);
         let refresh_blur = poster || step.is_multiple_of(3);
         let decoder_cancel = self.decoder_cancel.clone();
+        let movie_cancel = self.movie_cancel.clone();
         let generation = self.generation;
         let (interrupt, interrupted) = hi_res::Interrupt::pair();
         self.interrupt = Some(interrupt);
         self.busy = true;
         cx.spawn(async move |this, cx| {
             let timeout_cancel = decoder_cancel.clone();
+            let timeout_movie_cancel = movie_cancel.clone();
             let decode_job = cx.background_executor().spawn(async move {
                 let mut decoded = Decoded::default();
                 if let Some(movie) = movie {
@@ -640,7 +793,7 @@ impl SceneView {
                         decoded.blurred = decoded.image.as_deref().and_then(blur_backdrop);
                         return decoded;
                     }
-                    match motion::frame(previous_movie, movie, step, target_size) {
+                    match motion::frame(previous_movie, movie, step, target_size, &movie_cancel) {
                         Ok((reader, image)) => {
                             if refresh_blur {
                                 decoded.blurred = blur_backdrop(&image);
@@ -648,7 +801,19 @@ impl SceneView {
                             decoded.image = Some(image);
                             decoded.movie = Some(reader);
                         }
-                        Err(error) => {
+                        Err(motion::FrameError::Cancelled) => {
+                            // The view transition already retired this decode.
+                            // Publish nothing so the stale generation drops it
+                            // without logging a failure or showing a fallback.
+                            decoded.cancelled = true;
+                        }
+                        Err(motion::FrameError::TimedOut) => {
+                            // A blocked or budget-exceeded decode is transient
+                            // on its first occurrence; the view retries once
+                            // before falling back to bundled playback.
+                            decoded.timed_out = true;
+                        }
+                        Err(motion::FrameError::Failed(error)) => {
                             eprintln!(
                                 "Packaged scenery {}: {}; using bundled playback",
                                 scene.id, error
@@ -709,12 +874,14 @@ impl SceneView {
                     futures::future::Either::Right((_, pending)) => {
                         if packaged {
                             // A blocking Media Foundation read cannot be
-                            // interrupted, so abandon the job and show the
-                            // poster instead of holding the view busy. Its
-                            // decoder worker detaches and exits on its own.
+                            // interrupted. Cancel the token first so the worker
+                            // stops before opening or reading another frame,
+                            // then abandon the job and show the poster. The view
+                            // retries once before keeping bundled playback.
+                            timeout_movie_cancel.cancel();
                             drop(pending);
                             Decoded {
-                                movie_failed: true,
+                                timed_out: true,
                                 ..Decoded::default()
                             }
                         } else {
@@ -733,42 +900,80 @@ impl SceneView {
                 video_failed,
                 movie: movie_reader,
                 movie_failed,
+                cancelled,
+                timed_out,
             } = decoded;
             hi_res::sleep_or_cancel(due, interrupted, cx.background_executor()).await;
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
                 view.interrupt.take();
-                // Keep the warm decoder across pause and resume. A packaged
-                // movie has one keyframe per loop, so reopening mid-cycle would
-                // decode from the start again.
-                view.movie = movie_reader;
-                if view.generation == generation {
-                    view.video = reader;
-                    view.video_failed |= video_failed;
-                    view.movie_failed |= movie_failed;
-                    if let Some(image) = decoded {
-                        retire(view.image.replace(image), cx);
-                        if let Some(blur) = blurred {
-                            retire(view.blurred.replace(blur), cx);
-                        }
-                        view.shown = Some(view.landscape);
-                        view.poster_pending = false;
-                        if !poster {
-                            let period = Duration::from_secs_f64(1. / f64::from(fps));
-                            let (phase, next) = after_present(step, due, Instant::now(), period);
-                            view.step = phase;
-                            view.next_due = Some(next);
+                if view.generation != generation {
+                    // A superseded decode may finish after a pause, hide,
+                    // minimize or scene change. Retire its image, reader and
+                    // queued frames instead of storing them for a later resume.
+                    drop(movie_reader);
+                    drop(reader);
+                    drop(decoded);
+                    drop(blurred);
+                    view.schedule(cx);
+                    return;
+                }
+                if cancelled || timed_out {
+                    // Retire the token that the abandoned decode held. A
+                    // cancellation normally matches a generation change above
+                    // and also lands here when a future caller cancels without
+                    // changing scenes. A timeout retries once, then leaves
+                    // packaged playback off until a deliberate transition.
+                    std::mem::take(&mut view.movie_cancel);
+                    view.movie.take();
+                    if timed_out {
+                        let retrying = view.timeout_retry.retry();
+                        view.next_due = None;
+                        // Keep the frame already painted for this landscape;
+                        // only request a poster when the scene has none yet.
+                        view.poster_pending = view.shown != Some(view.landscape);
+                        if retrying {
+                            eprintln!(
+                                "Packaged scenery {}: timed out; retrying once",
+                                view.landscape.id()
+                            );
+                        } else {
+                            eprintln!(
+                                "Packaged scenery {}: timed out again; using bundled playback",
+                                view.landscape.id()
+                            );
                         }
                         cx.notify();
-                    } else if poster {
-                        view.poster_failed = true;
-                        retire(view.image.take(), cx);
-                        retire(view.blurred.take(), cx);
-                        view.shown = None;
-                        cx.notify();
-                    } else {
-                        view.fallback(cx);
                     }
+                    view.schedule(cx);
+                    return;
+                }
+                view.movie = movie_reader;
+                view.video = reader;
+                view.video_failed |= video_failed;
+                view.movie_failed |= movie_failed;
+                if let Some(image) = decoded {
+                    retire(view.image.replace(image), cx);
+                    if let Some(blur) = blurred {
+                        retire(view.blurred.replace(blur), cx);
+                    }
+                    view.shown = Some(view.landscape);
+                    view.poster_pending = false;
+                    if !poster {
+                        let period = Duration::from_secs_f64(1. / f64::from(fps));
+                        let (phase, next) = after_present(step, due, Instant::now(), period);
+                        view.step = phase;
+                        view.next_due = Some(next);
+                    }
+                    cx.notify();
+                } else if poster {
+                    view.poster_failed = true;
+                    retire(view.image.take(), cx);
+                    retire(view.blurred.take(), cx);
+                    view.shown = None;
+                    cx.notify();
+                } else {
+                    view.fallback(cx);
                 }
                 view.schedule(cx);
             });
@@ -813,6 +1018,87 @@ mod tests {
         assert_eq!(step, 3);
         assert_eq!(next, late + period / 2);
         assert_eq!(after_present(1, due, due, period), (1, due + period));
+    }
+
+    #[test]
+    fn every_named_suspension_releases_the_retained_movie_reader() {
+        for reason in SuspendReason::ALL {
+            let state = PlaybackState::Suspended(reason);
+            assert!(!state.is_playing(), "{reason:?}");
+            assert!(state.releases_reader(), "{reason:?}");
+        }
+        assert!(!PlaybackState::Playing.releases_reader());
+    }
+
+    #[test]
+    fn only_visible_non_animating_states_load_a_still_poster() {
+        for reason in [
+            SuspendReason::Paused,
+            SuspendReason::Popup,
+            SuspendReason::ReducedMotion,
+            SuspendReason::PersonalWorld,
+        ] {
+            assert!(
+                PlaybackState::Suspended(reason).decodes_poster(),
+                "{reason:?}"
+            );
+        }
+        for reason in [SuspendReason::Hidden, SuspendReason::Minimized] {
+            assert!(
+                !PlaybackState::Suspended(reason).decodes_poster(),
+                "{reason:?}"
+            );
+        }
+        assert!(PlaybackState::Playing.decodes_poster());
+    }
+
+    #[test]
+    fn a_rotation_and_suspension_form_one_scene_transition() {
+        let first = Landscape::ALL[0];
+        let second = Landscape::ALL
+            .iter()
+            .copied()
+            .find(|scene| *scene != first)
+            .expect("catalog has at least two landscapes");
+        let playing = PlaybackState::Playing;
+        let world = PlaybackState::Suspended(SuspendReason::PersonalWorld);
+
+        assert_eq!(
+            SceneTransition::between((first, playing), (first, playing)),
+            None
+        );
+        assert_eq!(
+            SceneTransition::between((first, playing), (second, world)),
+            Some(SceneTransition {
+                landscape: true,
+                playback: true,
+            }),
+            "the final suspension must not start a decode under the old state"
+        );
+    }
+
+    #[test]
+    fn a_packaged_timeout_gets_one_retry_then_falls_back_for_good() {
+        let mut retry = TimeoutRetry::Ready;
+        assert!(!retry.exhausted());
+        assert!(retry.retry(), "the first timeout may retry once");
+        assert_eq!(retry, TimeoutRetry::Retried);
+        assert!(!retry.retry(), "the second timeout must fall back");
+        assert_eq!(retry, TimeoutRetry::Exhausted);
+        assert!(!retry.retry(), "fallback must not oscillate");
+        assert!(retry.exhausted());
+    }
+
+    #[test]
+    fn a_deliberate_transition_refreshes_the_retry_budget() {
+        let mut retry = TimeoutRetry::Ready;
+        assert!(retry.retry());
+        assert!(!retry.retry());
+        assert!(retry.exhausted());
+
+        retry.reset();
+        assert_eq!(retry, TimeoutRetry::Ready);
+        assert!(retry.retry(), "a fresh transition may retry again");
     }
 
     #[test]

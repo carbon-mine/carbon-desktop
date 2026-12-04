@@ -203,32 +203,47 @@ fn busy_dots(age: Duration, moving: bool, cx: &Context<Meter>) -> Div {
     row
 }
 
+/// Read the platform preference without a `Launcher`, so the artwork view can
+/// derive its first state before the app entity exists.
+pub(super) fn reduced_motion_preference() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled = 0i32;
+        // SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to the provided address.
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(std::ptr::from_mut(&mut enabled).cast()),
+                Default::default(),
+            );
+        }
+        enabled == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // The async settings observer publishes a later change; the first frame
+        // stays still until it reports otherwise.
+        true
+    }
+}
+
 impl super::Launcher {
     pub(super) fn reduced_motion(&self) -> bool {
-        #[cfg(windows)]
-        {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
-            };
-            let mut enabled = 0i32;
-            // SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL to the provided address.
-            unsafe {
-                let _ = SystemParametersInfoW(
-                    SPI_GETCLIENTAREAANIMATION,
-                    0,
-                    Some(std::ptr::from_mut(&mut enabled).cast()),
-                    Default::default(),
-                );
-            }
-            enabled == 0
-        }
-        #[cfg(target_os = "macos")]
-        {
-            objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-        }
         #[cfg(target_os = "linux")]
         {
             self.reduced_motion
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            reduced_motion_preference()
         }
     }
 }

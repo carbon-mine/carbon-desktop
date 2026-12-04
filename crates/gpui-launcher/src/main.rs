@@ -481,6 +481,8 @@ struct Launcher {
     preference: Preference,
     #[cfg(windows)]
     native_menu: Option<shell::NativeMenu>,
+    #[cfg(windows)]
+    _minimize_watch: Option<shell::MinimizeWatch>,
     applied_dark: Option<bool>,
     popup: Option<AnyWindowHandle>,
     main_window: Option<AnyWindowHandle>,
@@ -613,10 +615,19 @@ impl Launcher {
         #[cfg(not(windows))]
         let initial_message = "No active tasks".to_owned();
         let home_order = home::HomeOrder::load(&root.path);
-        let artwork = artwork::HomeArtwork::new(&root.path, window, cx);
+        let reduced_motion = progress::reduced_motion_preference();
+        let artwork = artwork::HomeArtwork::new(
+            &root.path,
+            start == Surface::Home,
+            reduced_motion,
+            window,
+            cx,
+        );
+        #[cfg(windows)]
+        let minimize_watch = shell::watch_minimize(window, cx);
         let mut launcher = Self {
             #[cfg(target_os = "linux")]
-            reduced_motion: true,
+            reduced_motion,
             accessibility: accessibility::Accessibility::new(window, cx, "Carbon Desktop".into()),
             root,
             account,
@@ -673,6 +684,8 @@ impl Launcher {
             preference,
             #[cfg(windows)]
             native_menu: native_menu.ok(),
+            #[cfg(windows)]
+            _minimize_watch: minimize_watch,
             applied_dark: None,
             popup: None,
             main_window: None,
