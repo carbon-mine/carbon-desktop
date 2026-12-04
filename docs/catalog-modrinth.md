@@ -86,6 +86,12 @@ Every case uses inert fixtures and injected responses. No socket is opened and n
 
 The eventual implementation runs under the locked workspace test and strict Clippy commands in [Desktop CI](ci.md) and must pass **Desktop CI Gate** on all six native platforms. This documentation-only change runs neither Cargo nor the native app.
 
+## Additional content exact-version matching (`CDESK-126`)
+
+`crates/catalog/src/additional_content.rs` adds a metadata-only match for one already-fetched exact version of a resource pack, shader pack or datapack. It reuses the exact-version parser for the provider IDs, primary file, SHA-1/SHA-512, safe file name, size and bounded input, and `assess_content_target` for the exact game version, caller-supplied shader runtime and explicit world selection. Resource packs and shader packs route to an instance; datapacks route to an explicitly selected world.
+
+The caller supplies the kind explicitly and must bind it to a verified project before matching; the exact-version payload does not establish that binding. Unsupported kinds (`mod`, `modpack`, `plugin`) and malformed or mismatched records fail closed. Provider loader families and unfamiliar loader tags are preserved by the parser but are not consulted, so mod/modpack loader-family matching never applies to these kinds. The result is descriptor metadata and a target assessment only; it asserts no authenticated provider claim, grants no install permission and writes nothing.
+
 ## Slices, ownership and gates
 
 | Slice | Scope | Files |
@@ -97,7 +103,7 @@ The eventual implementation runs under the locked workspace test and strict Clip
 | 38-S4 | Install halves, gated on CDESK-34: "add a mod" and "create a separate pack instance" through 38-S2 and the profiles journal. | `crates/catalog/src/install.rs`, `crates/pack/src/lib.rs`, `crates/gpui-launcher/src/catalog/install.rs` |
 | 38-S5 | Evidence, owner-gated: 38-G1 live authorized-source record and 38-G2 native gameplay. | Evidence only |
 
-Non-goals: loader installation or metadata (CDESK-34); gameplay claims (38-G2) and live provider traffic in this wave (38-G1); CurseForge (CDESK-39 and CDESK-43); widening `VanillaVersion` or changing the persisted `ImportedPack` shape; resource packs, shaders and datapacks; and any UI write to disk.
+Non-goals: loader installation or metadata (CDESK-34); gameplay claims (38-G2) and live provider traffic in this wave (38-G1); CurseForge (CDESK-39 and CDESK-43); widening `VanillaVersion` or changing the persisted `ImportedPack` shape; resource packs, shaders and datapacks in search, acquisition or install (CDESK-126 adds metadata-only exact-version matching only); and any UI write to disk.
 
 **Gate 38-G1 (real authorized source) and gate 38-G2 (native gameplay) are not satisfied.** The sequencing study made no live provider request, performed no download and used no account, and this documentation slice does not change that.
 
