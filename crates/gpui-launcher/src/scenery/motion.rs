@@ -22,13 +22,23 @@
 //! at least a typical GOP.
 //!
 //! The landing keyframe is chosen by the media source; this module assumes no
-//! GOP layout, keyframe spacing or codec profile. A synthetic 60-frame probe
-//! (`tools/scenery-seek-synthetic`) qualified 52/52 non-keyframe targets and
-//! loop wrap on a 320x180 software NV12 clip with GOP 8, at most eight samples
-//! to target. It cannot qualify owner media: real GOP/B-frame structure,
-//! hardware transforms, 1440p or 4K decode cost, audio, long loops, pixel
-//! upload and frame pacing, or the macOS/Linux paths. Those remain on the
-//! sequential fallback unless the same timestamp checks pass at runtime.
+//! GOP layout, keyframe spacing or codec profile. A local, untracked synthetic
+//! 60-frame probe (historical evidence only; it is not part of CI or the
+//! installer, and its sources, fixture and outputs must not be shipped) recorded
+//! 52/52 non-keyframe targets and loop wrap on a 320x180 software NV12 clip with
+//! GOP 8, at most eight samples to target. It cannot qualify owner media: real
+//! GOP/B-frame structure, hardware transforms, 1440p or 4K decode cost, audio,
+//! long loops, pixel upload and frame pacing, or the macOS/Linux paths. Those
+//! remain on the sequential fallback unless the same timestamp checks pass at
+//! runtime.
+//!
+//! Native workers are bounded process-wide. A worker owns its slot until the
+//! native call returns and the thread exits, so a blocked read cannot silently
+//! stack across timeouts, pause/resume, cancellation, scene switches or
+//! windows. A capacity refusal or a worker that cannot be spawned is reported
+//! separately from corrupt media; the view keeps bundled playback for that
+//! scene until an explicit scene change instead of reopening a blocked decoder
+//! on every pause and resume.
 use super::package::Movie;
 use gpui::RenderImage;
 use std::sync::{
@@ -56,13 +66,17 @@ impl Cancellation {
 pub(super) const CANCELLED: &str = "Scenery decode was suspended";
 pub(super) const TIMED_OUT: &str = "Scenery decode timed out";
 
-/// A packaged decode failure that the view can classify. A timeout or a
-/// cancellation is transient and must not latch packaged playback off; only a
-/// real media error should fall back to bundled artwork.
+/// A packaged decode failure that the view can classify. Cancellation and a
+/// timeout are transient. An unavailable native decoder is either the
+/// process-wide worker cap, a worker that could not start, or a platform
+/// without a qualified decoder; it is not evidence that the movie is corrupt,
+/// so the view keeps bundled playback for the scene until an explicit scene
+/// change. Only `Failed` means the media or decoder itself failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum FrameError {
     Cancelled,
     TimedOut,
+    Unavailable(String),
     Failed(String),
 }
 
@@ -134,7 +148,7 @@ pub(super) fn frame(
 #[cfg(windows)]
 mod mf {
     use super::super::package::Movie;
-    use super::{CANCELLED, Cancellation, TIMED_OUT};
+    use super::{CANCELLED, Cancellation, FrameError, TIMED_OUT};
     use gpui::RenderImage;
     use std::{
         ffi::c_void,
@@ -180,6 +194,65 @@ mod mf {
     /// The worker must report readiness inside the same packaged budget.
     const READY_BUDGET: Duration = Duration::from_secs(3);
     const READY_POLL: Duration = Duration::from_millis(25);
+    /// A native Media Foundation worker owns one source reader for its whole
+    /// life. Once a read blocks, cancellation cannot interrupt it, so the
+    /// process keeps a shared cap instead of allowing each timeout, transition
+    /// or window to detach another reader.
+    const MAX_LIVE_NATIVE_WORKERS: usize = 4;
+    const WORKER_CAPACITY: &str = "Scenery native decoder capacity is exhausted";
+
+    /// Process-wide accounting for live native decode workers. `Reader::open`
+    /// takes a lease before spawning and moves it into the worker thread, so an
+    /// abandoned or blocked worker keeps its slot until the native call returns
+    /// and the thread exits. A spawn failure drops the lease with the closure.
+    struct WorkerBudget {
+        cap: usize,
+        live: AtomicUsize,
+    }
+
+    impl WorkerBudget {
+        const fn new(cap: usize) -> Self {
+            Self {
+                cap,
+                live: AtomicUsize::new(0),
+            }
+        }
+
+        fn try_acquire(&self) -> Option<WorkerLease<'_>> {
+            let mut live = self.live.load(Ordering::Acquire);
+            loop {
+                if live >= self.cap {
+                    return None;
+                }
+                match self.live.compare_exchange_weak(
+                    live,
+                    live + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(WorkerLease { budget: self }),
+                    Err(current) => live = current,
+                }
+            }
+        }
+
+        #[cfg(test)]
+        fn live(&self) -> usize {
+            self.live.load(Ordering::Acquire)
+        }
+    }
+
+    static NATIVE_WORKERS: WorkerBudget = WorkerBudget::new(MAX_LIVE_NATIVE_WORKERS);
+
+    struct WorkerLease<'a> {
+        budget: &'a WorkerBudget,
+    }
+
+    impl Drop for WorkerLease<'_> {
+        fn drop(&mut self) {
+            self.budget.live.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 
     /// The manifest timeline position of `index`, in Media Foundation ticks.
     fn frame_tick(index: usize, fps: u8) -> Option<i64> {
@@ -350,10 +423,13 @@ mod mf {
             step: usize,
             target_size: Option<(u32, u32)>,
             cancellation: &Cancellation,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, FrameError> {
             if cancellation.is_cancelled() {
-                return Err(CANCELLED.into());
+                return Err(FrameError::Cancelled);
             }
+            let lease = NATIVE_WORKERS
+                .try_acquire()
+                .ok_or_else(|| FrameError::Unavailable(WORKER_CAPACITY.into()))?;
             let path = movie.motion().to_owned();
             let frames = (movie.frames as usize).max(1);
             let target = Arc::new(AtomicU64::new(pack_target(target_size)));
@@ -375,6 +451,7 @@ mod mf {
             let worker = std::thread::Builder::new()
                 .name("carbon-scenic-decode".into())
                 .spawn(move || {
+                    let _lease = lease;
                     decode_worker(
                         &worker_path,
                         skip,
@@ -385,27 +462,29 @@ mod mf {
                         tx,
                     );
                 })
-                .map_err(|error| format!("Cannot start scenery decode worker: {error}"))?;
+                .map_err(|error| {
+                    FrameError::Unavailable(format!("Cannot start scenery decode worker: {error}"))
+                })?;
 
             let started = Instant::now();
             loop {
                 if cancellation.is_cancelled() {
                     stop.store(true, Ordering::Release);
                     drop(rx);
-                    return Err(CANCELLED.into());
+                    return Err(FrameError::Cancelled);
                 }
                 let left = READY_BUDGET.saturating_sub(started.elapsed());
                 if left.is_zero() {
                     stop.store(true, Ordering::Release);
                     drop(rx);
-                    return Err(TIMED_OUT.into());
+                    return Err(FrameError::TimedOut);
                 }
                 match ready_rx.recv_timeout(left.min(READY_POLL)) {
                     Ok(Ok(())) => {
                         if cancellation.is_cancelled() {
                             stop.store(true, Ordering::Release);
                             drop(rx);
-                            return Err(CANCELLED.into());
+                            return Err(FrameError::Cancelled);
                         }
                         return Ok(Self {
                             path,
@@ -420,13 +499,15 @@ mod mf {
                     Ok(Err(error)) => {
                         stop.store(true, Ordering::Release);
                         drop(rx);
-                        return Err(error);
+                        return Err(FrameError::from(error));
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         stop.store(true, Ordering::Release);
                         drop(rx);
-                        return Err("Scenery decode worker stopped before it was ready".into());
+                        return Err(FrameError::Failed(
+                            "Scenery decode worker stopped before it was ready".into(),
+                        ));
                     }
                 }
             }
@@ -474,8 +555,10 @@ mod mf {
         fn drop(&mut self) {
             // Stop signal plus receiver close is enough for a healthy worker to
             // exit. Never join here: Drop can run on the UI thread and a stalled
-            // Media Foundation read would freeze the launcher. The worker
-            // detaches and finishes on its own.
+            // Media Foundation read would freeze the launcher. The worker keeps
+            // its process-wide lease until that native call returns and the
+            // thread actually exits, so a blocked abandoned reader remains
+            // counted instead of silently accumulating.
             self.stop.store(true, Ordering::Release);
             drop(self.rx.take());
             self.worker = None;
@@ -1324,6 +1407,78 @@ mod mf {
         }
 
         #[test]
+        fn capacity_is_reported_as_unavailable_not_corrupt_media() {
+            let capacity = FrameError::Unavailable(WORKER_CAPACITY.into());
+            assert!(matches!(&capacity, FrameError::Unavailable(_)));
+            assert_ne!(
+                capacity,
+                FrameError::Failed(WORKER_CAPACITY.into()),
+                "an exhausted worker pool says nothing about the movie"
+            );
+        }
+
+        #[test]
+        fn worker_capacity_refuses_a_reader_until_a_slot_is_freed() {
+            let budget = WorkerBudget::new(2);
+            let first = budget.try_acquire().expect("first worker slot");
+            let second = budget.try_acquire().expect("second worker slot");
+            assert_eq!(budget.live(), 2);
+            assert!(
+                budget.try_acquire().is_none(),
+                "the cap must refuse another native reader"
+            );
+            drop(first);
+            assert_eq!(budget.live(), 1);
+            let replacement = budget.try_acquire().expect("freed worker slot");
+            assert_eq!(budget.live(), 2);
+            drop(second);
+            drop(replacement);
+            assert_eq!(budget.live(), 0);
+        }
+
+        #[test]
+        fn an_abandoned_reader_keeps_its_workers_slot_until_the_thread_exits() {
+            let budget = Arc::new(WorkerBudget::new(1));
+            let worker_budget = Arc::clone(&budget);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            // The production worker can block inside a Media Foundation call;
+            // this channel block exercises the same lease lifetime without
+            // invoking the native decoder.
+            let worker = std::thread::spawn(move || {
+                let lease = worker_budget.try_acquire().expect("worker slot");
+                started_tx.send(()).expect("report start");
+                let _ = release_rx.recv();
+                drop(lease);
+                done_tx.send(()).expect("report exit");
+            });
+            started_rx.recv().expect("worker started");
+            assert_eq!(budget.live(), 1);
+
+            let (_tx, rx) = mpsc::sync_channel(1);
+            let reader = Reader {
+                path: PathBuf::new(),
+                next: 0,
+                target: Arc::new(AtomicU64::new(pack_target(None))),
+                stop: Arc::new(AtomicBool::new(false)),
+                cancel: Cancellation::default(),
+                rx: Some(rx),
+                worker: Some(worker),
+            };
+            drop(reader);
+            assert_eq!(
+                budget.live(),
+                1,
+                "Reader::drop cannot interrupt a blocked native read"
+            );
+
+            release_tx.send(()).expect("release worker");
+            done_rx.recv().expect("worker exits");
+            assert_eq!(budget.live(), 0);
+        }
+
+        #[test]
         fn a_guarded_seek_reaches_the_same_frame_as_a_sequential_walk() {
             let mp4 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/scenery/movie.mp4");
@@ -1621,11 +1776,13 @@ mod mf {
 #[cfg(not(windows))]
 mod mf {
     use super::super::package::Movie;
+    use super::FrameError;
     use gpui::RenderImage;
     use std::{path::PathBuf, sync::Arc};
 
     /// Keeps the package contract identical on platforms without a qualified
-    /// decoder; every read reports that bundled artwork should be used.
+    /// decoder; every read reports that no native decoder is available and
+    /// bundled artwork should be used.
     pub(super) struct Reader {
         path: PathBuf,
         frames: usize,
@@ -1638,7 +1795,7 @@ mod mf {
             step: usize,
             _target: Option<(u32, u32)>,
             _cancellation: &super::Cancellation,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, FrameError> {
             Ok(Self {
                 path: movie.motion().to_owned(),
                 frames: movie.frames as usize,
@@ -1652,12 +1809,12 @@ mod mf {
             self.next
         }
         pub(super) fn set_target(&mut self, _target: Option<(u32, u32)>) {}
-        pub(super) fn read(&mut self) -> Result<Arc<RenderImage>, String> {
+        pub(super) fn read(&mut self) -> Result<Arc<RenderImage>, FrameError> {
             self.next = (self.next + 1) % self.frames.max(1);
-            Err(format!(
+            Err(FrameError::Unavailable(format!(
                 "No in-process scenery decoder is qualified on {}",
                 std::env::consts::OS
-            ))
+            )))
         }
     }
 }
@@ -1684,7 +1841,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_errors_separate_transient_stops_from_permanent_media_failure() {
+    fn frame_errors_separate_transient_stops_from_media_failure() {
         assert_eq!(FrameError::from(CANCELLED), FrameError::Cancelled);
         assert_eq!(FrameError::from(TIMED_OUT), FrameError::TimedOut);
         assert_eq!(

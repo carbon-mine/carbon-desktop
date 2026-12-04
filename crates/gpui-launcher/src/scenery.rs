@@ -540,7 +540,9 @@ impl SceneTransition {
 /// the poster and retries once; a second timeout keeps bundled playback until a
 /// deliberate visibility or scene transition starts a fresh budget. This
 /// prevents a pathological frame from re-decoding forever while still treating
-/// a single blocked decode as transient.
+/// a single blocked decode as transient. Capacity and spawn failures do not
+/// consume this budget: they keep bundled playback for the scene until an
+/// explicit scene change.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum TimeoutRetry {
     #[default]
@@ -586,6 +588,19 @@ struct Decoded {
     timed_out: bool,
 }
 
+impl Decoded {
+    /// The rate for the interval after the frame just decoded. A packaged or
+    /// review failure presents bundled art, so even its first interval must use
+    /// the bundled rate rather than the rate selected before the decode.
+    fn pacing_fps(&self, selected: u8, bundled: u8) -> u8 {
+        if self.movie_failed || self.video_failed {
+            bundled
+        } else {
+            selected
+        }
+    }
+}
+
 pub struct SceneView {
     landscape: Landscape,
     video: Option<review_video::Reader>,
@@ -593,6 +608,10 @@ pub struct SceneView {
     video_failed: bool,
     movie: Option<motion::Reader>,
     movie_cancel: motion::Cancellation,
+    /// Permanent packaged failure for this scene: corrupt media, exhausted
+    /// native-worker capacity, or a worker that could not start. Only an
+    /// explicit scene change clears it; pause and resume must not reopen a
+    /// blocked decoder.
     movie_failed: bool,
     image: Option<Arc<RenderImage>>,
     blurred: Option<Arc<RenderImage>>,
@@ -732,23 +751,17 @@ impl SceneView {
         // A view that has a packaged movie never falls through to the local
         // FFmpeg experiment, even after a packaged decode failure.
         let packaged = package::discover().and_then(|package| package.view(scene.id));
-        let movie =
-            packaged.filter(|_| !self.movie_failed && !self.timeout_retry.exhausted());
+        let movie = packaged.filter(|_| !self.movie_failed && !self.timeout_retry.exhausted());
         let video_source = if packaged.is_some() {
             None
         } else {
             review_video::Source::configured().filter(|_| !self.video_failed)
         };
-        let fps = packaged.map_or_else(
-            || {
-                if video_source.is_some() {
-                    30
-                } else {
-                    scene.fps
-                }
-            },
-            |movie| movie.fps,
-        );
+        let fps = match movie {
+            Some(movie) => movie.fps,
+            None if video_source.is_some() => 30,
+            None => scene.fps,
+        };
         let (bytes, due, step) = if poster {
             if !self.state.decodes_poster() {
                 return;
@@ -812,6 +825,21 @@ impl SceneView {
                             // on its first occurrence; the view retries once
                             // before falling back to bundled playback.
                             decoded.timed_out = true;
+                        }
+                        Err(motion::FrameError::Unavailable(error)) => {
+                            // No native slot is available, or the worker could
+                            // not start. Retrying would churn on a blocked
+                            // Media Foundation read, so this view keeps bundled
+                            // playback until an explicit scene change.
+                            eprintln!(
+                                "Packaged scenery {}: {error}; keeping bundled playback until the scene changes",
+                                scene.id
+                            );
+                            decoded.image = decode(bytes);
+                            if refresh_blur {
+                                decoded.blurred = decoded.image.as_deref().and_then(blur_backdrop);
+                            }
+                            decoded.movie_failed = true;
                         }
                         Err(motion::FrameError::Failed(error)) => {
                             eprintln!(
@@ -893,6 +921,7 @@ impl SceneView {
             } else {
                 decode_job.await
             };
+            let interval_fps = decoded.pacing_fps(fps, scene.fps);
             let Decoded {
                 image: decoded,
                 blurred,
@@ -960,7 +989,7 @@ impl SceneView {
                     view.shown = Some(view.landscape);
                     view.poster_pending = false;
                     if !poster {
-                        let period = Duration::from_secs_f64(1. / f64::from(fps));
+                        let period = Duration::from_secs_f64(1. / f64::from(interval_fps));
                         let (phase, next) = after_present(step, due, Instant::now(), period);
                         view.step = phase;
                         view.next_due = Some(next);
@@ -1074,6 +1103,34 @@ mod tests {
                 playback: true,
             }),
             "the final suspension must not start a decode under the old state"
+        );
+    }
+
+    #[test]
+    fn a_fallback_decode_paces_the_first_bundled_interval_at_the_bundled_rate() {
+        let selected = 60;
+        let bundled = 10;
+        assert_eq!(
+            Decoded::default().pacing_fps(selected, bundled),
+            selected,
+            "a packaged frame keeps its manifest rate"
+        );
+        assert_eq!(
+            Decoded {
+                movie_failed: true,
+                ..Decoded::default()
+            }
+            .pacing_fps(selected, bundled),
+            bundled,
+            "the first bundled frame must not inherit the failed packaged rate"
+        );
+        assert_eq!(
+            Decoded {
+                video_failed: true,
+                ..Decoded::default()
+            }
+            .pacing_fps(30, bundled),
+            bundled
         );
     }
 
