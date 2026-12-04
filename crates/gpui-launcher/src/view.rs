@@ -2816,6 +2816,10 @@ impl Render for Launcher {
             .as_ref()
             .or(self.fixture_task.as_ref())
             .filter(|task| !inline_activity && !task.activity.cancel.load(Ordering::Acquire));
+        let can_cancel_activity = self.active_cancellable_task().is_some();
+        let cancelling_activity = self
+            .active_cancellable_task()
+            .is_some_and(|task| task.activity.cancel.load(Ordering::Acquire));
         let stack_activity = narrow && footer_meter.is_some();
         let body: AnyElement = if self.surface == Surface::Home {
             self.home_view(p, window, cx)
@@ -3100,8 +3104,9 @@ impl Render for Launcher {
                                     )))
                                 })
                                 .when(
-                                    !inline_activity
-                                        && self.task.as_ref().is_some_and(|task| task.can_cancel),
+                                    self.fixture_activity
+                                        && self.task.is_none()
+                                        && self.fixture_task.is_none(),
                                     |bar| {
                                         bar.child(
                                             div()
@@ -3114,18 +3119,37 @@ impl Render for Launcher {
                                                 })
                                                 .child(self.command(
                                                     p,
-                                                    "cancel-job",
-                                                    "Cancel",
+                                                    "start-fixture-activity",
+                                                    "Start synthetic activity",
                                                     false,
-                                                    self.task.as_ref().is_some_and(|task| {
-                                                        task.activity.cancel.load(Ordering::Acquire)
-                                                    }),
+                                                    self.popup.is_some() || self.picker_open,
                                                     cx,
-                                                    |this, _, _| this.cancel_task(),
+                                                    |this, _, cx| this.start_fixture_activity(cx),
                                                 )),
                                         )
                                     },
-                                ),
+                                )
+                                .when(!inline_activity && can_cancel_activity, |bar| {
+                                    bar.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .px_2()
+                                            .py_1()
+                                            .when(!narrow, |group| {
+                                                group.border_l_1().border_color(p.stroke)
+                                            })
+                                            .child(self.command(
+                                                p,
+                                                "cancel-job",
+                                                "Cancel",
+                                                false,
+                                                cancelling_activity,
+                                                cx,
+                                                |this, _, _| this.cancel_task(),
+                                            )),
+                                    )
+                                }),
                         ),
                     "activity",
                     "Activity",

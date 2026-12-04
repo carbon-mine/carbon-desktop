@@ -72,6 +72,21 @@ impl Set {
     }
 }
 
+/// The synthetic activity exists for the disposable 100-profile large fixture.
+/// Ordinary launches and every other fixture set keep the task unavailable.
+pub(crate) fn require_large_for_activity(set: Option<Set>) -> Result<()> {
+    match set {
+        Some(Set::Large) => Ok(()),
+        Some(set) => bail!(
+            "--fixture-activity requires the 'large' fixture set, not '{}'. It exists for the disposable 100-profile library.",
+            set.as_str()
+        ),
+        None => bail!(
+            "--fixture-activity requires a disposable fixture root seeded with --seed-fixtures large."
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Marker {
@@ -926,6 +941,20 @@ mod tests {
         let store = carbon_store::snapshot(&fault_root).unwrap();
         assert_eq!(store.instances.len(), 1);
         assert!(!store.instances[0].healthy);
+    }
+
+    #[test]
+    fn synthetic_activity_is_limited_to_the_large_fixture() {
+        assert!(require_large_for_activity(Some(Set::Large)).is_ok());
+        for set in [Set::Default, Set::Empty, Set::Faults] {
+            let error = require_large_for_activity(Some(set))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("large"));
+            assert!(error.contains(set.as_str()));
+        }
+        let error = require_large_for_activity(None).unwrap_err().to_string();
+        assert!(error.contains("--seed-fixtures large"));
     }
 
     #[test]

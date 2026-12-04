@@ -9,6 +9,7 @@ mod data;
 #[cfg(feature = "dev-account-simulation")]
 mod dev_account_simulation;
 mod dev_fixtures;
+mod fixture_activity;
 mod home_playback;
 use carbon_desktop_gpui::scenery;
 mod home;
@@ -111,6 +112,7 @@ enum Outcome {
     LaunchInputs(carbon_setup::LaunchInputReview),
     OpenedFolder,
     Sandbox(carbon_session::SessionReport),
+    Synthetic(fixture_activity::Outcome),
     Fixtures(Snapshot),
     Profiles(Result<Vec<Profile>, String>),
 }
@@ -490,6 +492,7 @@ struct Launcher {
     task: Option<Task>,
     fixture_task: Option<Task>,
     last_activity: Option<ActivityTarget>,
+    fixture_activity: bool,
     setup: HashMap<Uuid, Setup>,
     message: String,
     readiness: Option<(Instant, Option<PathBuf>)>,
@@ -501,6 +504,7 @@ impl Launcher {
         readiness: (Instant, Option<PathBuf>),
         start: Surface,
         account_mode: AccountMode,
+        fixture_activity: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -682,6 +686,7 @@ impl Launcher {
             task: None,
             fixture_task: None,
             last_activity: None,
+            fixture_activity,
             setup: HashMap::new(),
             message: initial_message,
             readiness: Some(readiness),
@@ -920,9 +925,23 @@ impl Launcher {
     }
 
     fn cancel_task(&self) {
-        if let Some(task) = &self.task {
+        for task in [self.task.as_ref(), self.fixture_task.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|task| task.can_cancel)
+        {
             task.activity.cancel.store(true, Ordering::Release);
         }
+    }
+
+    /// The visible task whose Cancel command belongs on the activity bar. A
+    /// fixture task is included so the synthetic activity has the same real
+    /// cancellation affordance as an install task.
+    fn active_cancellable_task(&self) -> Option<&Task> {
+        self.task
+            .as_ref()
+            .filter(|task| task.can_cancel)
+            .or_else(|| self.fixture_task.as_ref().filter(|task| task.can_cancel))
     }
 
     /// Run IDs this launcher owns for one instance. The redacted directory is
@@ -1186,6 +1205,20 @@ impl Launcher {
         }
         self.tab_focus[tab.index()].focus(window);
         cx.notify();
+    }
+
+    fn start_fixture_activity(&mut self, cx: &mut Context<Self>) {
+        if !self.fixture_activity {
+            return;
+        }
+        self.start_work(
+            None,
+            Some(InstanceId::Sample),
+            fixture_activity::LABEL,
+            true,
+            cx,
+            |_root, activity| Ok(Outcome::Synthetic(fixture_activity::run(&activity))),
+        );
     }
 
     fn check_fixture_play(&mut self, cx: &mut Context<Self>) {
@@ -1498,6 +1531,9 @@ impl Launcher {
                     message.push_str(&summary);
                 }
                 self.message = message;
+            }
+            Ok(Outcome::Synthetic(outcome)) => {
+                self.message = outcome.message().to_owned();
             }
             Ok(Outcome::Fixtures(snapshot)) => {
                 self.message = snapshot.message.clone();
@@ -2263,12 +2299,16 @@ fn main() -> anyhow::Result<()> {
     let fixture_set = argument_value(&args, "--seed-fixtures")?;
     let reset_fixtures = args.iter().any(|a| a == "--reset-fixtures");
     let seed_only = args.iter().any(|a| a == "--seed-only");
+    let fixture_activity = args.iter().any(|a| a == "--fixture-activity");
     let dev_account_simulation = args.iter().any(|a| a == "--dev-account-simulation");
     if reset_fixtures && fixture_set.is_none() {
         anyhow::bail!("--reset-fixtures requires --seed-fixtures <default|empty|large|faults>.");
     }
     if seed_only && fixture_set.is_none() {
         anyhow::bail!("--seed-only requires --seed-fixtures <default|empty|large|faults>.");
+    }
+    if seed_only && fixture_activity {
+        anyhow::bail!("--fixture-activity requires opening the window, not --seed-only.");
     }
     if (fixture_set.is_some() || fixture_root.is_some()) && (comparison || temporary || seed) {
         anyhow::bail!(
@@ -2295,6 +2335,9 @@ fn main() -> anyhow::Result<()> {
             set.to_str()
                 .context("--seed-fixtures must be a UTF-8 set name")?,
         )?;
+        if fixture_activity {
+            dev_fixtures::require_large_for_activity(Some(set))?;
+        }
         let root = match fixture_root {
             Some(root) => root,
             None => dev_fixtures::default_root(set)?,
@@ -2321,7 +2364,11 @@ fn main() -> anyhow::Result<()> {
         )
     } else if let Some(root) = fixture_root {
         let root = dev_fixtures::guard(&root)?.path;
-        let start = if dev_fixtures::reopen_set(&root)?.starts_in_library() {
+        let set = dev_fixtures::reopen_set(&root)?;
+        if fixture_activity {
+            dev_fixtures::require_large_for_activity(Some(set))?;
+        }
+        let start = if set.starts_in_library() {
             Surface::Library
         } else {
             Surface::Home
@@ -2329,6 +2376,9 @@ fn main() -> anyhow::Result<()> {
         let account_mode = account_mode_for(dev_account_simulation, &root)?;
         (DataRoot::at(root), start, account_mode)
     } else {
+        if fixture_activity {
+            dev_fixtures::require_large_for_activity(None)?;
+        }
         // The seeded comparison launch is the direct, automation-friendly Library
         // entry. Ordinary launches open Home first and keep Library one tab away.
         let start = if comparison {
@@ -2406,7 +2456,15 @@ fn main() -> anyhow::Result<()> {
                 let view = cx.new(|cx| {
                     #[cfg(target_os = "linux")]
                     shell::keep_main_windowed(window, fitted_size, cx);
-                    Launcher::new(data, (began, ready_file), start, account_mode, window, cx)
+                    Launcher::new(
+                        data,
+                        (began, ready_file),
+                        start,
+                        account_mode,
+                        fixture_activity,
+                        window,
+                        cx,
+                    )
                 });
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {

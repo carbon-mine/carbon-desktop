@@ -86,9 +86,11 @@ sustained-load search/scroll responsiveness.
    historical renderer numbers.
 4. **Start long-running work.** Use a deterministic, cancellable launcher task
    that exercises real progress updates, such as managed JDK/game-file
-   preparation or another reviewed synthetic long-running task. Record the task
-   kind, whether it emits transfer updates, and whether cancellation was
-   requested.
+   preparation or another reviewed synthetic long-running task. The opt-in
+   `--fixture-activity` task in [`dev-fixtures.md`](dev-fixtures.md) is one
+   synthetic option: it publishes fixed progress for 24 seconds and uses the
+   normal **Cancel** command. Record the task kind, whether it emits transfer
+   updates, and whether cancellation was requested.
 5. **Measure first-key search responsiveness.** With work active, focus search
    (`Find an instance` / `Find a world`) and inject or type a query that changes
    the filtered library. Measure from first key/input dispatch to visible search
