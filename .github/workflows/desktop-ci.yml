@@ -215,7 +215,12 @@ jobs:
         run: cargo test --locked -p carbon-account --features dev-simulation && cargo test --locked -p carbon-desktop-gpui --features dev-account-simulation
 
       - name: Report native Home scenery decode times
-        run: cargo test --locked -p carbon-desktop-gpui --lib scenery::tests::report_bundled_decode_timing -- --exact --ignored --nocapture
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/scenery-decode-timing.log"
+          CARGO_TERM_COLOR=never cargo test --locked -p carbon-desktop-gpui --lib scenery::tests::report_bundled_decode_timing -- --exact --ignored --nocapture 2>&1 | tee "$log"
+          grep -Eq '^test scenery::tests::report_bundled_decode_timing \.\.\.' "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log"
 
       - name: Lint the Rust workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
