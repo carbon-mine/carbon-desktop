@@ -355,7 +355,7 @@ results; this slice runs no Cargo command.
 | Failure per stage | Disk full, read-only source, locked file, partial copy and injected rename/verify failure leave a resolvable journal |
 | Unsafe input | Missing/incomplete scan, corrupt manifest, duplicate ID, link/reparse, traversal or alias input is refused or isolated; no foreign file changes |
 | Lease/run canary | A second instance or leased/running world is isolated; no cross-instance writes |
-| Redaction | Manifest, logs, receipts and UI use the recorded display label or neutral redaction, do not expose the private directory, per-file relative paths or digests, and do not fall back to an unsafe canonical name; the marker check is not a general sanitizer |
+| Redaction | Private manifests retain identity, per-file paths and digests for verification. Local manifest summaries and UI omit those separate private fields and never fall back to an unsafe name. Logs and shared receipts use neutral redaction. The marker check is not a general sanitizer. |
 
 The eventual Rust verification belongs in the backup service's own test module
 and must run under `cargo test --locked -p carbon-profiles` (and
