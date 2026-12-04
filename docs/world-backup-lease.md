@@ -325,10 +325,11 @@ the record stays fenced unless the positive membership chain and drain of the
 same boundary are proven (F7). A spawn error, or a creation error that leaves no
 boundary, is not by itself permission to erase the record.
 
-A backup create that is cancelled follows the same discipline at its own scale:
-before the manifest commit it removes only its journal-recorded reserved
-directory and clears its journal; after the manifest commit the backup is
-complete and is never removed by cancellation.
+Before manifest commit, cancellation may remove a reservation only when its
+journal proves ownership. Preserve an unproven reservation and its journal for
+qualified review. After manifest commit, cancellation cannot remove the backup.
+If verification is interrupted, preserve the manifest, tree and journal and
+report the backup as published-but-unverified.
 
 ### Restart and recovery
 
@@ -422,7 +423,11 @@ publishes one immutable backup without renaming a directory:
    only directory no-replace step: `mkdir` fails instead of replacing an existing
    directory on the supported platforms. The two parent components are created and
    validated as ordinary directories first (never through a link or reparse
-   point); only the leaf backup id is the no-replace reservation. A failed
+   point); only the leaf backup id is the no-replace reservation. A crash between
+   `create_dir` and a durable ownership witness can leave an empty
+   reserved-looking directory indistinguishable from a pre-existing foreign
+   duplicate; keep the journal and reservation for qualified operator review and do
+   not remove it automatically or on retry absent proof of ownership. A failed
    reserve is resolved under the lease from the journal, never by guessing at a
    foreign directory.
 4. **Write the tree.** Create `tree/` inside the reserved directory and copy the
@@ -434,8 +439,9 @@ publishes one immutable backup without renaming a directory:
    reserved directory. On Windows the directory sync is a no-op; this is the
    existing file-publish limit (`crates/profiles/src/storage.rs:51`), not a new
    durability claim.
-6. **Verify the staged tree.** Recheck the tree against the plan and digests. A
-   failure follows the rollback rule below.
+6. **Verify the staged tree (pre-commit).** Recheck the tree against the plan and
+   digests. A failure before manifest commit follows the rollback rule below and
+   leaves no committed backup.
 7. **Commit the manifest last with a no-clobber persist.** After the tree is
    copied, synced and verified, write `manifest.next` with `create_new`, sync
    it, publish it to `manifest.json` with the same no-clobber file persist used
@@ -446,9 +452,12 @@ publishes one immutable backup without renaming a directory:
    This is a genuine file no-clobber operation, not a directory no-replace claim
    and not a directory rename. It does not by itself prove power-loss
    durability.
-8. **Verify the published backup.** Re-read the manifest and re-hash the tree.
-   Only after that verification succeeds, clear the journal and return the
-   receipt.
+8. **Verify the published backup (post-marker).** Re-read the manifest and
+   re-hash the tree. Only after that verification succeeds, clear the journal and
+   return the receipt. A post-marker verification failure (after `manifest.json`
+   is committed) is not a pre-commit failure: preserve the manifest, `tree/` and
+   journal, report the backup as published-but-unverified, and never treat it as
+   unpublished. No backup data is deleted or rolled back by this failure.
 
 `tree/` is not cosmetic. It keeps a source world that happens to contain a file
 named `manifest.json` from colliding with the app-owned manifest at the backup
@@ -514,16 +523,18 @@ preserved:
 | No journal, but a child reservation exists | Preserve it and report; without a journal it is not journal-owned and cannot be removed |
 | Journal malformed, oversized, unreadable, not a regular single-link non-reparse file, or naming another instance | Preserve everything, report, remove nothing |
 | Journal valid, reserved directory absent | Clear the journal after confirming that exact name is still absent; nothing was written |
-| Journal valid, reserved directory present and provably the journal-owned reservation, no committed `manifest.json` (a `manifest.next` may be present) | Remove only the recorded reserved directory, sync the parent, clear the journal |
-| Journal valid, reserved directory present, but ownership or shape is ambiguous (foreign or unexpected content, link or reparse point, not an ordinary directory, name mismatch) | Preserve everything, report; remove nothing |
-| Journal valid, committed manifest present | Verify the tree under the bounds; if valid, clear the journal and report a completed create; if invalid, preserve everything and report |
+| Journal valid, reserved directory present, no committed `manifest.json`, and the reservation is provably journal-owned by a durable ownership witness (a `manifest.next` may be present) | Remove only that recorded reserved directory, sync the parent, clear the journal |
+| Journal valid, reserved directory present, no committed `manifest.json`, but ownership is not proven (including an empty reservation or a crash between `create_dir` and a durable ownership witness, or ambiguous foreign/unexpected content, link or reparse point, not an ordinary directory, or name mismatch) | Preserve the journal and reservation for qualified operator review; do not remove automatically or on retry absent proof |
+| Journal valid, committed manifest present | Verify the tree under the bounds; if valid, clear the journal and report a completed create; if invalid, treat it as a post-marker verification failure: preserve the manifest, tree and journal, report published-but-unverified, and never treat it as unpublished |
 | Journal valid, `manifest.json` present but damaged or unreadable | Preserve the directory, the journal and any `manifest.next`; report; never guess which side is authoritative |
 
 Preserve-on-ambiguity is the rule: if ownership of the reservation or the shape
 of the journal or tree cannot be proven from the recorded names and
 ordinary-object checks, nothing is removed. `manifest.next` is never treated as
 a manifest. It is removed with the reserved directory only under the
-no-committed-manifest rule above. This follows the conservative `recover_import`
+no-committed-manifest rule above when the reservation is provably journal-owned;
+without that proof the journal and reservation are preserved for qualified
+operator review. This follows the conservative `recover_import`
 precedent (`crates/profiles/src/storage.rs:263-322`) and its "only
 journal-recorded names" rule (`:285`). The `journals/` directory is bounded (a
 small maximum file count and per-file size); an over-bound or unreadable journal
@@ -646,11 +657,11 @@ this lease and of the gates below, not a second design. The mapping is:
 
 | CDESK-50 concern | Mechanism in this design | Gates |
 | --- | --- | --- |
-| Low disk | Bounded plan before any write; a failed copy removes only the journal-recorded reservation; a backup exists only after a committed manifest | G3, G4, G5, G6 |
-| Interruption | No-clobber journal before reserve; manifest-last commit; lease-held recovery; orphan temporaries are ignored | G3, G4 |
+| Low disk | Bounded plan before any write; a failed pre-commit copy removes only a provably journal-owned reservation and preserves an unproven reservation/journal for qualified operator review; a backup exists only after a committed manifest | G3, G4, G5, G6 |
+| Interruption | No-clobber journal before reserve; manifest-last commit; lease-held recovery; orphan temporaries are ignored; post-marker verification failure preserves manifest/tree/journal and reports published-but-unverified, never unpublished | G3, G4 |
 | Concurrency | One exclusive `instance.lock` per instance; a second create is `lease-blocked`; a duplicate reservation is `EEXIST`; `list` and `verify` stay read-only | G1, G2, G3, G14 |
 | Corruption | Manifest validation and re-hash on `verify`; damaged manifests, journals and reservations are preserved; recovery never guesses | G4, G5 |
-| One complete generation and user files | Reserve-and-commit plus manifest-last; the source is opened read-only; rollback removes only the recorded reservation; a previously committed backup is never deleted by a failed create | G3, G4, G6 |
+| One complete generation and user files | Reserve-and-commit plus manifest-last; the source is opened read-only; pre-commit rollback removes only a provably journal-owned reservation; a committed backup is never deleted or treated as unpublished by a post-marker verification failure | G3, G4, G6 |
 
 If CDESK-50 also owns restore or lifecycle/removal, it adds G10 and G11 and the
 archived-state check to G8. The lease key and acquisition order do not change.
@@ -678,12 +689,13 @@ Why this one:
 Acceptance for that step: `create_dir` is the only directory no-replace
 operation; the journal and manifest use file no-clobber persists; the manifest is
 written last; a directory without a committed manifest is never a backup;
-`manifest.next` is never read; only journal-recorded names are removable; the
-source is never opened for write; and a second process reserving the same id
-gets a refusal. The lease contract can land beside it, but it is not a
-prerequisite for testing this primitive. This acceptance is limited to synthetic
-ordering evidence and does not satisfy G15, so it does not unblock a writable
-service.
+`manifest.next` is never read; only a provably journal-owned reservation is
+removable, and an unproven reservation/journal is preserved for qualified
+operator review; the source is never opened for write; and a second process
+reserving the same id gets a refusal. The lease contract can land beside it, but
+it is not a prerequisite for testing this primitive. This acceptance is limited
+to synthetic ordering evidence and does not satisfy G15, so it does not unblock a
+writable service.
 
 ## Synthetic verification matrix
 
@@ -702,8 +714,8 @@ platform name binding (G15).
 | Link/hard-link | A linked lock or record, and a hard-linked record on Windows, are refused without being followed |
 | Create while leased | A second `create` while the first holds the lease returns `lease-blocked`; no journal, no reserved directory, no write |
 | Duplicate reservation | A second `create_dir` for the same backup id fails; the first tree is untouched |
-| Incomplete tree | A killed copy leaves a reserved directory with no committed manifest; `list` reports incomplete and never offers it; recovery removes only the recorded directory |
-| Manifest commit | A crash before the manifest persist leaves no valid backup; a crash after it leaves a valid backup and a journal that recovery can verify and clear |
+| Incomplete tree | A killed copy leaves a reserved directory with no committed manifest; `list` reports incomplete and never offers it; recovery removes only a provably journal-owned reservation and preserves an unproven reservation/journal for qualified operator review |
+| Manifest commit | A crash before the manifest persist leaves no committed backup; a crash after it leaves a committed manifest and a journal that recovery verifies and clears only on success; a post-marker verification failure preserves manifest/tree/journal and reports published-but-unverified, never unpublished |
 | Manifest collision | A synthetic source containing `manifest.json` at its root round-trips under `tree/` and does not confuse `list` |
 | Damaged manifest | A corrupt `manifest.json` is preserved and reported; no deletion |
 | Source immutability | Source entry count and bytes are unchanged after success and after an injected failure |

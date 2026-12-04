@@ -256,7 +256,11 @@ The source is exactly `instances-v1/<instance UUID>/game/saves/<save directory>`
    `world-backups-v1/<instance>/<save hash>/<backup ID>/` directory with
    `create_dir`, never inside `game/saves` or a live save. `EEXIST` is a
    refusal, not a reuse. The reserved directory is the stage; there is no second
-   directory and no directory rename. Create `tree/` inside it for the copied
+   directory and no directory rename. A crash between `create_dir` and a durable
+   ownership witness can leave an empty reserved-looking directory
+   indistinguishable from a pre-existing foreign duplicate; keep the journal and
+   reservation for qualified operator review and do not remove it automatically or
+   on retry absent proof of ownership. Create `tree/` inside it for the copied
    world so a source `manifest.json` cannot collide with the app-owned manifest.
 5. **Copy and hash.** Walk with `symlink_metadata` only. Copy ordinary files and
    directories into `tree/`, refuse links, Windows reparse points and special
@@ -264,8 +268,10 @@ The source is exactly `instances-v1/<instance UUID>/game/saves/<save directory>`
    Never open a source file for write.
 6. **fsync.** Sync every file, then every directory bottom-up, then `tree/` and
    the reserved directory (`crates/profiles/src/storage.rs:51`, `:243`).
-7. **Verify the staged tree.** Recheck `tree/` against the plan and the digests.
-   A failure removes only the journal-recorded reservation.
+7. **Verify the staged tree (pre-commit).** Recheck `tree/` against the plan and
+   the digests. A pre-commit failure removes only a provably journal-owned
+   reservation; if ownership is not proven, preserve the journal and reservation
+   for qualified operator review.
 8. **Commit the manifest last.** Write `manifest.next` with `create_new`, sync
    it, publish it to `manifest.json` with the same no-clobber file persist used
    for the journal, then sync the reserved directory on Unix. An existing
@@ -273,11 +279,20 @@ The source is exactly `instances-v1/<instance UUID>/game/saves/<save directory>`
    artifact written and is the commit marker; this is a file no-clobber
    operation, not a directory rename or a directory no-replace claim, and it
    does not by itself prove power-loss durability. Re-read the manifest and
-   re-hash `tree/`; clear the journal only after that verification succeeds.
+   re-hash `tree/`; clear the journal only after that verification succeeds. A
+   post-marker verification failure (after `manifest.json` is committed) is not a
+   pre-commit failure: preserve the manifest, `tree/` and journal, report the
+   backup as published-but-unverified, and never treat it as unpublished. No
+   backup data is deleted or rolled back by this failure.
 
-A failed `create` leaves at most a journal-recorded reservation: no manifest is
-committed and the source is untouched. Cleanup is retryable, lease-held and
-removes only journal-recorded names. An ambiguous reservation is preserved.
+A failed pre-commit `create` leaves at most a journal-recorded reservation: no
+manifest is committed and the source is untouched. Lease-held cleanup removes
+only a provably journal-owned reservation; if ownership is not proven (including
+a crash between `create_dir` and a durable ownership witness), the journal and
+reservation are preserved for qualified operator review and are not removed
+automatically or on retry. A post-marker verification failure leaves the
+committed manifest, `tree/` and journal in place; the backup is reported as
+published-but-unverified and is never treated as unpublished.
 
 ### `list`
 
@@ -368,23 +383,26 @@ On Windows Carbon has no reviewed primitive that proves the name binding
 survives power loss. A crash between a successful persist and the parent sync
 can therefore leave a name that is visible now but absent after a power loss.
 This contract claims only that a process crash at a recorded step leaves a
-resolvable journal and either no committed manifest or a complete one; it does
-not claim that a committed backup survives power loss.
+resolvable journal and either no committed manifest or a committed manifest; it
+does not claim that a committed backup survives power loss, and a committed
+manifest does not by itself mean post-marker verification succeeded.
 
 | Failure point | Recovery |
 | --- | --- |
 | Before the journal is published | Nothing written; no reservation or stage, no visible change |
-| During reserve, fsync, copy or hash | Remove only the journal-recorded reservation or stage; source untouched |
+| During reserve, fsync, copy or hash (pre-commit) | Remove only a provably journal-owned reservation or stage; if ownership is not proven (including a crash between `create_dir` and a durable ownership witness), preserve the journal and reservation for qualified operator review. Source untouched |
 | Duplicate ID, traversal/alias input, reparse point, over-limit or read-only source | Fail closed before any publish; no manifest |
 | During the in-place rename sequence (restore only) | Keep the journal; restore the `.pre-restore` tree if the staged tree is not valid |
-| After manifest commit, before receipt | Verify the committed backup. If valid, finish the journal and report a completed operation. If the committed tree cannot be verified, preserve the backup, manifest and journal, report the issue, and delete no backup data |
+| After manifest commit, before receipt (post-marker verification failure) | Verify the committed backup. If valid, finish the journal and report a completed operation. If verification fails, preserve the manifest, `tree/` and journal, report published-but-unverified, and never treat the backup as unpublished; delete no backup data |
 | Damaged or inconsistent manifest/journal | Preserve everything and report; never guess which side is authoritative |
 
 Rollback never deletes an unrecognized directory. Only exact journal-recorded
-reservation, stage and `.pre-restore` names are removable, following the
-conservative rule at `crates/profiles/src/storage.rs:285`. If ownership or shape
-cannot be proven, preserve the entry and report it. A lost result is resolved by
-reloading the library before retrying, not by guessing.
+reservation, stage and `.pre-restore` names are candidates for removal, and only
+when ownership is proven (for a backup reservation, by a durable ownership
+witness). If ownership or shape cannot be proven, preserve the entry and report
+it for qualified operator review; do not remove it automatically or on retry. A
+lost result is resolved by reloading the library before retrying, not by
+guessing.
 
 ## Safety invariants
 
