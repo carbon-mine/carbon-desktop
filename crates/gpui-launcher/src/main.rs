@@ -25,7 +25,9 @@ mod view;
 
 use account_mode::AccountMode;
 use anyhow::Context as _;
-use carbon_profiles::{LibraryMode, LibraryWorld, Profile, WorldId, WorldLibrary};
+use carbon_profiles::{
+    ContentInventory, LibraryMode, LibraryWorld, Profile, WorldId, WorldLibrary,
+};
 use carbon_store::{Action, InstanceId, InstanceView, Snapshot};
 use carbon_vanilla::{GameFilePlan, GameFilesPrepared};
 use data::{Activity, DataRoot, Inspection, size_label};
@@ -65,6 +67,7 @@ enum Tab {
     Overview,
     Settings,
     Storage,
+    Content,
 }
 
 impl Tab {
@@ -73,6 +76,7 @@ impl Tab {
             Self::Overview => 0,
             Self::Settings => 1,
             Self::Storage => 2,
+            Self::Content => 3,
         }
     }
 }
@@ -186,6 +190,46 @@ impl TargetsState {
         *self = match result {
             Ok(snapshot) => Self::Ready(snapshot),
             Err(error) => Self::Error(error),
+        };
+        true
+    }
+}
+
+/// Read-only content inventory for one selected personal profile. The request
+/// token and profile identity are checked before a background result is shown.
+enum ContentState {
+    Loading {
+        profile: Uuid,
+        request: Uuid,
+    },
+    Ready {
+        profile: Uuid,
+        inventory: ContentInventory,
+    },
+    Error {
+        profile: Uuid,
+    },
+}
+
+impl ContentState {
+    fn complete(
+        &mut self,
+        profile: Uuid,
+        request: Uuid,
+        result: Result<ContentInventory, String>,
+    ) -> bool {
+        if !matches!(
+            self,
+            Self::Loading {
+                profile: active,
+                request: active_request,
+            } if *active == profile && *active_request == request
+        ) {
+            return false;
+        }
+        *self = match result {
+            Ok(inventory) => Self::Ready { profile, inventory },
+            Err(_) => Self::Error { profile },
         };
         true
     }
@@ -455,12 +499,13 @@ struct Launcher {
     activity_focus: FocusHandle,
     task_focus: FocusHandle,
     server_focus: FocusHandle,
-    tab_focus: [FocusHandle; 3],
+    tab_focus: [FocusHandle; 4],
     rail_width: f32,
     rail_drag: Option<RailDrag>,
     world_previews:
         carbon_profiles::world_preview::WorldPreviews<std::sync::Arc<gpui::RenderImage>>,
     targets: HashMap<Uuid, TargetsState>,
+    content: Option<ContentState>,
     search_back_to_detail: bool,
     review: bool,
     personal: Option<Uuid>,
@@ -666,6 +711,7 @@ impl Launcher {
             rail_drag: None,
             world_previews: Default::default(),
             targets: HashMap::new(),
+            content: None,
             search_back_to_detail: false,
             review: false,
             personal,
@@ -1124,6 +1170,51 @@ impl Launcher {
         self.load_targets(id, cx);
     }
 
+    /// Read one selected profile's top-level content inventory on the
+    /// background executor. A result for an older profile or request is dropped.
+    fn load_content(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        match &self.content {
+            Some(ContentState::Loading { profile, .. }) if *profile == id => return,
+            Some(ContentState::Ready { profile, .. } | ContentState::Error { profile })
+                if *profile == id =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let request = Uuid::new_v4();
+        self.content = Some(ContentState::Loading {
+            profile: id,
+            request,
+        });
+        let path = self.root.path.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { carbon_profiles::content_inventory(&path, id) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                if this
+                    .content
+                    .as_mut()
+                    .is_some_and(|entry| entry.complete(id, request, result))
+                {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh_content(&mut self, cx: &mut Context<Self>) {
+        self.content = None;
+        let Some(id) = self.personal else {
+            return;
+        };
+        self.load_content(id, cx);
+    }
+
     /// Start a content settle for an explicit selection or tab change. A
     /// top-level surface settle owns the whole body, so the inner pane snaps
     /// rather than stacking two fades into one darker transition.
@@ -1144,6 +1235,8 @@ impl Launcher {
         if changes_detail {
             self.tab = Tab::Overview;
             self.diagnostics_open = false;
+            // A pending or completed inventory belongs to the previous detail.
+            self.content = None;
         }
         if self
             .selected_world
@@ -1202,6 +1295,7 @@ impl Launcher {
         if changes_detail {
             self.tab = Tab::Overview;
         }
+        self.content = None;
         self.fixture = id;
         self.review = true;
         self.show_detail = true;
@@ -1215,6 +1309,12 @@ impl Launcher {
         if self.tab != tab {
             self.tab = tab;
             self.begin_detail_settle();
+        }
+        if tab == Tab::Content
+            && !self.review
+            && let Some(id) = self.personal
+        {
+            self.load_content(id, cx);
         }
         self.tab_focus[tab.index()].focus(window);
         cx.notify();
@@ -1566,6 +1666,7 @@ impl Launcher {
                                 .any(|profile| profile.id == *id && self.profiles.contains(profile))
                         });
                         self.targets.clear();
+                        self.content = None;
                         self.profiles = profiles;
                         self.home_order.retain_profiles(&self.profiles);
                         self.profile_issue = None;
@@ -1607,6 +1708,9 @@ impl Launcher {
         if profiles_reloaded && let Some(id) = self.personal {
             self.targets.remove(&id);
             self.load_targets(id, cx);
+            if self.tab == Tab::Content && !self.review {
+                self.load_content(id, cx);
+            }
         }
     }
 
@@ -2596,6 +2700,26 @@ mod tests {
         assert!(entry.complete(current, Err("current read".into())));
         assert!(!entry.complete(obsolete, Err("old read".into())));
         assert!(matches!(entry, TargetsState::Error(message) if message == "current read"));
+    }
+
+    #[test]
+    fn late_content_completion_preserves_a_newer_profile_result() {
+        let obsolete = Uuid::new_v4();
+        let current = Uuid::new_v4();
+        let request = Uuid::new_v4();
+        let inventory = ContentInventory {
+            game_root: carbon_profiles::ContentRootState::Missing,
+            folders: Vec::new(),
+        };
+        let mut entry = ContentState::Loading {
+            profile: current,
+            request,
+        };
+        assert!(!entry.complete(obsolete, request, Err("old profile".into())));
+        assert!(!entry.complete(current, Uuid::new_v4(), Err("old request".into())));
+        assert!(entry.complete(current, request, Ok(inventory)));
+        assert!(!entry.complete(current, request, Err("late read".into())));
+        assert!(matches!(entry, ContentState::Ready { profile, .. } if profile == current));
     }
 
     #[test]
