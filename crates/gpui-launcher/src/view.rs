@@ -3322,11 +3322,13 @@ fn storage_snapshot(
         || summary.generations.limit_reached > 0
         || summary.receipts.limit_reached > 0;
     let title = "Local game-file storage snapshot · unverified";
-    let description = "Read-only observation of this app's store, taken after you chose Check game-file storage. Presence is a local snapshot, not a live or verified cache, and payload bytes were not hashed.";
+    let description = "Read-only snapshot from Check game-file storage. Presence is not a live or verified cache; payload bytes were not hashed.";
     let generations_name = format!("Generations: {generations}");
     let receipts_name = format!("Receipts: {receipts}");
     let objects_name = format!("Payload objects: {objects}");
     let mut panel = col()
+        .w_full()
+        .min_w_0()
         .pt_3()
         .gap_1()
         .child(a11y.text(
@@ -3335,12 +3337,20 @@ fn storage_snapshot(
             title,
             Role::Heading,
         ))
-        .child(a11y.text(
-            div().text_sm().text_color(p.muted).child(description),
-            "storage-description",
-            description,
-            Role::Label,
-        ))
+        .child(
+            a11y.text(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .whitespace_normal()
+                    .text_color(p.muted)
+                    .child(description),
+                "storage-description",
+                description,
+                Role::Label,
+            ),
+        )
         .child(a11y.group(
             detail_row("Coverage", coverage.to_owned(), p),
             "storage-coverage",
