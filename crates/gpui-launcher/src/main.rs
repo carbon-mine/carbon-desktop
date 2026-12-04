@@ -27,7 +27,7 @@ use account_mode::AccountMode;
 use anyhow::Context as _;
 use carbon_profiles::{LibraryMode, LibraryWorld, Profile, WorldId, WorldLibrary};
 use carbon_store::{Action, InstanceId, InstanceView, Snapshot};
-use carbon_vanilla::{GameFilePlan, GameFilesPrepared};
+use carbon_vanilla::{GameFilePlan, GameFileStoreSummary, GameFilesPrepared};
 use data::{Activity, DataRoot, Inspection, size_label};
 use gpui::{
     AnyWindowHandle, App, Application, Context, Entity, FocusHandle, KeyBinding, MouseButton,
@@ -109,6 +109,7 @@ enum Outcome {
     Review(Inspection, GameFilePlan),
     Files(GameFilesPrepared, Result<Inspection, String>),
     Inspected(Inspection, &'static str),
+    Storage(GameFileStoreSummary),
     LaunchInputs(carbon_setup::LaunchInputReview),
     OpenedFolder,
     Sandbox(carbon_session::SessionReport),
@@ -122,6 +123,7 @@ struct Setup {
     inspection: Option<Inspection>,
     plan: Option<GameFilePlan>,
     receipt: Option<GameFilesPrepared>,
+    storage: Option<GameFileStoreSummary>,
     launch_input_review: Option<String>,
     error: Option<String>,
 }
@@ -1167,14 +1169,18 @@ impl Launcher {
             if let Ok(inspection) = work.await {
                 this.update(cx, |this, cx| {
                     if this.profiles.iter().any(|current| current == &profile) {
-                        this.setup.entry(id).or_insert(Setup {
+                        let setup = this.setup.entry(id).or_insert(Setup {
                             version: profile.version.id().into(),
-                            inspection: Some(inspection),
+                            inspection: None,
                             plan: None,
                             receipt: None,
+                            storage: None,
                             launch_input_review: None,
                             error: None,
                         });
+                        if setup.inspection.is_none() {
+                            setup.inspection = Some(inspection);
+                        }
                     }
                     cx.notify();
                 })
@@ -1341,11 +1347,15 @@ impl Launcher {
                 inspection: None,
                 plan: None,
                 receipt: None,
+                storage: None,
                 launch_input_review: None,
                 error: None,
             });
             if label != LAUNCH_REVIEW_LABEL {
                 setup.error = None;
+            }
+            if label == "Checking game-file storage" {
+                setup.storage = None;
             }
             setup.launch_input_review = None;
         }
@@ -1490,6 +1500,7 @@ impl Launcher {
                 if let Some(setup) = setup {
                     setup.plan = None;
                     setup.receipt = Some(receipt);
+                    setup.storage = None;
                     match refresh {
                         Ok(inspection) => setup.inspection = Some(inspection),
                         Err(error) => {
@@ -1503,6 +1514,19 @@ impl Launcher {
                         }
                     }
                 }
+            }
+            Ok(Outcome::Storage(summary)) => {
+                if !cancelled
+                    && let Some(setup) = setup
+                    && profile.is_some_and(|profile| self.profiles.contains(profile))
+                {
+                    setup.storage = Some(summary);
+                }
+                self.message = if cancelled {
+                    "Game-file storage check cancelled.".to_owned()
+                } else {
+                    "Local game-file storage snapshot checked. Presence is unverified.".to_owned()
+                };
             }
             Ok(Outcome::Inspected(inspection, message)) => {
                 if let Some(setup) = setup {
@@ -1660,6 +1684,30 @@ impl Launcher {
             move |path, _| {
                 data::inspect(&path, id, false)
                     .map(|report| Outcome::Inspected(report, "Instance setup checked."))
+            },
+        );
+    }
+
+    fn check_storage(&mut self, cx: &mut Context<Self>) {
+        let Some(profile) = self.selected_profile().cloned() else {
+            return;
+        };
+        if pack_has_requirements(&profile) || self.profile_issue.is_some() {
+            return;
+        }
+        // `work` supplies the launcher-owned DataRoot; the action never accepts a path.
+        self.work(
+            Some(profile),
+            "Checking game-file storage",
+            true,
+            cx,
+            move |path, activity| {
+                activity.progress("Reading local game-file store…".into());
+                carbon_vanilla::game_file_store_summary(&path, || {
+                    activity.cancel.load(Ordering::Acquire)
+                })
+                .map(Outcome::Storage)
+                .ok_or_else(|| "Game-file storage check cancelled.".into())
             },
         );
     }

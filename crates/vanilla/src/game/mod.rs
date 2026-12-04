@@ -2,6 +2,7 @@ pub mod launch;
 #[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod measure;
 mod plan;
+mod report;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -10,6 +11,10 @@ use super::{cache, prepare, release_type, selected, PreparedVersion};
 #[cfg(test)]
 use plan::INDEX_LIMIT;
 use plan::{Object, Plan, Platform};
+pub use report::{
+    game_file_store_summary, GameFileStoreState, GameFileStoreSummary, StoreGenerationCounts,
+    StoreObjectCounts, StoreReceiptCounts,
+};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
@@ -22,6 +27,8 @@ pub use view::{
     has_instance_view, lease_installed_view, prepare_instance_view, InstancePaths,
     InstanceViewSummary, PreparedInstanceView,
 };
+
+pub(super) const RECEIPT_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,7 +113,7 @@ impl Store {
     }
 
     fn has_receipt(&self, expected: &Receipt) -> Result<bool, String> {
-        let Some(raw) = cache::read(&self.receipt(expected.profile_id), 4096)? else {
+        let Some(raw) = cache::read(&self.receipt(expected.profile_id), RECEIPT_BYTES)? else {
             return Ok(false);
         };
         if serde_json::from_slice::<Receipt>(&raw).ok().as_ref() != Some(expected) {
