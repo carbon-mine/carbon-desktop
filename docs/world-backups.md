@@ -126,10 +126,17 @@ manifest is a local, app-owned private record. It records only:
 - recorded display label at backup time (display text only): use the custom
   label when it is safe; otherwise use the exact save directory name only when
   it is safe; if neither candidate is safe, use the fixed neutral fallback label
-  `World backup`. An unsafe label is empty or contains or resembles an absolute
-  path, drive letter, UNC path, credential, token, account identifier, or server
-  address; never record an unsafe value. The display label is the only
-  public-safe name for the save;
+  `World backup`. A recorded label is refused when it is empty, overlong, has
+  leading or trailing whitespace, carries control or directional formatting, or
+  contains a path separator, a leading `~`, a drive-letter prefix, an `@`
+  account marker, or a token shaped like `host:port` after common punctuation
+  and Unicode wrappers are stripped. Numeric clock-like values such as `8:30`
+  are not treated as endpoints. This is a conservative refusal heuristic for
+  common path and endpoint shapes, not a general sanitizer: a bare host name,
+  opaque token, account identifier or other sensitive free text without those
+  markers may still pass. The recorded display label is safe to render locally,
+  but it may be derived from the save directory and is not by itself
+  telemetry-safe;
 - recorded profile version and loader at backup time, or an explicit unknown
   value when not known;
 - creation time, file count and total byte count;
@@ -140,15 +147,19 @@ manifest is a local, app-owned private record. It records only:
   redaction such as counts, hashes, or a fixed placeholder without mutating the
   save, backup, or manifest.
 
-The manifest and other local private records contain **no absolute path, drive
-letter, UNC path, credential, token, account identifier, or server address**.
-Canonical private folder/relative names may be retained only in local private
-records required for identity, verification, or restore; public reports,
-receipts, progress, errors, logs, accessibility text, and UI defaults must use
-the recorded display label or neutral redaction and must not fall back to an
-unsafe canonical name. This follows the redaction rule in
-`docs/retention.md:61`. The manifest is evidence about bytes and recorded
-metadata only; it is not proof that a game can load the save.
+Recorded display text is checked against the conservative marker heuristic
+above; that check is not a general sanitizer and does not prove that free text
+contains no sensitive value. Canonical private folder/relative names may be
+retained only in local private records required for identity, verification, or
+restore, and those names are not display text: they may themselves resemble a
+path, credential or endpoint. Public reports, receipts, progress, errors, logs,
+accessibility text, and UI defaults must use the recorded display label or
+neutral redaction and must not fall back to an unsafe canonical name. The local
+display summary may carry the instance UUID, exact creation time and a
+directory-derived label; treat those as local metadata and keep them off shared
+or off-device destinations without a separate privacy decision. This follows the
+redaction rule in `docs/retention.md:61`. The manifest is evidence about bytes
+and recorded metadata only; it is not proof that a game can load the save.
 
 ## Bounds
 
@@ -311,7 +322,7 @@ library before retrying, not by guessing.
 | No write into a live save | `create` only reads the source; all staging is under `world-backups-v1`. Restore stages outside `game/saves` and publishes by rename. |
 | No link or reparse follow | `symlink_metadata` plus the shared `ordinary` predicate (`crates/profiles/src/storage.rs:18`, `:29`, `:40`) in enumeration, copy, verification and restore. Refuse links, junctions, reparse points and special files; see `docs/retention.md:59`. |
 | Source and backup preservation | A failed create never touches the source; a failed restore leaves the original untouched; no flow deletes a backup. |
-| Redaction | Local private records (manifests and journals) may retain canonical private identity needed for verification/restore: instance UUID, exact save directory name, and exact per-file relative paths. They contain no absolute path, drive letter, UNC path, credential, token, account identifier, or server address. Public/shared outputs (reports, receipts, progress, errors, logs, accessibility text, and UI defaults) expose only safe fields: instance identity as permitted by existing policy, counts, dates, sizes, hashes/digests where appropriate, recorded version/loader, and the recorded display label. When a canonical folder/relative name is unsafe, public/shared outputs must use neutral redaction or the recorded display label and must never fall back to the unsafe canonical name; the unsafe case is refused or redacted without mutating, renaming, quarantining, or deleting the save/backup or destroying restore identity. See `docs/retention.md:61`. |
+| Redaction | Local private records (manifests and journals) may retain canonical private identity needed for verification/restore: instance UUID, exact save directory name, and exact per-file relative paths. Those canonical names are not display text and may themselves resemble a path, credential or endpoint; recorded display text is checked only by the conservative marker heuristic under Manifest, which is not a general sanitizer. Public/shared outputs (reports, receipts, progress, errors, logs, accessibility text, and UI defaults) expose only safe fields: instance identity as permitted by existing policy, counts, dates, sizes, hashes/digests where appropriate, recorded version/loader, and the recorded display label. The local summary's instance UUID, exact creation time and directory-derived label remain local metadata and need a separate privacy decision before shared or off-device use. When a canonical folder/relative name is unsafe, public/shared outputs must use neutral redaction or the recorded display label and must never fall back to the unsafe canonical name; the unsafe case is refused or redacted without mutating, renaming, quarantining, or deleting the save/backup or destroying restore identity. See `docs/retention.md:61`. |
 | No second identity | Reuse `WorldId` (`crates/profiles/src/library.rs:44`); do not invent a parallel world key or parse `level.dat`. |
 | Platform honesty | Lease and lock behavior differs across Windows, Linux and macOS. No platform-specific claim is made until it is natively verified; see `docs/retention.md:62`. |
 
@@ -344,7 +355,7 @@ results; this slice runs no Cargo command.
 | Failure per stage | Disk full, read-only source, locked file, partial copy and injected rename/verify failure leave a resolvable journal |
 | Unsafe input | Missing/incomplete scan, corrupt manifest, duplicate ID, link/reparse, traversal or alias input is refused or isolated; no foreign file changes |
 | Lease/run canary | A second instance or leased/running world is isolated; no cross-instance writes |
-| Redaction | Manifest, logs, receipts and UI contain no absolute path, credential or account identity |
+| Redaction | Private manifests retain identity, per-file paths and digests for verification. Local manifest summaries and UI omit those separate private fields and never fall back to an unsafe name. Logs and shared receipts use neutral redaction. The marker check is not a general sanitizer. |
 
 The eventual Rust verification belongs in the backup service's own test module
 and must run under `cargo test --locked -p carbon-profiles` (and

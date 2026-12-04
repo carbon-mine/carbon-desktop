@@ -8,6 +8,7 @@ mod server;
 mod storage;
 mod targets;
 pub mod validation;
+pub mod world_backup;
 pub mod world_preview;
 pub use folder::open_game_folder;
 pub use folders::{
