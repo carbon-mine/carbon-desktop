@@ -115,19 +115,40 @@ world-backups-v1/<instance UUID>/<SHA-256 of save directory>/<backup ID>/
 ### Manifest
 
 Each backup directory contains a versioned manifest plus the copied tree. The
-manifest records only:
+manifest is a local, app-owned private record. It records only:
 
-- instance UUID and exact save directory name;
-- recorded display label at backup time (display text only): use the custom label when it is safe; otherwise use the exact save directory name only when it is safe; if neither candidate is safe, use the fixed neutral fallback label `World backup`. An unsafe label is empty or contains or resembles an absolute path, drive letter, UNC path, credential, token, account identifier, or server address; never record an unsafe value. The exact save directory name remains the private folder identity recorded above and is not used as a display or public report default when unsafe;
-- recorded profile version and loader at backup time, or an explicit unknown value when not known;
+- instance UUID and exact save directory name as canonical private folder
+  identity. This local field retains the exact relative directory name even when
+  that name is unsafe for public display, because refusing, renaming,
+  quarantining, or mutating the live save, or destroying restore identity, is
+  not allowed. It is never copied into public reports, receipts, progress,
+  errors, logs, accessibility text, or UI defaults;
+- recorded display label at backup time (display text only): use the custom
+  label when it is safe; otherwise use the exact save directory name only when
+  it is safe; if neither candidate is safe, use the fixed neutral fallback label
+  `World backup`. An unsafe label is empty or contains or resembles an absolute
+  path, drive letter, UNC path, credential, token, account identifier, or server
+  address; never record an unsafe value. The display label is the only
+  public-safe name for the save;
+- recorded profile version and loader at backup time, or an explicit unknown
+  value when not known;
 - creation time, file count and total byte count;
-- per-file relative path, byte size and SHA-256 digest.
+- per-file relative path, byte size and SHA-256 digest as canonical private
+  backup content identity. These local fields may retain exact relative names
+  needed for verification and restore identity; when any such name is unsafe for
+  public display, public outputs must not expose it and must use neutral
+  redaction such as counts, hashes, or a fixed placeholder without mutating the
+  save, backup, or manifest.
 
-The manifest contains **no absolute path, drive letter, UNC path, credential,
-token, account identifier or server address**. Progress, receipts, logs,
-accessibility text and any future UI follow the same redaction rule as the
-retention reports (`docs/retention.md:61`). The manifest is evidence about bytes
-and recorded metadata only; it is not proof that a game can load the save.
+The manifest and other local private records contain **no absolute path, drive
+letter, UNC path, credential, token, account identifier, or server address**.
+Canonical private folder/relative names may be retained only in local private
+records required for identity, verification, or restore; public reports,
+receipts, progress, errors, logs, accessibility text, and UI defaults must use
+the recorded display label or neutral redaction and must not fall back to an
+unsafe canonical name. This follows the redaction rule in
+`docs/retention.md:61`. The manifest is evidence about bytes and recorded
+metadata only; it is not proof that a game can load the save.
 
 ## Bounds
 
@@ -157,7 +178,7 @@ initial implementation behavior.
 | Operation | Input | Effect |
 | --- | --- | --- |
 | `create` | `WorldId`, optional custom label for the restore point | Publishes a new immutable backup and its manifest; source unchanged; the recorded display label uses the custom label when safe, otherwise the exact save directory name when safe, otherwise the fixed neutral fallback `World backup`; the exact save directory name remains private folder identity, not a display or public report default when unsafe |
-| `list` | `WorldId` | Reads manifests and reports size, date, recorded version/loader and integrity state, including issues |
+| `list` | `WorldId` | Reads manifests and reports recorded display label, size, date, recorded version/loader and integrity state, including issues; public/shared output never exposes an unsafe canonical folder/relative name |
 | `restore` | `WorldId`, backup ID, destination mode | **Unresolved live-save lease/restore scope.** Publishes a new save directory or an exact-match in-place replacement; backup never deleted |
 | `verify` | backup ID or restore journal | Re-checks the published tree or backup against its manifest |
 
@@ -202,10 +223,12 @@ is untouched. Cleanup is retryable and removes only journal-recorded names.
 
 ### `list`
 
-`list` reads manifests for one `WorldId` and reports size, creation date,
-recorded version and loader, and an integrity state: `verified`, `missing`,
-`damaged`/incomplete, `published-unverified` (post-rename recovery), `unverified`
-(compatibility), or `lease-blocked`. A
+`list` reads manifests for one `WorldId` and reports the recorded display label,
+size, creation date, recorded version and loader, and an integrity state:
+`verified`, `missing`, `damaged`/incomplete, `published-unverified`
+(post-rename recovery), `unverified` (compatibility), or `lease-blocked`.
+Public/shared output identifies the save by the recorded display label or neutral
+redaction; it must not expose an unsafe canonical folder or relative name. A
 missing, corrupt or incomplete backup is shown as an issue and is **preserved**,
 not silently deleted, following the corrupt-index preservation rule at
 `docs/retention.md:29`. A stale backup is reported; no flow auto-deletes it.
@@ -213,16 +236,21 @@ not silently deleted, following the corrupt-index preservation rule at
 ### `restore` (unresolved live-save lease/restore scope)
 
 Default **Restore as copy**: publish a new directory
-`instances-v1/<instance UUID>/game/saves/<name> (restored)` derived from the
-recorded directory name, with a checked, collision-free name. The original save
-and the backup are untouched, and the restored world is a new `WorldId`.
+`instances-v1/<instance UUID>/game/saves/<name> (restored)`, with a checked,
+collision-free name. `<name>` is derived from the recorded directory name only
+when that name is safe for public/display and filesystem use; if it is unsafe,
+the restore uses a neutral safe generated name and must not derive, display, or
+log the unsafe canonical name. The original save and the backup are untouched,
+and the restored world is a new `WorldId`.
 
 An **in-place replace** is permitted only when both conditions hold:
 
 1. the recorded and current version and loader are all known and exactly match
    (the `ready` state below); and
 2. the user explicitly confirms, with the confirmation naming the instance, the
-   exact directory, the existing byte count and the incoming byte count.
+   recorded display label or neutral redaction when the canonical folder name is
+   unsafe, the existing byte count and the incoming byte count. The confirmation
+   must not expose an unsafe canonical folder/relative name.
 
 Before replacing, rename the existing world directory to
 `.pre-restore-<backup ID>` beside the stage; rename the staged tree into place;
@@ -283,7 +311,7 @@ library before retrying, not by guessing.
 | No write into a live save | `create` only reads the source; all staging is under `world-backups-v1`. Restore stages outside `game/saves` and publishes by rename. |
 | No link or reparse follow | `symlink_metadata` plus the shared `ordinary` predicate (`crates/profiles/src/storage.rs:18`, `:29`, `:40`) in enumeration, copy, verification and restore. Refuse links, junctions, reparse points and special files; see `docs/retention.md:59`. |
 | Source and backup preservation | A failed create never touches the source; a failed restore leaves the original untouched; no flow deletes a backup. |
-| Redaction | Manifests, receipts, progress, errors and UI name instances, directories, counts and the recorded display label/version/loader only. The exact save directory name is private folder identity; public reports and UI defaults use the recorded display label and must not fall back to the raw folder identity when it is unsafe. No absolute path, credential, account identity or server address; see `docs/retention.md:61`. |
+| Redaction | Local private records (manifests and journals) may retain canonical private identity needed for verification/restore: instance UUID, exact save directory name, and exact per-file relative paths. They contain no absolute path, drive letter, UNC path, credential, token, account identifier, or server address. Public/shared outputs (reports, receipts, progress, errors, logs, accessibility text, and UI defaults) expose only safe fields: instance identity as permitted by existing policy, counts, dates, sizes, hashes/digests where appropriate, recorded version/loader, and the recorded display label. When a canonical folder/relative name is unsafe, public/shared outputs must use neutral redaction or the recorded display label and must never fall back to the unsafe canonical name; the unsafe case is refused or redacted without mutating, renaming, quarantining, or deleting the save/backup or destroying restore identity. See `docs/retention.md:61`. |
 | No second identity | Reuse `WorldId` (`crates/profiles/src/library.rs:44`); do not invent a parallel world key or parse `level.dat`. |
 | Platform honesty | Lease and lock behavior differs across Windows, Linux and macOS. No platform-specific claim is made until it is natively verified; see `docs/retention.md:62`. |
 
