@@ -1354,7 +1354,17 @@ impl Launcher {
             if label != LAUNCH_REVIEW_LABEL {
                 setup.error = None;
             }
-            if label == "Checking game-file storage" {
+            if matches!(
+                label,
+                "Checking game-file storage"
+                    | "Checking setup"
+                    | "Reviewing install"
+                    | "Preparing managed JDK"
+                    | "Verifying client JAR"
+                    | "Checking selected Java folder"
+                    | "Verifying files"
+                    | "Installing instance"
+            ) {
                 setup.storage = None;
             }
             setup.launch_input_review = None;
@@ -1489,6 +1499,7 @@ impl Launcher {
                 if let Some(setup) = setup {
                     setup.inspection = Some(inspection);
                     setup.plan = Some(plan);
+                    setup.storage = None;
                 }
                 self.message = "Install review is ready.".to_owned();
             }
@@ -1538,6 +1549,7 @@ impl Launcher {
                         setup.plan = None;
                     }
                     setup.inspection = Some(inspection);
+                    setup.storage = None;
                 }
                 self.message = message.to_owned();
             }

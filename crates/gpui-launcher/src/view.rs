@@ -2405,7 +2405,7 @@ impl Launcher {
         let mut panel = col().pt_3();
         let Some(report) = inspection else {
             if let Some(summary) = storage {
-                panel = panel.child(storage_snapshot(summary, p));
+                panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
             }
             return panel.child(controls);
         };
@@ -2505,7 +2505,7 @@ impl Launcher {
                     .child(detail_row("JDK download", size_label(bytes), p))
             });
         if let Some(summary) = storage {
-            panel = panel.child(storage_snapshot(summary, p));
+            panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
         }
         panel
             .child(controls
@@ -3254,7 +3254,11 @@ fn mark(p: Palette, icon: Icon, large: bool) -> gpui::Div {
         ))
 }
 
-fn storage_snapshot(summary: &GameFileStoreSummary, p: Palette) -> gpui::Div {
+fn storage_snapshot(
+    a11y: &accessibility::Accessibility,
+    summary: &GameFileStoreSummary,
+    p: Palette,
+) -> accessibility::Semantic {
     let coverage = match summary.state {
         GameFileStoreState::NotPrepared => "Not prepared",
         GameFileStoreState::Readable => "Readable",
@@ -3317,37 +3321,75 @@ fn storage_snapshot(summary: &GameFileStoreSummary, p: Palette) -> gpui::Div {
         || summary.objects.truncated
         || summary.generations.limit_reached > 0
         || summary.receipts.limit_reached > 0;
-    col()
+    let title = "Local game-file storage snapshot · unverified";
+    let description = "Read-only observation of this app's store, taken after you chose Check game-file storage. Presence is a local snapshot, not a live or verified cache, and payload bytes were not hashed.";
+    let generations_name = format!("Generations: {generations}");
+    let receipts_name = format!("Receipts: {receipts}");
+    let objects_name = format!("Payload objects: {objects}");
+    let mut panel = col()
         .pt_3()
         .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .child("Local game-file storage snapshot · unverified"),
-        )
-        .child(div().text_sm().text_color(p.muted).child(
-            "Read-only observation of this app's store. Presence is a local snapshot and payload bytes were not hashed.",
+        .child(a11y.text(
+            div().text_sm().font_semibold().child(title),
+            "storage-title",
+            title,
+            Role::Heading,
         ))
-        .child(detail_row("Coverage", coverage.to_owned(), p))
-        .when(summary.state == GameFileStoreState::NotPrepared, |panel| {
-            panel.child(
-                div()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child("No app-owned game-file store was found for this library."),
-            )
-        })
-        .child(detail_row("Generations", generations, p))
-        .child(detail_row("Receipts", receipts, p))
-        .child(detail_row("Payload objects", objects, p))
-        .when(bounds_reached, |panel| {
-            panel.child(detail_row(
-                "Bounds",
-                "A scan bound was reached; counts are lower bounds.".to_owned(),
-                p,
-            ))
-        })
+        .child(a11y.text(
+            div().text_sm().text_color(p.muted).child(description),
+            "storage-description",
+            description,
+            Role::Label,
+        ))
+        .child(a11y.group(
+            detail_row("Coverage", coverage.to_owned(), p),
+            "storage-coverage",
+            format!("Coverage: {coverage}"),
+            Role::Group,
+        ));
+    if summary.state == GameFileStoreState::NotPrepared {
+        let message = "No app-owned game-file store was found for this library.";
+        panel = panel.child(a11y.text(
+            div().text_sm().text_color(p.muted).child(message),
+            "storage-empty",
+            message,
+            Role::Status,
+        ));
+    }
+    panel = panel
+        .child(a11y.group(
+            detail_row("Generations", generations, p),
+            "storage-generations",
+            generations_name,
+            Role::Group,
+        ))
+        .child(a11y.group(
+            detail_row("Receipts", receipts, p),
+            "storage-receipts",
+            receipts_name,
+            Role::Group,
+        ))
+        .child(a11y.group(
+            detail_row("Payload objects", objects, p),
+            "storage-objects",
+            objects_name,
+            Role::Group,
+        ));
+    if bounds_reached {
+        let bounds = "A scan bound was reached; counts are lower bounds.";
+        panel = panel.child(a11y.group(
+            detail_row("Bounds", bounds.to_owned(), p),
+            "storage-bounds",
+            format!("Bounds: {bounds}"),
+            Role::Group,
+        ));
+    }
+    a11y.group(
+        panel,
+        "storage-summary",
+        "Local game-file storage summary",
+        Role::Group,
+    )
 }
 
 fn detail_row(label: &'static str, status: String, p: Palette) -> gpui::Div {
