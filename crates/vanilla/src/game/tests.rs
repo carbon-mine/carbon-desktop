@@ -7,6 +7,36 @@ use std::{collections::HashMap, fs, io::Cursor};
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha1::digest(bytes))
 }
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, snapshot: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                snapshot.insert(format!("{relative}/"), Vec::new());
+                walk(base, &path, snapshot);
+            } else {
+                assert!(meta.is_file(), "unexpected entry {}", path.display());
+                snapshot.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut snapshot = std::collections::BTreeMap::new();
+    walk(root, root, &mut snapshot);
+    snapshot
+}
 fn file(bytes: &[u8], name: &str, kind: &str) -> Value {
     let hash = digest(bytes);
     let url = match kind {
@@ -853,6 +883,97 @@ fn private_view_repairs_copied_content_and_preserves_user_state() {
     assert!(changed.unwrap_err().contains("changed"));
     assert_eq!(fs::read(&client).unwrap(), tampered);
     assert_eq!(fs::read(&save).unwrap(), b"player data");
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn interrupted_copy_and_publish_restore_previous_view_and_user_state() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let pin = &plan.summary.metadata_sha1;
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let first = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    let owner = root.join("instances-v1").join(f.profile.to_string());
+    let content = first.paths().content_dir().to_owned();
+    let game = first.paths().game_dir().to_owned();
+    drop(first);
+
+    let options = game.join("options.txt");
+    let save = game.join("saves/Private seed/level.dat");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&options, b"renderDistance:12").unwrap();
+    fs::write(&save, b"player data").unwrap();
+
+    // Keep every published file complete and force the staged rebuild path.
+    let stray = content.join("stray.txt");
+    fs::write(&stray, b"unexpected entry").unwrap();
+    let published_content = tree_snapshot(&content);
+    let published_game = tree_snapshot(&game);
+    let previous_intact = || {
+        assert_eq!(tree_snapshot(&content), published_content);
+        assert_eq!(tree_snapshot(&game), published_game);
+    };
+    let stage = owner.join(".content-stage");
+    let previous = owner.join(".content-previous");
+
+    // Simulated stop after the first committed stage file, not a real ENOSPC. The partial stage
+    // is removed and the published generation is untouched.
+    {
+        let _stop = view::interrupt_at("copy");
+        let error = prepare_instance_view(root, f.profile, pin, |_| true).unwrap_err();
+        assert!(error.contains("free disk space"), "{error}");
+    }
+    previous_intact();
+    assert!(!stage.exists());
+    assert!(!previous.exists());
+    assert!(has_instance_view(root, f.profile).unwrap());
+
+    // Simulated stop immediately before the set-aside rename, not a failed rename. The completed
+    // stage intentionally remains for the next attempt's recover step, and the published
+    // generation is untouched.
+    {
+        let _stop = view::interrupt_at("publishSetAside");
+        let error = prepare_instance_view(root, f.profile, pin, |_| true).unwrap_err();
+        assert!(error.contains("set aside"), "{error}");
+    }
+    previous_intact();
+    assert!(stage.exists());
+    assert!(!previous.exists());
+
+    // Simulated stop after the set-aside rename. recover restores the previous complete
+    // generation, removes the stage, and clears the stage left by the set-aside stop.
+    {
+        let _stop = view::interrupt_at("publishActivate");
+        let error = prepare_instance_view(root, f.profile, pin, |_| true).unwrap_err();
+        assert!(error.contains("Could not publish"), "{error}");
+    }
+    previous_intact();
+    assert!(!stage.exists());
+    assert!(!previous.exists());
+
+    // A later attempt converges on a fresh complete generation without touching user state.
+    let view = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    assert_eq!(view.summary().copied_bytes, view.summary().total_bytes);
+    assert!(!stray.exists());
+    view.verify_for_launch().unwrap();
+    drop(view);
+    assert!(!stage.exists());
+    assert!(!previous.exists());
+    assert_eq!(tree_snapshot(&game), published_game);
+    assert_eq!(fs::read(&options).unwrap(), b"renderDistance:12");
+    assert_eq!(fs::read(&save).unwrap(), b"player data");
+
+    // Both generations present: the next attempt removes the stale previous tree.
+    fs::create_dir(&previous).unwrap();
+    fs::write(previous.join("stale.txt"), b"stale generation").unwrap();
+    let view = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    view.verify_for_launch().unwrap();
+    drop(view);
+    assert!(!previous.exists());
+    assert!(!stage.exists());
+    assert!(has_instance_view(root, f.profile).unwrap());
+    assert_eq!(tree_snapshot(&game), published_game);
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
