@@ -136,6 +136,194 @@ impl Setup {
     }
 }
 
+/// What a task may do to the shared `game-files-v1` store. Each action passes
+/// its policy explicitly; display labels never decide storage behavior.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TaskPolicy {
+    /// Does not access the shared store.
+    Untouched,
+    /// Reviews installed launch inputs without changing shared files.
+    LaunchReview,
+    /// Reads the shared store and may publish one storage snapshot.
+    StorageScan,
+    ReviewInstall,
+    CheckSetup,
+    PrepareManagedJdk,
+    SelectJava,
+    VerifyClientJar,
+    PrepareFiles,
+    InstallInstance,
+    InspectSelection,
+    RunSandbox,
+}
+
+impl TaskPolicy {
+    /// Every action that reaches `Store::open` can create or change the shared
+    /// store, even when it only inspects setup.
+    fn changes_shared_store(self) -> bool {
+        matches!(
+            self,
+            Self::ReviewInstall
+                | Self::CheckSetup
+                | Self::PrepareManagedJdk
+                | Self::SelectJava
+                | Self::VerifyClientJar
+                | Self::PrepareFiles
+                | Self::InstallInstance
+                | Self::InspectSelection
+                | Self::RunSandbox
+        )
+    }
+
+    /// These actions invalidate the reviewed setup when they fail.
+    fn requires_recheck(self) -> bool {
+        matches!(
+            self,
+            Self::CheckSetup | Self::PrepareManagedJdk | Self::SelectJava | Self::VerifyClientJar
+        )
+    }
+
+    fn clears_acting_storage(self) -> bool {
+        matches!(self, Self::StorageScan) || self.changes_shared_store()
+    }
+
+    /// A storage scan and a launch-input review leave unrelated setup errors and
+    /// launch reviews alone.
+    fn preserves_unrelated_setup(self) -> bool {
+        matches!(self, Self::LaunchReview | Self::StorageScan)
+    }
+
+    /// The scan keeps the launch review that was already shown for its profile.
+    fn preserves_acting_launch_review(self) -> bool {
+        matches!(self, Self::StorageScan)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoreTicket {
+    epoch: u64,
+    writers: u32,
+}
+
+/// Admission/result state for the shared store. Writers advance the epoch when
+/// they start, so a scan admitted before the writer cannot be accepted. The
+/// writer count is part of every scan ticket, so a scan admitted while a writer
+/// is still in flight is also rejected even if the writer has not finished.
+#[derive(Default)]
+struct StoreCoordination {
+    epoch: u64,
+    writers: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreAdmission {
+    Untouched,
+    Write,
+    Scan(StoreTicket),
+}
+
+impl StoreCoordination {
+    fn admit(&mut self, policy: TaskPolicy, setups: &mut HashMap<Uuid, Setup>) -> StoreAdmission {
+        if policy.changes_shared_store() {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.writers = self.writers.saturating_add(1);
+            invalidate_storage_snapshots(setups);
+            return StoreAdmission::Write;
+        }
+        if matches!(policy, TaskPolicy::StorageScan) {
+            return StoreAdmission::Scan(self.scan_ticket());
+        }
+        StoreAdmission::Untouched
+    }
+
+    fn finish(&mut self, admission: StoreAdmission) {
+        if matches!(admission, StoreAdmission::Write) {
+            self.writers = self.writers.saturating_sub(1);
+        }
+    }
+
+    fn scan_ticket(&self) -> StoreTicket {
+        StoreTicket {
+            epoch: self.epoch,
+            writers: self.writers,
+        }
+    }
+
+    fn scan_is_current(&self, ticket: StoreTicket) -> bool {
+        ticket.writers == 0 && self.writers == 0 && ticket.epoch == self.epoch
+    }
+}
+
+impl StoreAdmission {
+    fn scan_ticket(self) -> Option<StoreTicket> {
+        match self {
+            Self::Scan(ticket) => Some(ticket),
+            Self::Untouched | Self::Write => None,
+        }
+    }
+}
+
+fn invalidate_storage_snapshots(setups: &mut HashMap<Uuid, Setup>) {
+    for setup in setups.values_mut() {
+        setup.storage = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageDecision {
+    Apply,
+    Cancelled,
+    DiscardChanged,
+}
+
+fn storage_decision(
+    cancelled: bool,
+    admission: StoreAdmission,
+    store: &StoreCoordination,
+) -> StorageDecision {
+    if cancelled {
+        StorageDecision::Cancelled
+    } else if admission
+        .scan_ticket()
+        .is_some_and(|ticket| store.scan_is_current(ticket))
+    {
+        StorageDecision::Apply
+    } else {
+        StorageDecision::DiscardChanged
+    }
+}
+
+fn begin_setup_work(
+    setups: &mut HashMap<Uuid, Setup>,
+    id: Uuid,
+    version: &str,
+    policy: TaskPolicy,
+) {
+    if !policy.preserves_unrelated_setup() {
+        for setup in setups.values_mut() {
+            setup.launch_input_review = None;
+        }
+    }
+    let setup = setups.entry(id).or_insert(Setup {
+        version: version.to_owned(),
+        inspection: None,
+        plan: None,
+        receipt: None,
+        storage: None,
+        launch_input_review: None,
+        error: None,
+    });
+    if !policy.preserves_unrelated_setup() {
+        setup.error = None;
+    }
+    if policy.clears_acting_storage() {
+        setup.storage = None;
+    }
+    if !policy.preserves_acting_launch_review() {
+        setup.launch_input_review = None;
+    }
+}
+
 const LAUNCH_REVIEW_LABEL: &str = "Checking installed launch inputs";
 
 /// The library rail stays narrow enough to leave the detail pane usable at the
@@ -193,8 +381,19 @@ impl TargetsState {
     }
 }
 
+/// The immutable context of a worker. `start_work` admits it once, then the
+/// resulting task retains the typed policy and store admission for completion.
+struct TaskContext {
+    profile: Option<Profile>,
+    fixture: Option<InstanceId>,
+    label: &'static str,
+    policy: TaskPolicy,
+    can_cancel: bool,
+}
+
 struct Task {
     label: &'static str,
+    policy: TaskPolicy,
     profile: Option<Uuid>,
     fixture: Option<InstanceId>,
     activity: Activity,
@@ -202,6 +401,8 @@ struct Task {
     can_cancel: bool,
     protects_session: bool,
     sample_run: SampleRun,
+    /// The admission ticket that decides whether this task's result is current.
+    store: StoreAdmission,
 }
 
 /// Redacted live state for the protected sample. The view receives only the
@@ -496,6 +697,8 @@ struct Launcher {
     last_activity: Option<ActivityTarget>,
     fixture_activity: bool,
     setup: HashMap<Uuid, Setup>,
+    /// Admission and invalidation state for the shared `game-files-v1` store.
+    store: StoreCoordination,
     message: String,
     readiness: Option<(Instant, Option<PathBuf>)>,
 }
@@ -690,6 +893,7 @@ impl Launcher {
             last_activity: None,
             fixture_activity,
             setup: HashMap::new(),
+            store: StoreCoordination::default(),
             message: initial_message,
             readiness: Some(readiness),
         };
@@ -1161,31 +1365,39 @@ impl Launcher {
             return;
         }
         self.setup.remove(&id);
+        // Selection can inspect while another task is running. Treat that
+        // inspection as a shared-store writer so an overlapping scan cannot be
+        // accepted as current.
+        let store = self
+            .store
+            .admit(TaskPolicy::InspectSelection, &mut self.setup);
         let path = self.root.path.clone();
         let work = cx
             .background_executor()
             .spawn(async move { data::inspect(&path, id, true) });
         cx.spawn(async move |this, cx| {
-            if let Ok(inspection) = work.await {
-                this.update(cx, |this, cx| {
-                    if this.profiles.iter().any(|current| current == &profile) {
-                        let setup = this.setup.entry(id).or_insert(Setup {
-                            version: profile.version.id().into(),
-                            inspection: None,
-                            plan: None,
-                            receipt: None,
-                            storage: None,
-                            launch_input_review: None,
-                            error: None,
-                        });
-                        if setup.inspection.is_none() {
-                            setup.inspection = Some(inspection);
-                        }
+            let result = work.await;
+            this.update(cx, |this, cx| {
+                this.store.finish(store);
+                if let Ok(inspection) = result
+                    && this.profiles.iter().any(|current| current == &profile)
+                {
+                    let setup = this.setup.entry(id).or_insert(Setup {
+                        version: profile.version.id().into(),
+                        inspection: None,
+                        plan: None,
+                        receipt: None,
+                        storage: None,
+                        launch_input_review: None,
+                        error: None,
+                    });
+                    if setup.inspection.is_none() {
+                        setup.inspection = Some(inspection);
                     }
-                    cx.notify();
-                })
-                .ok();
-            }
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -1218,10 +1430,13 @@ impl Launcher {
             return;
         }
         self.start_work(
-            None,
-            Some(InstanceId::Sample),
-            fixture_activity::LABEL,
-            true,
+            TaskContext {
+                profile: None,
+                fixture: Some(InstanceId::Sample),
+                label: fixture_activity::LABEL,
+                policy: TaskPolicy::Untouched,
+                can_cancel: true,
+            },
             cx,
             |_root, activity| Ok(Outcome::Synthetic(fixture_activity::run(&activity))),
         );
@@ -1286,26 +1501,37 @@ impl Launcher {
         &mut self,
         profile: Option<Profile>,
         label: &'static str,
+        policy: TaskPolicy,
         can_cancel: bool,
         cx: &mut Context<Self>,
         f: F,
     ) where
         F: FnOnce(PathBuf, Activity) -> Result<Outcome, String> + Send + 'static,
     {
-        self.start_work(profile, None, label, can_cancel, cx, f);
+        self.start_work(
+            TaskContext {
+                profile,
+                fixture: None,
+                label,
+                policy,
+                can_cancel,
+            },
+            cx,
+            f,
+        );
     }
 
-    fn start_work<F>(
-        &mut self,
-        profile: Option<Profile>,
-        fixture: Option<InstanceId>,
-        label: &'static str,
-        can_cancel: bool,
-        cx: &mut Context<Self>,
-        f: F,
-    ) where
+    fn start_work<F>(&mut self, context: TaskContext, cx: &mut Context<Self>, f: F)
+    where
         F: FnOnce(PathBuf, Activity) -> Result<Outcome, String> + Send + 'static,
     {
+        let TaskContext {
+            profile,
+            fixture,
+            label,
+            policy,
+            can_cancel,
+        } = context;
         let fixture_work = fixture.is_some();
         let busy = if fixture_work {
             self.fixture_busy()
@@ -1316,6 +1542,9 @@ impl Launcher {
             return;
         }
         let activity = Activity::default();
+        // Admit the task before spawning it. A shared-store writer invalidates
+        // snapshots for every profile and records that a write is in flight.
+        let store = self.store.admit(policy, &mut self.setup);
         let path = self.root.path.clone();
         let operation = activity.clone();
         let reduced = self.reduced_motion();
@@ -1323,6 +1552,7 @@ impl Launcher {
         let meter_id = meter.entity_id();
         let task = Task {
             label,
+            policy,
             profile: profile.as_ref().map(|profile| profile.id),
             fixture,
             activity,
@@ -1330,6 +1560,7 @@ impl Launcher {
             can_cancel,
             protects_session: false,
             sample_run: SampleRun::default(),
+            store,
         };
         if fixture_work {
             self.fixture_task = Some(task);
@@ -1337,37 +1568,7 @@ impl Launcher {
             self.task = Some(task);
         }
         if let Some(profile) = &profile {
-            if label != LAUNCH_REVIEW_LABEL {
-                for setup in self.setup.values_mut() {
-                    setup.launch_input_review = None;
-                }
-            }
-            let setup = self.setup.entry(profile.id).or_insert(Setup {
-                version: profile.version.id().into(),
-                inspection: None,
-                plan: None,
-                receipt: None,
-                storage: None,
-                launch_input_review: None,
-                error: None,
-            });
-            if label != LAUNCH_REVIEW_LABEL {
-                setup.error = None;
-            }
-            if matches!(
-                label,
-                "Checking game-file storage"
-                    | "Checking setup"
-                    | "Reviewing install"
-                    | "Preparing managed JDK"
-                    | "Verifying client JAR"
-                    | "Checking selected Java folder"
-                    | "Verifying files"
-                    | "Installing instance"
-            ) {
-                setup.storage = None;
-            }
-            setup.launch_input_review = None;
+            begin_setup_work(&mut self.setup, profile.id, profile.version.id(), policy);
         }
         let work = cx
             .background_executor()
@@ -1436,6 +1637,9 @@ impl Launcher {
         } else {
             self.task.take()
         };
+        if let Some(task) = task.as_ref() {
+            self.store.finish(task.store);
+        }
         if self.exit_after_sample && !fixture_work {
             self.pending_sample_stop = false;
             // Drain admission and terminal evidence published before this
@@ -1475,15 +1679,16 @@ impl Launcher {
         let cancelled = task
             .as_ref()
             .is_some_and(|task| task.activity.cancel.load(Ordering::Acquire));
-        let requires_recheck = task.as_ref().is_some_and(|task| {
-            matches!(
-                task.label,
-                "Checking setup"
-                    | "Checking selected Java folder"
-                    | "Preparing managed JDK"
-                    | "Verifying client JAR"
-            )
-        });
+        let requires_recheck = task
+            .as_ref()
+            .is_some_and(|task| task.policy.requires_recheck());
+        let storage_outcome = storage_decision(
+            cancelled,
+            task.as_ref()
+                .map(|task| task.store)
+                .unwrap_or(StoreAdmission::Untouched),
+            &self.store,
+        );
         let setup = profile.and_then(|profile| self.setup.get_mut(&profile.id));
         let mut profiles_reloaded = false;
         match result {
@@ -1526,19 +1731,26 @@ impl Launcher {
                     }
                 }
             }
-            Ok(Outcome::Storage(summary)) => {
-                if !cancelled
-                    && let Some(setup) = setup
-                    && profile.is_some_and(|profile| self.profiles.contains(profile))
-                {
-                    setup.storage = Some(summary);
+            Ok(Outcome::Storage(summary)) => match storage_outcome {
+                StorageDecision::Cancelled => {
+                    self.message = "Game-file storage check cancelled.".to_owned();
                 }
-                self.message = if cancelled {
-                    "Game-file storage check cancelled.".to_owned()
-                } else {
-                    "Local game-file storage snapshot checked. Presence is unverified.".to_owned()
-                };
-            }
+                StorageDecision::DiscardChanged => {
+                    self.message =
+                        "Game-file storage snapshot was discarded because shared game files changed."
+                            .to_owned();
+                }
+                StorageDecision::Apply => {
+                    if let Some(setup) = setup
+                        && profile.is_some_and(|profile| self.profiles.contains(profile))
+                    {
+                        setup.storage = Some(summary);
+                    }
+                    self.message =
+                        "Local game-file storage snapshot checked. Presence is unverified."
+                            .to_owned();
+                }
+            },
             Ok(Outcome::Inspected(inspection, message)) => {
                 if let Some(setup) = setup {
                     if setup
@@ -1636,17 +1848,25 @@ impl Launcher {
     fn reload(&mut self, cx: &mut Context<Self>) {
         if self.review {
             self.start_work(
-                None,
-                Some(self.fixture),
-                "Reading review fixtures",
-                false,
+                TaskContext {
+                    profile: None,
+                    fixture: Some(self.fixture),
+                    label: "Reading review fixtures",
+                    policy: TaskPolicy::Untouched,
+                    can_cancel: false,
+                },
                 cx,
                 |path, _| carbon_store::snapshot(&path).map(Outcome::Fixtures),
             );
         } else {
-            self.work(None, "Reading library", false, cx, |path, _| {
-                Ok(Outcome::Profiles(carbon_profiles::list(&path)))
-            });
+            self.work(
+                None,
+                "Reading library",
+                TaskPolicy::Untouched,
+                false,
+                cx,
+                |path, _| Ok(Outcome::Profiles(carbon_profiles::list(&path))),
+            );
         }
     }
 
@@ -1654,9 +1874,16 @@ impl Launcher {
         let Some(id) = self.selected_profile().map(|profile| profile.id) else {
             return;
         };
-        self.work(None, "Opening game folder", false, cx, move |root, _| {
-            carbon_profiles::open_game_folder(&root, id).map(|()| Outcome::OpenedFolder)
-        });
+        self.work(
+            None,
+            "Opening game folder",
+            TaskPolicy::Untouched,
+            false,
+            cx,
+            move |root, _| {
+                carbon_profiles::open_game_folder(&root, id).map(|()| Outcome::OpenedFolder)
+            },
+        );
     }
 
     fn review_install(&mut self, cx: &mut Context<Self>) {
@@ -1671,6 +1898,7 @@ impl Launcher {
         self.work(
             Some(profile),
             "Reviewing install",
+            TaskPolicy::ReviewInstall,
             false,
             cx,
             move |path, _| {
@@ -1691,6 +1919,7 @@ impl Launcher {
         self.work(
             Some(profile),
             "Checking setup",
+            TaskPolicy::CheckSetup,
             false,
             cx,
             move |path, _| {
@@ -1711,6 +1940,7 @@ impl Launcher {
         self.work(
             Some(profile),
             "Checking game-file storage",
+            TaskPolicy::StorageScan,
             true,
             cx,
             move |path, activity| {
@@ -1738,6 +1968,7 @@ impl Launcher {
         self.work(
             Some(profile),
             LAUNCH_REVIEW_LABEL,
+            TaskPolicy::LaunchReview,
             false,
             cx,
             move |root, activity| {
@@ -1772,6 +2003,7 @@ impl Launcher {
         self.work(
             Some(profile),
             "Preparing managed JDK",
+            TaskPolicy::PrepareManagedJdk,
             true,
             cx,
             move |path, activity| {
@@ -1803,13 +2035,15 @@ impl Launcher {
         };
         let Some(digest) = digest else { return };
         let id = profile.id;
+        let (label, policy) = if offline {
+            ("Verifying files", TaskPolicy::PrepareFiles)
+        } else {
+            ("Installing instance", TaskPolicy::InstallInstance)
+        };
         self.work(
             Some(profile),
-            if offline {
-                "Verifying files"
-            } else {
-                "Installing instance"
-            },
+            label,
+            policy,
             true,
             cx,
             move |path, activity| {
@@ -1831,6 +2065,7 @@ impl Launcher {
         self.work(
             Some(profile),
             "Running the protected sandbox sample",
+            TaskPolicy::RunSandbox,
             false,
             cx,
             move |path, _| {
@@ -1881,10 +2116,13 @@ impl Launcher {
             self.choose_fixture(target);
         }
         self.start_work(
-            None,
-            Some(target),
-            "Changing fixture",
-            false,
+            TaskContext {
+                profile: None,
+                fixture: Some(target),
+                label: "Changing fixture",
+                policy: TaskPolicy::Untouched,
+                can_cancel: false,
+            },
             cx,
             move |path, _| carbon_store::apply(&path, action).map(Outcome::Fixtures),
         );
@@ -1965,6 +2203,7 @@ impl Launcher {
                             this.work(
                                 Some(profile),
                                 "Verifying client JAR",
+                                TaskPolicy::VerifyClientJar,
                                 false,
                                 cx,
                                 move |root, _| {
@@ -1977,7 +2216,7 @@ impl Launcher {
                         Picker::Java => {
                             let (Some(profile), Some(digest)) = (profile, digest) else { return };
                             let id = profile.id;
-                            this.work(Some(profile), "Checking selected Java folder", false, cx, move |root, _| {
+                            this.work(Some(profile), "Checking selected Java folder", TaskPolicy::SelectJava, false, cx, move |root, _| {
                                 let metadata = carbon_vanilla::prepare(&root, id, true)?;
                                 if metadata.metadata_sha1 != digest {
                                     return Err("The instance version changed. Check setup before choosing Java.".into());
@@ -2832,5 +3071,175 @@ mod tests {
             }
             .exit_blocked(None)
         );
+    }
+
+    fn setup_with_storage() -> Setup {
+        Setup {
+            version: "1.20.4".to_owned(),
+            inspection: None,
+            plan: None,
+            receipt: None,
+            storage: Some(GameFileStoreSummary {
+                state: carbon_vanilla::GameFileStoreState::Readable,
+                generations: carbon_vanilla::StoreGenerationCounts::default(),
+                receipts: carbon_vanilla::StoreReceiptCounts::default(),
+                objects: carbon_vanilla::StoreObjectCounts::default(),
+            }),
+            launch_input_review: Some("Previous launch review".to_owned()),
+            error: Some("Previous setup error".to_owned()),
+        }
+    }
+
+    #[test]
+    fn read_only_storage_scan_preserves_setup_error_and_launch_review() {
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut setups = HashMap::new();
+        setups.insert(id, setup_with_storage());
+        setups.insert(other, setup_with_storage());
+
+        begin_setup_work(&mut setups, id, "1.20.4", TaskPolicy::StorageScan);
+
+        let setup = &setups[&id];
+        assert!(setup.storage.is_none());
+        assert_eq!(setup.error.as_deref(), Some("Previous setup error"));
+        assert_eq!(
+            setup.launch_input_review.as_deref(),
+            Some("Previous launch review")
+        );
+        assert!(setups[&other].storage.is_some());
+        assert_eq!(
+            setups[&other].error.as_deref(),
+            Some("Previous setup error")
+        );
+        assert_eq!(
+            setups[&other].launch_input_review.as_deref(),
+            Some("Previous launch review")
+        );
+    }
+
+    #[test]
+    fn shared_store_work_clears_every_snapshot_and_the_acting_setup() {
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut setups = HashMap::new();
+        setups.insert(id, setup_with_storage());
+        setups.insert(other, setup_with_storage());
+        let mut store = StoreCoordination::default();
+
+        // Production admits the writer first; admission invalidates every
+        // profile's snapshot before the acting setup is updated.
+        let admission = store.admit(TaskPolicy::ReviewInstall, &mut setups);
+        assert_eq!(admission, StoreAdmission::Write);
+        begin_setup_work(&mut setups, id, "1.20.4", TaskPolicy::ReviewInstall);
+
+        assert!(setups.values().all(|setup| setup.storage.is_none()));
+        assert!(setups[&id].error.is_none());
+        assert!(setups[&id].launch_input_review.is_none());
+        // An unrelated setup keeps its error; only the acting setup's error is
+        // cleared. A shared-store write still clears every launch review.
+        assert_eq!(
+            setups[&other].error.as_deref(),
+            Some("Previous setup error")
+        );
+        assert!(setups[&other].launch_input_review.is_none());
+    }
+
+    #[test]
+    fn every_shared_store_path_is_admitted_as_a_writer() {
+        // These are the actions that reach `Store::open` through review,
+        // setup/Java checks, preparation, selection and the protected sample.
+        let policies = [
+            TaskPolicy::ReviewInstall,
+            TaskPolicy::CheckSetup,
+            TaskPolicy::PrepareManagedJdk,
+            TaskPolicy::SelectJava,
+            TaskPolicy::VerifyClientJar,
+            TaskPolicy::PrepareFiles,
+            TaskPolicy::InstallInstance,
+            TaskPolicy::InspectSelection,
+            TaskPolicy::RunSandbox,
+        ];
+        for policy in policies {
+            let first = Uuid::new_v4();
+            let second = Uuid::new_v4();
+            let mut setups = HashMap::new();
+            setups.insert(first, setup_with_storage());
+            setups.insert(second, setup_with_storage());
+            let mut store = StoreCoordination::default();
+
+            let admission = store.admit(policy, &mut setups);
+
+            assert!(matches!(admission, StoreAdmission::Write), "{policy:?}");
+            assert_eq!(store.epoch, 1, "{policy:?}");
+            assert_eq!(store.writers, 1, "{policy:?}");
+            assert!(
+                setups.values().all(|setup| setup.storage.is_none()),
+                "{policy:?}"
+            );
+
+            store.finish(admission);
+            assert_eq!(store.writers, 0, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn scan_admission_rejects_prior_and_in_flight_shared_store_writes() {
+        let mut setups = HashMap::new();
+        setups.insert(Uuid::new_v4(), setup_with_storage());
+        let mut store = StoreCoordination::default();
+
+        // A scan admitted before a writer is rejected once that writer starts.
+        let before = store.admit(TaskPolicy::StorageScan, &mut setups);
+        let writer = store.admit(TaskPolicy::ReviewInstall, &mut setups);
+        assert_eq!(
+            storage_decision(false, before, &store),
+            StorageDecision::DiscardChanged
+        );
+        assert!(setups.values().all(|setup| setup.storage.is_none()));
+
+        // A scan admitted while the writer is still in flight is rejected even
+        // after that writer finishes.
+        let overlapping = store.admit(TaskPolicy::StorageScan, &mut setups);
+        assert_eq!(
+            storage_decision(false, overlapping, &store),
+            StorageDecision::DiscardChanged
+        );
+        store.finish(writer);
+        assert_eq!(
+            storage_decision(false, overlapping, &store),
+            StorageDecision::DiscardChanged
+        );
+
+        // Only a scan admitted after every writer has finished is current.
+        let after = store.admit(TaskPolicy::StorageScan, &mut setups);
+        assert_eq!(
+            storage_decision(false, after, &store),
+            StorageDecision::Apply
+        );
+        assert_eq!(
+            storage_decision(true, after, &store),
+            StorageDecision::Cancelled
+        );
+    }
+
+    #[test]
+    fn setup_and_java_checks_request_a_recheck_but_storage_scans_do_not() {
+        for policy in [
+            TaskPolicy::CheckSetup,
+            TaskPolicy::PrepareManagedJdk,
+            TaskPolicy::SelectJava,
+            TaskPolicy::VerifyClientJar,
+        ] {
+            assert!(policy.requires_recheck(), "{policy:?}");
+        }
+        for policy in [
+            TaskPolicy::StorageScan,
+            TaskPolicy::ReviewInstall,
+            TaskPolicy::PrepareFiles,
+            TaskPolicy::InstallInstance,
+        ] {
+            assert!(!policy.requires_recheck(), "{policy:?}");
+        }
     }
 }

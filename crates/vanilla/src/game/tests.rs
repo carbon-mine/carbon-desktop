@@ -179,6 +179,7 @@ fn game_file_store_summary_distinguishes_absent_malformed_and_missing_entries() 
     let absent = tempfile::tempdir().unwrap();
     let report = summary(absent.path());
     assert_eq!(report.state, GameFileStoreState::NotPrepared);
+    assert!(!absent.path().join("game-files-v1").exists());
     assert_eq!(report.generations.scanned, 0);
     assert_eq!(report.receipts.scanned, 0);
     assert_eq!(report.objects.referenced, 0);
@@ -358,6 +359,126 @@ fn game_file_store_summary_accepts_repeated_paths_at_the_writer_limit() {
 }
 
 #[test]
+fn game_file_store_summary_accepts_writer_length_library_suffix() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = root.join("game-files-v1");
+    std::fs::create_dir_all(base.join("generations")).unwrap();
+    std::fs::create_dir_all(base.join("active")).unwrap();
+    std::fs::create_dir_all(base.join("objects")).unwrap();
+
+    let platform = "linux-x86_64";
+    let client = digest(b"long suffix client");
+    let write_generation = |pin: &str, library: &str| {
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert("versions/1.20.4/1.20.4.jar".to_owned(), client.clone());
+        paths.insert(library.to_owned(), digest(b"long suffix payload"));
+        let manifest = json!({
+            "format": 1,
+            "version": "1.20.4",
+            "metadataSha1": pin,
+            "platform": platform,
+            "clientSha1": &client,
+            "classpath": [library],
+            "nativeArchives": [],
+            "paths": paths
+        });
+        std::fs::write(
+            base.join("generations")
+                .join(format!("{platform}-{pin}.json")),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let pin = digest(b"long suffix manifest");
+    let library = format!("libraries/{}", "a".repeat(512));
+    write_generation(&pin, &library);
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 0);
+
+    let overlong_pin = digest(b"overlong suffix manifest");
+    write_generation(&overlong_pin, &format!("libraries/{}", "a".repeat(513)));
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 1);
+
+    let traversal_pin = digest(b"traversal suffix manifest");
+    write_generation(&traversal_pin, "libraries/../escape.jar");
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 2);
+}
+
+#[test]
+fn game_file_store_summary_accepts_writer_length_index_and_log_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = root.join("game-files-v1");
+    std::fs::create_dir_all(base.join("generations")).unwrap();
+    std::fs::create_dir_all(base.join("active")).unwrap();
+    std::fs::create_dir_all(base.join("objects")).unwrap();
+
+    let platform = "linux-x86_64";
+    let client = digest(b"long named client");
+    let write_generation = |pin: &str, index_id: &str, log_id: &str| {
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert("versions/1.20.4/1.20.4.jar".to_owned(), client.clone());
+        paths.insert(
+            format!("assets/indexes/{index_id}.json"),
+            digest(b"long index payload"),
+        );
+        paths.insert(
+            format!("assets/log_configs/{log_id}"),
+            digest(b"long log payload"),
+        );
+        let manifest = json!({
+            "format": 1,
+            "version": "1.20.4",
+            "metadataSha1": pin,
+            "platform": platform,
+            "clientSha1": &client,
+            "classpath": [],
+            "nativeArchives": [],
+            "paths": paths
+        });
+        std::fs::write(
+            base.join("generations")
+                .join(format!("{platform}-{pin}.json")),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let pin = digest(b"long named manifest");
+    write_generation(&pin, &"i".repeat(512), &"l".repeat(512));
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 0);
+
+    let overlong_index_pin = digest(b"overlong index manifest");
+    write_generation(&overlong_index_pin, &"i".repeat(513), &"l".repeat(512));
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 1);
+
+    let overlong_log_pin = digest(b"overlong log manifest");
+    write_generation(&overlong_log_pin, &"i".repeat(512), &"l".repeat(513));
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 2);
+
+    let slash_pin = digest(b"slash named manifest");
+    write_generation(&slash_pin, "group/index", "group/client.xml");
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 3);
+}
+
+#[test]
 fn game_file_store_summary_counts_past_the_old_detail_cap() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -476,21 +597,22 @@ fn game_file_store_summary_refuses_stable_nested_links() {
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn game_file_store_summary_is_read_only_and_local() {
-    fn tree(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        fn walk(path: &Path, files: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+    fn tree(root: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        fn walk(path: &Path, entries: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
             for entry in std::fs::read_dir(path).unwrap() {
                 let path = entry.unwrap().path();
                 if std::fs::symlink_metadata(&path).unwrap().is_dir() {
-                    walk(&path, files);
+                    entries.push((path.clone(), None));
+                    walk(&path, entries);
                 } else {
-                    files.push((path.clone(), std::fs::read(path).unwrap()));
+                    entries.push((path.clone(), Some(std::fs::read(&path).unwrap())));
                 }
             }
         }
-        let mut files = Vec::new();
-        walk(root, &mut files);
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        files
+        let mut entries = Vec::new();
+        walk(root, &mut entries);
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
     }
 
     let f = Fixture::new();

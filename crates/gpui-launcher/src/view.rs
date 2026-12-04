@@ -3254,11 +3254,16 @@ fn mark(p: Palette, icon: Icon, large: bool) -> gpui::Div {
         ))
 }
 
-fn storage_snapshot(
-    a11y: &accessibility::Accessibility,
-    summary: &GameFileStoreSummary,
-    p: Palette,
-) -> accessibility::Semantic {
+#[derive(Debug, Eq, PartialEq)]
+struct StorageSnapshotText {
+    coverage: &'static str,
+    generations: String,
+    receipts: String,
+    objects: String,
+    scan_limited: bool,
+}
+
+fn storage_snapshot_text(summary: &GameFileStoreSummary) -> StorageSnapshotText {
     let coverage = match summary.state {
         GameFileStoreState::NotPrepared => "Not prepared",
         GameFileStoreState::Readable => "Readable",
@@ -3277,7 +3282,7 @@ fn storage_snapshot(
             String::new()
         },
         if summary.generations.truncated {
-            " · listing truncated"
+            " · scan limited"
         } else {
             ""
         },
@@ -3297,7 +3302,7 @@ fn storage_snapshot(
             String::new()
         },
         if summary.receipts.truncated {
-            " · listing truncated"
+            " · scan limited"
         } else {
             ""
         },
@@ -3311,16 +3316,37 @@ fn storage_snapshot(
         summary.objects.unavailable,
         summary.objects.deferred,
         if summary.objects.truncated {
-            " · listing truncated"
+            " · scan limited"
         } else {
             ""
         },
     );
-    let bounds_reached = summary.generations.truncated
+    let scan_limited = summary.generations.truncated
         || summary.receipts.truncated
         || summary.objects.truncated
         || summary.generations.limit_reached > 0
         || summary.receipts.limit_reached > 0;
+    StorageSnapshotText {
+        coverage,
+        generations,
+        receipts,
+        objects,
+        scan_limited,
+    }
+}
+
+fn storage_snapshot(
+    a11y: &accessibility::Accessibility,
+    summary: &GameFileStoreSummary,
+    p: Palette,
+) -> accessibility::Semantic {
+    let StorageSnapshotText {
+        coverage,
+        generations,
+        receipts,
+        objects,
+        scan_limited,
+    } = storage_snapshot_text(summary);
     let title = "Local game-file storage snapshot · unverified";
     let description = "Read-only snapshot from Check game-file storage. Presence is not a live or verified cache; payload bytes were not hashed.";
     let generations_name = format!("Generations: {generations}");
@@ -3385,8 +3411,8 @@ fn storage_snapshot(
             objects_name,
             Role::Group,
         ));
-    if bounds_reached {
-        let bounds = "A scan bound was reached; counts are lower bounds.";
+    if scan_limited {
+        let bounds = "A scan limit was reached; counts are lower bounds.";
         panel = panel.child(a11y.group(
             detail_row("Bounds", bounds.to_owned(), p),
             "storage-bounds",
@@ -3462,4 +3488,54 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
             .zip(n)
             .all(|(&a, &b)| a.to_ascii_lowercase() == b)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(state: GameFileStoreState) -> GameFileStoreSummary {
+        GameFileStoreSummary {
+            state,
+            generations: carbon_vanilla::StoreGenerationCounts::default(),
+            receipts: carbon_vanilla::StoreReceiptCounts::default(),
+            objects: carbon_vanilla::StoreObjectCounts::default(),
+        }
+    }
+
+    #[test]
+    fn storage_snapshot_wording_reports_scan_limits_not_listing_truncation() {
+        let mut report = summary(GameFileStoreState::Readable);
+        let text = storage_snapshot_text(&report);
+        assert!(!text.scan_limited);
+        assert!(!text.generations.contains("scan limited"));
+        assert!(!text.generations.contains("listing truncated"));
+
+        report.generations.truncated = true;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.generations.ends_with("scan limited"));
+        assert!(!text.generations.contains("listing truncated"));
+
+        report.generations.truncated = false;
+        report.receipts.limit_reached = 1;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.receipts.contains("1 limit reached"));
+        assert!(!text.receipts.contains("listing truncated"));
+
+        report.receipts.limit_reached = 0;
+        report.objects.truncated = true;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.objects.ends_with("scan limited"));
+        assert!(!text.objects.contains("listing truncated"));
+    }
+
+    #[test]
+    fn storage_snapshot_keeps_unavailable_coverage_distinct() {
+        let text = storage_snapshot_text(&summary(GameFileStoreState::Unavailable));
+        assert_eq!(text.coverage, "Unavailable");
+        assert!(!text.scan_limited);
+    }
 }

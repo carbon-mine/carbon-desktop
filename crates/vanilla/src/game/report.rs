@@ -495,7 +495,7 @@ impl GenerationManifest {
             && self
                 .paths
                 .iter()
-                .all(|(path, digest)| safe_path(path) && valid_digest(digest))
+                .all(|(path, digest)| valid_manifest_path(path) && valid_digest(digest))
             && self
                 .classpath
                 .iter()
@@ -638,6 +638,27 @@ fn generation_parts(name: &str) -> Option<(&str, &str)> {
 
 fn safe_version(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+/// The writer validates each Mojang library path, asset index id or logging id
+/// at no more than 512 bytes, then stores it under a fixed prefix (and, for the
+/// asset index, a fixed `.json` suffix). A writer-valid stored path can
+/// therefore be longer than 512 bytes. Match those rules exactly: a library
+/// suffix keeps the normal multi-component rule; an index or logging id is one
+/// safe component. Leave every other path on the normal rule.
+fn valid_manifest_path(path: &str) -> bool {
+    if let Some(library) = path.strip_prefix("libraries/") {
+        return safe_path(library);
+    }
+    if let Some(index) = path.strip_prefix("assets/indexes/") {
+        return index
+            .strip_suffix(".json")
+            .is_some_and(|id| safe_path(id) && !id.contains('/'));
+    }
+    if let Some(log) = path.strip_prefix("assets/log_configs/") {
+        return safe_path(log) && !log.contains('/');
+    }
+    safe_path(path)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -970,6 +991,44 @@ mod tests {
         }))
         .unwrap();
         assert!(serde_json::from_slice::<GenerationManifest>(&raw).is_err());
+    }
+
+    #[test]
+    fn manifest_paths_allow_only_writer_length_prefixed_keys() {
+        let long = "a".repeat(512);
+        let library = format!("libraries/{long}");
+        let index = format!("assets/indexes/{long}.json");
+        let log = format!("assets/log_configs/{long}");
+        assert!(library.len() > 512);
+        assert!(index.len() > 512);
+        assert!(log.len() > 512);
+        assert!(valid_manifest_path(&library));
+        assert!(valid_manifest_path(&index));
+        assert!(valid_manifest_path(&log));
+
+        assert!(!valid_manifest_path(&format!(
+            "libraries/{}",
+            "a".repeat(513)
+        )));
+        assert!(!valid_manifest_path(&format!(
+            "assets/indexes/{}.json",
+            "a".repeat(513)
+        )));
+        assert!(!valid_manifest_path(&format!(
+            "assets/log_configs/{}",
+            "a".repeat(513)
+        )));
+
+        assert!(valid_manifest_path("libraries/group/example.jar"));
+        assert!(valid_manifest_path("assets/indexes/1.20.4.json"));
+        assert!(valid_manifest_path("assets/log_configs/client.xml"));
+        assert!(valid_manifest_path("assets/objects/aa/abcdef"));
+        assert!(!valid_manifest_path(&format!("assets/{}", "a".repeat(512))));
+        assert!(!valid_manifest_path("libraries/../escape.jar"));
+        assert!(!valid_manifest_path("assets/indexes/missing-suffix"));
+        assert!(!valid_manifest_path("assets/indexes/group/index.json"));
+        assert!(!valid_manifest_path("assets/log_configs/group/client.xml"));
+        assert!(!valid_manifest_path("assets/log_configs/../escape"));
     }
 
     #[test]
