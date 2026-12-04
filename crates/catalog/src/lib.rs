@@ -26,6 +26,7 @@
 
 pub mod community_worlds;
 
+mod additional_content;
 mod provider;
 mod search;
 mod search_response;
@@ -46,6 +47,10 @@ pub use version::{
     match_exact_version, parse_exact_version, ExactVersionError, ExactVersionMatch,
     ExactVersionRecord, ExactVersionRequest, ProviderProjectId, VersionFile,
     MAX_VERSION_RESPONSE_BYTES,
+};
+
+pub use additional_content::{
+    match_exact_additional_content, AdditionalContentError, ExactAdditionalContentMatch,
 };
 
 #[cfg(test)]
