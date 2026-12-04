@@ -1376,6 +1376,21 @@ mod mf {
         Ok(ComGuard)
     }
 
+    /// Serializes the tests that drive the real Media Foundation decoder.
+    ///
+    /// Merge-group 47301390445 observed a reader startup timeout. Serializing
+    /// native decode tests prevents them competing for process-wide startup. The
+    /// guard is test-only and process-local, so production deadlines, the
+    /// worker cap and recovery are untouched. Poisoning is ignored: one failed
+    /// decode must not cascade into every later decoder test.
+    #[cfg(test)]
+    pub(super) fn decode_guard() -> std::sync::MutexGuard<'static, ()> {
+        static DECODE: Mutex<()> = Mutex::new(());
+        DECODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1480,6 +1495,7 @@ mod mf {
 
         #[test]
         fn a_guarded_seek_reaches_the_same_frame_as_a_sequential_walk() {
+            let _decode = decode_guard();
             let mp4 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/scenery/movie.mp4");
             let stop = Arc::new(AtomicBool::new(false));
@@ -1511,6 +1527,7 @@ mod mf {
         #[test]
         #[ignore = "compare RGB32 vs NV12 Media Foundation decode and conversion latency"]
         fn compare_mf_decode_paths() {
+            let _decode = decode_guard();
             use std::time::Instant;
             use windows::Win32::Media::MediaFoundation::{
                 MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MFVideoFormat_NV12,
@@ -1852,6 +1869,7 @@ mod tests {
 
     #[test]
     fn decodes_packaged_movies_in_process_at_the_encoded_size() {
+        let _decode = mf::decode_guard();
         let movie = movie();
         let cancel = Cancellation::default();
         let (reader, first) = frame(None, &movie, 0, None, &cancel).unwrap();
@@ -1938,6 +1956,7 @@ mod tests {
         if !matches!(generated, Ok(status) if status.success()) {
             return;
         }
+        let _decode = mf::decode_guard();
         let movie = Movie::test(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scenery/movie.jpg"),
             bframe,
