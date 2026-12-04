@@ -18,6 +18,54 @@ const MAX_VIEW_FILES: usize = 32_768;
 const VIEW_BINDING: &str = ".carbon-view.json";
 const CANCELLED: &str = "Private game preparation was cancelled. Retry to prepare this profile.";
 
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+thread_local! {
+    static INTERRUPTION: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only one-shot stop at a named copy or publish boundary. A production build compiles the
+/// check to `false`, so copy and publish behavior is unchanged.
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn interrupted(point: &'static str) -> bool {
+    INTERRUPTION.with(|armed| {
+        if armed.get() == Some(point) {
+            armed.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(not(all(test, target_arch = "x86_64", any(windows, target_os = "linux"))))]
+#[inline(always)]
+fn interrupted(_: &'static str) -> bool {
+    false
+}
+
+/// Scoped test seam. Dropping the guard clears an armed point that the operation never reached,
+/// so a stopped or panicking preparation cannot leak the interruption into a later test.
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[must_use = "hold the interruption guard across the operation"]
+pub(super) struct Interruption(&'static str);
+
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+impl Drop for Interruption {
+    fn drop(&mut self) {
+        INTERRUPTION.with(|armed| {
+            if armed.get() == Some(self.0) {
+                armed.set(None);
+            }
+        });
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(super) fn interrupt_at(point: &'static str) -> Interruption {
+    INTERRUPTION.with(|armed| armed.set(Some(point)));
+    Interruption(point)
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceViewSummary {
@@ -510,6 +558,11 @@ fn build_content(
             .sync_all()
             .map_err(|_| "Could not sync private content. Check storage and retry.")?;
         progress.complete(source, phase)?;
+        // Test-only stop after a committed stage file, so the fixture also exercises cleanup of
+        // a partial stage. A production build compiles this check to `false`.
+        if interrupted("copy") {
+            return Err("Could not create a private game file. Check free disk space.".into());
+        }
     }
     for relative in layout.dirs.iter().rev() {
         cache::sync_dir(&staged.join(relative))?;
@@ -531,11 +584,12 @@ fn recover(content: &Path, previous: &Path, staged: &Path) -> Result<(), String>
 }
 
 fn publish(content: &Path, previous: &Path, staged: &Path, owner: &Path) -> Result<(), String> {
-    if ordinary_dir(content)? {
-        fs::rename(content, previous)
-            .map_err(|_| "Could not set aside the previous private game content.")?;
+    if ordinary_dir(content)?
+        && (interrupted("publishSetAside") || fs::rename(content, previous).is_err())
+    {
+        return Err("Could not set aside the previous private game content.".into());
     }
-    if fs::rename(staged, content).is_err() {
+    if interrupted("publishActivate") || fs::rename(staged, content).is_err() {
         recover(content, previous, staged)?;
         return Err("Could not publish private game content. Check storage and retry.".into());
     }
