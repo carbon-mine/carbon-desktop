@@ -1,19 +1,29 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-//! Versioned world backup manifest: bounded validation and public projection.
+//! Versioned world backup manifest: bounded validation and local display
+//! projection.
 //!
 //! This module is pure over supplied data. It never reads, creates, copies,
 //! publishes, lists or restores a backup or save directory, and it takes no
 //! lock. [`BackupManifest::parse`] is the trust boundary for manifest bytes and
-//! [`BackupManifest::summary`] is the only shape intended for public or shared
-//! display.
+//! [`BackupManifest::summary`] is the projection for local display. Manifest
+//! bytes are read as a named object graph: the manifest, `world` and each file
+//! record must be JSON objects, and duplicate fields are refused.
 //!
 //! A manifest keeps the exact [`WorldId`] of the backed-up save as private
 //! identity. The directory must be one bounded directory-entry name, not a
 //! path, but it may still be unsafe to display; such a name is retained
 //! exactly, never refused for display reasons, renamed or normalized here. The
-//! public summary omits the directory, every per-file relative path and every
-//! digest; it carries the recorded display label, counts and recorded version
-//! and loader.
+//! summary omits the directory, every per-file relative path and every digest;
+//! it carries the recorded display label, counts, recorded version and loader,
+//! the local instance UUID and the exact recorded creation time.
+//!
+//! The recorded label is not necessarily user-authored: [`recorded_label`]
+//! falls back to the exact save-directory name when no safe custom label
+//! exists, so an apparently ordinary label may still disclose a local
+//! directory name. The summary is therefore a local display projection and not
+//! a telemetry-safe record. Its label, instance UUID and exact creation time
+//! must not be sent to analytics, crash reports or other shared or off-device
+//! destinations without a separate privacy decision covering those fields.
 //!
 //! Path shape and duplicate checks are conservative and intentionally partial.
 //! They apply Unicode default lowercasing plus only the listed Latin
@@ -24,9 +34,12 @@
 //! replacing a save.
 
 use crate::{targets::valid_label, WorldId};
-use serde::{Deserialize, Serialize};
-use std::{error::Error, fmt};
-use uuid::{Uuid, Version};
+use serde::{
+    de::{value::MapAccessDeserializer, Deserializer, MapAccess, SeqAccess, Visitor},
+    Deserialize, Serialize,
+};
+use std::{error::Error, fmt, marker::PhantomData};
+use uuid::{Uuid, Variant, Version};
 
 /// The only supported manifest schema version.
 pub const MANIFEST_VERSION: u32 = 1;
@@ -57,7 +70,7 @@ const SHA256_HEX_CHARS: usize = 64;
 /// One copied file recorded by a backup manifest.
 ///
 /// `path` is the exact relative path with `/` separators. It is private
-/// verification and restore identity, so a public projection never exposes it.
+/// verification and restore identity, so a display projection never exposes it.
 /// Each component must pass the conservative shape checks, but a structurally
 /// valid name may still be unsafe to display and is retained exactly. The shape
 /// checks do not make a name portable; a future native restore re-checks it on
@@ -72,7 +85,7 @@ pub struct BackupFile {
 }
 
 impl fmt::Debug for BackupFile {
-    /// Redact the private path and digest; a debug line is not a public
+    /// Redact the private path and digest; a debug line is not a display
     /// projection and must not become a leak of restore identity.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -89,11 +102,13 @@ impl fmt::Debug for BackupFile {
 /// `world` is the exact private identity: the backing instance UUID and the
 /// exact save-directory name. The directory is one bounded component, not a
 /// path, and a display-unsafe name is retained rather than replaced. `label` is
-/// the recorded display label chosen by [`recorded_label`]. The two are
-/// deliberately separate: the directory is never a display fallback and never
-/// leaves this module through [`BackupManifest::summary`].
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// the recorded display label chosen by [`recorded_label`]; it may be exactly
+/// the directory name when that name is safe to display. The two are
+/// deliberately separate: [`BackupManifest::summary`] never exposes the
+/// directory field itself, but a directory-derived label is still local
+/// metadata that the summary carries.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackupManifest {
     /// Schema version. Only [`MANIFEST_VERSION`] is accepted.
     pub version: u32,
@@ -107,6 +122,42 @@ pub struct BackupManifest {
     pub file_count: usize,
     pub total_bytes: u64,
     pub files: Vec<BackupFile>,
+}
+
+impl<'de> Deserialize<'de> for BackupManifest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Fields {
+            version: u32,
+            #[serde(deserialize_with = "deserialize_world_object")]
+            world: WorldId,
+            label: String,
+            profile_version: Option<String>,
+            loader: Option<String>,
+            created_ms: u64,
+            file_count: usize,
+            total_bytes: u64,
+            #[serde(deserialize_with = "deserialize_files")]
+            files: Vec<BackupFile>,
+        }
+
+        let ObjectForm(fields) = ObjectForm::<Fields>::deserialize(deserializer)?;
+        Ok(Self {
+            version: fields.version,
+            world: fields.world,
+            label: fields.label,
+            profile_version: fields.profile_version,
+            loader: fields.loader,
+            created_ms: fields.created_ms,
+            file_count: fields.file_count,
+            total_bytes: fields.total_bytes,
+            files: fields.files,
+        })
+    }
 }
 
 impl fmt::Debug for BackupManifest {
@@ -144,12 +195,17 @@ impl fmt::Debug for BackupManifest {
     }
 }
 
-/// Public-safe projection of one manifest.
+/// Projection for local display of one manifest.
 ///
 /// It never carries the private save directory, a per-file relative path or a
-/// digest. Only the recorded display label, counts and recorded version and
-/// loader may leave the backup service for reports, receipts, progress, errors,
-/// logs, accessibility text or UI defaults.
+/// digest, but it is not a telemetry-safe record. `label` is the recorded
+/// display label, which [`recorded_label`] may have derived from the
+/// save-directory name, so it can disclose a local filesystem name even though
+/// it is safe to render. `instance` is the local instance UUID and `created_ms`
+/// is the exact recorded creation time; both are precise local metadata. Use
+/// this shape only for local reports, receipts, progress, errors, logs,
+/// accessibility text or UI defaults, and keep it off shared or off-device
+/// destinations unless a separate privacy decision covers those fields.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BackupSummary {
@@ -171,7 +227,8 @@ pub enum ManifestError {
     Malformed,
     /// The manifest schema version is not [`MANIFEST_VERSION`].
     UnsupportedVersion,
-    /// The manifest does not name one exact, well-formed world identity.
+    /// The manifest does not name one version 4 RFC 4122 UUID and one exact
+    /// bounded directory-entry name.
     InvalidWorldIdentity,
     /// The recorded display label is unsafe to show.
     UnsafeLabel,
@@ -221,13 +278,104 @@ impl fmt::Display for ManifestError {
 
 impl Error for ManifestError {}
 
+/// One deserializer adapter that accepts only a JSON object.
+///
+/// `serde` can deserialize a struct from a positional JSON array, so a bare
+/// derive would accept an array carrying fields in declaration order. This
+/// adapter calls `deserialize_map`, then hands the same map to `T` through
+/// `MapAccessDeserializer`; the derived visitor still performs typed field
+/// matching and duplicate-field rejection.
+struct ObjectForm<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectForm<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = ObjectForm<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                T::deserialize(MapAccessDeserializer::new(map)).map(ObjectForm)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+fn deserialize_world_object<'de, D>(deserializer: D) -> Result<WorldId, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    ObjectForm::<WorldId>::deserialize(deserializer).map(|object| object.0)
+}
+
+/// Read the file list as an array of object-shaped records. At most one record
+/// beyond [`MAX_BACKUP_FILES`] is retained, and any remaining elements of an
+/// oversized array are drained without allocating, so validation can still
+/// return [`ManifestError::TooManyFiles`] while allocation stays bounded.
+///
+/// The cap also bounds the initial `Vec` capacity derived from `size_hint`.
+fn deserialize_files<'de, D>(deserializer: D) -> Result<Vec<BackupFile>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct FilesVisitor;
+
+    impl<'de> Visitor<'de> for FilesVisitor {
+        type Value = Vec<BackupFile>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "an array of at most {MAX_BACKUP_FILES} file objects"
+            )
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let capacity = sequence
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_BACKUP_FILES.saturating_add(1));
+            let mut files = Vec::with_capacity(capacity);
+            while files.len() <= MAX_BACKUP_FILES {
+                match sequence.next_element::<ObjectForm<BackupFile>>()? {
+                    Some(ObjectForm(file)) => files.push(file),
+                    None => return Ok(files),
+                }
+            }
+            // One record over the limit is enough for `validate` to report the
+            // typed error; drain the rest so the input is still fully consumed.
+            while sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(files)
+        }
+    }
+
+    deserializer.deserialize_seq(FilesVisitor)
+}
+
 impl BackupManifest {
     /// Parse and validate one manifest from supplied bytes.
     ///
     /// Bytes beyond [`MAX_MANIFEST_BYTES`] are refused before any parsing.
-    /// Unknown fields, a wrong schema version, invalid identity, unsafe display
-    /// values, invalid or duplicate paths, and inconsistent counts are all
-    /// refusals rather than truncations or repairs.
+    /// The manifest and its nested records must be JSON objects, not positional
+    /// arrays, and duplicate fields are refused. Unknown fields, a wrong schema
+    /// version, invalid identity, unsafe display values, invalid or duplicate
+    /// paths, and inconsistent counts are all refusals rather than truncations
+    /// or repairs.
     pub fn parse(bytes: &[u8]) -> Result<Self, ManifestError> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge);
@@ -247,6 +395,7 @@ impl BackupManifest {
             return Err(ManifestError::UnsupportedVersion);
         }
         if self.world.instance.get_version() != Some(Version::Random)
+            || self.world.instance.get_variant() != Variant::RFC4122
             || !valid_private_directory(&self.world.directory)
         {
             return Err(ManifestError::InvalidWorldIdentity);
@@ -337,11 +486,14 @@ impl BackupManifest {
         Ok(())
     }
 
-    /// Project only public-safe recorded fields.
+    /// Project only fields intended for local display.
     ///
     /// Call [`BackupManifest::validate`] or [`BackupManifest::parse`] first.
     /// The label is re-checked defensively so a hand-built record can never
-    /// expose an unsafe name; an unsafe version or loader is omitted.
+    /// expose an unsafe name; an unsafe version or loader is omitted. The
+    /// result still carries the local instance UUID, the exact creation time
+    /// and a label that [`recorded_label`] may have derived from the save
+    /// directory, so see [`BackupSummary`] before sharing it.
     pub fn summary(&self) -> BackupSummary {
         BackupSummary {
             instance: self.world.instance,
@@ -372,7 +524,10 @@ impl BackupManifest {
 /// The custom label wins when it is safe after trimming. Otherwise the exact
 /// save-directory name is used only when it is itself safe to display. If
 /// neither candidate is safe, the fixed neutral [`FALLBACK_LABEL`] is recorded.
-/// The save directory itself is never altered.
+/// A label returned here can therefore be directory-derived: it is safe to
+/// render, but it may still name a local save directory and should be treated
+/// as local metadata rather than as telemetry-safe text. The save directory
+/// itself is never altered.
 pub fn recorded_label(custom: Option<&str>, directory: &str) -> String {
     if let Some(label) = custom.map(str::trim).filter(|label| safe_label(label)) {
         return label.to_owned();
@@ -396,16 +551,17 @@ fn presentation_hazard(character: char) -> bool {
         )
 }
 
-/// A display label may not resemble a path, drive letter, UNC path, credential
-/// or server endpoint. Opaque tokens and bare host names without these markers
-/// cannot be distinguished from labels, so callers must only supply labels.
+/// A display label is bounded, trimmed and refused when it contains a common
+/// path, drive, credential or `host:port` marker. The marker check is a
+/// conservative heuristic, not a general sanitizer; opaque tokens and bare host
+/// names without a recognized marker cannot be distinguished from labels.
 fn safe_label(value: &str) -> bool {
     valid_label(value, MAX_LABEL_CHARS) && value.trim() == value && !path_or_endpoint_marker(value)
 }
 
 /// Recorded version and loader are optional display text. A present value is
-/// bounded and may not carry presentation hazards or resemble a path,
-/// credential or endpoint. `None` records an explicit unknown.
+/// bounded and may not carry presentation hazards or a recognized path,
+/// credential or endpoint marker. `None` records an explicit unknown.
 fn safe_recorded_value(value: &str) -> bool {
     (1..=MAX_RECORDED_VALUE_CHARS).contains(&value.chars().count())
         && value.trim() == value
@@ -413,18 +569,70 @@ fn safe_recorded_value(value: &str) -> bool {
         && !path_or_endpoint_marker(value)
 }
 
-/// Whether display text resembles a path, drive, UNC path, credential or
-/// server endpoint. Marker patterns are checked per whitespace-delimited token
-/// instead of rejecting every `:` or `@`, so ordinary labels such as
-/// "Raid @ 8pm" and "Season: 2" stay displayable. A bare host name without a
-/// scheme, port or account marker cannot be distinguished from a label.
+/// Whether display text contains a common path, drive, credential or
+/// `host:port` marker. Common fullwidth ASCII forms and the listed compatibility
+/// colon and at characters are folded for this check only; the stored text is
+/// unchanged. Tokens are split on non-alphanumeric characters except `.`, `:`
+/// and `@`, then stripped of boundary punctuation, so wrapped endpoints are
+/// still checked and a numeric clock time such as "Kickoff 8:30" or "20:30:15"
+/// is not mistaken for an endpoint. This is a bounded refusal heuristic, not a
+/// general sanitizer: a bare host name, opaque token, account identifier or
+/// other sensitive free text without a recognized marker can pass.
 fn path_or_endpoint_marker(value: &str) -> bool {
+    let normalized = normalized_marker_token(value);
+    let value = normalized.as_deref().unwrap_or(value);
     value.starts_with('~')
         || value.contains('/')
         || value.contains('\\')
-        || value.split_whitespace().any(|token| {
-            looks_like_drive(token) || looks_like_credential(token) || looks_like_endpoint(token)
+        || value.split(marker_delimiter).any(|token| {
+            let token = token.trim_matches(wrapping_punctuation);
+            !token.is_empty()
+                && (looks_like_drive(token)
+                    || looks_like_credential(token)
+                    || looks_like_endpoint(token))
         })
+}
+
+/// Fold common fullwidth ASCII forms and the listed compatibility colon and at
+/// characters for marker checks only. This is not Unicode normalization and the
+/// stored value is never changed.
+fn normalized_marker_token(value: &str) -> Option<String> {
+    if !value
+        .chars()
+        .any(|character| marker_compatibility(character).is_some())
+    {
+        return None;
+    }
+    Some(
+        value
+            .chars()
+            .map(|character| marker_compatibility(character).unwrap_or(character))
+            .collect(),
+    )
+}
+
+fn marker_compatibility(character: char) -> Option<char> {
+    match character {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(character as u32 - 0xfee0),
+        '\u{02d0}' | '\u{02f8}' | '\u{05c3}' | '\u{2236}' | '\u{a789}' | '\u{fe13}'
+        | '\u{fe55}' => Some(':'),
+        '\u{fe6b}' => Some('@'),
+        _ => None,
+    }
+}
+
+/// Characters that separate display-text tokens for marker checks. Anything
+/// that is not alphanumeric separates, except `.`, `:` and `@`, which can join a
+/// host, drive or account token. This is a heuristic split, not a grammar.
+fn marker_delimiter(character: char) -> bool {
+    !character.is_alphanumeric() && !matches!(character, '.' | ':' | '@')
+}
+
+/// Boundary punctuation stripped from a token before marker checks. Colon is
+/// excluded so a drive prefix such as `C:` stays visible; endpoint checks trim
+/// a trailing colon themselves.
+fn wrapping_punctuation(character: char) -> bool {
+    !character.is_alphanumeric() && character != ':'
 }
 
 fn looks_like_drive(token: &str) -> bool {
@@ -438,7 +646,14 @@ fn looks_like_credential(token: &str) -> bool {
         .is_some_and(|(account, host)| !account.is_empty() && !host.is_empty())
 }
 
+/// Whether one token is `host:port`. A trailing colon is punctuation, so it is
+/// dropped before the split. A token made only of colon-separated digits is a
+/// clock time or other numeric text, not a server endpoint.
 fn looks_like_endpoint(token: &str) -> bool {
+    let token = token.trim_end_matches(':');
+    if numeric_clock_time(token) {
+        return false;
+    }
     token.rsplit_once(':').is_some_and(|(host, port)| {
         !host.is_empty()
             && !host.bytes().all(|byte| byte.is_ascii_digit())
@@ -446,6 +661,19 @@ fn looks_like_endpoint(token: &str) -> bool {
             && port.len() <= 5
             && port.bytes().all(|byte| byte.is_ascii_digit())
     })
+}
+
+/// A clock time has two or three all-numeric parts of one or two digits each,
+/// as in `8:30` or `20:30:15`.
+fn numeric_clock_time(token: &str) -> bool {
+    let mut parts = 0;
+    for part in token.split(':') {
+        parts += 1;
+        if part.is_empty() || part.len() > 2 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+    }
+    (2..=3).contains(&parts)
 }
 
 /// Private identity is one exact directory-entry name, not a path. It may be
@@ -469,7 +697,7 @@ fn valid_relative_path(path: &str) -> bool {
 /// because they alias another path. That list is not a portability guarantee
 /// and does not cover every platform alias. Control and directional characters
 /// are private content identity rather than display text, so they are retained
-/// instead of refused; public projection never exposes them.
+/// instead of refused; a display projection never exposes them.
 fn valid_path_component(component: &str) -> bool {
     (1..=MAX_PATH_COMPONENT_CHARS).contains(&component.chars().count())
         && !component.ends_with('.')
@@ -691,6 +919,10 @@ mod tests {
         BackupManifest::parse(&serde_json::to_vec(value).unwrap())
     }
 
+    fn parse_text(text: &str) -> Result<BackupManifest, ManifestError> {
+        BackupManifest::parse(text.as_bytes())
+    }
+
     #[test]
     fn round_trips_bounded_bytes_with_exact_private_fields() {
         let manifest = synthetic();
@@ -712,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_bytes_beyond_the_bound_or_without_one_manifest() {
+    fn refuses_bytes_beyond_the_bound_or_without_one_manifest_object() {
         assert_eq!(
             BackupManifest::parse(&vec![b' '; MAX_MANIFEST_BYTES + 1]).unwrap_err(),
             ManifestError::TooLarge
@@ -726,6 +958,77 @@ mod tests {
         let mut unknown = value();
         unknown["extra"] = json!(true);
         assert_eq!(parse(&unknown).unwrap_err(), ManifestError::Malformed);
+    }
+
+    #[test]
+    fn refuses_positional_arrays_for_the_manifest_and_named_records() {
+        // `serde` can build a struct from a positional JSON array, so a
+        // nonempty array in field order would otherwise pass the type check.
+        let positional = json!([
+            MANIFEST_VERSION,
+            {"instance": instance().to_string(), "directory": "Survival"},
+            "Survival",
+            "1.21.1",
+            "Fabric 0.16.10",
+            1_765_000_000_000u64,
+            2,
+            18,
+            [
+                {"path": "level.dat", "bytes": 7, "sha256": "0".repeat(SHA256_HEX_CHARS)},
+                {"path": "region/r.0.0.mca", "bytes": 11, "sha256": "a".repeat(SHA256_HEX_CHARS)}
+            ]
+        ]);
+        assert_eq!(parse(&positional).unwrap_err(), ManifestError::Malformed);
+
+        let mut world = value();
+        world["world"] = json!([instance().to_string(), "Survival"]);
+        assert_eq!(parse(&world).unwrap_err(), ManifestError::Malformed);
+
+        let mut file = value();
+        file["files"][0] = json!(["level.dat", 7, "0".repeat(SHA256_HEX_CHARS)]);
+        assert_eq!(parse(&file).unwrap_err(), ManifestError::Malformed);
+
+        let mut files_object = value();
+        files_object["files"] = json!({"0": value()["files"][0].clone()});
+        assert_eq!(parse(&files_object).unwrap_err(), ManifestError::Malformed);
+    }
+
+    #[test]
+    fn refuses_duplicate_fields_in_each_named_record() {
+        // A `serde_json::Value` would silently keep only the last duplicate, so
+        // these cases must be parsed from raw bytes to exercise the typed
+        // visitor's duplicate-field rejection.
+        let text = serde_json::to_string(&value()).unwrap();
+        let instance = instance().to_string();
+
+        let duplicate_manifest = text.replacen("\"version\":1", "\"version\":1,\"version\":1", 1);
+        assert_ne!(duplicate_manifest, text);
+        assert_eq!(
+            parse_text(&duplicate_manifest).unwrap_err(),
+            ManifestError::Malformed
+        );
+
+        let duplicate_world = text.replacen(
+            &format!("\"instance\":\"{instance}\""),
+            &format!("\"instance\":\"{instance}\",\"instance\":\"{instance}\""),
+            1,
+        );
+        assert_ne!(duplicate_world, text);
+        assert_eq!(
+            parse_text(&duplicate_world).unwrap_err(),
+            ManifestError::Malformed
+        );
+
+        let duplicate_file = text.replacen(
+            "\"path\":\"level.dat\"",
+            "\"path\":\"level.dat\",\"path\":\"level.dat\"",
+            1,
+        );
+        assert_ne!(duplicate_file, text);
+        assert_eq!(
+            parse_text(&duplicate_file).unwrap_err(),
+            ManifestError::Malformed
+        );
     }
 
     #[test]
@@ -781,13 +1084,42 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_v4_uuid_with_a_non_rfc_variant() {
+        for instance in [
+            // Version nibble 4, but NCS variant (high nibble 0).
+            "0f5b1b3c-9d2e-4a6f-0c71-2b4d5e6f7081",
+            // Version nibble 4, but Microsoft variant (high nibble c).
+            "0f5b1b3c-9d2e-4a6f-c071-2b4d5e6f7081",
+        ] {
+            let mut candidate = value();
+            candidate["world"]["instance"] = json!(instance);
+            assert_eq!(
+                parse(&candidate).unwrap_err(),
+                ManifestError::InvalidWorldIdentity,
+                "{instance}"
+            );
+        }
+
+        // A v1 RFC 4122 UUID still fails the version check.
+        let mut version = value();
+        version["world"]["instance"] = json!("0f5b1b3c-9d2e-1a6f-8c71-2b4d5e6f7081");
+        assert_eq!(
+            parse(&version).unwrap_err(),
+            ManifestError::InvalidWorldIdentity
+        );
+    }
+
+    #[test]
     fn refuses_unsafe_labels_and_recorded_display_values() {
         for label in [
             "",
             " ",
             "C:\\Users\\me",
             "/home/me",
+            "／home/me",
             "C: save",
+            "«C:»",
+            "Ｃ：",
             "user@example.org",
             "play.example.org:25565",
             "minecraft:25565",
@@ -822,8 +1154,20 @@ mod tests {
     }
 
     #[test]
-    fn keeps_ordinary_punctuation_in_display_text() {
-        for label in ["Raid @ 8pm", "Season: 2", "Kickoff 8:30", "Before raid"] {
+    fn keeps_ordinary_punctuation_and_numeric_clock_times() {
+        for label in [
+            "Raid @ 8pm",
+            "Season: 2",
+            "Kickoff 8:30",
+            "Kickoff 8:30.",
+            "(Kickoff 8:30)",
+            "Raid at 20:30:15.",
+            "Kickoff 8：30",
+            "“Kickoff 8:30”",
+            "Kickoff 8:30…",
+            "8:30、9:00",
+            "Before raid",
+        ] {
             let mut candidate = value();
             candidate["label"] = json!(label);
             let parsed = parse(&candidate).unwrap();
@@ -834,6 +1178,42 @@ mod tests {
         let mut candidate = value();
         candidate["loader"] = json!("Quilt 0.20: stable");
         parse(&candidate).unwrap();
+    }
+
+    #[test]
+    fn refuses_endpoints_and_credentials_wrapped_in_punctuation_or_unicode() {
+        for label in [
+            "play.example.org:25565.",
+            "(play.example.org:25565)",
+            "Join play.example.org:25565,",
+            "<play.example.org:25565>",
+            "play.example.org:25565!",
+            "play.example.org:25565:",
+            "“play.example.org:25565”",
+            "«play.example.org:25565»",
+            "（play.example.org:25565）",
+            "play.example.org:25565。",
+            "play.example.org:25565…",
+            "play.example.org：25565",
+            "play.example.org：２５５６５",
+            "user@example.org,",
+            "\"user@example.org\"",
+            "user@example.org、next",
+            "user＠example.org",
+        ] {
+            let mut candidate = value();
+            candidate["label"] = json!(label);
+            assert_eq!(
+                parse(&candidate).unwrap_err(),
+                ManifestError::UnsafeLabel,
+                "{label:?}"
+            );
+            assert_eq!(
+                recorded_label(Some(label), "C:\\Users\\me"),
+                FALLBACK_LABEL,
+                "{label:?}"
+            );
+        }
     }
 
     #[test]
@@ -1028,6 +1408,11 @@ mod tests {
         many.file_count = many.files.len();
         many.total_bytes = 0;
         assert_eq!(many.validate().unwrap_err(), ManifestError::TooManyFiles);
+        let encoded = serde_json::to_vec(&many).unwrap();
+        assert_eq!(
+            BackupManifest::parse(&encoded).unwrap_err(),
+            ManifestError::TooManyFiles
+        );
 
         let mut oversized = synthetic();
         oversized.files[0].bytes = MAX_BACKUP_FILE_BYTES + 1;
@@ -1154,8 +1539,26 @@ mod tests {
         let summary = manifest.summary();
         assert_eq!(summary.label, FALLBACK_LABEL);
         assert_eq!(summary.instance, instance());
+        assert_eq!(summary.created_ms, 1_765_000_000_000);
         assert_eq!(summary.file_count, 2);
         assert_eq!(summary.total_bytes, 18);
+    }
+
+    #[test]
+    fn summary_keeps_local_metadata_and_a_directory_derived_label() {
+        let directory = "Family World";
+        let mut manifest = synthetic();
+        manifest.world = WorldId::new(manifest.world.instance, directory);
+        manifest.label = recorded_label(None, directory);
+        manifest.validate().unwrap();
+
+        // The label is safe to render because it is the directory name; the
+        // summary still carries that local name, the instance UUID and the exact
+        // creation time, so it must stay a local display projection.
+        let summary = manifest.summary();
+        assert_eq!(summary.label, directory);
+        assert_eq!(summary.instance, instance());
+        assert_eq!(summary.created_ms, 1_765_000_000_000);
     }
 
     #[test]
