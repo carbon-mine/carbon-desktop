@@ -26,6 +26,32 @@ pub fn configure_main_window(window: &mut Window, allow_resize: bool) {
     }
 }
 
+/// Keeps the native minimize subclass alive for the launcher window.
+#[cfg(windows)]
+pub(super) struct MinimizeWatch {
+    _subclass: windows::MinimizeWatch,
+}
+
+/// GPUI skips its resize callback and frame requests when Windows minimizes a
+/// window, so observe `WM_SIZE` in the native shell and suspend Home before
+/// another movie frame is decoded. Restore publishes the opposite transition.
+#[cfg(windows)]
+pub(super) fn watch_minimize(window: &Window, cx: &mut Context<Launcher>) -> Option<MinimizeWatch> {
+    let (send, receive) = async_channel::unbounded();
+    let subclass = windows::watch_minimize(window, send)?;
+    cx.spawn(async move |this, cx| {
+        while let Ok(minimized) = receive.recv().await {
+            let _ = this.update(cx, |launcher, cx| {
+                launcher.set_home_minimized(minimized, cx);
+            });
+        }
+    })
+    .detach();
+    Some(MinimizeWatch {
+        _subclass: subclass,
+    })
+}
+
 /// Compositors choose whether to honor native size hints. GPUI exposes the
 /// configured size and state, so request the fixed content size or leave an
 /// imposed maximize/fullscreen state once per distinct configuration.

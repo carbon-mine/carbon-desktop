@@ -347,6 +347,7 @@ impl Launcher {
                         .artwork
                         .playback
                         .set_paused(!launcher.artwork.playback.paused, &launcher.root.path);
+                    launcher.apply_home_playback_state(cx);
                     cx.notify();
                 },
             ))
@@ -1310,6 +1311,9 @@ impl Launcher {
             self.save_library_scroll();
         }
         self.surface = surface;
+        // Leaving Home must retire an in-flight decode now, not on the next
+        // paint. Returning Home starts the visible generation again.
+        self.apply_home_playback_state(cx);
         if surface == Surface::Library {
             self.restore_library_scroll();
         }
@@ -1338,6 +1342,7 @@ impl Launcher {
             || self.review != entry.review
             || self.fixture != entry.fixture;
         self.surface = entry.surface;
+        self.apply_home_playback_state(cx);
         self.review = entry.review;
         self.personal = entry.personal;
         self.fixture = entry.fixture;

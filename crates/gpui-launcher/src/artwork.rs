@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::{
-    Launcher,
+    Launcher, Surface,
     home_playback::HomePlayback,
-    scenery::{Landscape, SceneView, blur_backdrop},
+    scenery::{Landscape, PlaybackState, SceneView, SuspendReason, blur_backdrop},
 };
 use carbon_profiles::world_preview::{Destination, EntryKey, WorldMap, WorldVisit};
 use gpui::{Context, Entity, ImageId, RenderImage, Task, Window, prelude::*};
@@ -13,26 +13,64 @@ pub(super) struct HomeArtwork {
     pub(super) view: Entity<SceneView>,
     pub(super) world: Option<EntryKey>,
     pub(super) world_blurred: Option<(ImageId, Arc<RenderImage>)>,
-    applied: (Landscape, bool),
+    applied: (Landscape, PlaybackState),
+    minimized: bool,
     rotation: Option<(Instant, Task<()>)>,
 }
 
 impl HomeArtwork {
-    pub(super) fn new(root: &Path, window: &Window, cx: &mut Context<Launcher>) -> Self {
+    pub(super) fn new(
+        root: &Path,
+        home_visible: bool,
+        reduced_motion: bool,
+        window: &Window,
+        cx: &mut Context<Launcher>,
+    ) -> Self {
         let playback = HomePlayback::open(root);
         let scale = window.scale_factor();
         let viewport = window.viewport_size();
         let initial_px =
             target_pixels(f32::from(viewport.width), f32::from(viewport.height), scale);
-        let view = cx.new(|cx| SceneView::new(playback.scene, initial_px, cx));
+        let minimized = window_minimized(window);
+        let initial_state =
+            initial_playback_state(home_visible, reduced_motion, minimized, playback.paused);
+        let view = cx.new(|cx| SceneView::new(playback.scene, initial_px, initial_state, cx));
         Self {
             view,
             world: None,
             world_blurred: None,
-            applied: (playback.scene, false),
+            applied: (playback.scene, initial_state),
             playback,
+            minimized,
             rotation: None,
         }
+    }
+
+    fn apply(
+        &mut self,
+        scene: Landscape,
+        state: PlaybackState,
+        viewport: Option<(u32, u32)>,
+        cx: &mut Context<Launcher>,
+    ) {
+        let Some(update) = artwork_update(self.applied, scene, state) else {
+            return;
+        };
+        self.view.update(cx, |view, cx| {
+            if let Some(viewport) = viewport {
+                view.set_viewport(viewport);
+            }
+            // A rotation that lands on a suspension must schedule the new
+            // landscape under its final state, not start and cancel a decode.
+            if update.landscape && update.playback {
+                view.set_landscape_and_playback(scene, state, cx);
+            } else if update.landscape {
+                view.set_landscape(scene, cx);
+            } else if update.playback {
+                view.set_playback(state, cx);
+            }
+        });
+        self.applied = (scene, state);
     }
 }
 
@@ -95,12 +133,11 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let active = playback_active(
-            home_visible,
-            self.popup.is_some(),
-            self.reduced_motion(),
-            window_minimized(window),
-        );
+        let popup = self.popup.is_some();
+        let reduced = self.reduced_motion();
+        let minimized = window_minimized(window);
+        self.artwork.minimized = minimized;
+        let active = playback_active(home_visible, popup, reduced, minimized);
         let now = Instant::now();
         let mut deadline = self.artwork.playback.deadline(active, now);
         if deadline_due(deadline, now) {
@@ -132,22 +169,18 @@ impl Launcher {
         }
         let art = &mut self.artwork;
         let scene = art.playback.scene;
-        let playing = scene_playing(active, art.playback.paused, art.world.is_some());
+        let state = home_playback_state(
+            home_visible,
+            popup,
+            reduced,
+            minimized,
+            art.playback.paused,
+            art.world.is_some(),
+        );
         let viewport = window.viewport_size();
         let scale = window.scale_factor();
         let target_px = target_pixels(f32::from(viewport.width), f32::from(viewport.height), scale);
-        if let Some(update) = artwork_update(art.applied, scene, playing) {
-            art.view.update(cx, |view, cx| {
-                view.set_viewport(target_px);
-                if update.landscape {
-                    view.set_landscape(scene, cx);
-                }
-                if update.playing {
-                    view.set_playing(playing, cx);
-                }
-            });
-            art.applied = (scene, playing);
-        }
+        art.apply(scene, state, Some(target_px), cx);
         if art.rotation.as_ref().map(|(due, _)| *due) != deadline {
             art.rotation = deadline.map(|due| {
                 let timer = cx
@@ -163,6 +196,43 @@ impl Launcher {
             });
         }
     }
+
+    /// Apply the current named lifecycle state without waiting for a paint.
+    /// Native minimize notifications and explicit pause/surface changes use
+    /// this path so an in-flight decode is retired at the interaction.
+    pub(super) fn apply_home_playback_state(&mut self, cx: &mut Context<Self>) {
+        let state = home_playback_state(
+            self.surface == Surface::Home,
+            self.popup.is_some(),
+            self.reduced_motion(),
+            self.artwork.minimized,
+            self.artwork.playback.paused,
+            self.artwork.world.is_some(),
+        );
+        let art = &mut self.artwork;
+        let scene = art.playback.scene;
+        art.apply(scene, state, None, cx);
+    }
+
+    /// Windows reports a native minimize after GPUI has already skipped its
+    /// resize callback and stopped requesting frames. Update the lifecycle
+    /// immediately, then let the next paint reconcile any missed transition.
+    #[cfg(windows)]
+    pub(super) fn set_home_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) -> bool {
+        if self.artwork.minimized == minimized {
+            return false;
+        }
+        self.artwork.minimized = minimized;
+        if minimized {
+            // GPUI stops painting while minimized, so settle the rotation
+            // budget here as well as suspending the decoder.
+            let _ = self.artwork.playback.deadline(false, Instant::now());
+            self.artwork.rotation = None;
+        }
+        self.apply_home_playback_state(cx);
+        cx.notify();
+        true
+    }
 }
 
 /// Pixel extent handed to the scene decoder. Negative, NaN and zero scales
@@ -174,10 +244,55 @@ fn target_pixels(width: f32, height: f32, scale: f32) -> (u32, u32) {
     )
 }
 
-/// Only bundled scenery animates. A selected personal world pins the view to
-/// its still map, and paused or inactive Home shows a poster.
-fn scene_playing(active: bool, paused: bool, world_selected: bool) -> bool {
-    active && !paused && !world_selected
+/// The launch state matches the first paint so Home can start its poster
+/// immediately, while a Library start waits until Home becomes visible. It
+/// reuses the runtime derivation so reduced motion and minimize precedence
+/// cannot diverge before the first frame.
+fn initial_playback_state(
+    home_visible: bool,
+    reduced_motion: bool,
+    minimized: bool,
+    paused: bool,
+) -> PlaybackState {
+    home_playback_state(
+        home_visible,
+        false,
+        reduced_motion,
+        minimized,
+        paused,
+        false,
+    )
+}
+
+/// Only bundled scenery animates. Every other reason is named so the view can
+/// retire its reader immediately and tests can distinguish the transitions.
+fn home_playback_state(
+    home_visible: bool,
+    popup: bool,
+    reduced_motion: bool,
+    minimized: bool,
+    paused: bool,
+    world_selected: bool,
+) -> PlaybackState {
+    if !home_visible {
+        return PlaybackState::Suspended(SuspendReason::Hidden);
+    }
+    if minimized {
+        return PlaybackState::Suspended(SuspendReason::Minimized);
+    }
+    if popup {
+        return PlaybackState::Suspended(SuspendReason::Popup);
+    }
+    if reduced_motion {
+        return PlaybackState::Suspended(SuspendReason::ReducedMotion);
+    }
+    if paused {
+        return PlaybackState::Suspended(SuspendReason::Paused);
+    }
+    if world_selected {
+        return PlaybackState::Suspended(SuspendReason::PersonalWorld);
+    }
+    PlaybackState::Playing
 }
 
 /// A selected personal world remains valid only while its artwork is present.
@@ -220,22 +335,23 @@ fn live_blur(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ArtworkUpdate {
     landscape: bool,
-    playing: bool,
+    playback: bool,
 }
 
 /// Idempotent view transition. `None` means the view already paints exactly
-/// this landscape and playback state, so it must not be reset.
+/// this landscape and playback state, so it must not be reset. A change of
+/// reason while both states are suspended still retires the old generation.
 fn artwork_update(
-    applied: (Landscape, bool),
+    applied: (Landscape, PlaybackState),
     scene: Landscape,
-    playing: bool,
+    state: PlaybackState,
 ) -> Option<ArtworkUpdate> {
-    if applied == (scene, playing) {
+    if applied == (scene, state) {
         return None;
     }
     Some(ArtworkUpdate {
         landscape: applied.0 != scene,
-        playing: applied.1 != playing,
+        playback: applied.1 != state,
     })
 }
 
@@ -288,9 +404,9 @@ fn playback_active(home_visible: bool, popup: bool, reduced_motion: bool, minimi
 #[cfg(test)]
 mod tests {
     use super::{
-        ArtworkUpdate, Landscape, artwork_update, deadline_due, drawable_local_world, keep_world,
-        live_blur, playback_active, rotation_choice, scene_playing, target_pixels,
-        world_visit_image,
+        ArtworkUpdate, Landscape, PlaybackState, SuspendReason, artwork_update, deadline_due,
+        drawable_local_world, home_playback_state, initial_playback_state, keep_world, live_blur,
+        playback_active, rotation_choice, target_pixels, world_visit_image,
     };
     use crate::home_playback::HomePlayback;
     use carbon_profiles::{
@@ -413,12 +529,134 @@ mod tests {
     }
 
     #[test]
-    fn scene_plays_only_while_active_unpaused_and_not_covering_a_world() {
-        assert!(scene_playing(true, false, false));
-        assert!(!scene_playing(true, true, false));
-        assert!(!scene_playing(true, false, true));
-        assert!(!scene_playing(false, false, false));
-        assert!(!scene_playing(false, true, true));
+    fn every_home_suspension_has_a_named_reason_and_playback_resumes_when_clear() {
+        use PlaybackState::{Playing, Suspended};
+        use SuspendReason::*;
+
+        assert_eq!(
+            home_playback_state(true, false, false, false, false, false),
+            Playing
+        );
+        assert_eq!(
+            home_playback_state(false, false, false, false, false, false),
+            Suspended(Hidden)
+        );
+        assert_eq!(
+            home_playback_state(true, false, false, true, false, false),
+            Suspended(Minimized)
+        );
+        assert_eq!(
+            home_playback_state(true, true, false, false, false, false),
+            Suspended(Popup)
+        );
+        assert_eq!(
+            home_playback_state(true, false, true, false, false, false),
+            Suspended(ReducedMotion)
+        );
+        assert_eq!(
+            home_playback_state(true, false, false, false, true, false),
+            Suspended(Paused)
+        );
+        assert_eq!(
+            home_playback_state(true, false, false, false, false, true),
+            Suspended(PersonalWorld)
+        );
+    }
+
+    #[test]
+    fn launch_state_preloads_home_posters_only_when_home_is_visible() {
+        assert_eq!(
+            initial_playback_state(false, false, false, false),
+            PlaybackState::Suspended(SuspendReason::Hidden)
+        );
+        assert_eq!(
+            initial_playback_state(false, false, false, true),
+            PlaybackState::Suspended(SuspendReason::Hidden)
+        );
+        assert_eq!(
+            initial_playback_state(true, false, false, false),
+            PlaybackState::Playing
+        );
+        assert_eq!(
+            initial_playback_state(true, false, false, true),
+            PlaybackState::Suspended(SuspendReason::Paused)
+        );
+    }
+
+    #[test]
+    fn launch_state_respects_reduced_motion_before_the_first_paint() {
+        use PlaybackState::Suspended;
+        use SuspendReason::*;
+
+        assert_eq!(
+            initial_playback_state(true, true, false, false),
+            Suspended(ReducedMotion)
+        );
+        assert_eq!(
+            initial_playback_state(true, true, false, true),
+            Suspended(ReducedMotion),
+            "reduced motion must outrank the stored pause preference"
+        );
+        assert_eq!(
+            initial_playback_state(true, true, true, false),
+            Suspended(Minimized)
+        );
+        assert_eq!(
+            initial_playback_state(false, true, true, true),
+            Suspended(Hidden)
+        );
+    }
+
+    #[test]
+    fn launch_state_matches_the_runtime_derivation_for_every_flag_combination() {
+        for home_visible in [false, true] {
+            for reduced_motion in [false, true] {
+                for minimized in [false, true] {
+                    for paused in [false, true] {
+                        assert_eq!(
+                            initial_playback_state(home_visible, reduced_motion, minimized, paused),
+                            home_playback_state(
+                                home_visible,
+                                false,
+                                reduced_motion,
+                                minimized,
+                                paused,
+                                false
+                            ),
+                            "visible={home_visible} reduced_motion={reduced_motion} \
+                             minimized={minimized} paused={paused}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn suspension_reasons_have_a_stable_precedence() {
+        use PlaybackState::Suspended;
+        use SuspendReason::*;
+
+        assert_eq!(
+            home_playback_state(false, true, true, true, true, true),
+            Suspended(Hidden)
+        );
+        assert_eq!(
+            home_playback_state(true, true, true, true, true, true),
+            Suspended(Minimized)
+        );
+        assert_eq!(
+            home_playback_state(true, true, true, false, true, true),
+            Suspended(Popup)
+        );
+        assert_eq!(
+            home_playback_state(true, false, true, false, true, true),
+            Suspended(ReducedMotion)
+        );
+        assert_eq!(
+            home_playback_state(true, false, false, false, true, true),
+            Suspended(Paused)
+        );
     }
 
     #[test]
@@ -435,9 +673,16 @@ mod tests {
         let world_available = false;
         let world_selected = keep_world(true, world_available);
         assert!(!world_selected);
-        assert!(scene_playing(active, false, world_selected));
-        // While the world artwork was still selected, motion stayed paused.
-        assert!(!scene_playing(active, false, true));
+        assert_eq!(
+            home_playback_state(true, false, false, false, false, world_selected),
+            PlaybackState::Playing
+        );
+        assert_eq!(
+            home_playback_state(true, false, false, false, false, true),
+            PlaybackState::Suspended(SuspendReason::PersonalWorld),
+            "a retained world still pins the view to its still map"
+        );
+        assert!(active, "rotation stays active while a world covers Home");
     }
 
     #[test]
@@ -448,36 +693,47 @@ mod tests {
             .copied()
             .find(|scene| *scene != first)
             .expect("catalog has at least two landscapes");
+        let playing = PlaybackState::Playing;
+        let paused = PlaybackState::Suspended(SuspendReason::Paused);
+        let hidden = PlaybackState::Suspended(SuspendReason::Hidden);
 
-        assert_eq!(artwork_update((first, false), first, false), None);
-        assert_eq!(artwork_update((first, true), first, true), None);
+        assert_eq!(artwork_update((first, hidden), first, hidden), None);
+        assert_eq!(artwork_update((first, playing), first, playing), None);
         assert_eq!(
-            artwork_update((first, false), second, false),
+            artwork_update((first, hidden), second, hidden),
             Some(ArtworkUpdate {
                 landscape: true,
-                playing: false,
+                playback: false,
             })
         );
         assert_eq!(
-            artwork_update((first, false), first, true),
+            artwork_update((first, hidden), first, playing),
             Some(ArtworkUpdate {
                 landscape: false,
-                playing: true,
+                playback: true,
             })
         );
         assert_eq!(
-            artwork_update((first, false), second, true),
+            artwork_update((first, hidden), second, playing),
             Some(ArtworkUpdate {
                 landscape: true,
-                playing: true,
+                playback: true,
             })
         );
         assert_eq!(
-            artwork_update((first, true), second, false),
+            artwork_update((first, playing), second, hidden),
             Some(ArtworkUpdate {
                 landscape: true,
-                playing: true,
+                playback: true,
             })
+        );
+        assert_eq!(
+            artwork_update((first, paused), first, hidden),
+            Some(ArtworkUpdate {
+                landscape: false,
+                playback: true,
+            }),
+            "a reason change must retire the previous decode"
         );
     }
 
