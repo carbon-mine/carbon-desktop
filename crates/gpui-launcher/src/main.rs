@@ -2276,21 +2276,28 @@ fn simulation_startup_precheck(_: Option<&std::path::Path>) -> anyhow::Result<()
 }
 
 #[cfg(feature = "dev-account-simulation")]
-fn simulated_account_mode(root: &std::path::Path) -> anyhow::Result<AccountMode> {
-    let session = dev_account_simulation::prepare(root)?;
+fn simulated_account_mode(
+    root: &std::path::Path,
+    removal_failure: bool,
+) -> anyhow::Result<AccountMode> {
+    let session = dev_account_simulation::prepare(root, removal_failure)?;
     Ok(AccountMode::simulated(session))
 }
 
 #[cfg(not(feature = "dev-account-simulation"))]
-fn simulated_account_mode(_: &std::path::Path) -> anyhow::Result<AccountMode> {
+fn simulated_account_mode(_: &std::path::Path, _: bool) -> anyhow::Result<AccountMode> {
     anyhow::bail!(
         "--dev-account-simulation requires a build with the non-default dev-account-simulation feature."
     )
 }
 
-fn account_mode_for(simulation: bool, root: &std::path::Path) -> anyhow::Result<AccountMode> {
+fn account_mode_for(
+    simulation: bool,
+    removal_failure: bool,
+    root: &std::path::Path,
+) -> anyhow::Result<AccountMode> {
     if simulation {
-        simulated_account_mode(root)
+        simulated_account_mode(root, removal_failure)
     } else {
         Ok(AccountMode::production())
     }
@@ -2314,6 +2321,10 @@ fn main() -> anyhow::Result<()> {
     let seed_only = args.iter().any(|a| a == "--seed-only");
     let fixture_activity = args.iter().any(|a| a == "--fixture-activity");
     let dev_account_simulation = args.iter().any(|a| a == "--dev-account-simulation");
+    let dev_account_removal_failure = args.iter().any(|a| a == "--dev-account-removal-failure");
+    if dev_account_removal_failure && !dev_account_simulation {
+        anyhow::bail!("--dev-account-removal-failure requires --dev-account-simulation.");
+    }
     if reset_fixtures && fixture_set.is_none() {
         anyhow::bail!("--reset-fixtures requires --seed-fixtures <default|empty|large|faults>.");
     }
@@ -2365,7 +2376,8 @@ fn main() -> anyhow::Result<()> {
         if seed_only {
             return Ok(());
         }
-        let account_mode = account_mode_for(dev_account_simulation, &root)?;
+        let account_mode =
+            account_mode_for(dev_account_simulation, dev_account_removal_failure, &root)?;
         (
             DataRoot::at(root),
             if set.starts_in_library() {
@@ -2386,7 +2398,8 @@ fn main() -> anyhow::Result<()> {
         } else {
             Surface::Home
         };
-        let account_mode = account_mode_for(dev_account_simulation, &root)?;
+        let account_mode =
+            account_mode_for(dev_account_simulation, dev_account_removal_failure, &root)?;
         (DataRoot::at(root), start, account_mode)
     } else {
         if fixture_activity {
@@ -2504,8 +2517,8 @@ mod tests {
     #[test]
     fn simulated_account_mode_is_refused_without_the_feature() {
         let root = tempfile::tempdir().unwrap();
-        assert!(account_mode_for(true, root.path()).is_err());
-        assert!(account_mode_for(false, root.path()).is_ok());
+        assert!(account_mode_for(true, false, root.path()).is_err());
+        assert!(account_mode_for(false, false, root.path()).is_ok());
     }
 
     #[test]

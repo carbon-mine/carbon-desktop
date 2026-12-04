@@ -445,30 +445,28 @@ impl Popup {
             status.to_owned()
         };
         let mut controls = div().flex().flex_wrap().gap_2();
-        if panel.can_check() {
-            controls = if active {
-                controls.child(self.account_button(
-                    SharedString::from(format!("account-refresh-{id}")),
-                    "Refresh account",
-                    false,
-                    cx,
-                    move |this, window, cx| {
-                        this.focus.focus(window);
-                        this.update_account(cx, |panel, cx| panel.refresh_selected(id, cx))
-                    },
-                ))
-            } else {
-                controls.child(self.account_button(
-                    SharedString::from(format!("account-switch-{id}")),
-                    "Switch",
-                    false,
-                    cx,
-                    move |this, window, cx| {
-                        this.focus.focus(window);
-                        this.update_account(cx, |panel, cx| panel.switch(id, cx))
-                    },
-                ))
-            };
+        if active && panel.can_refresh(id) {
+            controls = controls.child(self.account_button(
+                SharedString::from(format!("account-refresh-{id}")),
+                "Refresh account",
+                false,
+                cx,
+                move |this, window, cx| {
+                    this.focus.focus(window);
+                    this.update_account(cx, |panel, cx| panel.refresh_selected(id, cx))
+                },
+            ));
+        } else if !active && panel.can_switch(id) {
+            controls = controls.child(self.account_button(
+                SharedString::from(format!("account-switch-{id}")),
+                "Switch",
+                false,
+                cx,
+                move |this, window, cx| {
+                    this.focus.focus(window);
+                    this.update_account(cx, |panel, cx| panel.switch(id, cx))
+                },
+            ));
         }
         if panel.can_sign_out(id) {
             controls = controls.child(self.account_button(

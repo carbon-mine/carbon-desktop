@@ -748,6 +748,78 @@ fn simulated_accounts_sign_in_switch_restore_deny_and_remove() {
         .any(|account| account.id == Persona::Forest.profile_id()));
 }
 
+#[cfg(feature = "dev-simulation")]
+#[test]
+fn simulated_removal_failure_is_retryable_without_blocking_the_other_account() {
+    use crate::simulation::{Persona, Simulation};
+
+    let root = tempfile::tempdir().unwrap();
+    let simulation = Simulation::new();
+    crate::simulation::mark_root(root.path()).unwrap();
+    let accounts = Accounts::simulated(root.path(), simulation.clone());
+    wait_for(&accounts, |view| view.state == AccountState::SignedOut);
+
+    for persona in [Persona::Forest, Persona::Coast] {
+        simulation.set_next_persona(persona);
+        accounts.begin();
+        wait_for(&accounts, |view| {
+            view.state == AccountState::AwaitingBrowser
+        });
+        assert!(simulation.approve());
+        wait_for(&accounts, |view| {
+            view.state == AccountState::SignedIn
+                && view.active_account == Some(persona.profile_id())
+        });
+    }
+    assert_eq!(accounts.snapshot().accounts.len(), 2);
+    let credentials = root.path().join("synthetic-credentials.json");
+    let before_removal = std::fs::read(&credentials).unwrap();
+
+    simulation.fail_next_removal();
+    accounts.sign_out_account(Persona::Coast.profile_id());
+    wait_for(&accounts, |view| view.state == AccountState::Error);
+    let failed = accounts.snapshot();
+    assert_eq!(failed.removal_retry, Some(Persona::Coast.profile_id()));
+    assert!(failed
+        .accounts
+        .iter()
+        .any(|account| account.id == Persona::Coast.profile_id()));
+    assert!(failed
+        .accounts
+        .iter()
+        .any(|account| account.id == Persona::Forest.profile_id()));
+    assert_eq!(
+        std::fs::read(&credentials).unwrap(),
+        before_removal,
+        "the simulated failure must happen before the synthetic credential is cleared"
+    );
+
+    // The unrelated saved account still switches while the failed removal waits.
+    accounts.switch(Persona::Forest.profile_id());
+    wait_for(&accounts, |view| {
+        view.state == AccountState::SignedIn
+            && view.active_account == Some(Persona::Forest.profile_id())
+    });
+    assert_eq!(
+        accounts.snapshot().removal_retry,
+        Some(Persona::Coast.profile_id())
+    );
+
+    // The second removal is the ordinary successful path.
+    accounts.sign_out_account(Persona::Coast.profile_id());
+    wait_for(&accounts, |view| {
+        view.accounts
+            .iter()
+            .all(|account| account.id != Persona::Coast.profile_id())
+    });
+    assert!(accounts.snapshot().removal_retry.is_none());
+    assert!(accounts
+        .snapshot()
+        .accounts
+        .iter()
+        .any(|account| account.id == Persona::Forest.profile_id()));
+}
+
 #[test]
 fn play_blocker_uses_real_service_state_and_remembers_definitive_entitlement_denial() {
     let accounts = isolated();

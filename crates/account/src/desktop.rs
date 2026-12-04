@@ -1043,8 +1043,20 @@ fn failed_verification(
 }
 
 fn remove(core: &Core, ticket: Ticket, id: Uuid, vault: Option<&Vault>) {
+    #[cfg(feature = "dev-simulation")]
+    let simulated_failure = match &core.backend {
+        Backend::Simulated(simulation) => simulation.take_removal_failure(),
+        Backend::Real | Backend::SimulatedUnavailable => false,
+    };
+    #[cfg(not(feature = "dev-simulation"))]
+    let simulated_failure = false;
+
     let saved = if core.state().saved.includes(id) {
-        vault.map(|vault| vault.remove(id, None)).unwrap_or(Err(()))
+        if simulated_failure {
+            Err(())
+        } else {
+            vault.map(|vault| vault.remove(id, None)).unwrap_or(Err(()))
+        }
     } else {
         Ok(None)
     };
