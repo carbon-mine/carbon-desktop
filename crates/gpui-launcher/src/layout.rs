@@ -183,4 +183,38 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn invalid_and_non_finite_inputs_are_total() {
+        // These are not meaningful viewport measurements. Pin the current
+        // classifier behavior without changing how production handles them.
+        let single_widths = [f32::NAN, f32::NEG_INFINITY, 0.0, -1.0, 320.0];
+        let rails = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -1.0,
+            RAIL_MIN_WIDTH,
+            RAIL_DEFAULT_WIDTH,
+            RAIL_MAX_WIDTH,
+        ];
+        for &width in &single_widths {
+            for &rail in &rails {
+                assert_eq!(layout_stage(width, rail), LayoutStage::Single);
+            }
+        }
+
+        // NaN survives f32::clamp, so wide_fits is false. Other out-of-band
+        // rails are clamped to the band and the infinite viewport is wide.
+        assert_eq!(layout_stage(f32::INFINITY, f32::NAN), LayoutStage::Standard);
+        for rail in [f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, RAIL_MAX_WIDTH] {
+            assert_eq!(layout_stage(f32::INFINITY, rail), LayoutStage::Wide);
+            assert_eq!(layout_stage(WIDE_MIN_WIDTH, rail), LayoutStage::Wide);
+        }
+        assert_eq!(
+            layout_stage(WIDE_MIN_WIDTH, f32::NAN),
+            LayoutStage::Standard
+        );
+    }
 }
