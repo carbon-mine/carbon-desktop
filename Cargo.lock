@@ -1024,8 +1024,11 @@ dependencies = [
  "carbon-runtime",
  "carbon-session",
  "carbon-vanilla",
+ "hex",
  "libc",
  "serde",
+ "sha1",
+ "sha2 0.11.2",
  "tempfile",
  "uuid",
 ]

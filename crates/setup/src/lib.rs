@@ -5,7 +5,9 @@ mod validate;
 use carbon_profiles::{JavaChoice, VanillaVersion};
 use carbon_vanilla::launch::{preview_launch_inputs, LaunchMode, LaunchSummary, PlanError};
 pub use java::RuntimeReport;
-pub use loader_metadata::{LoaderMetadataDescriptor, LoaderMetadataError, PinnedLoaderMetadata};
+pub use loader_metadata::{
+    LoaderMetadataDescriptor, LoaderMetadataError, PinnedLoaderMetadata, VerifiedLoaderMetadata,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
