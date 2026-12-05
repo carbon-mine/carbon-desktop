@@ -325,6 +325,51 @@ fn setup_blocks_selection_reinspection(setup: Option<&Setup>, version: &str) -> 
     })
 }
 
+fn begin_detached_selection_inspection(setup: &mut Setup, version: &str) -> InspectionRequest {
+    if setup.version != version {
+        *setup = Setup {
+            version: version.to_owned(),
+            inspection: None,
+            inspection_request: None,
+            plan: None,
+            receipt: None,
+            storage: None,
+            launch_input_review: None,
+            error: None,
+        };
+    }
+    setup.inspection = None;
+    let request = InspectionRequest(Uuid::new_v4());
+    setup.inspection_request = Some(request);
+    setup.plan = None;
+    setup.receipt = None;
+    setup.launch_input_review = None;
+    // A same-version explicit setup error belongs to the manual action that
+    // produced it. Keep it visible until a matching inspection succeeds; the
+    // version-switch reset above already cleared stale-version state.
+    request
+}
+
+fn finish_detached_selection_inspection(
+    setup: &mut Setup,
+    request: InspectionRequest,
+    version: &str,
+    matching_profile: bool,
+    result: Result<Inspection, String>,
+) {
+    if setup.inspection_request != Some(request) || setup.version != version {
+        return;
+    }
+    setup.inspection_request = None;
+    if matching_profile
+        && setup.inspection.is_none()
+        && let Ok(inspection) = result
+    {
+        setup.error = None;
+        setup.inspection = Some(inspection);
+    }
+}
+
 fn same_profile_active_work(active_profile: Option<Uuid>, id: Uuid) -> bool {
     active_profile == Some(id)
 }
@@ -1413,25 +1458,7 @@ impl Launcher {
             launch_input_review: None,
             error: None,
         });
-        if setup.version != version {
-            *setup = Setup {
-                version: version.clone(),
-                inspection: None,
-                inspection_request: None,
-                plan: None,
-                receipt: None,
-                storage: None,
-                launch_input_review: None,
-                error: None,
-            };
-        }
-        setup.inspection = None;
-        let request = InspectionRequest(Uuid::new_v4());
-        setup.inspection_request = Some(request);
-        setup.plan = None;
-        setup.receipt = None;
-        setup.launch_input_review = None;
-        setup.error = None;
+        let request = begin_detached_selection_inspection(setup, &version);
         // Selection can inspect while another task is running. Treat that
         // inspection as a shared-store writer so an overlapping scan cannot be
         // accepted as current.
@@ -1447,17 +1474,14 @@ impl Launcher {
             this.update(cx, |this, cx| {
                 this.store.finish(store);
                 let matching_profile = this.profiles.contains(&profile);
-                if let Some(setup) = this.setup.get_mut(&id)
-                    && setup.inspection_request == Some(request)
-                    && setup.version == profile.version.id()
-                {
-                    setup.inspection_request = None;
-                    if matching_profile
-                        && setup.inspection.is_none()
-                        && let Ok(inspection) = result
-                    {
-                        setup.inspection = Some(inspection);
-                    }
+                if let Some(setup) = this.setup.get_mut(&id) {
+                    finish_detached_selection_inspection(
+                        setup,
+                        request,
+                        profile.version.id(),
+                        matching_profile,
+                        result,
+                    );
                 }
                 cx.notify();
             })
@@ -3379,6 +3403,84 @@ mod tests {
 
         setup.inspection_request = None;
         assert!(!setup_blocks_selection_reinspection(Some(&setup), "1.20.4"));
+    }
+
+    #[test]
+    fn detached_selection_inspection_preserves_same_version_explicit_setup_error() {
+        let mut setup = setup_with_storage();
+        setup.inspection = None;
+        let request = begin_detached_selection_inspection(&mut setup, "1.20.4");
+
+        assert_eq!(setup.inspection_request, Some(request));
+        assert!(setup.inspection.is_none());
+        assert!(setup.plan.is_none());
+        assert!(setup.receipt.is_none());
+        assert!(setup.launch_input_review.is_none());
+        assert_eq!(setup.error.as_deref(), Some("Previous setup error"));
+    }
+
+    #[test]
+    fn detached_selection_inspection_version_switch_resets_stale_setup_error() {
+        let mut setup = setup_with_storage();
+        setup.inspection = None;
+        let request = begin_detached_selection_inspection(&mut setup, "1.20.5");
+
+        assert_eq!(setup.version, "1.20.5");
+        assert_eq!(setup.inspection_request, Some(request));
+        assert_eq!(setup.error, None);
+        assert!(setup.storage.is_none());
+        assert_eq!(setup.launch_input_review, None);
+    }
+
+    #[test]
+    fn detached_selection_inspection_failure_and_stale_retry_preserve_setup_error() {
+        let mut setup = setup_with_storage();
+        setup.inspection = None;
+        let request = begin_detached_selection_inspection(&mut setup, "1.20.4");
+
+        finish_detached_selection_inspection(
+            &mut setup,
+            request,
+            "1.20.4",
+            true,
+            Err("inspect failed".to_owned()),
+        );
+
+        assert_eq!(setup.inspection_request, None);
+        assert_eq!(setup.error.as_deref(), Some("Previous setup error"));
+        assert!(setup.inspection.is_none());
+
+        let stale = InspectionRequest(Uuid::new_v4());
+        setup.inspection_request = Some(stale);
+        finish_detached_selection_inspection(
+            &mut setup,
+            request,
+            "1.20.4",
+            true,
+            Err("late failure".to_owned()),
+        );
+        assert_eq!(setup.inspection_request, Some(stale));
+        assert_eq!(setup.error.as_deref(), Some("Previous setup error"));
+
+        finish_detached_selection_inspection(
+            &mut setup,
+            stale,
+            "1.20.5",
+            true,
+            Err("version mismatch".to_owned()),
+        );
+        assert_eq!(setup.inspection_request, Some(stale));
+        assert_eq!(setup.error.as_deref(), Some("Previous setup error"));
+
+        finish_detached_selection_inspection(
+            &mut setup,
+            stale,
+            "1.20.4",
+            false,
+            Err("profile missing".to_owned()),
+        );
+        assert_eq!(setup.inspection_request, None);
+        assert_eq!(setup.error.as_deref(), Some("Previous setup error"));
     }
 
     #[test]
