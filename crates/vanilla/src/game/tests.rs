@@ -1731,3 +1731,287 @@ fn live_private_26_3_view_from_public_cache() {
         start.elapsed()
     );
 }
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn private_view_canaries(root: &Path, profile: Uuid) -> (PathBuf, PathBuf, PathBuf) {
+    let owner = root.join("instances-v1").join(profile.to_string());
+    let game = owner.join("game");
+    let settings = game.join("options.txt");
+    let save = game.join("saves/Private World/level.dat");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&settings, b"renderDistance:10\nfov:80").unwrap();
+    fs::write(&save, b"synthetic private save").unwrap();
+    fs::write(game.join("session-sentinel"), b"untouched").unwrap();
+    (owner, settings, save)
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn assert_private_view_canaries(settings: &Path, save: &Path) {
+    assert_eq!(fs::read(settings).unwrap(), b"renderDistance:10\nfov:80");
+    assert_eq!(fs::read(save).unwrap(), b"synthetic private save");
+    assert_eq!(
+        fs::read(settings.parent().unwrap().join("session-sentinel")).unwrap(),
+        b"untouched"
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn shared_view_leases_coexist_and_block_every_replacement() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let pin = &plan.summary.metadata_sha1;
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    drop(prepare_instance_view(root, f.profile, pin, |_| true).unwrap());
+
+    let profile = carbon_profiles::existing_profile(root, f.profile)
+        .unwrap()
+        .unwrap();
+    let (owner, settings, save) = private_view_canaries(root, f.profile);
+    let content = owner.join("content");
+    let client = content.join("versions/1.20.4/1.20.4.jar");
+    let client_bytes = fs::read(&client).unwrap();
+    assert!(content.join(".carbon-view.json").is_file());
+    assert!(owner.join("view.lock").is_file());
+
+    // Two readers may share the private tree; both see the same binding.
+    let first = lease_installed_view(root, &profile).unwrap();
+    let second = lease_installed_view(root, &profile).unwrap();
+    first.verify_for_launch().unwrap();
+    second.verify_for_launch().unwrap();
+    assert_eq!(
+        serde_json::to_value(first.summary()).unwrap(),
+        serde_json::to_value(second.summary()).unwrap()
+    );
+
+    // No writer may replace the tree while either shared lease is alive.
+    let err = prepare_instance_view(root, f.profile, pin, |_| true).unwrap_err();
+    assert!(err.contains("in use"), "{err}");
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(owner.join("view.lock"))
+        .unwrap();
+    assert!(
+        probe.try_lock().is_err(),
+        "exclusive lease must be refused while shared readers exist"
+    );
+    drop(probe);
+
+    // Dropping one reader keeps the other's protection in force.
+    drop(second);
+    first.verify_for_launch().unwrap();
+    assert!(prepare_instance_view(root, f.profile, pin, |_| true)
+        .unwrap_err()
+        .contains("in use"));
+    drop(first);
+
+    let replaced = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    assert_eq!(
+        replaced.summary().reused_bytes,
+        replaced.summary().total_bytes
+    );
+    assert_eq!(fs::read(&client).unwrap(), client_bytes);
+    assert_private_view_canaries(&settings, &save);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let pin = &plan.summary.metadata_sha1;
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    drop(prepare_instance_view(root, f.profile, pin, |_| true).unwrap());
+
+    let profile = carbon_profiles::existing_profile(root, f.profile)
+        .unwrap()
+        .unwrap();
+    let (owner, settings, save) = private_view_canaries(root, f.profile);
+    let client = owner.join("content/versions/1.20.4/1.20.4.jar");
+    let before = fs::read(&client).unwrap();
+
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(owner.join("view.lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+
+    assert!(lease_installed_view(root, &profile)
+        .unwrap_err()
+        .contains("in use"));
+    assert!(prepare_instance_view(root, f.profile, pin, |_| true)
+        .unwrap_err()
+        .contains("in use"));
+    assert!(!owner.join(".content-stage").exists());
+    assert!(!owner.join(".content-previous").exists());
+    assert_eq!(fs::read(&client).unwrap(), before);
+    assert_private_view_canaries(&settings, &save);
+
+    drop(held);
+    let view = lease_installed_view(root, &profile).unwrap();
+    view.verify_for_launch().unwrap();
+    assert_eq!(fs::read(&client).unwrap(), before);
+    assert_private_view_canaries(&settings, &save);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn shared_cache_preparation_lock_refuses_private_activation_before_writing() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+
+    let held = store.lock().unwrap();
+    let err =
+        prepare_instance_view(root, f.profile, &plan.summary.metadata_sha1, |_| true).unwrap_err();
+    assert!(
+        err.contains("Another game file operation is running"),
+        "{err}"
+    );
+    assert!(!root.join("instances-v1").exists());
+    drop(held);
+
+    let view =
+        prepare_instance_view(root, f.profile, &plan.summary.metadata_sha1, |_| true).unwrap();
+    assert_eq!(view.summary().copied_bytes, view.summary().total_bytes);
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn launch_admission_rechecks_selection_and_activation_before_any_runtime_use() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let pin = &plan.summary.metadata_sha1;
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let view = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    let profile = carbon_profiles::existing_profile(root, f.profile)
+        .unwrap()
+        .unwrap();
+    let review = || {
+        launch::preview_launch_inputs(&profile, &view, launch::LaunchMode::OfflineSinglePlayer)
+            .err()
+    };
+
+    // The synthetic fixture pins a version outside the reviewed launch corpus (the corpus only
+    // carries 26.3 and 24w14a), so admission stops there instead of consuming a runtime lease.
+    assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
+
+    let mut other_version = profile.clone();
+    other_version.version = VanillaVersion::Snapshot24w14a;
+    assert_eq!(
+        launch::preview_launch_inputs(
+            &other_version,
+            &view,
+            launch::LaunchMode::OfflineSinglePlayer
+        )
+        .err(),
+        Some(launch::PlanError::InvalidProfile)
+    );
+    let mut imported = profile.clone();
+    imported.imported_pack = Some(carbon_profiles::ImportedPack {
+        name: "imported".into(),
+        loader: None,
+        pending_files: 0,
+    });
+    assert_eq!(
+        launch::preview_launch_inputs(&imported, &view, launch::LaunchMode::OnlineMultiplayer)
+            .err(),
+        Some(launch::PlanError::InvalidProfile)
+    );
+    let mut unnormalized = profile.clone();
+    unnormalized.name = "bad\nname".into();
+    assert_eq!(
+        launch::preview_launch_inputs(
+            &unnormalized,
+            &view,
+            launch::LaunchMode::OfflineSinglePlayer
+        )
+        .err(),
+        Some(launch::PlanError::InvalidProfile)
+    );
+
+    // Selection admission fails closed before any activation or runtime observation, even when
+    // the activation record is damaged at the same moment.
+    let receipt = root
+        .join("game-files-v1/active")
+        .join(format!("{}.json", f.profile));
+    let raw_receipt = fs::read(&receipt).unwrap();
+    let mut changed: Receipt = serde_json::from_slice(&raw_receipt).unwrap();
+    changed.metadata_sha1 = digest(b"another manifest");
+    fs::write(&receipt, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
+    // The same damaged activation is still independently denied at the binding recheck.
+    assert!(view.verify_current_binding(&profile).is_err());
+    fs::write(&receipt, raw_receipt).unwrap();
+    view.verify_current_binding(&profile).unwrap();
+    assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
+
+    let mut edited = profile.clone();
+    edited.memory_mib += 512;
+    carbon_profiles::change(root, ProfileAction::Edit(edited)).unwrap();
+    assert!(view.verify_current_binding(&profile).is_err());
+    carbon_profiles::change(root, ProfileAction::Edit(profile.clone())).unwrap();
+    view.verify_current_binding(&profile).unwrap();
+    assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn failed_or_cancelled_repair_never_reaches_player_saves_and_settings() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let pin = &plan.summary.metadata_sha1;
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    drop(prepare_instance_view(root, f.profile, pin, |_| true).unwrap());
+
+    let (owner, settings, save) = private_view_canaries(root, f.profile);
+    let content = owner.join("content");
+    let game = owner.join("game");
+    assert_eq!(game.parent(), Some(owner.as_path()));
+    assert!(!content.join("game").exists());
+    let client = content.join("versions/1.20.4/1.20.4.jar");
+    let tampered = vec![b'!'; fs::read(&client).unwrap().len()];
+    fs::write(&client, &tampered).unwrap();
+
+    let selected = &plan.objects[&plan.client_sha1];
+    let shared = store.object(selected, &plan.client_sha1).unwrap();
+    let healthy = fs::read(&shared).unwrap();
+    fs::write(&shared, &tampered).unwrap();
+
+    // Damaged private bytes plus a damaged cache object must not publish or delete either tree.
+    let err = prepare_instance_view(root, f.profile, pin, |_| true).unwrap_err();
+    assert!(err.contains("Prepare game files online"), "{err}");
+    assert_eq!(fs::read(&client).unwrap(), tampered);
+    assert_eq!(fs::read(&shared).unwrap(), tampered);
+    assert!(!owner.join(".content-stage").exists());
+    assert!(!owner.join(".content-previous").exists());
+    assert_private_view_canaries(&settings, &save);
+
+    fs::write(&shared, &healthy).unwrap();
+
+    // Cancellation during the copy leaves the old private tree and player state in place.
+    let err = prepare_instance_view(root, f.profile, pin, |p| {
+        p.phase != "copyingView" || p.completed_files < 2
+    })
+    .unwrap_err();
+    assert!(err.contains("cancelled"), "{err}");
+    assert_eq!(fs::read(&client).unwrap(), tampered);
+    assert!(!owner.join(".content-stage").exists());
+    assert!(!owner.join(".content-previous").exists());
+    assert_private_view_canaries(&settings, &save);
+
+    let repaired = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    assert_eq!(
+        repaired.summary().copied_bytes,
+        repaired.summary().total_bytes
+    );
+    assert_eq!(fs::read(&client).unwrap(), b"test client");
+    assert_private_view_canaries(&settings, &save);
+}

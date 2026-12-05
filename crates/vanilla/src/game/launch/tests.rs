@@ -240,6 +240,97 @@ fn changed_account_generation_or_profile_fails_the_final_binding_check() {
 }
 
 #[test]
+fn account_reference_refuses_nil_identity_and_zero_revision() {
+    assert_eq!(
+        AccountReference::new(Uuid::nil(), 1).err(),
+        Some(PlanError::AccountChanged)
+    );
+    assert_eq!(
+        AccountReference::new(Uuid::from_u128(1), 0).err(),
+        Some(PlanError::AccountChanged)
+    );
+    let first = AccountReference::new(Uuid::from_u128(1), 7).unwrap();
+    assert!(first == AccountReference::new(Uuid::from_u128(1), 7).unwrap());
+    assert!(first != AccountReference::new(Uuid::from_u128(1), 8).unwrap());
+    assert!(first != AccountReference::new(Uuid::from_u128(2), 7).unwrap());
+}
+
+#[test]
+fn admission_recheck_denials_follow_account_then_generation_then_profile_order() {
+    use carbon_profiles::ImportedPack;
+
+    let expected = profile(VanillaVersion::Release26_3);
+    let selected = AccountReference::new(Uuid::from_u128(1), 5).unwrap();
+    let newer_revision = AccountReference::new(Uuid::from_u128(1), 6).unwrap();
+    let other_account = AccountReference::new(Uuid::from_u128(2), 5).unwrap();
+
+    // Every instance field at once must still report the account change first.
+    let mut changed = expected.clone();
+    changed.memory_mib += 512;
+    assert_eq!(
+        matches_binding(
+            &expected,
+            &changed,
+            [1; 32],
+            [1; 32],
+            selected,
+            newer_revision
+        ),
+        Err(PlanError::AccountChanged)
+    );
+    assert_eq!(
+        matches_binding(
+            &expected,
+            &changed,
+            [1; 32],
+            [1; 32],
+            selected,
+            other_account
+        ),
+        Err(PlanError::AccountChanged)
+    );
+
+    // A stale activation generation outranks profile drift, then each field is denied.
+    assert_eq!(
+        matches_binding(&expected, &changed, [1; 32], [2; 32], selected, selected),
+        Err(PlanError::GenerationChanged)
+    );
+
+    let mut wrong_id = expected.clone();
+    wrong_id.id = Uuid::from_u128(9);
+    let mut wrong_version = expected.clone();
+    wrong_version.version = VanillaVersion::Snapshot24w14a;
+    let mut imported = expected.clone();
+    imported.imported_pack = Some(ImportedPack {
+        name: "imported".into(),
+        loader: None,
+        pending_files: 0,
+    });
+    let mut wrong_width = expected.clone();
+    wrong_width.window_width += 1;
+    let mut wrong_height = expected.clone();
+    wrong_height.window_height += 1;
+    for denied in [
+        wrong_id,
+        wrong_version,
+        imported,
+        changed,
+        wrong_width,
+        wrong_height,
+    ] {
+        assert_eq!(
+            matches_binding(&expected, &denied, [1; 32], [1; 32], selected, selected),
+            Err(PlanError::InvalidProfile)
+        );
+    }
+
+    // Display-only metadata and the launch mode are not part of the admission identity.
+    let mut renamed = expected.clone();
+    renamed.name = "Display rename".into();
+    assert!(matches_binding(&expected, &renamed, [1; 32], [1; 32], selected, selected).is_ok());
+}
+
+#[test]
 fn summary_is_redacted() {
     let summary = LaunchSummary {
         version: "26.3",
