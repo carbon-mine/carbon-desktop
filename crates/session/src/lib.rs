@@ -288,3 +288,125 @@ pub fn stop(run: Uuid) -> Result<RunState, RunControlError> {
         Err(RunControlError::Unsupported)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io};
+
+    /// A refused admission must not touch the app-owned root: no profile save
+    /// directory, no lease file and no reservation record may appear.
+    #[track_caller]
+    fn assert_root_untouched(root: &Path) {
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            0,
+            "a refused admission created state under the library root"
+        );
+    }
+
+    /// The native launch interface only accepts a random (v4) profile. Nil and
+    /// versioned-but-not-random identities are refused before the build, runtime
+    /// or reservation are consulted, so no admission callback may run.
+    #[test]
+    fn non_random_profiles_are_refused_before_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let mut admitted = 0;
+        for profile in [
+            Uuid::nil(),
+            Uuid::from_bytes([0x11; 16]),
+            Uuid::from_bytes([0x31; 16]),
+            Uuid::from_bytes([0x51; 16]),
+        ] {
+            let result = run_with_admission(root.path(), profile, 25, |_| admitted += 1);
+            assert!(
+                matches!(result, Err(SessionError::InvalidProfile)),
+                "profile {profile} must be refused as an invalid profile, got {result:?}"
+            );
+        }
+        assert_eq!(admitted, 0, "a refused profile reported an admission");
+        assert_root_untouched(root.path());
+    }
+
+    /// The play path names one qualified runtime major. Any other value is
+    /// refused before the runtime lease or fixture state is created.
+    #[test]
+    fn an_unqualified_runtime_major_is_refused_before_sample_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut admitted = 0;
+        for major in [0, 8, 16, 19, 26] {
+            let result = run_with_admission(root.path(), Uuid::new_v4(), major, |_| admitted += 1);
+            assert_eq!(admitted, 0, "major {major} admitted a run");
+            if supported() {
+                assert!(
+                    matches!(result, Err(SessionError::RuntimeNotReady)),
+                    "major {major} must report an unprepared runtime, got {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(SessionError::Unsupported)),
+                    "major {major} must report an unsupported build, got {result:?}"
+                );
+            }
+        }
+        assert_root_untouched(root.path());
+    }
+
+    /// A supported build still needs the managed runtime. Without it the launch
+    /// is refused before the profile's disposable save or private lease exists,
+    /// which is the session-side authorization gate for a cancelled play.
+    #[test]
+    fn a_missing_managed_runtime_is_refused_before_the_profile_save_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let mut admitted = false;
+        let result = run_with_admission(root.path(), Uuid::new_v4(), 25, |_| admitted = true);
+        assert!(!admitted);
+        if supported() {
+            assert!(
+                matches!(result, Err(SessionError::RuntimeNotReady)),
+                "an unprepared runtime must be refused, got {result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(SessionError::Unsupported)));
+        }
+        assert!(!root.path().join("sample-sessions").exists());
+        assert_root_untouched(root.path());
+    }
+
+    /// An unadmitted or already retired run ID is not a stale handle to a live
+    /// session: it cannot be observed, subscribed to or stopped.
+    #[test]
+    fn an_unadmitted_run_id_cannot_be_observed_or_stopped() {
+        let unknown = Uuid::new_v4();
+        assert!(inspect(unknown).is_none());
+        assert!(outcome(unknown).is_none());
+        assert!(active_runs().iter().all(|state| state.run != unknown));
+        assert!(matches!(
+            subscribe(unknown),
+            Err(RunControlError::UnknownRun | RunControlError::Unsupported)
+        ));
+        assert!(matches!(
+            stop(unknown),
+            Err(RunControlError::UnknownRun | RunControlError::Unsupported)
+        ));
+    }
+
+    /// Refusal messages are shown to the shell and the player. They name the
+    /// boundary, never the local path, profile or run identity that produced it.
+    #[test]
+    fn refusals_do_not_repeat_local_paths_or_identities() {
+        let detail = "C:\\synthetic\\profiles\\7f3a1c2e\\sample-sessions";
+        let run = Uuid::new_v4();
+        for error in [
+            SessionError::Data(io::Error::new(io::ErrorKind::PermissionDenied, detail)),
+            SessionError::Isolation(io::Error::other(detail)),
+        ] {
+            let text = error.to_string();
+            assert!(!text.contains("synthetic"), "leaked the root: {text}");
+            assert!(!text.contains("7f3a1c2e"), "leaked the profile: {text}");
+        }
+        let control = RunControlError::UnknownRun.to_string();
+        assert!(!control.contains(&run.to_string()));
+        assert!(!control.contains(detail));
+    }
+}
