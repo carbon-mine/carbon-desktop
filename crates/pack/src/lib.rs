@@ -13,11 +13,12 @@ use std::{
     io::{Cursor, Read, Write},
     path::Path,
 };
-use zip::ZipArchive;
+use zip::{read::ZipFile, ZipArchive};
 
 const MAX_ARCHIVE: u64 = 16 * 1024 * 1024;
 const MAX_INDEX: u64 = 256 * 1024;
 const MAX_ENTRIES: usize = 4096;
+pub(crate) const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
 const INDEX: &str = "modrinth.index.json";
 
 #[derive(Deserialize)]
@@ -75,11 +76,15 @@ fn label(s: &str) -> bool {
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_archive(path, "mrpack", "pack")
+}
+
+pub(crate) fn read_archive(path: &Path, extension: &str, kind: &str) -> Result<Vec<u8>, String> {
     if !path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mrpack"))
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
     {
-        return Err("Choose a .mrpack file.".into());
+        return Err(format!("Choose a .{extension} file."));
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -102,8 +107,10 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     }
     let file = options
         .open(path)
-        .map_err(|_| "Could not open the selected local pack.")?;
-    let meta = file.metadata().map_err(|_| "Could not read pack size.")?;
+        .map_err(|_| format!("Could not open the selected local {kind}."))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("Could not read {kind} size."))?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -117,11 +124,11 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
     file.take(MAX_ARCHIVE + 1)
         .read_to_end(&mut data)
-        .map_err(|_| "Could not read the selected pack.")?;
+        .map_err(|_| format!("Could not read the selected {kind}."))?;
     Ok(data)
 }
 
-fn inspect(data: &[u8]) -> Result<Pack, String> {
+pub(crate) fn open_archive(data: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>, String> {
     if data.len() as u64 > MAX_ARCHIVE {
         return Err("Pack exceeds the 16 MiB limit.".into());
     }
@@ -135,6 +142,23 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
     {
         return Err("Pack contains duplicate, overlapping or unsupported archive entries.".into());
     }
+    Ok(zip)
+}
+
+pub(crate) fn archive_entry_name<R: Read + ?Sized>(
+    entry: &ZipFile<'_, R>,
+) -> Result<String, String> {
+    let raw = std::str::from_utf8(entry.name_raw()).map_err(|_| "Unsupported archive name.")?;
+    let name = raw.strip_suffix('/').unwrap_or(raw);
+    let mode = entry.unix_mode().unwrap_or_default() & 0o170000;
+    if !valid_path(name) || entry.encrypted() || !matches!(mode, 0 | 0o040000 | 0o100000) {
+        return Err("Unsupported archive path, collision, link or encrypted entry.".into());
+    }
+    Ok(name.to_owned())
+}
+
+fn inspect(data: &[u8]) -> Result<Pack, String> {
+    let mut zip = open_archive(data)?;
     let mut names = BTreeSet::new();
     let mut common = BTreeMap::new();
     let mut client = BTreeMap::new();
@@ -142,14 +166,8 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
         let entry = zip
             .by_index_raw(i)
             .map_err(|_| "Could not inspect an archive entry.")?;
-        let raw = std::str::from_utf8(entry.name_raw()).map_err(|_| "Unsupported archive name.")?;
-        let name = raw.strip_suffix('/').unwrap_or(raw);
-        let mode = entry.unix_mode().unwrap_or_default() & 0o170000;
-        if !valid_path(name)
-            || !names.insert(name.to_ascii_lowercase())
-            || entry.encrypted()
-            || !matches!(mode, 0 | 0o040000 | 0o100000)
-        {
+        let name = archive_entry_name(&entry)?;
+        if !names.insert(name.to_ascii_lowercase()) {
             return Err("Unsupported archive path, collision, link or encrypted entry.".into());
         }
         if entry.is_file() {
@@ -176,7 +194,7 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
         expanded = expanded
             .checked_add(entry.size())
             .ok_or("Pack expansion exceeds limits.")?;
-        if expanded > 64 * 1024 * 1024 {
+        if expanded > MAX_UNPACKED {
             return Err("Client overrides exceed the 64 MiB unpacked limit.".into());
         }
         register_path(&mut tree, path)?;
@@ -329,7 +347,7 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
 
 // Support only game-owned content directories. Personal worlds, launcher metadata and
 // launch configuration stay outside the archive's write scope.
-fn check_game_path(path: &str) -> Result<(), String> {
+pub(crate) fn check_game_path(path: &str) -> Result<(), String> {
     if path.split_once('/').is_some_and(|(dir, _)| {
         matches!(
             dir,
@@ -342,7 +360,10 @@ fn check_game_path(path: &str) -> Result<(), String> {
     }
 }
 
-fn register_path(paths: &mut BTreeMap<String, (String, bool)>, path: &str) -> Result<(), String> {
+pub(crate) fn register_path(
+    paths: &mut BTreeMap<String, (String, bool)>,
+    path: &str,
+) -> Result<(), String> {
     let mut prefix = String::new();
     for part in path.split('/') {
         if !prefix.is_empty() {
