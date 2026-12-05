@@ -41,7 +41,9 @@ tool and the launcher. The review directory must not contain a ``scenery/``
 child.
 
 The manifest records no timestamps, hostnames, user paths or other personal
-data, and it is not release, signing or native-qualification evidence.
+data, and it is not release, signing or native-qualification evidence. Notice
+names are preserved as staged basenames, so choose reviewed notice filenames
+that do not disclose private local paths or identities.
 """
 from __future__ import annotations
 
@@ -108,6 +110,7 @@ UNSAFE_NAME_CHARS = set('<>:"/\\|?*')
 HEADER_BYTES = 8192
 BLOCK_BYTES = 1 << 20
 MAX_MANIFEST_BYTES = 1 << 20
+MAX_JSON_DEPTH = 32
 MAX_NAME_LENGTH = 128
 
 DIRECTORY_MODE = 0o755
@@ -171,7 +174,8 @@ def safe_entry_name(name: str) -> str:
     if name[0] in " ." or name[-1] in " .":
         raise ReviewError("UNSAFE_ENTRY_NAME", f"entry name has a leading or trailing dot/space: {name}")
     stem = name.split(".", 1)[0].upper()
-    if stem in RESERVED_NAMES:
+    normalized = unicodedata.normalize("NFKC", stem).upper()
+    if stem in RESERVED_NAMES or normalized in RESERVED_NAMES:
         raise ReviewError("UNSAFE_ENTRY_NAME", f"reserved device name: {name}")
     return name
 
@@ -279,18 +283,32 @@ def _read_fd(descriptor: int, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-def _read_header(path: Path) -> bytes:
+def _read_binary_record(path: Path) -> tuple[dict, str, int, int]:
+    """Return (detected, sha256, size, st_mode) from one open."""
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(path, flags)
     except OSError as exc:
         raise ReviewError("UNSAFE_PATH", f"cannot open {path.name}: {exc}")
+    sha = hashlib.sha256()
+    size = 0
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        st_mode = os.fstat(descriptor).st_mode
+        if not stat.S_ISREG(st_mode):
             raise ReviewError("UNSAFE_PATH", f"not a regular file: {path.name}")
-        return _read_fd(descriptor, HEADER_BYTES)
+        header = _read_fd(descriptor, HEADER_BYTES)
+        sha.update(header)
+        size += len(header)
+        detected = detect_native_format(header)
+        while True:
+            block = os.read(descriptor, BLOCK_BYTES)
+            if not block:
+                break
+            sha.update(block)
+            size += len(block)
     finally:
         os.close(descriptor)
+    return detected, sha.hexdigest(), size, st_mode
 
 
 def _detect_pe(header: bytes) -> dict:
@@ -302,7 +320,10 @@ def _detect_pe(header: bytes) -> dict:
     if header[e_lfanew:e_lfanew + 4] != b"PE\0\0":
         raise ReviewError("NATIVE_HEADER_UNSUPPORTED", "missing PE signature")
     machine = int.from_bytes(header[e_lfanew + 4:e_lfanew + 6], "little")
+    characteristics = int.from_bytes(header[e_lfanew + 22:e_lfanew + 24], "little")
     optional_magic = int.from_bytes(header[e_lfanew + 24:e_lfanew + 26], "little")
+    if characteristics & 0x2000:
+        raise ReviewError("NATIVE_HEADER_UNSUPPORTED", "PE DLL is not a reviewed executable")
     if optional_magic != 0x20B:
         raise ReviewError("NATIVE_HEADER_UNSUPPORTED", "only PE32+ is supported")
     architectures = {0x8664: "x86_64", 0xAA64: "aarch64"}
@@ -374,8 +395,9 @@ def _match_target(detected: dict, target: str) -> None:
 
 
 def _require_target(target: str) -> dict:
-    if target not in TARGETS:
-        raise ReviewError("UNSUPPORTED_TARGET", f"not a reviewed target: {target}")
+    if not isinstance(target, str) or target not in TARGETS:
+        detail = target if isinstance(target, str) else type(target).__name__
+        raise ReviewError("UNSUPPORTED_TARGET", f"not a reviewed target: {detail}")
     return TARGETS[target]
 
 
@@ -416,6 +438,20 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
     return mapping
 
 
+def _json_depth(value: object, *, _depth: int = 0) -> int:
+    if _depth > MAX_JSON_DEPTH:
+        return _depth
+    if isinstance(value, dict):
+        if not value:
+            return _depth + 1
+        return max(_json_depth(item, _depth=_depth + 1) for item in value.values())
+    if isinstance(value, list):
+        if not value:
+            return _depth + 1
+        return max(_json_depth(item, _depth=_depth + 1) for item in value)
+    return _depth
+
+
 def _parse_manifest(data: bytes) -> dict:
     if len(data) > MAX_MANIFEST_BYTES:
         raise ReviewError("MANIFEST_INVALID", "manifest is too large")
@@ -427,12 +463,17 @@ def _parse_manifest(data: bytes) -> dict:
         manifest = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     except ReviewError:
         raise
+    except RecursionError:
+        raise ReviewError("MANIFEST_INVALID", "manifest JSON nesting is too deep")
     except json.JSONDecodeError as exc:
         raise ReviewError("MANIFEST_INVALID", f"manifest is not valid JSON: {exc.msg}")
+    if _json_depth(manifest) > MAX_JSON_DEPTH:
+        raise ReviewError("MANIFEST_INVALID", "manifest JSON nesting is too deep")
     _require_keys(manifest, MANIFEST_KEYS, "manifest")
     if manifest["format"] != MANIFEST_FORMAT:
         raise ReviewError("MANIFEST_INVALID", "unknown manifest format")
-    if manifest["version"] != MANIFEST_VERSION:
+    version = manifest["version"]
+    if type(version) is not int or version != MANIFEST_VERSION:
         raise ReviewError("MANIFEST_INVALID", "unsupported manifest version")
     _require_revision(manifest["source_revision"])
     spec = _require_target(manifest["target"])
@@ -498,13 +539,26 @@ def _prepare_staging_root(output: Path) -> Path:
             os.chmod(output, DIRECTORY_MODE)
         if _is_symlink(output):
             raise ReviewError("UNSAFE_PATH", "output directory became a symbolic link")
-    except ReviewError:
-        _discard_staging_root(output)
+    except BaseException as exc:
+        _discard_empty_staging_root(output)
+        if isinstance(exc, OSError) and not isinstance(exc, ReviewError):
+            raise ReviewError("UNSAFE_PATH", f"cannot secure output directory: {exc}")
         raise
-    except OSError as exc:
-        _discard_staging_root(output)
-        raise ReviewError("UNSAFE_PATH", f"cannot secure output directory: {exc}")
     return output
+
+
+def _discard_empty_staging_root(root: Path) -> None:
+    try:
+        mode = os.lstat(root).st_mode
+    except OSError:
+        return
+    try:
+        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+            return
+        root.rmdir()
+    except OSError:
+        # Leave non-empty or contested directories for operator inspection.
+        pass
 
 
 def _discard_staging_root(root: Path) -> None:
@@ -615,9 +669,8 @@ def stage_review_directory(
             "SOURCE_NAME_MISMATCH",
             f"binary must be named {spec['entry']}, found {binary.name}",
         )
-    detected = detect_native_format(_read_header(binary))
+    detected, actual_digest, _, _ = _read_binary_record(binary)
     _match_target(detected, target)
-    actual_digest, _ = digest_file(binary)
     if actual_digest != sha256:
         raise ReviewError("DIGEST_MISMATCH", "binary does not match the reviewed SHA-256")
 
@@ -676,8 +729,14 @@ def stage_review_directory(
         payload = json.dumps(manifest, indent=2) + "\n"
         _write_bytes(root / MANIFEST_NAME, payload.encode("utf-8"))
         return validate_review_directory(
-            root, expect_target=target, expect_revision=revision
+            root,
+            expect_target=target,
+            expect_revision=revision,
+            expect_sha256=sha256,
         )
+    except KeyboardInterrupt:
+        _discard_empty_staging_root(root)
+        raise
     except BaseException:
         _discard_staging_root(root)
         raise
@@ -706,13 +765,9 @@ def _read_manifest(root: Path) -> dict:
     return _parse_manifest(data)
 
 
-def _require_posix_executable(path: Path, target: str) -> None:
+def _require_posix_executable_mode(mode: int, target: str) -> None:
     if os.name != "posix" or TARGETS[target]["format"] not in ("ELF", "Mach-O"):
         return
-    try:
-        mode = os.lstat(path).st_mode
-    except OSError as exc:
-        raise ReviewError("UNSAFE_PATH", f"cannot inspect binary mode: {exc}")
     if not mode & 0o111:
         raise ReviewError(
             "BINARY_NOT_EXECUTABLE",
@@ -791,16 +846,17 @@ def validate_review_directory(
         raise ReviewError("UNEXPECTED_ENTRY", f"unexpected entry: {extra[0]}")
 
     binary = manifest["binary"]
-    binary_digest, binary_size = digest_file(found[spec["entry"]])
+    detected, binary_digest, binary_size, binary_mode = _read_binary_record(
+        found[spec["entry"]]
+    )
     if binary_size != binary["bytes"]:
         raise ReviewError("SIZE_MISMATCH", "binary size does not match the manifest")
     if binary_digest != binary["sha256"]:
         raise ReviewError("DIGEST_MISMATCH", "binary does not match the manifest")
     if expect_sha256 is not None and binary_digest != expect_sha256:
         raise ReviewError("DIGEST_MISMATCH", "binary does not match --expect-sha256")
-    detected = detect_native_format(_read_header(found[spec["entry"]]))
     _match_target(detected, target)
-    _require_posix_executable(found[spec["entry"]], target)
+    _require_posix_executable_mode(binary_mode, target)
 
     for notice in manifest["notices"]:
         notice_digest, notice_size = digest_file(found[notice["name"]])
@@ -870,7 +926,10 @@ def _parse_args(argv: list[str]) -> dict:
             if index + 1 >= len(argv):
                 raise ValueError("--notice requires a value")
             index += 1
-            opts["notices"].append(argv[index])
+            value = argv[index]
+            if not value.strip():
+                raise ValueError("--notice requires a non-empty value")
+            opts["notices"].append(value)
         elif argument in value_flags:
             key = value_flags[argument]
             if key in seen:
@@ -879,7 +938,10 @@ def _parse_args(argv: list[str]) -> dict:
             if index + 1 >= len(argv):
                 raise ValueError(f"{argument} requires a value")
             index += 1
-            opts[key] = argv[index]
+            value = argv[index]
+            if not value.strip():
+                raise ValueError(f"{argument} requires a non-empty value")
+            opts[key] = value
             if key == "validate":
                 modes.append("validate")
         else:
@@ -1073,7 +1135,8 @@ class TestSafeNames(unittest.TestCase):
             "", ".", "..", "a/b", "a\\b", "../x", "C:\\x", "a:b", "a*b",
             "a|b", "a\x00b", "a\nb", " name", "name.", "x" * 129, "CON",
             "con.txt", "LPT9.log", "CONIN$", "conout$.txt", "a\u202Eb",
-            "a\u2066b",
+            "a\u2066b", "COM\u00B9", "COM\u00B2", "COM\u00B3", "LPT\u00B9.txt",
+            "lpt\u00B3", "com\u2074",
         ):
             with self.subTest(name=name):
                 with self.assertRaises(ReviewError) as caught:
@@ -1125,6 +1188,13 @@ class TestNativeDetection(unittest.TestCase):
     def test_pe_offset_out_of_range_fails(self):
         header = bytearray(_pe())
         header[0x3C:0x40] = (0x100000).to_bytes(4, "little")
+        with self.assertRaises(ReviewError) as caught:
+            detect_native_format(bytes(header))
+        self.assertEqual(caught.exception.code, "NATIVE_HEADER_UNSUPPORTED")
+
+    def test_pe_dll_characteristic_fails(self):
+        header = bytearray(_pe())
+        header[0x96:0x98] = (0x2002).to_bytes(2, "little")  # EXECUTABLE_IMAGE | DLL
         with self.assertRaises(ReviewError) as caught:
             detect_native_format(bytes(header))
         self.assertEqual(caught.exception.code, "NATIVE_HEADER_UNSUPPORTED")
@@ -1207,6 +1277,14 @@ class TestStage(ReviewCase):
             with self.assertRaises(ReviewError) as caught:
                 _prepare_staging_root(output)
         self.assertEqual(caught.exception.code, "UNSAFE_PATH")
+        self.assertFalse(os.path.lexists(output))
+
+    def test_handled_interruption_removes_empty_just_created_dir(self):
+        output = self.tmp / "review"
+        module = sys.modules[__name__]
+        with mock.patch.object(module, "_is_symlink", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                _prepare_staging_root(output)
         self.assertFalse(os.path.lexists(output))
 
     def test_manifest_contains_no_absolute_path_or_time(self):
@@ -1423,6 +1501,29 @@ class TestStage(ReviewCase):
         self.assertEqual(manifest["scenery"]["entries"], 0)
         self.assertEqual(report["entries"], 2)
 
+    def test_stage_binds_final_validation_to_reviewed_sha(self):
+        data = _elf()
+        binary = self.source("carbon-desktop-gpui", data)
+        output = self.tmp / "review"
+        digest = hashlib.sha256(data).hexdigest()
+        module = sys.modules[__name__]
+        original = module.validate_review_directory
+        seen: dict[str, object] = {}
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return original(*args, **kwargs)
+
+        with mock.patch.object(module, "validate_review_directory", side_effect=spy):
+            stage_review_directory(
+                binary=binary,
+                target="x86_64-unknown-linux-gnu",
+                sha256=digest,
+                revision=REVISION,
+                output=output,
+            )
+        self.assertEqual(seen.get("expect_sha256"), digest)
+
 
 class TestValidate(ReviewCase):
     def test_round_trip_passes(self):
@@ -1555,6 +1656,37 @@ class TestValidate(ReviewCase):
             validate_review_directory(output)
         self.assertEqual(caught.exception.code, "MANIFEST_INVALID")
 
+    def test_manifest_non_string_target_fails(self):
+        _, output = self.stage("x86_64-unknown-linux-gnu", _elf())
+        manifest_path = output / MANIFEST_NAME
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["target"] = ["x86_64-unknown-linux-gnu"]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(ReviewError) as caught:
+            validate_review_directory(output)
+        self.assertEqual(caught.exception.code, "UNSUPPORTED_TARGET")
+
+    def test_manifest_non_integer_version_fails(self):
+        _, output = self.stage("x86_64-unknown-linux-gnu", _elf())
+        manifest_path = output / MANIFEST_NAME
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["version"] = "2"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(ReviewError) as caught:
+            validate_review_directory(output)
+        self.assertEqual(caught.exception.code, "MANIFEST_INVALID")
+
+    def test_manifest_excessive_nesting_fails(self):
+        _, output = self.stage("x86_64-unknown-linux-gnu", _elf())
+        manifest_path = output / MANIFEST_NAME
+        nested = "x"
+        for _ in range(40):
+            nested = [nested]
+        manifest_path.write_bytes(json.dumps(nested).encode("utf-8"))
+        with self.assertRaises(ReviewError) as caught:
+            validate_review_directory(output)
+        self.assertEqual(caught.exception.code, "MANIFEST_INVALID")
+
     def test_scenery_entries_without_checked_package_fail(self):
         _, output = self.stage("x86_64-unknown-linux-gnu", _elf())
         manifest_path = output / MANIFEST_NAME
@@ -1614,6 +1746,21 @@ class TestCli(ReviewCase):
             self.run_cli(["--expect-sha256", "0" * 64]),
             2,
         )
+
+    def test_blank_cli_values_are_rejected(self):
+        self.assertEqual(self.run_cli(["--validate", ""]), 2)
+        self.assertEqual(self.run_cli(["--validate", "   "]), 2)
+        self.assertEqual(self.run_cli(["--binary", ""]), 2)
+
+    def test_explicit_dot_validate_is_not_blank_usage_error(self):
+        with tempfile.TemporaryDirectory(prefix="carbon-dot-") as temp:
+            old = os.getcwd()
+            os.chdir(temp)
+            try:
+                code = self.run_cli(["--validate", "."])
+            finally:
+                os.chdir(old)
+        self.assertNotEqual(code, 2)
 
     def test_cli_stage_then_validate(self):
         data = _elf()
