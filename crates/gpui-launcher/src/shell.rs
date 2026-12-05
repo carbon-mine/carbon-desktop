@@ -579,4 +579,161 @@ mod tests {
         fs::write(root.path().join("shell-appearance.json"), b"unknown").unwrap();
         assert_eq!(preference(root.path()), Preference::System);
     }
+
+    fn placement(x: f32, y: f32) -> Placement {
+        Placement {
+            x,
+            y,
+            width: DEFAULT_CLIENT_WIDTH,
+            height: DEFAULT_LAYOUT_HEIGHT,
+            maximized: false,
+            display_uuid: None,
+        }
+    }
+
+    #[test]
+    fn saved_placement_clamps_to_each_work_area_edge() {
+        let work = area(0., 0., 1920., 1040.);
+
+        // A saved origin at the top-left is pushed in by the reserved
+        // half-frame so the caption cannot hang outside the work area.
+        let b = fixed_bounds(work, Some(&placement(0., 0.)));
+        assert_eq!(b.origin, point(px(8.), px(20.)));
+        assert_eq!(b.size, size(px(1368.), px(808.)));
+
+        // A saved origin near the bottom-right is pulled back so the client
+        // plus its frame still fits inside the work area.
+        let b = fixed_bounds(work, Some(&placement(1900., 1030.)));
+        assert_eq!(b.origin, point(px(544.), px(212.)));
+        assert_eq!(b.size, size(px(1368.), px(808.)));
+        assert!(f32::from(b.origin.x) + f32::from(b.size.width) <= 1920.);
+        assert!(f32::from(b.origin.y) + f32::from(b.size.height) <= 1040.);
+
+        // An origin outside every display is not clamped into the nearest
+        // corner; the centered default placement is used instead.
+        assert_eq!(
+            fixed_bounds(work, Some(&placement(2000., 2000.))),
+            default_window(work)
+        );
+    }
+
+    #[test]
+    fn saved_placement_clamps_inside_a_negative_origin_work_area() {
+        let work = area(-1920., 0., 1920., 1040.);
+        // -100 is inside the work area but leaves too little room for the
+        // client on the right, so it is pulled back to the negative bound.
+        let b = fixed_bounds(work, Some(&placement(-100., 100.)));
+
+        // The right edge of a monitor left of the primary is at x = 0, so the
+        // clamp lands at 0 - width - half-frame rather than a positive value.
+        assert_eq!(b.origin, point(px(-1376.), px(100.)));
+        assert_eq!(b.size, size(px(1368.), px(808.)));
+        assert!(f32::from(b.origin.x) >= -1920.);
+        assert!(f32::from(b.origin.x) + f32::from(b.size.width) <= 0.);
+    }
+
+    #[test]
+    fn a_work_area_shorter_than_the_frame_keeps_a_positive_client() {
+        let bounds = default_window(area(0., 0., 100., 30.));
+        assert_eq!(bounds.size, size(px(84.), px(1.)));
+        assert_eq!(bounds.origin, point(px(8.), px(14.5)));
+
+        // Even at absurd extents the client never becomes zero or negative.
+        let tiny = default_window(area(0., 0., 10., 10.));
+        assert_eq!(tiny.size, size(px(1.), px(1.)));
+        assert_eq!(tiny.origin, point(px(4.5), px(4.5)));
+        assert!(f32::from(tiny.size.width) > 0.);
+        assert!(f32::from(tiny.size.height) > 0.);
+    }
+
+    #[test]
+    fn reserved_frame_keeps_the_client_inside_the_work_area() {
+        for [x, y, width, height] in [
+            [0., 0., 1920., 1040.],
+            [100., 50., 800., 560.],
+            [0., 0., 320., 400.],
+            [-1920., 0., 1920., 1040.],
+        ] {
+            let work = area(x, y, width, height);
+            let bounds = default_window(work);
+            let left = f32::from(bounds.origin.x);
+            let top = f32::from(bounds.origin.y);
+            let client_width = f32::from(bounds.size.width);
+            let client_height = f32::from(bounds.size.height);
+
+            // The client plus the reserved native frame never exceeds the
+            // measured work area, and the client stays centered in it.
+            assert!(client_width + NATIVE_FRAME_WIDTH <= width);
+            assert!(client_height + NATIVE_FRAME_HEIGHT <= height);
+            assert_eq!(left, x + (width - client_width) / 2.0);
+            assert_eq!(top, y + (height - client_height) / 2.0);
+            assert!(left >= x && left + client_width <= x + width);
+            assert!(top >= y && top + client_height <= y + height);
+        }
+    }
+
+    #[test]
+    fn every_supported_dpi_scale_recovers_the_same_logical_work_area() {
+        for (scale, physical_width, physical_height) in [
+            (1.0, 1920, 1040),
+            (1.25, 2400, 1300),
+            (1.5, 2880, 1560),
+            (1.75, 3360, 1820),
+            (2.0, 3840, 2080),
+        ] {
+            assert_eq!(
+                logical_work_area(0, 0, physical_width, physical_height, scale),
+                Some(area(0., 0., 1920., 1040.)),
+                "scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_negative_physical_origin_scales_as_one_rectangle() {
+        let work = logical_work_area(-3500, -175, 0, 1645, 1.75).unwrap();
+        assert_eq!(work, area(-2000., -100., 2000., 1040.));
+    }
+
+    #[test]
+    fn work_area_conversion_rejects_bad_scales_and_rectangles() {
+        assert_eq!(logical_work_area(0, 0, 1920, 1080, f32::NAN), None);
+        assert_eq!(logical_work_area(0, 0, 1920, 1080, f32::INFINITY), None);
+        assert_eq!(logical_work_area(0, 0, 1920, 1080, 0.), None);
+        assert_eq!(logical_work_area(0, 0, 1920, 1080, -1.), None);
+        assert_eq!(logical_work_area(0, 0, 0, 1080, 1.), None);
+        assert_eq!(logical_work_area(0, 100, 1920, 100, 1.), None);
+    }
+
+    #[test]
+    fn extreme_monitor_edges_do_not_overflow_the_logical_size() {
+        // `right - left` is widened to i64 before f32 conversion, so the full
+        // i32 span still yields a finite, positive logical rectangle.
+        let work = logical_work_area(i32::MIN, i32::MIN, i32::MAX, i32::MAX, 1.).unwrap();
+        let width = f32::from(work.size.width);
+        let height = f32::from(work.size.height);
+        assert!(width.is_finite() && width > 0.);
+        assert!(height.is_finite() && height > 0.);
+        assert!(f32::from(work.origin.x).is_finite());
+        assert!(f32::from(work.origin.y).is_finite());
+    }
+
+    #[test]
+    fn windows_keeps_the_monitor_origin_for_top_and_left_taskbars() {
+        // Windows applies a top or left taskbar offset to WINDOWPLACEMENT
+        // itself, so the stored origin must stay at the monitor origin.
+        assert_eq!(
+            windows_placement_area((0, 0), [0, 40, 1920, 1080], 1.),
+            Some(area(0., 0., 1920., 1040.))
+        );
+        assert_eq!(
+            windows_placement_area((0, 0), [50, 0, 1920, 1080], 1.),
+            Some(area(0., 0., 1870., 1080.))
+        );
+        assert_eq!(
+            windows_placement_area((1920, 0), [1920, 0, 3840, 1440], 1.5),
+            Some(area(1280., 0., 1280., 960.))
+        );
+        assert_eq!(windows_placement_area((0, 0), [0, 0, 1920, 1080], 0.), None);
+    }
 }
