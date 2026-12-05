@@ -80,6 +80,10 @@ mod tests {
     use super::*;
     use crate::{RAIL_DEFAULT_WIDTH, RAIL_MAX_WIDTH, RAIL_MIN_WIDTH};
 
+    /// The rail widths the launcher can actually produce: its clamp endpoints
+    /// plus the restored default.
+    const RAIL_BAND: [f32; 3] = [RAIL_MIN_WIDTH, RAIL_DEFAULT_WIDTH, RAIL_MAX_WIDTH];
+
     fn rank(stage: LayoutStage) -> u8 {
         match stage {
             LayoutStage::Single => 0,
@@ -181,6 +185,165 @@ mod tests {
                 assert!(rank >= previous, "stage went backwards at {step}");
                 previous = rank;
             }
+        }
+    }
+
+    #[test]
+    fn every_integer_width_selects_the_documented_stage() {
+        for rail in RAIL_BAND {
+            for width in 0..=2400 {
+                let width = width as f32;
+                let expected = if width >= WIDE_MIN_WIDTH {
+                    LayoutStage::Wide
+                } else if width >= STANDARD_MIN_WIDTH {
+                    LayoutStage::Standard
+                } else if width >= COMPACT_MIN_WIDTH {
+                    LayoutStage::Compact
+                } else {
+                    LayoutStage::Single
+                };
+                assert_eq!(
+                    layout_stage(width, rail),
+                    expected,
+                    "width {width} with rail {rail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn breakpoint_edges_are_half_open() {
+        for rail in RAIL_BAND {
+            assert_eq!(layout_stage(735.999, rail), LayoutStage::Single);
+            assert_eq!(layout_stage(736.0, rail), LayoutStage::Compact);
+            assert_eq!(layout_stage(1007.999, rail), LayoutStage::Compact);
+            assert_eq!(layout_stage(1008.0, rail), LayoutStage::Standard);
+            assert_eq!(layout_stage(1199.999, rail), LayoutStage::Standard);
+            assert_eq!(layout_stage(1200.0, rail), LayoutStage::Wide);
+        }
+    }
+
+    #[test]
+    fn zero_and_negative_viewports_collapse_to_single() {
+        for width in [0.0, -1.0, -640.0, -f32::MAX] {
+            for rail in RAIL_BAND {
+                assert_eq!(
+                    layout_stage(width, rail),
+                    LayoutStage::Single,
+                    "width {width} with rail {rail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_viewports_stay_wide_with_a_usable_main_column() {
+        for width in [WIDE_MIN_WIDTH, 1.0e6, f32::MAX, f32::INFINITY] {
+            for rail in RAIL_BAND {
+                assert_eq!(
+                    layout_stage(width, rail),
+                    LayoutStage::Wide,
+                    "width {width} with rail {rail}"
+                );
+                assert!(width - rail - CONTEXT_WIDTH >= WIDE_MAIN_MIN_WIDTH);
+            }
+        }
+    }
+
+    #[test]
+    fn column_budget_fits_the_breakpoint_with_the_widest_rail() {
+        let budget = RAIL_MAX_WIDTH + CONTEXT_WIDTH + WIDE_MAIN_MIN_WIDTH;
+        assert!(
+            budget <= WIDE_MIN_WIDTH,
+            "rail, context and main ({budget}) exceed the wide breakpoint"
+        );
+
+        let main = WIDE_MIN_WIDTH - RAIL_MAX_WIDTH - CONTEXT_WIDTH;
+        assert_eq!(main, 646.0);
+        assert!(main >= WIDE_MAIN_MIN_WIDTH);
+    }
+
+    #[test]
+    fn entering_the_wide_split_keeps_a_usable_main_column() {
+        for rail in RAIL_BAND {
+            let standard_width = WIDE_MIN_WIDTH - 1.0;
+            assert_eq!(layout_stage(standard_width, rail), LayoutStage::Standard);
+            assert!(standard_width - rail >= WIDE_MAIN_MIN_WIDTH);
+
+            let wide_main = WIDE_MIN_WIDTH - rail - CONTEXT_WIDTH;
+            assert!(wide_main >= WIDE_MAIN_MIN_WIDTH);
+        }
+    }
+
+    #[test]
+    fn rail_width_only_matters_in_the_wide_band() {
+        for width in [0.0, 320.0, 736.0, 900.0, 1008.0, 1114.0, 1199.0] {
+            let expected = layout_stage(width, RAIL_DEFAULT_WIDTH);
+            for rail in RAIL_BAND {
+                assert_eq!(
+                    layout_stage(width, rail),
+                    expected,
+                    "width {width} with rail {rail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wider_rail_never_promotes_the_stage() {
+        for width in [1008.0, 1114.0, 1199.0, 1200.0, 1280.0, 1920.0] {
+            let narrow = rank(layout_stage(width, RAIL_MIN_WIDTH));
+            let wide = rank(layout_stage(width, RAIL_MAX_WIDTH));
+            assert!(wide <= narrow, "width {width} promoted a wider rail");
+        }
+    }
+
+    #[test]
+    fn unbounded_rails_normalise_to_the_clamp_band() {
+        for width in [WIDE_MIN_WIDTH, 1600.0] {
+            assert_eq!(
+                layout_stage(width, f32::INFINITY),
+                layout_stage(width, RAIL_MAX_WIDTH)
+            );
+            assert_eq!(
+                layout_stage(width, f32::NEG_INFINITY),
+                layout_stage(width, RAIL_MIN_WIDTH)
+            );
+            assert_eq!(
+                layout_stage(width, -1.0e9),
+                layout_stage(width, RAIL_MIN_WIDTH)
+            );
+            assert_eq!(
+                layout_stage(width, 1.0e9),
+                layout_stage(width, RAIL_MAX_WIDTH)
+            );
+        }
+    }
+
+    #[test]
+    fn clamping_is_idempotent_and_preserves_classification() {
+        let width = WIDE_MIN_WIDTH;
+        for raw in [
+            -1000.0,
+            0.0,
+            180.0,
+            RAIL_MIN_WIDTH,
+            RAIL_DEFAULT_WIDTH,
+            RAIL_MAX_WIDTH,
+            320.0,
+            5000.0,
+        ] {
+            let clamped = crate::clamp_rail_width(raw);
+            assert_eq!(
+                crate::clamp_rail_width(clamped),
+                clamped,
+                "clamping {raw} was not idempotent"
+            );
+            assert_eq!(
+                layout_stage(width, raw),
+                layout_stage(width, clamped),
+                "raw rail {raw} classified differently from its clamp"
+            );
         }
     }
 }
