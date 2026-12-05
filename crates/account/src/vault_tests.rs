@@ -79,6 +79,155 @@ fn isolated_roots_and_app_registrations_do_not_share_a_slot() {
     assert_eq!(vault.read(FOREST).unwrap().unwrap().as_str(), "one");
 }
 
+/// Test-only credential backend that can fail one profile's deletion while
+/// leaving every other slot readable and removable. It never reaches an OS store.
+#[derive(Clone, Default)]
+struct FaultyCredentials {
+    tokens: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Secret>>>,
+    blocked_clear: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl FaultyCredentials {
+    fn vault(&self, root: &Path, client_id: Uuid) -> Vault {
+        Vault {
+            root: root.to_owned(),
+            client_id,
+            credentials: Box::new(self.clone()),
+        }
+    }
+
+    fn block_clear_for(&self, id: Uuid) {
+        *self.blocked_clear.lock().unwrap() = Some(id.simple().to_string());
+    }
+
+    fn allow_clears(&self) {
+        *self.blocked_clear.lock().unwrap() = None;
+    }
+}
+
+impl Credentials for FaultyCredentials {
+    fn read(&self, slot: &str) -> Result<Option<Secret>, ()> {
+        Ok(self.tokens.lock().unwrap().get(slot).cloned())
+    }
+
+    fn write(&self, slot: &str, token: &str) -> Result<(), ()> {
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(slot.into(), Secret::new(token.to_owned()));
+        Ok(())
+    }
+
+    fn clear(&self, slot: &str) -> Result<(), ()> {
+        if self
+            .blocked_clear
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|suffix| slot.ends_with(suffix))
+        {
+            return Err(());
+        }
+        self.tokens.lock().unwrap().remove(slot);
+        Ok(())
+    }
+}
+
+#[test]
+fn profile_limit_is_sixteen_and_a_removed_row_frees_one_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = MemoryCredentials::default();
+    let vault = fake.vault(root.path(), CLIENT);
+    let profiles: Vec<_> = (0..ACCOUNT_LIMIT)
+        .map(|index| SavedProfile {
+            id: Uuid::from_u128(100 + index as u128),
+            name: format!("P{index}"),
+        })
+        .collect();
+    for (index, profile) in profiles.iter().enumerate() {
+        vault
+            .add(profile.clone(), &format!("token-{index}"))
+            .unwrap();
+    }
+    let saved = vault.load().unwrap();
+    assert_eq!(saved.accounts.len(), ACCOUNT_LIMIT);
+    assert_eq!(saved.active, Some(profiles.last().unwrap().id));
+    for (index, profile) in profiles.iter().enumerate() {
+        assert_eq!(
+            vault.read(profile.id).unwrap().unwrap().as_str(),
+            format!("token-{index}")
+        );
+    }
+
+    let overflow = SavedProfile {
+        id: Uuid::from_u128(999),
+        name: "Overflow".into(),
+    };
+    assert!(
+        vault.add(overflow.clone(), "overflow-token").is_err(),
+        "the vault refuses a seventeenth profile"
+    );
+    let saved = vault.load().unwrap();
+    assert_eq!(saved.accounts.len(), ACCOUNT_LIMIT);
+    assert!(!saved.includes(overflow.id));
+    assert_eq!(
+        saved.active,
+        Some(profiles.last().unwrap().id),
+        "a rejected add cannot change the active profile"
+    );
+    assert!(vault.read(overflow.id).unwrap().is_none());
+
+    vault.remove(profiles[0].id, None).unwrap();
+    vault.add(overflow.clone(), "overflow-token").unwrap();
+    let saved = vault.load().unwrap();
+    assert_eq!(saved.accounts.len(), ACCOUNT_LIMIT);
+    assert!(saved.includes(overflow.id));
+    assert_eq!(
+        vault.read(overflow.id).unwrap().unwrap().as_str(),
+        "overflow-token"
+    );
+}
+
+#[test]
+fn failed_profile_removal_keeps_its_row_and_never_touches_another_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let faulty = FaultyCredentials::default();
+    let vault = faulty.vault(root.path(), CLIENT);
+    vault.add(forest(), "forest-token").unwrap();
+    vault.add(coast(), "coast-token").unwrap();
+
+    assert!(vault.remove(FOREST, Some("stale-token")).unwrap().is_none());
+    assert_eq!(
+        vault.read(FOREST).unwrap().unwrap().as_str(),
+        "forest-token",
+        "a mismatched expected token cannot delete the slot"
+    );
+
+    faulty.block_clear_for(FOREST);
+    assert!(vault.remove(FOREST, None).is_err());
+    let saved = vault.load().unwrap();
+    assert!(saved.includes(FOREST) && saved.includes(COAST));
+    assert_eq!(
+        vault.read(FOREST).unwrap().unwrap().as_str(),
+        "forest-token"
+    );
+    assert_eq!(vault.read(COAST).unwrap().unwrap().as_str(), "coast-token");
+
+    // The failure is scoped to the affected slot: the other profile still goes.
+    vault.remove(COAST, None).unwrap().unwrap();
+    assert!(vault.read(COAST).unwrap().is_none());
+    assert_eq!(
+        vault.read(FOREST).unwrap().unwrap().as_str(),
+        "forest-token"
+    );
+
+    faulty.allow_clears();
+    let saved = vault.remove(FOREST, None).unwrap().unwrap();
+    assert!(saved.accounts.is_empty());
+    assert_eq!(saved.active, None);
+    assert!(vault.read(FOREST).unwrap().is_none());
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[test]
 #[ignore = "requires a desktop OS credential vault"]
