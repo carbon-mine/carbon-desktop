@@ -118,9 +118,13 @@ enum Outcome {
     Profiles(Result<Vec<Profile>, String>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InspectionRequest(Uuid);
+
 struct Setup {
     version: String,
     inspection: Option<Inspection>,
+    inspection_request: Option<InspectionRequest>,
     plan: Option<GameFilePlan>,
     receipt: Option<GameFilesPrepared>,
     storage: Option<GameFileStoreSummary>,
@@ -293,6 +297,38 @@ fn storage_decision(
     }
 }
 
+fn apply_storage_snapshot(
+    setup: Option<&mut Setup>,
+    profile_matches: bool,
+    summary: GameFileStoreSummary,
+) -> bool {
+    if let Some(setup) = setup.filter(|_| profile_matches) {
+        setup.storage = Some(summary);
+        true
+    } else {
+        false
+    }
+}
+
+fn storage_apply_message(stored: bool) -> &'static str {
+    if stored {
+        "Local game-file storage snapshot checked. Presence is unverified."
+    } else {
+        "Game-file storage snapshot was not stored because the selected instance is missing or changed."
+    }
+}
+
+fn setup_blocks_selection_reinspection(setup: Option<&Setup>, version: &str) -> bool {
+    setup.is_some_and(|setup| {
+        setup.version == version
+            && (setup.inspection.is_some() || setup.inspection_request.is_some())
+    })
+}
+
+fn same_profile_active_work(active_profile: Option<Uuid>, id: Uuid) -> bool {
+    active_profile == Some(id)
+}
+
 fn begin_setup_work(
     setups: &mut HashMap<Uuid, Setup>,
     id: Uuid,
@@ -307,6 +343,7 @@ fn begin_setup_work(
     let setup = setups.entry(id).or_insert(Setup {
         version: version.to_owned(),
         inspection: None,
+        inspection_request: None,
         plan: None,
         receipt: None,
         storage: None,
@@ -322,6 +359,8 @@ fn begin_setup_work(
     if !policy.preserves_acting_launch_review() {
         setup.launch_input_review = None;
     }
+    // An explicit task supersedes any pending detached selection inspection.
+    setup.inspection_request = None;
 }
 
 const LAUNCH_REVIEW_LABEL: &str = "Checking installed launch inputs";
@@ -1357,14 +1396,42 @@ impl Launcher {
         if pack_has_requirements(&profile) {
             return;
         }
-        if self
-            .setup
-            .get(&id)
-            .is_some_and(|setup| setup.version == profile.version.id())
-        {
+        if same_profile_active_work(self.task.as_ref().and_then(|task| task.profile), id) {
             return;
         }
-        self.setup.remove(&id);
+        if setup_blocks_selection_reinspection(self.setup.get(&id), profile.version.id()) {
+            return;
+        }
+        let version = profile.version.id().to_owned();
+        let setup = self.setup.entry(id).or_insert(Setup {
+            version: version.clone(),
+            inspection: None,
+            inspection_request: None,
+            plan: None,
+            receipt: None,
+            storage: None,
+            launch_input_review: None,
+            error: None,
+        });
+        if setup.version != version {
+            *setup = Setup {
+                version: version.clone(),
+                inspection: None,
+                inspection_request: None,
+                plan: None,
+                receipt: None,
+                storage: None,
+                launch_input_review: None,
+                error: None,
+            };
+        }
+        setup.inspection = None;
+        let request = InspectionRequest(Uuid::new_v4());
+        setup.inspection_request = Some(request);
+        setup.plan = None;
+        setup.receipt = None;
+        setup.launch_input_review = None;
+        setup.error = None;
         // Selection can inspect while another task is running. Treat that
         // inspection as a shared-store writer so an overlapping scan cannot be
         // accepted as current.
@@ -1379,19 +1446,16 @@ impl Launcher {
             let result = work.await;
             this.update(cx, |this, cx| {
                 this.store.finish(store);
-                if let Ok(inspection) = result
-                    && this.profiles.iter().any(|current| current == &profile)
+                let matching_profile = this.profiles.contains(&profile);
+                if let Some(setup) = this.setup.get_mut(&id)
+                    && setup.inspection_request == Some(request)
+                    && setup.version == profile.version.id()
                 {
-                    let setup = this.setup.entry(id).or_insert(Setup {
-                        version: profile.version.id().into(),
-                        inspection: None,
-                        plan: None,
-                        receipt: None,
-                        storage: None,
-                        launch_input_review: None,
-                        error: None,
-                    });
-                    if setup.inspection.is_none() {
+                    setup.inspection_request = None;
+                    if matching_profile
+                        && setup.inspection.is_none()
+                        && let Ok(inspection) = result
+                    {
                         setup.inspection = Some(inspection);
                     }
                 }
@@ -1741,14 +1805,12 @@ impl Launcher {
                             .to_owned();
                 }
                 StorageDecision::Apply => {
-                    if let Some(setup) = setup
-                        && profile.is_some_and(|profile| self.profiles.contains(profile))
-                    {
-                        setup.storage = Some(summary);
-                    }
-                    self.message =
-                        "Local game-file storage snapshot checked. Presence is unverified."
-                            .to_owned();
+                    let stored = apply_storage_snapshot(
+                        setup,
+                        profile.is_some_and(|profile| self.profiles.contains(profile)),
+                        summary,
+                    );
+                    self.message = storage_apply_message(stored).to_owned();
                 }
             },
             Ok(Outcome::Inspected(inspection, message)) => {
@@ -3077,6 +3139,7 @@ mod tests {
         Setup {
             version: "1.20.4".to_owned(),
             inspection: None,
+            inspection_request: None,
             plan: None,
             receipt: None,
             storage: Some(GameFileStoreSummary {
@@ -3241,5 +3304,90 @@ mod tests {
         ] {
             assert!(!policy.requires_recheck(), "{policy:?}");
         }
+    }
+
+    #[test]
+    fn storage_only_setup_entry_does_not_block_selection_reinspection() {
+        let id = Uuid::new_v4();
+        let mut setups = HashMap::new();
+        begin_setup_work(&mut setups, id, "1.20.4", TaskPolicy::StorageScan);
+
+        // A storage scan may create an entry before any inspection exists; that
+        // must not suppress the automatic selection inspection after a failure.
+        assert!(setups[&id].inspection.is_none());
+        assert!(!setup_blocks_selection_reinspection(
+            setups.get(&id),
+            "1.20.4"
+        ));
+        assert!(!setup_blocks_selection_reinspection(
+            setups.get(&id),
+            "1.20.5"
+        ));
+        assert!(!setup_blocks_selection_reinspection(None, "1.20.4"));
+    }
+
+    #[test]
+    fn storage_snapshot_success_requires_storing_on_matching_instance() {
+        let present_id = Uuid::new_v4();
+        let missing_id = Uuid::new_v4();
+        let mut setups = HashMap::new();
+        setups.insert(present_id, setup_with_storage());
+        setups.get_mut(&present_id).expect("setup present").storage = None;
+
+        let summary = || GameFileStoreSummary {
+            state: carbon_vanilla::GameFileStoreState::Readable,
+            generations: carbon_vanilla::StoreGenerationCounts::default(),
+            receipts: carbon_vanilla::StoreReceiptCounts::default(),
+            objects: carbon_vanilla::StoreObjectCounts::default(),
+        };
+
+        let stored = apply_storage_snapshot(setups.get_mut(&present_id), true, summary());
+        assert!(stored);
+        assert!(setups[&present_id].storage.is_some());
+        assert_eq!(
+            storage_apply_message(stored),
+            "Local game-file storage snapshot checked. Presence is unverified."
+        );
+
+        let stale = apply_storage_snapshot(setups.get_mut(&missing_id), true, summary());
+        assert!(!stale);
+        assert_eq!(
+            storage_apply_message(stale),
+            "Game-file storage snapshot was not stored because the selected instance is missing or changed."
+        );
+
+        let mismatched = apply_storage_snapshot(setups.get_mut(&present_id), false, summary());
+        assert!(!mismatched);
+        assert!(
+            setups[&present_id].storage.is_some(),
+            "stale profile must not overwrite an existing snapshot"
+        );
+        assert_eq!(
+            storage_apply_message(mismatched),
+            "Game-file storage snapshot was not stored because the selected instance is missing or changed."
+        );
+    }
+
+    #[test]
+    fn inflight_selection_inspect_blocks_duplicate_reinspection() {
+        let mut setup = setup_with_storage();
+        setup.inspection = None;
+        setup.inspection_request = Some(InspectionRequest(Uuid::new_v4()));
+
+        assert!(setup_blocks_selection_reinspection(Some(&setup), "1.20.4"));
+        assert!(!setup_blocks_selection_reinspection(Some(&setup), "1.20.5"));
+
+        setup.inspection_request = None;
+        assert!(!setup_blocks_selection_reinspection(Some(&setup), "1.20.4"));
+    }
+
+    #[test]
+    fn same_profile_active_work_blocks_only_matching_profile() {
+        let active = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        assert!(same_profile_active_work(Some(active), active));
+        assert!(!same_profile_active_work(Some(active), other));
+        assert!(!same_profile_active_work(None, active));
     }
 }
