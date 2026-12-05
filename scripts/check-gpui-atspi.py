@@ -37,6 +37,27 @@ def describe(root, path):
     return len(nodes)
 
 
+def enable_atspi_bus():
+    """Enable AT-SPI on a fresh session bus so AccessKit publishes its tree."""
+    if os.environ.get("AT_SPI_BUS_ADDRESS"):
+        return
+    from gi.repository import Gio
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    bus.call_sync(
+        "org.a11y.Bus",
+        "/org/a11y/bus",
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        GLib.Variant(
+            "(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", True))
+        ),
+        GLib.VariantType.new("()"),
+        Gio.DBusCallFlags.NONE,
+        5000,
+        None,
+    )
+
+
 def run(executable, evidence, activate_x11, expect_unavailable_account=False):
     evidence.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="carbon-atspi-fixture-") as directory:
@@ -203,5 +224,6 @@ if __name__ == "__main__":
                         help="Check the account window in a build without a Microsoft registration")
     args = parser.parse_args()
     Atspi.init()
+    enable_atspi_bus()
     run(args.executable.resolve(), args.evidence.resolve(), args.activate_x11,
         args.expect_unavailable_account)
