@@ -47,6 +47,7 @@ Proposed GPUI-owned path (documentation only; no script change in this ticket): 
 | [`docs/linux-build.md`](linux-build.md) | Historical Linux Tauri/WebKitGTK review-package record; unsigned development artifact; do not treat as GPUI qualification evidence. |
 | [`docs/gpui.md`](gpui.md) | GPUI build/run commands, review binary naming, startup marker, and current Linux/Windows handoff evidence boundaries. |
 | [`scripts/linux-package.sh`](../scripts/linux-package.sh) | Historical Tauri Linux package script; stale for GPUI and not a qualification path. |
+| [`scripts/stage-gpui-review-directory.py`](../scripts/stage-gpui-review-directory.py) | Local stdlib stager/validator for the portable review-directory slice; fixed-offset native-header identification, caller-supplied digest/revision checks and path checks. |
 | [`crates/gpui-launcher/src/main.rs`](../crates/gpui-launcher/src/main.rs) | GPUI launcher binary entry point (`carbon-desktop-gpui`). |
 | [`crates/gpui-launcher/src/scenery/package.rs`](../crates/gpui-launcher/src/scenery/package.rs) | Existing runtime scenery package contract; optional scenery remains independent. |
 | [`docs/retention.md`](retention.md) | User data retention expectations relevant to upgrade/uninstall qualification. |
@@ -75,16 +76,56 @@ This is the first local portable review-directory evidence record required befor
 | Digest | SHA-256 for every artifact in the slice | Not captured |
 | Locked-build smoke | Locked build command/output reference for `carbon-desktop-gpui` and smoke launch marker/result for the exact artifact | Not captured |
 | Synthetic wrong-target check | Attempt/use of wrong OS/arch artifact must be rejected and recorded | Pending (Not Run) |
-| Synthetic wrong-hash check | Digest mismatch must be rejected and recorded | Pending (Not Run) |
+| Synthetic wrong-hash check | Digest mismatch must be rejected and recorded (`--expect-sha256` against a deliberately wrong digest) | Pending (Not Run) |
 | Synthetic unsafe-path check | Unsafe archive/path traversal or unsafe review-directory path case must be rejected and recorded | Pending (Not Run) |
 
 Evidence rule: record only observed local results. Do not backfill digests, paths, or smoke outcomes without an execution record.
 
+## Local review-directory stager/validator (tooling)
+
+[`scripts/stage-gpui-review-directory.py`](../scripts/stage-gpui-review-directory.py) is stdlib-only tooling for the record above. It does not build, sign, install, publish, download, launch or update anything, and running it does not fill an evidence row until an observed result is recorded.
+
+It copies one explicitly reviewed `carbon-desktop-gpui` executable plus named notice files into a directory it creates, then writes `review-manifest.json` with the target triple, detected native container (PE/ELF/Mach-O), detected architecture, byte count, SHA-256, caller-supplied source revision and a count of inspected flat scenery files. The manifest contains no timestamp, hostname, absolute user path or other personal data. Notice file basenames are copied into the review directory and recorded in the manifest, so use reviewed notice names that do not disclose private local paths or identities.
+
+Reproducible usage (create the parent directory first, for example `mkdir -p .review` on Linux or `mkdir .review` on Windows; the tool refuses an existing `--output`). Use a trusted parent path you control; the tool creates only the final output directory inside that existing parent and never writes outside it. The example below assumes a native Linux x64 host where the documented locked debug build has already been produced with `cargo build --locked -p carbon-desktop-gpui -j 3` (see [GPUI build/run](gpui.md#build-and-run)), so the reviewed executable is `target/debug/carbon-desktop-gpui`. Compute `--sha256` from that exact reviewed binary and use the tested 40-character commit SHA as `--source-revision`. If the directory is staged on Windows, the staged Linux binary will not carry a POSIX execute bit; set it on the target POSIX host before use (`chmod +x carbon-desktop-gpui`) or restage on POSIX.
+
+```sh
+mkdir -p .review
+python3 scripts/stage-gpui-review-directory.py \
+  --binary target/debug/carbon-desktop-gpui \
+  --target x86_64-unknown-linux-gnu \
+  --sha256 <64-character reviewed SHA-256> \
+  --source-revision <40-character tested commit SHA> \
+  --notice LICENSE \
+  --output .review/cdesk64-linux-x64
+
+python3 scripts/stage-gpui-review-directory.py --validate .review/cdesk64-linux-x64 \
+  --expect-target x86_64-unknown-linux-gnu \
+  --expect-revision <40-character tested commit SHA> \
+  --expect-sha256 <same 64-character reviewed SHA-256>
+
+python3 scripts/stage-gpui-review-directory.py --self-test
+```
+
+- Targets: `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`. Mach-O is recognised for artifact-format completeness; macOS distribution stays out of scope for CDESK-64. The source executable must already carry the target's canonical name (`carbon-desktop-gpui.exe` on Windows, `carbon-desktop-gpui` elsewhere).
+- Digest and revision contract: `--sha256` is the caller-provided reviewed digest of the source binary. `--expect-sha256` binds `--validate` to the same external value, so validation is not only internal manifest consistency. Final stage validation also revalidates the staged directory against the reviewed target, revision and SHA-256. `--source-revision`/`--expect-revision` are operator-supplied assertions; the tool checks only their 40-lowercase-hex shape and never derives or correlates them with the binary. Compare the revision with the build record separately.
+- Fail-closed checks: blank CLI values; unknown or truncated PE/ELF/Mach-O headers; 32-bit, universal, big-endian-ELF or unsupported-machine binaries; PE DLL characteristics; a format or architecture that disagrees with `--target`; a staging-time digest mismatch; non-string manifest targets, non-integer manifest versions, excess JSON nesting and other malformed manifest shapes; unsafe entry names (including Unicode formatting characters and reserved Windows device names, including superscript compatibility forms); symlinked inputs or entries; a pre-existing output directory; and an output whose parent does not exist.
+- Header scope: detection reads fixed offsets in the first 8 KiB to identify the container and architecture. It is not a loader, dependency, signature or full-file check; for example ELF `ET_DYN` is accepted and PE subsystem/import characteristics are not checked beyond the reviewed executable/DLL distinction. Digest, byte count and manifest consistency are verified separately.
+- Write boundary and POSIX modes: only the fresh `--output` directory is created inside an existing trusted parent path, and only the binary, named notices and manifest are written inside it. On POSIX the directory and binary are set to `0755` and notices/manifest to `0644`, so the exact staged binary has an execute bit and the directory is reviewable by another account. Windows has no POSIX execute bit. In ordinary handled failures the tool removes the directory it created; on handled interruption it removes that directory only when it is still empty/just-created. A crash, external kill or concurrent replacement can still leave a directory behind. The reviewed source file is never modified.
+- Byte-count authority: the staging-time size comparison is only a copy sanity check. `--validate` performs the authoritative byte-count, digest, header, manifest-shape and (on POSIX, for ELF/Mach-O targets) execute-bit checks, reading the binary header, digest and mode from the same open file.
+- Optional scenery stays separate. `--scenery-package` accepts an independent flat package directory outside the review directory and checks only its presence, independence, flat-file layout and symlink freedom. It never copies scenery and does not validate artwork, view IDs or package contents. The review directory must not contain a `scenery/` child; `--validate` rejects extra entries.
+  To stage scenery independently (kept outside the review directory), run `python3 scripts/stage-scenery-package.py --source <artwork-directory> --output <external-launcher-directory>` (which writes `<external-launcher-directory>/scenery`; assumes the artwork directory already contains `<id>.mp4` and `<id>.jpg` for every catalog view). Then pass that absolute `<external-launcher-directory>/scenery` directory to both `--scenery-package` here and the launcher's `--scenery-package`. The manifest's `entries` value is only the number of flat files inspected, not a validity claim.
+- `--self-test` runs the focused stdlib `unittest` suite with synthetic headers in temporary directories. It uses no Cargo, network, installer, launcher or elevation. The suite is not wired into PR CI by this change; run it explicitly when changing the tool.
+
+A staged directory and manifest are local review inputs, not release, signing, notice-review or native-hardware qualification evidence. The manifest is unauthenticated and the revision/digest are operator-supplied inputs, so bind validation to the external reviewed digest with `--expect-sha256` and compare the revision with the build record. Record the observed stage/validate result and the synthetic reject outcomes in the table above when the run happens.
+
 ## Optional scenery independence
 
-Optional scenery remains independent of distribution qualification and uses the existing runtime contract. The launcher may use bundled scenery, a review-directory scenery package, or no optional scenery package; absence or rejection of optional scenery must not block GPUI launcher qualification.
+Optional scenery remains independent of distribution qualification and uses the existing runtime contract. The launcher may use bundled scenery, a separate external scenery package, or no optional scenery package; absence or rejection of optional scenery must not block GPUI launcher qualification.
 
 - Existing runtime contract anchors: [GPUI launcher](gpui.md), [`crates/gpui-launcher/src/scenery/package.rs`](../crates/gpui-launcher/src/scenery/package.rs), [`scripts/stage-scenery-package.py`](../scripts/stage-scenery-package.py).
+- The launcher can read a `scenery/` directory beside its executable or an absolute external directory passed as `--scenery-package` ([`crates/gpui-launcher/src/scenery/package.rs`](../crates/gpui-launcher/src/scenery/package.rs)).
+- For a portable review directory, keep scenery outside the review directory. Stage it into an external directory with `scripts/stage-scenery-package.py --output <external-dir>` (which writes `<external-dir>/scenery`), then pass `<external-dir>/scenery` to `--scenery-package` here and to the launcher. Do not add a `scenery/` child to the review directory; validation rejects it as an unexpected entry.
 - No new scenery picker.
 - No hosted artifact upload.
 - No scenery/runtime contract change in this ticket.
