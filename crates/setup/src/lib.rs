@@ -191,6 +191,32 @@ mod launch_tests {
     use super::*;
     use std::{fs, path::PathBuf};
 
+    fn tree(root: &Path) -> Vec<PathBuf> {
+        fn walk(directory: &Path, paths: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                paths.push(path.clone());
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    walk(&path, paths);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(root, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    fn supported_launch_platform() -> bool {
+        cfg!(all(
+            any(windows, target_os = "linux"),
+            target_arch = "x86_64"
+        ))
+    }
+
     #[test]
     fn shared_launch_review_leaves_unprepared_storage_as_it_found_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -207,6 +233,139 @@ mod launch_tests {
         assert_eq!(count_before, fs::read_dir(&root).unwrap().count());
         assert!(!root.join("vanilla-metadata-v1").exists());
         assert!(!root.join("instances-v1").exists());
+    }
+
+    #[test]
+    fn review_refuses_imported_packs_before_touching_install_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let pack = carbon_profiles::ImportedPack {
+            name: "Synthetic pack".into(),
+            loader: Some("fabric-loader 0.16.10".into()),
+            pending_files: 2,
+        };
+        let profile = carbon_profiles::import_instance(
+            &root,
+            Uuid::new_v4(),
+            carbon_profiles::VanillaVersion::Release26_3,
+            pack.clone(),
+            |stage| {
+                fs::write(stage.join("pack.mrpack"), b"synthetic pack")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(profile.imported_pack.as_ref(), Some(&pack));
+        let before = tree(&root);
+        let review = review_installed_launch_inputs(&root, profile.id);
+        assert!(review.summary.is_none());
+        if supported_launch_platform() {
+            assert_eq!(
+                review.message,
+                "Imported packs require their own launch preparation."
+            );
+        }
+        assert_eq!(before, tree(&root));
+        assert!(!root.join("game-files-v1").exists());
+    }
+
+    #[test]
+    fn review_refuses_an_unknown_instance_without_creating_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        carbon_profiles::seed_review_library(&root, false).unwrap();
+        let before = tree(&root);
+        let review = review_installed_launch_inputs(&root, Uuid::new_v4());
+        assert!(review.summary.is_none());
+        if supported_launch_platform() {
+            assert_eq!(
+                review.message,
+                "This instance is unavailable. Reload your instance list and retry."
+            );
+        }
+        assert_eq!(before, tree(&root));
+    }
+
+    #[test]
+    fn review_refuses_an_unprepared_instance_without_repairing_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        carbon_profiles::seed_review_library(&root, false).unwrap();
+        let id = carbon_profiles::list(&root).unwrap()[0].id;
+        let receipt_dir = root.join("game-files-v1/active");
+        fs::create_dir_all(&receipt_dir).unwrap();
+        let receipt = receipt_dir.join(format!("{id}.json"));
+        fs::write(&receipt, br#"{"forged":true}"#).unwrap();
+        let before = tree(&root);
+        let first = review_installed_launch_inputs(&root, id);
+        assert!(first.summary.is_none());
+        if supported_launch_platform() {
+            assert_eq!(
+                first.message,
+                "Prepare or verify this instance's private game files before reviewing launch inputs."
+            );
+        }
+        assert_eq!(before, tree(&root));
+        assert_eq!(fs::read(&receipt).unwrap(), br#"{"forged":true}"#);
+
+        let second = review_installed_launch_inputs(&root, id);
+        assert_eq!(first.message, second.message);
+        assert_eq!(before, tree(&root));
+        assert!(!root.join("instances-v1").exists());
+    }
+
+    #[test]
+    fn review_refuses_an_incomplete_private_view_without_adding_lease_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        carbon_profiles::seed_review_library(&root, false).unwrap();
+        let id = carbon_profiles::list(&root).unwrap()[0].id;
+        let owner = root.join("instances-v1").join(id.to_string());
+        fs::create_dir_all(&owner).unwrap();
+        let before = tree(&root);
+        let review = review_installed_launch_inputs(&root, id);
+        assert!(review.summary.is_none());
+        if supported_launch_platform() {
+            assert_eq!(
+                review.message,
+                "Prepare or verify this instance's private game files before reviewing launch inputs."
+            );
+        }
+        assert_eq!(before, tree(&root));
+        assert!(!owner.join("view.lock").exists());
+        assert!(!owner.join("game").exists());
+    }
+
+    #[test]
+    fn review_of_a_non_directory_root_is_refused_without_changing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        fs::write(&root, b"not a profile library").unwrap();
+        let review = review_installed_launch_inputs(&root, Uuid::new_v4());
+        assert!(review.summary.is_none());
+        assert!(!review.message.is_empty());
+        assert_eq!(fs::read(&root).unwrap(), b"not a profile library");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_does_not_follow_a_linked_install_directory() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        carbon_profiles::seed_review_library(&root, false).unwrap();
+        let id = carbon_profiles::list(&root).unwrap()[0].id;
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("content")).unwrap();
+        let canary = outside.join("content/canary");
+        fs::write(&canary, b"canary").unwrap();
+        symlink(&outside, root.join("instances-v1")).unwrap();
+        let before = tree(&outside);
+        let review = review_installed_launch_inputs(&root, id);
+        assert!(review.summary.is_none());
+        assert_eq!(fs::read(&canary).unwrap(), b"canary");
+        assert_eq!(before, tree(&outside));
     }
 
     #[test]
