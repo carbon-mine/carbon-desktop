@@ -190,6 +190,7 @@ struct State {
     pending: Option<Pending>,
     sequence: u64,
     entitlements: BTreeMap<Persona, EntitlementState>,
+    removal_failure: bool,
 }
 
 impl State {
@@ -202,6 +203,7 @@ impl State {
                 .into_iter()
                 .map(|persona| (persona, EntitlementState::Granted))
                 .collect(),
+            removal_failure: false,
         }
     }
 
@@ -293,6 +295,20 @@ impl Simulation {
 
     pub fn set_entitlement(&self, persona: Persona, entitlement: EntitlementState) {
         self.state().entitlements.insert(persona, entitlement);
+    }
+
+    /// Make the next account removal report the ordinary secure-storage failure.
+    /// The armed failure is consumed once, before any synthetic credential is
+    /// touched, so the subsequent retry follows the successful removal path.
+    pub fn fail_next_removal(&self) {
+        self.state().removal_failure = true;
+    }
+
+    /// Consume a pending simulated removal failure. The account service calls
+    /// this only for the simulated backend.
+    pub fn take_removal_failure(&self) -> bool {
+        let mut state = self.state();
+        std::mem::take(&mut state.removal_failure)
     }
 
     pub fn reset(&self) {
@@ -612,6 +628,25 @@ mod tests {
         assert_eq!(coast.profile().id, Persona::Coast.profile_id());
         assert_eq!(coast.profile().name, "Coast");
         assert_ne!(forest.profile().id, coast.profile().id);
+    }
+
+    #[test]
+    fn a_removal_failure_is_armed_once_and_cleared_by_reset() {
+        let simulation = Simulation::new();
+        assert!(!simulation.take_removal_failure());
+        simulation.fail_next_removal();
+        assert!(simulation.take_removal_failure());
+        assert!(
+            !simulation.take_removal_failure(),
+            "the simulated failure is consumed by the first removal"
+        );
+
+        simulation.fail_next_removal();
+        simulation.reset();
+        assert!(
+            !simulation.take_removal_failure(),
+            "reset restores the default successful removal"
+        );
     }
 
     #[test]

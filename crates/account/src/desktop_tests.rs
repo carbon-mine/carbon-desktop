@@ -748,6 +748,127 @@ fn simulated_accounts_sign_in_switch_restore_deny_and_remove() {
         .any(|account| account.id == Persona::Forest.profile_id()));
 }
 
+#[cfg(feature = "dev-simulation")]
+#[test]
+fn simulated_removal_failure_is_retryable_without_blocking_the_other_account() {
+    use crate::simulation::{Persona, Simulation};
+
+    let root = tempfile::tempdir().unwrap();
+    let simulation = Simulation::new();
+    crate::simulation::mark_root(root.path()).unwrap();
+    let accounts = Accounts::simulated(root.path(), simulation.clone());
+    wait_for(&accounts, |view| view.state == AccountState::SignedOut);
+
+    for persona in [Persona::Forest, Persona::Coast] {
+        simulation.set_next_persona(persona);
+        accounts.begin();
+        wait_for(&accounts, |view| {
+            view.state == AccountState::AwaitingBrowser
+        });
+        assert!(simulation.approve());
+        wait_for(&accounts, |view| {
+            view.state == AccountState::SignedIn
+                && view.active_account == Some(persona.profile_id())
+        });
+    }
+    assert_eq!(accounts.snapshot().accounts.len(), 2);
+    let credentials = root.path().join("synthetic-credentials.json");
+    let before_removal = std::fs::read(&credentials).unwrap();
+
+    simulation.fail_next_removal();
+    accounts.sign_out_account(Persona::Coast.profile_id());
+    wait_for(&accounts, |view| view.state == AccountState::Error);
+    let failed = accounts.snapshot();
+    assert_eq!(failed.removal_retry, Some(Persona::Coast.profile_id()));
+    assert!(failed
+        .accounts
+        .iter()
+        .any(|account| account.id == Persona::Coast.profile_id()));
+    assert!(failed
+        .accounts
+        .iter()
+        .any(|account| account.id == Persona::Forest.profile_id()));
+    assert_eq!(
+        std::fs::read(&credentials).unwrap(),
+        before_removal,
+        "the simulated failure must happen before the synthetic credential is cleared"
+    );
+
+    // The unrelated saved account still switches while the failed removal waits.
+    accounts.switch(Persona::Forest.profile_id());
+    wait_for(&accounts, |view| {
+        view.state == AccountState::SignedIn
+            && view.active_account == Some(Persona::Forest.profile_id())
+    });
+    assert_eq!(
+        accounts.snapshot().removal_retry,
+        Some(Persona::Coast.profile_id())
+    );
+
+    // The second removal is the ordinary successful path.
+    accounts.sign_out_account(Persona::Coast.profile_id());
+    wait_for(&accounts, |view| {
+        view.accounts
+            .iter()
+            .all(|account| account.id != Persona::Coast.profile_id())
+    });
+    assert!(accounts.snapshot().removal_retry.is_none());
+    assert!(accounts
+        .snapshot()
+        .accounts
+        .iter()
+        .any(|account| account.id == Persona::Forest.profile_id()));
+}
+
+#[cfg(feature = "dev-simulation")]
+#[test]
+fn session_only_sign_out_preserves_an_armed_simulated_saved_account_removal_failure() {
+    use crate::simulation::{Persona, Simulation};
+
+    let root = tempfile::tempdir().unwrap();
+    crate::simulation::mark_root(root.path()).unwrap();
+    // Force the synthetic credential write to fail so the verified account stays
+    // live for this session only (not saved). This is a deterministic local
+    // fixture, not a permission change.
+    std::fs::create_dir(root.path().join("synthetic-credentials.json")).unwrap();
+
+    let simulation = Simulation::new();
+    let accounts = Accounts::simulated(root.path(), simulation.clone());
+    wait_for(&accounts, |view| view.state == AccountState::SignedOut);
+
+    accounts.begin();
+    wait_for(&accounts, |view| {
+        view.state == AccountState::AwaitingBrowser
+    });
+    assert!(simulation.approve());
+    wait_for(&accounts, |view| {
+        view.state == AccountState::SignedIn
+            && view.active_account == Some(Persona::Forest.profile_id())
+    });
+    let signed_in = accounts.snapshot();
+    assert_eq!(signed_in.accounts.len(), 1);
+    assert_eq!(
+        signed_in.message,
+        "Synthetic test account verified for this session. The test credential file was not saved."
+    );
+
+    simulation.fail_next_removal();
+    accounts.sign_out();
+    wait_for(&accounts, |view| view.state == AccountState::SignedOut);
+
+    let signed_out = accounts.snapshot();
+    assert!(signed_out.accounts.is_empty());
+    assert_eq!(signed_out.removal_retry, None);
+    assert_eq!(
+        signed_out.message,
+        "The synthetic test account was removed from Carbon Desktop."
+    );
+    assert!(
+        simulation.take_removal_failure(),
+        "session-only sign-out must not consume a saved-account removal failure"
+    );
+}
+
 #[test]
 fn play_blocker_uses_real_service_state_and_remembers_definitive_entitlement_denial() {
     let accounts = isolated();
