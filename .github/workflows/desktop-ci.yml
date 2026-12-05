@@ -177,6 +177,11 @@ jobs:
         run: |
           "$PYTHON" design-system/verify_seed.py
 
+      - name: Run the portable staging self-test
+        if: matrix.platform == 'Windows x64' || matrix.platform == 'Linux x64'
+        run: |
+          "$PYTHON" scripts/stage-gpui-review-directory.py --self-test
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
