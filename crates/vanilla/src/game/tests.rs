@@ -1,6 +1,10 @@
+use super::report::{
+    game_file_store_summary, GameFileStoreState, GameFileStoreSummary, PLAN_PATH_LIMIT,
+};
 use super::*;
 use carbon_profiles::{ProfileAction, VanillaVersion};
 use serde_json::{json, Value};
+use std::path::Path;
 #[cfg(any(windows, target_os = "linux"))]
 use std::{collections::HashMap, fs, io::Cursor};
 
@@ -137,6 +141,611 @@ impl Fixture {
     fn fetch(&self, o: &Object) -> Result<Box<dyn Read + Send>, String> {
         Ok(Box::new(Cursor::new(self.bytes[&o.sha1].clone())))
     }
+}
+
+fn report_fixture() -> (tempfile::TempDir, Uuid, String, String) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = root.join("game-files-v1");
+    std::fs::create_dir_all(base.join("generations")).unwrap();
+    std::fs::create_dir_all(base.join("active")).unwrap();
+    std::fs::create_dir_all(base.join("objects")).unwrap();
+
+    let platform = "linux-x86_64".to_owned();
+    let pin = digest(b"report manifest");
+    let client = digest(b"report client");
+    let payload = digest(b"report payload");
+    let index = digest(b"report index");
+    let manifest = json!({
+        "format": 1,
+        "version": "1.20.4",
+        "metadataSha1": &pin,
+        "platform": &platform,
+        "clientSha1": &client,
+        "classpath": ["libraries/report.jar"],
+        "nativeArchives": [],
+        "paths": {
+            "versions/1.20.4/1.20.4.jar": &client,
+            "libraries/report.jar": &payload,
+            "assets/indexes/12.json": &index
+        }
+    });
+    std::fs::write(
+        base.join("generations")
+            .join(format!("{platform}-{pin}.json")),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(base.join("objects").join(&payload[..2])).unwrap();
+    std::fs::write(
+        base.join("objects").join(&payload[..2]).join(&payload),
+        b"report payload",
+    )
+    .unwrap();
+
+    let profile = Uuid::new_v4();
+    let receipt = json!({
+        "format": 1,
+        "profileId": &profile,
+        "version": "1.20.4",
+        "metadataSha1": &pin,
+        "platform": &platform
+    });
+    std::fs::write(
+        base.join("active").join(format!("{profile}.json")),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    (temp, profile, pin, platform)
+}
+
+fn summary(root: &Path) -> GameFileStoreSummary {
+    game_file_store_summary(root, || false).expect("a non-cancelled snapshot completes")
+}
+
+#[test]
+fn game_file_store_summary_distinguishes_absent_malformed_and_missing_entries() {
+    let absent = tempfile::tempdir().unwrap();
+    let report = summary(absent.path());
+    assert_eq!(report.state, GameFileStoreState::NotPrepared);
+    assert!(!absent.path().join("game-files-v1").exists());
+    assert_eq!(report.generations.scanned, 0);
+    assert_eq!(report.receipts.scanned, 0);
+    assert_eq!(report.objects.referenced, 0);
+
+    let (fixture, profile, pin, platform) = report_fixture();
+    let root = fixture.path();
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.generations.scanned, 1);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.receipts.scanned, 1);
+    assert_eq!(report.receipts.present_unverified, 1);
+    assert_eq!(report.objects.referenced, 2);
+    assert_eq!(report.objects.unique, 2);
+    assert_eq!(report.objects.present_unverified, 1);
+    assert_eq!(report.objects.missing, 1);
+    assert_eq!(report.objects.deferred, 1);
+
+    let mismatched = Uuid::new_v4();
+    let mismatched_path = root.join(format!("game-files-v1/active/{mismatched}.json"));
+    std::fs::write(
+        &mismatched_path,
+        serde_json::to_vec(&json!({
+            "format": 1,
+            "profileId": mismatched,
+            "version": "1.20.3",
+            "metadataSha1": &pin,
+            "platform": &platform
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let report = summary(root);
+    assert_eq!(report.receipts.malformed_generation, 1);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    std::fs::remove_file(mismatched_path).unwrap();
+
+    let no_client = digest(b"generation without canonical client");
+    let no_client_path = root.join(format!(
+        "game-files-v1/generations/{platform}-{no_client}.json"
+    ));
+    std::fs::write(
+        &no_client_path,
+        serde_json::to_vec(&json!({
+            "format": 1,
+            "version": "1.20.4",
+            "metadataSha1": &no_client,
+            "platform": &platform,
+            "clientSha1": digest(b"unreferenced client"),
+            "classpath": [],
+            "nativeArchives": [],
+            "paths": {"libraries/report.jar": digest(b"report payload")}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let report = summary(root);
+    assert_eq!(report.generations.malformed, 1);
+    std::fs::remove_file(no_client_path).unwrap();
+
+    std::fs::write(
+        root.join("game-files-v1/generations/not-a-manifest.json"),
+        b"not json",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(format!("game-files-v1/active/{}.json", Uuid::new_v4())),
+        b"not json",
+    )
+    .unwrap();
+    let report = summary(root);
+    assert_eq!(report.generations.malformed, 1);
+    assert_eq!(report.receipts.malformed, 1);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+
+    let missing = Uuid::new_v4();
+    std::fs::write(
+        root.join(format!("game-files-v1/active/{missing}.json")),
+        serde_json::to_vec(&json!({
+            "format": 1,
+            "profileId": missing,
+            "version": "1.20.4",
+            "metadataSha1": digest(b"absent generation"),
+            "platform": platform
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let report = summary(root);
+    assert_eq!(report.receipts.missing_generation, 1);
+
+    let generation_dir = root.join("game-files-v1/generations");
+    std::fs::remove_dir_all(&generation_dir).unwrap();
+    std::fs::write(&generation_dir, b"not a directory").unwrap();
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Unavailable);
+
+    let json = serde_json::to_string(&summary(root)).unwrap();
+    assert!(!json.contains(root.to_str().unwrap()));
+    assert!(!json.contains(&profile.to_string()));
+    assert!(!json.contains(&pin));
+}
+
+#[cfg(unix)]
+#[test]
+fn game_file_store_summary_refuses_a_linked_game_root() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("game-files-v1/generations")).unwrap();
+    std::fs::write(
+        outside
+            .path()
+            .join("game-files-v1/generations/private.json"),
+        b"outside",
+    )
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    symlink(
+        outside.path().join("game-files-v1"),
+        root.path().join("game-files-v1"),
+    )
+    .unwrap();
+
+    let report = summary(root.path());
+    assert_eq!(report.state, GameFileStoreState::Unavailable);
+    assert_eq!(report.generations.scanned, 0);
+}
+
+#[test]
+fn game_file_store_summary_accepts_repeated_paths_at_the_writer_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = root.join("game-files-v1");
+    std::fs::create_dir_all(base.join("generations")).unwrap();
+    std::fs::create_dir_all(base.join("active")).unwrap();
+    std::fs::create_dir_all(base.join("objects")).unwrap();
+
+    let platform = "linux-x86_64";
+    let pin = digest(b"repeated path manifest");
+    let client = digest(b"repeated path client");
+    let payload = digest(b"repeated path payload");
+    let mut paths = std::collections::BTreeMap::new();
+    paths.insert("versions/1.20.4/1.20.4.jar".to_owned(), client.clone());
+    let mut index = 0;
+    while paths.len() < PLAN_PATH_LIMIT {
+        paths.insert(
+            format!("assets/objects/repeated/{index}.jar"),
+            payload.clone(),
+        );
+        index += 1;
+    }
+    let manifest = json!({
+        "format": 1,
+        "version": "1.20.4",
+        "metadataSha1": &pin,
+        "platform": platform,
+        "clientSha1": &client,
+        "classpath": [],
+        "nativeArchives": [],
+        "paths": paths
+    });
+    std::fs::write(
+        base.join("generations")
+            .join(format!("{platform}-{pin}.json")),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 0);
+    assert_eq!(report.objects.unique, 1);
+    assert_eq!(report.objects.referenced, PLAN_PATH_LIMIT - 1);
+    assert!(!report.objects.truncated);
+}
+
+#[test]
+fn game_file_store_summary_accepts_writer_length_library_suffix() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = root.join("game-files-v1");
+    std::fs::create_dir_all(base.join("generations")).unwrap();
+    std::fs::create_dir_all(base.join("active")).unwrap();
+    std::fs::create_dir_all(base.join("objects")).unwrap();
+
+    let platform = "linux-x86_64";
+    let client = digest(b"long suffix client");
+    let write_generation = |pin: &str, library: &str| {
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert("versions/1.20.4/1.20.4.jar".to_owned(), client.clone());
+        paths.insert(library.to_owned(), digest(b"long suffix payload"));
+        let manifest = json!({
+            "format": 1,
+            "version": "1.20.4",
+            "metadataSha1": pin,
+            "platform": platform,
+            "clientSha1": &client,
+            "classpath": [library],
+            "nativeArchives": [],
+            "paths": paths
+        });
+        std::fs::write(
+            base.join("generations")
+                .join(format!("{platform}-{pin}.json")),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let pin = digest(b"long suffix manifest");
+    let library = format!("libraries/{}", "a".repeat(512));
+    write_generation(&pin, &library);
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 0);
+
+    let overlong_pin = digest(b"overlong suffix manifest");
+    write_generation(&overlong_pin, &format!("libraries/{}", "a".repeat(513)));
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 1);
+
+    let traversal_pin = digest(b"traversal suffix manifest");
+    write_generation(&traversal_pin, "libraries/../escape.jar");
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 2);
+}
+
+#[test]
+fn game_file_store_summary_accepts_writer_length_index_and_log_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = root.join("game-files-v1");
+    std::fs::create_dir_all(base.join("generations")).unwrap();
+    std::fs::create_dir_all(base.join("active")).unwrap();
+    std::fs::create_dir_all(base.join("objects")).unwrap();
+
+    let platform = "linux-x86_64";
+    let client = digest(b"long named client");
+    let write_generation = |pin: &str, index_id: &str, log_id: &str| {
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert("versions/1.20.4/1.20.4.jar".to_owned(), client.clone());
+        paths.insert(
+            format!("assets/indexes/{index_id}.json"),
+            digest(b"long index payload"),
+        );
+        paths.insert(
+            format!("assets/log_configs/{log_id}"),
+            digest(b"long log payload"),
+        );
+        let manifest = json!({
+            "format": 1,
+            "version": "1.20.4",
+            "metadataSha1": pin,
+            "platform": platform,
+            "clientSha1": &client,
+            "classpath": [],
+            "nativeArchives": [],
+            "paths": paths
+        });
+        std::fs::write(
+            base.join("generations")
+                .join(format!("{platform}-{pin}.json")),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    };
+
+    let pin = digest(b"long named manifest");
+    write_generation(&pin, &"i".repeat(512), &"l".repeat(512));
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 0);
+
+    let overlong_index_pin = digest(b"overlong index manifest");
+    write_generation(&overlong_index_pin, &"i".repeat(513), &"l".repeat(512));
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 1);
+
+    let overlong_log_pin = digest(b"overlong log manifest");
+    write_generation(&overlong_log_pin, &"i".repeat(512), &"l".repeat(513));
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 2);
+
+    let slash_pin = digest(b"slash named manifest");
+    write_generation(&slash_pin, "group/index", "group/client.xml");
+    let report = summary(root);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.generations.malformed, 3);
+}
+
+#[test]
+fn game_file_store_summary_counts_past_the_old_detail_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = root.join("game-files-v1");
+    std::fs::create_dir_all(base.join("generations")).unwrap();
+    std::fs::create_dir_all(base.join("active")).unwrap();
+    std::fs::create_dir_all(base.join("objects")).unwrap();
+
+    let platform = "linux-x86_64";
+    let client = digest(b"capped generation client");
+    for index in 0..129 {
+        let pin = digest(format!("capped generation {index}").as_bytes());
+        let manifest = json!({
+            "format": 1,
+            "version": "1.20.4",
+            "metadataSha1": &pin,
+            "platform": platform,
+            "clientSha1": &client,
+            "classpath": [],
+            "nativeArchives": [],
+            "paths": {"versions/1.20.4/1.20.4.jar": &client}
+        });
+        std::fs::write(
+            base.join("generations")
+                .join(format!("{platform}-{pin}.json")),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let profile = Uuid::new_v4();
+    let missing = digest(b"absent generation past the old detail cap");
+    let receipt = json!({
+        "format": 1,
+        "profileId": &profile,
+        "version": "1.20.4",
+        "metadataSha1": &missing,
+        "platform": platform
+    });
+    std::fs::write(
+        base.join("active").join(format!("{profile}.json")),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.generations.present_unverified, 129);
+    assert_eq!(report.generations.scanned, 129);
+    assert!(!report.generations.truncated);
+    assert_eq!(report.receipts.missing_generation, 1);
+    assert_eq!(report.receipts.limit_reached, 0);
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains(root.to_str().unwrap()));
+    assert!(!json.contains(&profile.to_string()));
+}
+
+#[cfg(unix)]
+#[test]
+fn game_file_store_summary_refuses_stable_nested_links() {
+    use std::os::unix::fs::symlink;
+
+    let (fixture, _, _, platform) = report_fixture();
+    let root = fixture.path();
+    let outside = tempfile::tempdir().unwrap();
+    let linked_pin = digest(b"linked generation");
+    let linked_client = digest(b"linked client");
+    let outside_manifest = outside.path().join("manifest.json");
+    let manifest = json!({
+        "format": 1,
+        "version": "1.20.4",
+        "metadataSha1": &linked_pin,
+        "platform": &platform,
+        "clientSha1": &linked_client,
+        "classpath": [],
+        "nativeArchives": [],
+        "paths": {"versions/1.20.4/1.20.4.jar": &linked_client}
+    });
+    std::fs::write(&outside_manifest, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    symlink(
+        &outside_manifest,
+        root.join("game-files-v1/generations")
+            .join(format!("{platform}-{linked_pin}.json")),
+    )
+    .unwrap();
+    let report = summary(root);
+    assert_eq!(report.generations.unavailable, 1);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.state, GameFileStoreState::Unavailable);
+
+    let (fixture, _, _, _) = report_fixture();
+    let root = fixture.path();
+    let payload = digest(b"report payload");
+    let shard = root.join("game-files-v1/objects").join(&payload[..2]);
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join(&payload), b"outside payload").unwrap();
+    std::fs::remove_dir_all(&shard).unwrap();
+    symlink(outside.path(), &shard).unwrap();
+    let report = summary(root);
+    assert_eq!(report.objects.unavailable, 1);
+    assert_eq!(report.state, GameFileStoreState::Unavailable);
+
+    let (fixture, _, _, _) = report_fixture();
+    let root = fixture.path();
+    let shard = root.join("game-files-v1/objects").join(&payload[..2]);
+    std::fs::remove_file(shard.join(&payload)).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("payload");
+    std::fs::write(&outside_file, b"outside payload").unwrap();
+    symlink(&outside_file, shard.join(&payload)).unwrap();
+    let report = summary(root);
+    assert_eq!(report.objects.unavailable, 1);
+    assert_eq!(report.state, GameFileStoreState::Unavailable);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn game_file_store_summary_is_read_only_and_local() {
+    fn tree(root: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        fn walk(path: &Path, entries: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                    entries.push((path.clone(), None));
+                    walk(&path, entries);
+                } else {
+                    entries.push((path.clone(), Some(std::fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        walk(root, &mut entries);
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
+    }
+
+    let f = Fixture::new();
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+
+    let before = tree(root);
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.generations.present_unverified, 1);
+    assert_eq!(report.receipts.present_unverified, 1);
+    assert_eq!(report.objects.missing, 0);
+    assert_eq!(report.objects.unavailable, 0);
+    assert_eq!(report.objects.deferred, 1);
+    assert!(report.objects.present_unverified > 0);
+    assert_eq!(tree(root), before);
+
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains(root.to_str().unwrap()));
+    assert!(!json.contains(&f.profile.to_string()));
+}
+
+#[test]
+fn game_file_store_summary_omits_identifiers_and_digests() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let base = root.join("game-files-v1");
+    std::fs::create_dir_all(base.join("generations")).unwrap();
+    std::fs::create_dir_all(base.join("active")).unwrap();
+    std::fs::create_dir_all(base.join("objects")).unwrap();
+
+    let platform = "linux-x86_64";
+    let pin = digest(b"envelope manifest");
+    let client = digest(b"envelope client");
+    let mut paths = std::collections::BTreeMap::new();
+    paths.insert("versions/1.20.4/1.20.4.jar".to_owned(), client.clone());
+    for index in 0..130 {
+        paths.insert(
+            format!("assets/secret/{index}.jar"),
+            digest(format!("envelope object {index}").as_bytes()),
+        );
+    }
+    std::fs::write(
+        base.join("generations")
+            .join(format!("{platform}-{pin}.json")),
+        serde_json::to_vec(&json!({
+            "format": 1,
+            "version": "1.20.4",
+            "metadataSha1": &pin,
+            "platform": platform,
+            "clientSha1": &client,
+            "classpath": [],
+            "nativeArchives": [],
+            "paths": paths
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut profiles = Vec::new();
+    for _ in 0..130 {
+        let profile = Uuid::new_v4();
+        profiles.push(profile);
+        std::fs::write(
+            base.join("active").join(format!("{profile}.json")),
+            serde_json::to_vec(&json!({
+                "format": 1,
+                "profileId": profile,
+                "version": "1.20.4",
+                "metadataSha1": &pin,
+                "platform": platform
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let report = summary(root);
+    assert_eq!(report.state, GameFileStoreState::Readable);
+    assert_eq!(report.objects.referenced, 130);
+    assert_eq!(report.objects.unique, 130);
+    assert!(!report.objects.truncated);
+    assert_eq!(report.receipts.scanned, 130);
+    assert_eq!(report.receipts.present_unverified, 130);
+    assert!(!report.receipts.truncated);
+
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.len() < 64 * 1024);
+    assert!(!json.contains(root.to_str().unwrap()));
+    assert!(!json.contains("1.20.4"));
+    assert!(!json.contains("assets/secret"));
+    assert!(!json.contains(&pin));
+    assert!(!json.contains(&client));
+    for profile in profiles {
+        assert!(!json.contains(&profile.to_string()));
+    }
+}
+
+#[test]
+fn game_file_store_summary_stops_when_cancelled() {
+    let (fixture, ..) = report_fixture();
+    assert!(game_file_store_summary(fixture.path(), || true).is_none());
 }
 
 #[cfg(any(windows, target_os = "linux"))]

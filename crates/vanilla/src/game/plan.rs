@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 const MAX_OBJECT: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 16 * 1024 * 1024 * 1024;
 pub(super) const INDEX_LIMIT: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_UNIQUE_OBJECTS: usize = 32_768;
+pub(super) const MAX_LIBRARIES: usize = 2_048;
 
 #[derive(Deserialize)]
 struct Asset {
@@ -28,7 +30,7 @@ fn unique_assets<'de, D: serde::Deserializer<'de>>(
         ) -> Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
             while let Some((key, value)) = map.next_entry()? {
-                if result.len() >= 32768 || result.insert(key, value).is_some() {
+                if result.len() >= MAX_UNIQUE_OBJECTS || result.insert(key, value).is_some() {
                     return Err(serde::de::Error::custom(
                         "duplicate asset name or too many assets",
                     ));
@@ -172,7 +174,19 @@ impl Platform {
     }
 }
 
-fn safe_path(s: &str) -> bool {
+pub(super) fn supported_label(value: &str) -> bool {
+    matches!(
+        value,
+        "windows-x86_64"
+            | "linux-x86_64"
+            | "windows-aarch64"
+            | "linux-aarch64"
+            | "windows-x86"
+            | "linux-x86"
+    )
+}
+
+pub(super) fn safe_path(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 512
         && s.split('/').all(|p| {
@@ -249,7 +263,7 @@ impl Plan {
                 .total_bytes
                 .checked_add(object.size)
                 .ok_or("Game plan is too large.")?;
-            if self.summary.total_bytes > MAX_TOTAL || self.objects.len() >= 32768 {
+            if self.summary.total_bytes > MAX_TOTAL || self.objects.len() >= MAX_UNIQUE_OBJECTS {
                 return Err("Game plan exceeds supported storage or file-count limits.".into());
             }
             self.objects.insert(object.sha1.clone(), object);
@@ -297,7 +311,7 @@ impl Plan {
                 client.sha1
             ),
         )?;
-        if v.libraries.len() > 2048
+        if v.libraries.len() > MAX_LIBRARIES
             || !safe_path(&v.index.id)
             || v.index.id.contains('/')
             || v.index.object.size > INDEX_LIMIT
@@ -392,7 +406,7 @@ impl Plan {
         }
         let index: Index =
             serde_json::from_slice(raw).map_err(|_| "Invalid Mojang asset index.")?;
-        if index.objects.len() > 32768 || index.r#virtual || index.map_to_resources {
+        if index.objects.len() > MAX_UNIQUE_OBJECTS || index.r#virtual || index.map_to_resources {
             return Err("Unsupported legacy asset layout or asset count.".into());
         }
         self.summary.asset_names = index.objects.len();

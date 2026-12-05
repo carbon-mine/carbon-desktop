@@ -5,6 +5,7 @@ use accesskit::Role;
 use carbon_profiles::{FolderMember, MemberResolution};
 use carbon_runtime::RuntimeStatus;
 use carbon_store::{Generation, Phase};
+use carbon_vanilla::{GameFileStoreState, GameFileStoreSummary};
 use gpui::{AnyElement, SharedString, div};
 use gpui_component::{
     Sizable, StyledExt,
@@ -1317,6 +1318,7 @@ impl Launcher {
                     data::client_verified(i) && i.metadata.metadata_sha1 == receipt.metadata_sha1
                 })
             });
+        let storage = setup.and_then(|state| state.storage.as_ref());
         let just_prepared_jdk = inspection.and_then(|report| {
             self.task
                 .as_ref()
@@ -1720,7 +1722,9 @@ impl Launcher {
                                 |this, _, _| this.diagnostics_open = !this.diagnostics_open,
                             )))
                             .when(self.diagnostics_open, |panel| {
-                                panel.child(self.setup_diagnostics(p, inspection, receipt, cx))
+                                panel.child(
+                                    self.setup_diagnostics(p, inspection, receipt, storage, cx),
+                                )
                             }),
                     )
                 })
@@ -2368,24 +2372,41 @@ impl Launcher {
         p: Palette,
         inspection: Option<&Inspection>,
         receipt: Option<&GameFilesPrepared>,
+        storage: Option<&GameFileStoreSummary>,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let enabled = !self.busy() && self.profile_issue.is_none();
-        let controls = row().flex_wrap().gap_2().py_3().child(self.command(
-            p,
-            "check-setup",
-            if inspection.is_some() {
-                "Recheck setup"
-            } else {
-                "Check setup"
-            },
-            false,
-            !enabled,
-            cx,
-            |this, _, cx| this.check_setup(cx),
-        ));
-        let panel = col().pt_3();
+        let controls = row()
+            .flex_wrap()
+            .gap_2()
+            .py_3()
+            .child(self.command(
+                p,
+                "check-setup",
+                if inspection.is_some() {
+                    "Recheck setup"
+                } else {
+                    "Check setup"
+                },
+                false,
+                !enabled,
+                cx,
+                |this, _, cx| this.check_setup(cx),
+            ))
+            .child(self.command(
+                p,
+                "check-storage",
+                "Check game-file storage",
+                false,
+                !enabled,
+                cx,
+                |this, _, cx| this.check_storage(cx),
+            ));
+        let mut panel = col().pt_3();
         let Some(report) = inspection else {
+            if let Some(summary) = storage {
+                panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
+            }
             return panel.child(controls);
         };
         let runtime = &report.runtime;
@@ -2439,19 +2460,54 @@ impl Launcher {
             carbon_vanilla::Origin::Network => "Mojang",
             carbon_vanilla::Origin::Cache => "Local cache",
         };
-        panel
-            .child(detail_row("Version source", format!("{} · {provenance}", metadata.release_type), p))
-            .child(detail_row("Metadata SHA‑1", metadata.metadata_sha1.clone(), p))
-            .child(detail_row("Client size", size_label(metadata.client_bytes), p))
-            .child(detail_row("Asset index size", size_label(metadata.asset_index_bytes), p))
-            .child(detail_row("Library entries", metadata.library_count.to_string(), p))
-            .when_some(receipt, |panel, receipt| panel.child(detail_row("Files reused", size_label(receipt.reused_bytes), p)))
+        panel = panel
+            .child(detail_row(
+                "Version source",
+                format!("{} · {provenance}", metadata.release_type),
+                p,
+            ))
+            .child(detail_row(
+                "Metadata SHA‑1",
+                metadata.metadata_sha1.clone(),
+                p,
+            ))
+            .child(detail_row(
+                "Client size",
+                size_label(metadata.client_bytes),
+                p,
+            ))
+            .child(detail_row(
+                "Asset index size",
+                size_label(metadata.asset_index_bytes),
+                p,
+            ))
+            .child(detail_row(
+                "Library entries",
+                metadata.library_count.to_string(),
+                p,
+            ))
+            .when_some(receipt, |panel, receipt| {
+                panel.child(detail_row(
+                    "Files reused",
+                    size_label(receipt.reused_bytes),
+                    p,
+                ))
+            })
             .child(detail_row("Detected Java", java, p))
             .child(detail_row("Client JAR", client.to_owned(), p))
             .when_some(managed, |panel, (_, state, release, bytes)| {
-                panel.child(detail_row("Managed JDK", format!("Java {} · {state} · {release}", metadata.java_major), p))
+                panel
+                    .child(detail_row(
+                        "Managed JDK",
+                        format!("Java {} · {state} · {release}", metadata.java_major),
+                        p,
+                    ))
                     .child(detail_row("JDK download", size_label(bytes), p))
-            })
+            });
+        if let Some(summary) = storage {
+            panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
+        }
+        panel
             .child(controls
                 .child(self.command(p, "choose-java", "Choose Java folder", false, !enabled, cx,
                     |this, window, cx| this.select_java(window, cx)))
@@ -3198,6 +3254,180 @@ fn mark(p: Palette, icon: Icon, large: bool) -> gpui::Div {
         ))
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct StorageSnapshotText {
+    coverage: &'static str,
+    generations: String,
+    receipts: String,
+    objects: String,
+    scan_limited: bool,
+}
+
+fn storage_snapshot_text(summary: &GameFileStoreSummary) -> StorageSnapshotText {
+    let coverage = match summary.state {
+        GameFileStoreState::NotPrepared => "Not prepared",
+        GameFileStoreState::Readable => "Readable",
+        GameFileStoreState::Partial => "Partial · incomplete coverage",
+        GameFileStoreState::Unavailable => "Unavailable",
+    };
+    let generations = format!(
+        "{} scanned · {} readable · {} malformed · {} unavailable{}{}",
+        summary.generations.scanned,
+        summary.generations.present_unverified,
+        summary.generations.malformed,
+        summary.generations.unavailable,
+        if summary.generations.limit_reached > 0 {
+            format!(" · {} limit reached", summary.generations.limit_reached)
+        } else {
+            String::new()
+        },
+        if summary.generations.truncated {
+            " · scan limited"
+        } else {
+            ""
+        },
+    );
+    let receipts = format!(
+        "{} scanned · {} readable · {} malformed · {} unavailable · {} missing generation · {} malformed generation · {} unavailable generation{}{}",
+        summary.receipts.scanned,
+        summary.receipts.present_unverified,
+        summary.receipts.malformed,
+        summary.receipts.unavailable,
+        summary.receipts.missing_generation,
+        summary.receipts.malformed_generation,
+        summary.receipts.unavailable_generation,
+        if summary.receipts.limit_reached > 0 {
+            format!(" · {} limit reached", summary.receipts.limit_reached)
+        } else {
+            String::new()
+        },
+        if summary.receipts.truncated {
+            " · scan limited"
+        } else {
+            ""
+        },
+    );
+    let objects = format!(
+        "{} referenced · {} unique · {} present (unverified) · {} missing · {} unavailable · {} deferred client JAR entries{}",
+        summary.objects.referenced,
+        summary.objects.unique,
+        summary.objects.present_unverified,
+        summary.objects.missing,
+        summary.objects.unavailable,
+        summary.objects.deferred,
+        if summary.objects.truncated {
+            " · scan limited"
+        } else {
+            ""
+        },
+    );
+    let scan_limited = summary.generations.truncated
+        || summary.receipts.truncated
+        || summary.objects.truncated
+        || summary.generations.limit_reached > 0
+        || summary.receipts.limit_reached > 0;
+    StorageSnapshotText {
+        coverage,
+        generations,
+        receipts,
+        objects,
+        scan_limited,
+    }
+}
+
+fn storage_snapshot(
+    a11y: &accessibility::Accessibility,
+    summary: &GameFileStoreSummary,
+    p: Palette,
+) -> accessibility::Semantic {
+    let StorageSnapshotText {
+        coverage,
+        generations,
+        receipts,
+        objects,
+        scan_limited,
+    } = storage_snapshot_text(summary);
+    let title = "Local game-file storage snapshot · unverified";
+    let description = "Read-only snapshot from Check game-file storage. Presence is not a live or verified cache; payload bytes were not hashed.";
+    let generations_name = format!("Generations: {generations}");
+    let receipts_name = format!("Receipts: {receipts}");
+    let objects_name = format!("Payload objects: {objects}");
+    let mut panel = col()
+        .w_full()
+        .min_w_0()
+        .pt_3()
+        .gap_1()
+        .child(a11y.text(
+            div().text_sm().font_semibold().child(title),
+            "storage-title",
+            title,
+            Role::Heading,
+        ))
+        .child(
+            a11y.text(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .whitespace_normal()
+                    .text_color(p.muted)
+                    .child(description),
+                "storage-description",
+                description,
+                Role::Label,
+            ),
+        )
+        .child(a11y.group(
+            detail_row("Coverage", coverage.to_owned(), p),
+            "storage-coverage",
+            format!("Coverage: {coverage}"),
+            Role::Group,
+        ));
+    if summary.state == GameFileStoreState::NotPrepared {
+        let message = "No app-owned game-file store was found for this library.";
+        panel = panel.child(a11y.text(
+            div().text_sm().text_color(p.muted).child(message),
+            "storage-empty",
+            message,
+            Role::Status,
+        ));
+    }
+    panel = panel
+        .child(a11y.group(
+            detail_row("Generations", generations, p),
+            "storage-generations",
+            generations_name,
+            Role::Group,
+        ))
+        .child(a11y.group(
+            detail_row("Receipts", receipts, p),
+            "storage-receipts",
+            receipts_name,
+            Role::Group,
+        ))
+        .child(a11y.group(
+            detail_row("Payload objects", objects, p),
+            "storage-objects",
+            objects_name,
+            Role::Group,
+        ));
+    if scan_limited {
+        let bounds = "A scan limit was reached; counts are lower bounds.";
+        panel = panel.child(a11y.group(
+            detail_row("Bounds", bounds.to_owned(), p),
+            "storage-bounds",
+            format!("Bounds: {bounds}"),
+            Role::Group,
+        ));
+    }
+    a11y.group(
+        panel,
+        "storage-summary",
+        "Local game-file storage summary",
+        Role::Group,
+    )
+}
+
 fn detail_row(label: &'static str, status: String, p: Palette) -> gpui::Div {
     row()
         .min_h(px(34.))
@@ -3258,4 +3488,54 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
             .zip(n)
             .all(|(&a, &b)| a.to_ascii_lowercase() == b)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(state: GameFileStoreState) -> GameFileStoreSummary {
+        GameFileStoreSummary {
+            state,
+            generations: carbon_vanilla::StoreGenerationCounts::default(),
+            receipts: carbon_vanilla::StoreReceiptCounts::default(),
+            objects: carbon_vanilla::StoreObjectCounts::default(),
+        }
+    }
+
+    #[test]
+    fn storage_snapshot_wording_reports_scan_limits_not_listing_truncation() {
+        let mut report = summary(GameFileStoreState::Readable);
+        let text = storage_snapshot_text(&report);
+        assert!(!text.scan_limited);
+        assert!(!text.generations.contains("scan limited"));
+        assert!(!text.generations.contains("listing truncated"));
+
+        report.generations.truncated = true;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.generations.ends_with("scan limited"));
+        assert!(!text.generations.contains("listing truncated"));
+
+        report.generations.truncated = false;
+        report.receipts.limit_reached = 1;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.receipts.contains("1 limit reached"));
+        assert!(!text.receipts.contains("listing truncated"));
+
+        report.receipts.limit_reached = 0;
+        report.objects.truncated = true;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.objects.ends_with("scan limited"));
+        assert!(!text.objects.contains("listing truncated"));
+    }
+
+    #[test]
+    fn storage_snapshot_keeps_unavailable_coverage_distinct() {
+        let text = storage_snapshot_text(&summary(GameFileStoreState::Unavailable));
+        assert_eq!(text.coverage, "Unavailable");
+        assert!(!text.scan_limited);
+    }
 }
