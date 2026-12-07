@@ -18,7 +18,7 @@
 //! fixed labels only, never a path, OS error string or matched bytes.
 
 mod manifest;
-mod redact;
+pub(crate) mod redact;
 mod write;
 
 #[cfg(test)]
