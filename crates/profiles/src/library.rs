@@ -230,7 +230,7 @@ pub fn world_library(root: &Path) -> Result<WorldLibrary, String> {
                         loader: profile
                             .imported_pack
                             .as_ref()
-                            .and_then(|pack| pack.loader.clone()),
+                            .and_then(|pack| pack.loader.as_ref().map(ToString::to_string)),
                         selected,
                         issue: scan_issue.clone(),
                         launch: WorldLaunch::Unavailable,
@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(WorldBacking::classify(&profile), WorldBacking::Local);
         profile.imported_pack = Some(crate::ImportedPack {
             name: profile.name.clone(),
-            loader: Some("Fabric".into()),
+            loader: Some(crate::LoaderSpec::from_provider("fabric", "0.16.10").unwrap()),
             pending_files: 0,
         });
         assert_eq!(WorldBacking::classify(&profile), WorldBacking::Imported);

@@ -395,7 +395,7 @@ fn linked_personal_directory_is_refused_and_existing_files_are_preserved() {
 fn review_pack() -> ImportedPack {
     ImportedPack {
         name: "Reviewed pack".into(),
-        loader: Some("fabric-loader 0.16.10".into()),
+        loader: Some(LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10").unwrap()),
         pending_files: 2,
     }
 }
@@ -888,4 +888,50 @@ fn validation_issue_contract_is_camel_case_and_rejects_unknown_fields() {
     assert!(json.get("field").is_some());
     json["unexpected"] = json!(true);
     assert!(serde_json::from_value::<validation::SettingIssue>(json).is_err());
+}
+
+#[test]
+fn legacy_imported_pack_loader_strings_migrate_to_typed_loader_specs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let pack = ImportedPack {
+        name: "Legacy loader pack".into(),
+        loader: Some(LoaderSpec::from_provider("fabric", "0.16.10").unwrap()),
+        pending_files: 0,
+    };
+    import_instance(
+        root,
+        Uuid::new_v4(),
+        VanillaVersion::Release26_3,
+        pack,
+        |_| Ok(()),
+    )
+    .unwrap();
+
+    let index = root.join("personal/profiles.json");
+    let mut json: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    assert_eq!(
+        json["profiles"][0]["importedPack"]["loader"]["family"],
+        "fabric-loader"
+    );
+
+    json["profiles"][0]["importedPack"]["loader"] = json!("neoforge 21.1.1");
+    fs::write(&index, serde_json::to_vec(&json).unwrap()).unwrap();
+    let migrated = list(root).unwrap().remove(0);
+    let loader = migrated
+        .imported_pack
+        .as_ref()
+        .unwrap()
+        .loader
+        .as_ref()
+        .unwrap();
+    assert_eq!(loader.family(), LoaderFamily::NeoForge);
+    assert_eq!(loader.version().as_str(), "21.1.1");
+
+    change(root, ProfileAction::Edit(migrated)).unwrap();
+    let json: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let loader = &json["profiles"][0]["importedPack"]["loader"];
+    assert!(loader.is_object());
+    assert_eq!(loader["family"], "neoforge");
+    assert_eq!(loader["version"], "21.1.1");
 }

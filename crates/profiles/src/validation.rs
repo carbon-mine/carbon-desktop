@@ -280,7 +280,7 @@ pub fn validate(profile: &Profile) -> StaticValidation {
         let detail = match (&imported.loader, imported.pending_files) {
             (Some(loader), pending) => format!(
                 "Imported pack {label} still needs a qualified {} loader and {pending} listed client files.",
-                display_text(loader, 64)
+                display_text(&loader.to_string(), 64)
             ),
             (None, pending) if pending > 0 => format!(
                 "Imported pack {label} still needs {pending} listed client files."

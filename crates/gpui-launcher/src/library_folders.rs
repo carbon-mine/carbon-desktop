@@ -944,7 +944,7 @@ mod tests {
         let mut pack = profile(id, "Fabric Kit");
         pack.imported_pack = Some(ImportedPack {
             name: "Kit".to_owned(),
-            loader: Some("Fabric".to_owned()),
+            loader: Some(carbon_profiles::LoaderSpec::from_provider("fabric", "0.16.10").unwrap()),
             pending_files: 0,
         });
         let items = instance_items(&[pack]);
