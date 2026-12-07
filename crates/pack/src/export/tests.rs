@@ -176,7 +176,10 @@ fn export_round_trips_index_and_overrides() {
     let rereview = review_file(&destination).unwrap();
     assert_eq!(rereview.name, review.profile_name);
     assert_eq!(rereview.game_version, "1.21.1");
-    assert_eq!(rereview.loader.as_deref(), Some("fabric-loader 0.16.10"));
+    assert_eq!(
+        rereview.loader.as_ref().map(ToString::to_string).as_deref(),
+        Some("fabric-loader 0.16.10")
+    );
     assert_eq!(rereview.pending_files, 1);
     assert_eq!(rereview.overrides, 2);
     let second =

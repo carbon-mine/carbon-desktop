@@ -301,7 +301,8 @@ fn build_plan(root: &Path, profile_id: Uuid, options: &ExportOptions) -> Result<
     let loader = profile
         .imported_pack
         .as_ref()
-        .and_then(|pack| pack.loader.clone());
+        .and_then(|pack| pack.loader.as_ref())
+        .map(|loader| loader.to_string());
 
     let mut warnings = Vec::new();
     if index.files.is_empty() {
