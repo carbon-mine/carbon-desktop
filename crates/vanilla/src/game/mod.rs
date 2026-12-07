@@ -27,7 +27,7 @@ use std::{
 };
 use uuid::Uuid;
 pub use view::{
-    has_instance_view, lease_installed_view, prepare_instance_view, InstancePaths,
+    has_instance_view, lease_installed_view, prepare_instance_view, InstanceBinding, InstancePaths,
     InstanceViewSummary, PreparedInstanceView,
 };
 

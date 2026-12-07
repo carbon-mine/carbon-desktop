@@ -2,10 +2,10 @@
 pub mod curseforge;
 pub mod export;
 pub mod overrides;
-use carbon_compat::{
-    is_safe_path_component, FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest,
-    Sha512Digest,
-};
+pub(crate) use carbon_compat::paths::{register_path, valid_path};
+#[cfg(test)]
+use carbon_compat::LoaderFamily;
+use carbon_compat::{FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest, Sha512Digest};
 use carbon_profiles::{ImportedPack, Profile, VanillaVersion};
 use overrides::{OverrideEntry, OverrideReceipt, RECEIPT_FORMAT};
 use serde::Deserialize;
@@ -51,7 +51,7 @@ pub struct PackReview {
     pub game_version: String,
     pub sha256: String,
     pub description: String,
-    pub loader: Option<String>,
+    pub loader: Option<LoaderSpec>,
     pub pending_files: usize,
     pub overrides: usize,
 }
@@ -61,13 +61,6 @@ struct Pack {
     version: VanillaVersion,
     index: Vec<u8>,
     overrides: BTreeMap<String, (usize, overrides::OverrideLayer)>,
-}
-
-fn valid_path(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 240
-        && name.is_ascii()
-        && name.split('/').all(is_safe_path_component)
 }
 
 fn label(s: &str) -> bool {
@@ -319,14 +312,16 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
                 .map_err(|_| "Unsupported or ambiguous pack loader requirement.")?,
         );
     }
-    let loader = loader.map(|spec| spec.to_string());
     let overrides = common.len();
+    let loader_name = loader
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "Vanilla".to_owned());
     let mut description = format!(
         "{name}\nMinecraft {game_version} · Pack {pack_version}\nLoader: {loader_name}\n\
          Client overrides to copy: {overrides}\nListed client files awaiting acquisition: {pending}",
         name = index.name,
         pack_version = index.version_id,
-        loader_name = loader.as_deref().unwrap_or("Vanilla"),
     );
     if loader.is_some() {
         description.push_str("\nLoader installation is pending.");
@@ -361,26 +356,6 @@ pub(crate) fn check_game_path(path: &str) -> Result<(), String> {
     } else {
         Err(format!("Unsupported client content path: {path}"))
     }
-}
-
-pub(crate) fn register_path(
-    paths: &mut BTreeMap<String, (String, bool)>,
-    path: &str,
-) -> Result<(), String> {
-    let mut prefix = String::new();
-    for part in path.split('/') {
-        if !prefix.is_empty() {
-            prefix.push('/');
-        }
-        prefix.push_str(part);
-        let entry = (prefix.clone(), prefix == path);
-        if let Some(old) = paths.insert(prefix.to_ascii_lowercase(), entry.clone()) {
-            if old != entry || entry.1 {
-                return Err("Client paths collide as files, directories or case aliases.".into());
-            }
-        }
-    }
-    Ok(())
 }
 
 pub fn review_file(path: &Path) -> Result<PackReview, String> {
@@ -556,7 +531,10 @@ mod tests {
         let review = review_file(&source).unwrap();
         assert_eq!(review.overrides, 1);
         assert_eq!(review.pending_files, 1);
-        assert_eq!(review.loader.as_deref(), Some("fabric-loader 0.16.10"));
+        assert_eq!(
+            review.loader,
+            Some(LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10").unwrap())
+        );
         assert!(review.description.contains('\n'));
         let import = || import_reviewed(&root, &source, &review.sha256, review.import_id).unwrap();
         let a = import();
@@ -663,6 +641,12 @@ mod tests {
             },
             {
                 let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+                index["dependencies"]["forge"] = "47.2.0".into();
+                index["dependencies"]["neoforge"] = "21.1.1".into();
+                index
+            },
+            {
+                let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
                 index["dependencies"]["minecraft"] = "1.20.2".into();
                 index
             },
@@ -677,6 +661,22 @@ mod tests {
         ];
         for index in variants {
             assert!(inspect(&archive(&index.to_string(), None)).is_err());
+        }
+    }
+
+    #[test]
+    fn forge_and_neoforge_dependencies_keep_their_own_identity() {
+        for (key, family) in [
+            ("forge", LoaderFamily::Forge),
+            ("neoforge", LoaderFamily::NeoForge),
+        ] {
+            let mut index: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+            index["dependencies"][key] = "1.0".into();
+            let review = inspect(&archive(&index.to_string(), None)).unwrap().review;
+            let loader = review.loader.expect("loader dependency");
+            assert_eq!(loader.family(), family);
+            assert_eq!(loader.version().as_str(), "1.0");
+            assert!(review.description.contains(&format!("Loader: {loader}")));
         }
     }
 }

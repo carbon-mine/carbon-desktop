@@ -86,6 +86,7 @@ struct Core {
     state: Mutex<State>,
     changed: Condvar,
     backend: Backend,
+    policy: Box<dyn play::PolicySource>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -426,12 +427,24 @@ impl Accounts {
             }
             Some(_) => {}
         };
+        #[cfg(feature = "dev-simulation")]
+        let policy: Box<dyn play::PolicySource> = if matches!(
+            &backend,
+            Backend::Simulated(_) | Backend::SimulatedUnavailable
+        ) {
+            Box::new(play::FixturePolicy)
+        } else {
+            Box::new(play::UnavailablePolicy)
+        };
+        #[cfg(not(feature = "dev-simulation"))]
+        let policy: Box<dyn play::PolicySource> = Box::new(play::UnavailablePolicy);
         let core = Arc::new(Core {
             subject: Arc::new(()),
             registration: client_id,
             state: Mutex::new(state),
             changed: Condvar::new(),
             backend,
+            policy,
         });
         if let Some(client_id) = client_id {
             let worker = Arc::clone(&core);
@@ -570,13 +583,9 @@ impl Accounts {
         }
         let core = &self.owner.0;
         let state = core.state();
-        play::issue(
-            core.launch_selection(&state),
-            mode,
-            installation,
-            None,
-            Clock::now(),
-        )
+        let selection = core.launch_selection(&state);
+        let evidence = core.policy.attest(&selection, mode)?;
+        play::issue(selection, mode, installation, Some(&evidence), Clock::now())
     }
 
     /// Runs the final bounded native spawn admission under the account state lock.
@@ -597,7 +606,7 @@ impl Accounts {
             decision,
             core.launch_selection(&state),
             installation,
-            None,
+            core.policy.as_ref(),
             Clock::now(),
             start,
         )
