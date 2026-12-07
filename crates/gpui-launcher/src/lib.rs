@@ -18,5 +18,6 @@ pub mod icons;
 #[cfg(feature = "dev-community-worlds-review")]
 #[path = "review_progress.rs"]
 pub mod progress;
+pub mod setup_validation;
 #[cfg(feature = "dev-community-worlds-review")]
 pub mod theme;

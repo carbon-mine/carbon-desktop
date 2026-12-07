@@ -19,6 +19,7 @@ mod library_folders;
 mod motion;
 mod popup;
 mod progress;
+mod setup_validation;
 mod shell;
 mod theme;
 mod view;
