@@ -134,6 +134,9 @@ fn one(
         .rand_bytes(0)
         .tempfile_in(parent)
         .map_err(|_| "Could not stage game content. Check free disk space.")?;
+    #[cfg(test)]
+    crate::fault::check("transferTempWrite")
+        .map_err(|_| "Could not stage game content. Check free disk space and retry.")?;
     if !digest(input, &mut scratch, object, || tick("downloading"))? {
         return Err(format!(
             "Game object {} failed its pinned size or SHA-1. Retry preparation.",
@@ -141,10 +144,16 @@ fn one(
         ));
     }
     tick("downloading")?;
+    #[cfg(test)]
+    crate::fault::check("transferTempSync")
+        .map_err(|_| "Could not sync staged game content. Check storage and retry.")?;
     scratch
         .as_file()
         .sync_all()
         .map_err(|_| "Could not sync staged game content. Check storage and retry.")?;
+    #[cfg(test)]
+    crate::fault::check("transferPersist")
+        .map_err(|_| "Could not publish verified game content. Check storage and retry.")?;
     scratch
         .persist(path)
         .map_err(|_| "Could not publish verified game content. Check storage and retry.")?;
@@ -209,9 +218,15 @@ pub(super) fn objects(
         Ok(())
     };
     update("verifying", None)?;
+    // Test-only: scoped workers do not inherit thread-local state, so copy the armed fault into
+    // each worker. A production build compiles this capture and inherit to nothing.
+    #[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+    let inherited = crate::fault::capture();
     std::thread::scope(|scope| {
         for _ in 0..8.min(objects.len()) {
             scope.spawn(|| {
+                #[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+                crate::fault::inherit(inherited);
                 while !stopped.load(Ordering::Acquire) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(object) = objects.get(i) else { break };

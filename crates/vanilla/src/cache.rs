@@ -76,10 +76,22 @@ pub(super) fn publish(path: &Path, raw: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing metadata cache directory.")?;
     let mut scratch = tempfile::NamedTempFile::new_in(parent)
         .map_err(|_| "Could not stage metadata. Check free space and retry.")?;
+    #[cfg(test)]
+    crate::fault::check("cacheWrite")
+        .map_err(|_| "Could not finish writing metadata. Check free space and retry.")?;
     scratch
         .write_all(raw)
-        .and_then(|_| scratch.as_file().sync_all())
         .map_err(|_| "Could not finish writing metadata. Check free space and retry.")?;
+    #[cfg(test)]
+    crate::fault::check("cacheSync")
+        .map_err(|_| "Could not finish writing metadata. Check free space and retry.")?;
+    scratch
+        .as_file()
+        .sync_all()
+        .map_err(|_| "Could not finish writing metadata. Check free space and retry.")?;
+    #[cfg(test)]
+    crate::fault::check("cachePersist")
+        .map_err(|_| "Could not publish verified metadata. Check cache permissions and retry.")?;
     scratch
         .persist(path)
         .map_err(|_| "Could not publish verified metadata. Check cache permissions and retry.")?;
@@ -172,7 +184,13 @@ impl Cache {
     pub(super) fn publish(&self, pin: &Pin, raw: &[u8]) -> Result<(), String> {
         let pin_bytes =
             serde_json::to_vec(pin).map_err(|_| "Could not encode the verified Mojang pin.")?;
+        #[cfg(test)]
+        crate::fault::check("cacheObject")
+            .map_err(|_| "Could not write verified metadata. Check free space and retry.")?;
         publish(&self.object(&pin.sha1), raw)?;
+        #[cfg(test)]
+        crate::fault::check("cachePin")
+            .map_err(|_| "Could not write the verified version pin. Check free space and retry.")?;
         publish(&self.pointer(&pin.id), &pin_bytes)
     }
 }
