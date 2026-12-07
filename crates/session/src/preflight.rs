@@ -3,7 +3,7 @@
 //!
 //! This module is a data seam. [`HostFacts`] is what a host observer saw and
 //! [`validate`] decides whether those facts are sufficient. No function here
-//! reads the host, spawns Bubblewrap or creates a cgroup; the 20.2 observer is
+//! reads the host, spawns Bubblewrap or creates a cgroup; a host observer is
 //! the only intended producer of [`HostFacts`].
 //!
 //! Every check refuses with a named reason. A missing cgroup v2 delegation is
@@ -12,7 +12,10 @@
 
 use crate::boundary::{BoundaryKind, IsolationAvailability, UnsupportedReason};
 
-/// The minimum Bubblewrap version this repository has qualified.
+/// The Bubblewrap version this build requires.
+///
+/// This is a configured floor, not the result of an external qualification
+/// audit: a resolved executable older than this value is refused.
 pub const MINIMUM_BUBBLEWRAP: BubblewrapVersion = BubblewrapVersion::new(0, 9, 0);
 
 /// A Bubblewrap version as reported by the resolved executable.
@@ -45,6 +48,34 @@ pub struct HostFacts {
     pub user_namespaces: UserNamespaces,
 }
 
+/// Whether the resolved executable carries POSIX file capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCapabilities {
+    /// No file capability is attached to the executable.
+    None,
+    /// At least one file capability is attached. Never accepted: a capability
+    /// such as `cap_sys_admin` hands the boundary more privilege than its
+    /// declared payload should ever hold.
+    Present,
+}
+
+/// How the resolved executable path reached the file that was inspected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BubblewrapProvenance {
+    /// The inspected path names the executable itself.
+    Direct,
+    /// The inspected path was a symbolic link. Never accepted, even when the
+    /// target looks trustworthy: replacing the link later silently changes
+    /// which executable the boundary runs.
+    ViaSymlink {
+        /// The user ID that owns the symlink target.
+        target_owner_uid: u32,
+        /// The symlink target's permission bits (a `mode_t`), including the
+        /// setuid, setgid and sticky bits.
+        target_mode: u32,
+    },
+}
+
 /// Where the Bubblewrap executable came from and how it is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BubblewrapFacts {
@@ -55,10 +86,26 @@ pub enum BubblewrapFacts {
     /// A resolved executable outside the system location. Never accepted.
     OtherLocation,
     /// The system `/usr/bin/bwrap` as observed on disk.
+    ///
+    /// The observer reports the path's own owner and mode. When `provenance`
+    /// is [`BubblewrapProvenance::ViaSymlink`], those facts describe the link,
+    /// not the target, and validation refuses on provenance alone.
     System {
+        /// The user ID that owns the inspected path.
         owner_uid: u32,
+        /// The group ID that owns the inspected path.
+        owner_gid: u32,
+        /// The inspected path's permission bits (a `mode_t`), including the
+        /// setuid, setgid and sticky bits.
+        mode: u32,
+        /// Whether the setuid bit was reported separately. Validation refuses
+        /// when either this flag or the setuid bit in `mode` is set.
         setuid: bool,
-        world_writable: bool,
+        /// Any POSIX file capabilities attached to the executable.
+        file_capabilities: FileCapabilities,
+        /// Whether the inspected path was the executable or a link to it.
+        provenance: BubblewrapProvenance,
+        /// The version the resolved executable reported.
         version: BubblewrapVersion,
     },
 }
@@ -89,11 +136,28 @@ pub enum UserNamespaces {
     Denied,
 }
 
+const MODE_GROUP_WRITABLE: u32 = 0o020;
+const MODE_WORLD_WRITABLE: u32 = 0o002;
+const MODE_SETUID: u32 = 0o4000;
+
 /// Validate the observed host facts for a Linux protected run.
 ///
-/// The first refusal wins, in this order: root user, effective/real mismatch,
-/// Bubblewrap location, ownership, mode and version, cgroup v2 hierarchy and
-/// delegation, then unprivileged user namespaces.
+/// The first refusal wins, in this order:
+///
+/// 1. root user;
+/// 2. effective/real user mismatch;
+/// 3. Bubblewrap location: missing, Flatpak, then any other location;
+/// 4. symlink provenance;
+/// 5. ownership by a user other than root;
+/// 6. group-writable mode;
+/// 7. world-writable mode;
+/// 8. the setuid bit, reported by flag or mode;
+/// 9. POSIX file capabilities;
+/// 10. a version below [`MINIMUM_BUBBLEWRAP`];
+/// 11. cgroup v2 hierarchy and delegation;
+/// 12. unprivileged user namespaces.
+///
+/// Each refusal has its own reason so a report never conflates two causes.
 pub fn validate(host: &HostFacts) -> Result<(), UnsupportedReason> {
     if host.real_uid == 0 {
         return Err(UnsupportedReason::RootUser);
@@ -107,18 +171,30 @@ pub fn validate(host: &HostFacts) -> Result<(), UnsupportedReason> {
         BubblewrapFacts::OtherLocation => return Err(UnsupportedReason::BubblewrapNotSystem),
         BubblewrapFacts::System {
             owner_uid,
+            mode,
             setuid,
-            world_writable,
+            file_capabilities,
+            provenance,
             version,
+            ..
         } => {
+            if provenance != BubblewrapProvenance::Direct {
+                return Err(UnsupportedReason::BubblewrapSymlinkProvenance);
+            }
             if owner_uid != 0 {
                 return Err(UnsupportedReason::BubblewrapNotSystemOwned);
             }
-            if setuid {
+            if mode & MODE_GROUP_WRITABLE != 0 {
+                return Err(UnsupportedReason::BubblewrapGroupWritable);
+            }
+            if mode & MODE_WORLD_WRITABLE != 0 {
+                return Err(UnsupportedReason::BubblewrapWorldWritable);
+            }
+            if setuid || mode & MODE_SETUID != 0 {
                 return Err(UnsupportedReason::BubblewrapSetuid);
             }
-            if world_writable {
-                return Err(UnsupportedReason::BubblewrapWorldWritable);
+            if file_capabilities != FileCapabilities::None {
+                return Err(UnsupportedReason::BubblewrapHasCapabilities);
             }
             if version < MINIMUM_BUBBLEWRAP {
                 return Err(UnsupportedReason::BubblewrapTooOld);
@@ -170,8 +246,11 @@ mod tests {
             effective_uid: 1000,
             bubblewrap: BubblewrapFacts::System {
                 owner_uid: 0,
+                owner_gid: 0,
+                mode: 0o755,
                 setuid: false,
-                world_writable: false,
+                file_capabilities: FileCapabilities::None,
+                provenance: BubblewrapProvenance::Direct,
                 version: MINIMUM_BUBBLEWRAP,
             },
             cgroup: CgroupFacts::Delegated {
@@ -255,8 +334,11 @@ mod tests {
         let host = HostFacts {
             bubblewrap: BubblewrapFacts::System {
                 owner_uid: 1000,
+                owner_gid: 1000,
+                mode: 0o755,
                 setuid: false,
-                world_writable: false,
+                file_capabilities: FileCapabilities::None,
+                provenance: BubblewrapProvenance::Direct,
                 version: MINIMUM_BUBBLEWRAP,
             },
             ..trusted()
@@ -269,8 +351,28 @@ mod tests {
         let host = HostFacts {
             bubblewrap: BubblewrapFacts::System {
                 owner_uid: 0,
+                owner_gid: 0,
+                mode: 0o755,
                 setuid: true,
-                world_writable: false,
+                file_capabilities: FileCapabilities::None,
+                provenance: BubblewrapProvenance::Direct,
+                version: MINIMUM_BUBBLEWRAP,
+            },
+            ..trusted()
+        };
+        refused(&host, UnsupportedReason::BubblewrapSetuid);
+    }
+
+    #[test]
+    fn rejects_a_setuid_mode_bit_reported_without_the_flag() {
+        let host = HostFacts {
+            bubblewrap: BubblewrapFacts::System {
+                owner_uid: 0,
+                owner_gid: 0,
+                mode: 0o4755,
+                setuid: false,
+                file_capabilities: FileCapabilities::None,
+                provenance: BubblewrapProvenance::Direct,
                 version: MINIMUM_BUBBLEWRAP,
             },
             ..trusted()
@@ -283,8 +385,13 @@ mod tests {
         let host = HostFacts {
             bubblewrap: BubblewrapFacts::System {
                 owner_uid: 0,
+                owner_gid: 0,
+                // World-writable without the group-write bit, so only the
+                // world-writable check can refuse this fixture.
+                mode: 0o757,
                 setuid: false,
-                world_writable: true,
+                file_capabilities: FileCapabilities::None,
+                provenance: BubblewrapProvenance::Direct,
                 version: MINIMUM_BUBBLEWRAP,
             },
             ..trusted()
@@ -293,12 +400,81 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bubblewrap_older_than_the_qualified_minimum() {
+    fn rejects_a_group_writable_bubblewrap() {
+        // Root ownership used to be enough to accept a 0775 executable even
+        // when the run user belongs to its group.
         let host = HostFacts {
             bubblewrap: BubblewrapFacts::System {
                 owner_uid: 0,
+                owner_gid: 1000,
+                mode: 0o775,
                 setuid: false,
-                world_writable: false,
+                file_capabilities: FileCapabilities::None,
+                provenance: BubblewrapProvenance::Direct,
+                version: MINIMUM_BUBBLEWRAP,
+            },
+            ..trusted()
+        };
+        refused(&host, UnsupportedReason::BubblewrapGroupWritable);
+    }
+
+    #[test]
+    fn rejects_a_bubblewrap_with_file_capabilities() {
+        let host = HostFacts {
+            bubblewrap: BubblewrapFacts::System {
+                owner_uid: 0,
+                owner_gid: 0,
+                mode: 0o755,
+                setuid: false,
+                file_capabilities: FileCapabilities::Present,
+                provenance: BubblewrapProvenance::Direct,
+                version: MINIMUM_BUBBLEWRAP,
+            },
+            ..trusted()
+        };
+        refused(&host, UnsupportedReason::BubblewrapHasCapabilities);
+    }
+
+    #[test]
+    fn rejects_a_symlinked_bubblewrap_even_with_a_trusted_target() {
+        for provenance in [
+            BubblewrapProvenance::ViaSymlink {
+                target_owner_uid: 0,
+                target_mode: 0o755,
+            },
+            BubblewrapProvenance::ViaSymlink {
+                target_owner_uid: 1000,
+                target_mode: 0o755,
+            },
+        ] {
+            let host = HostFacts {
+                bubblewrap: BubblewrapFacts::System {
+                    owner_uid: 0,
+                    owner_gid: 0,
+                    mode: 0o777,
+                    setuid: false,
+                    file_capabilities: FileCapabilities::None,
+                    provenance,
+                    version: MINIMUM_BUBBLEWRAP,
+                },
+                ..trusted()
+            };
+            // Provenance is refused before the link's own permissive mode, so
+            // a trustworthy target cannot rescue a symlinked executable.
+            refused(&host, UnsupportedReason::BubblewrapSymlinkProvenance);
+        }
+    }
+
+    #[test]
+    fn rejects_bubblewrap_older_than_the_configured_floor() {
+        let host = HostFacts {
+            bubblewrap: BubblewrapFacts::System {
+                owner_uid: 0,
+                owner_gid: 0,
+                mode: 0o755,
+                setuid: false,
+                file_capabilities: FileCapabilities::None,
+                provenance: BubblewrapProvenance::Direct,
                 version: BubblewrapVersion::new(0, 8, 9),
             },
             ..trusted()
