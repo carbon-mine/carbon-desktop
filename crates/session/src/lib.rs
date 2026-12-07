@@ -13,10 +13,11 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
-mod reservation;
+pub mod reservation;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
+
+pub use reservation::{LaunchRequest, NetworkBoundaryReport, Reservation, RunHandle};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod windows_state;
