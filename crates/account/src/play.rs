@@ -1,5 +1,6 @@
 //! Redacted readiness and process-local native launch admission. No provider credentials cross it.
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     fmt,
     sync::{Arc, Weak},
@@ -98,6 +99,7 @@ impl Clock {
 
 /// In-memory normalized proof from a trusted issuer. This checkpoint has no
 /// provider-authorized issuer and no persisted format or parser for such proofs.
+#[derive(Clone)]
 pub(super) struct Evidence {
     pub issuer_session: Weak<()>,
     pub profile: Uuid,
@@ -154,6 +156,77 @@ impl LaunchDecision {
 
     pub fn mode(&self) -> PlayMode {
         self.binding.mode
+    }
+
+    /// UTC deadline carried by the decision. No evidence is serialized.
+    pub fn expires_wall(&self) -> SystemTime {
+        self.expires_wall
+    }
+
+    /// Digest of the policy that issued the evidence.
+    pub fn policy_digest(&self) -> [u8; 32] {
+        self.binding.policy_digest
+    }
+
+    /// Digest over the instance, activation, private-saves flag and network boundary.
+    pub fn installation_digest(&self) -> [u8; 32] {
+        digest_installation(self.binding.installation)
+    }
+}
+
+fn digest_installation(installation: Installation) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"carbon-account-installation-v1\0");
+    hash.update(installation.instance.as_bytes());
+    hash.update(installation.activation_digest);
+    hash.update([u8::from(installation.private_saves_verified)]);
+    hash.update([match installation.network {
+        NetworkBoundary::OfflineEgressDenied => 1,
+        NetworkBoundary::ProviderScopedOnline => 2,
+        NetworkBoundary::Unverified => 3,
+    }]);
+    hash.finalize().into()
+}
+
+/// Source of normalized policy evidence. Production has no approved issuer yet.
+pub(super) trait PolicySource: Send + Sync {
+    fn attest(&self, selection: &Selection<'_>, mode: PlayMode) -> Result<Evidence, PlayBlocker>;
+}
+
+/// Fail-closed source used until an approved provider policy exists.
+pub(super) struct UnavailablePolicy;
+
+impl PolicySource for UnavailablePolicy {
+    fn attest(&self, selection: &Selection<'_>, mode: PlayMode) -> Result<Evidence, PlayBlocker> {
+        Err(missing_evidence(*selection, mode))
+    }
+}
+
+/// Test/dev-only issuer mirroring the existing simulation boundary.
+#[cfg(any(test, feature = "dev-simulation"))]
+pub(super) struct FixturePolicy;
+
+#[cfg(any(test, feature = "dev-simulation"))]
+impl PolicySource for FixturePolicy {
+    fn attest(&self, selection: &Selection<'_>, mode: PlayMode) -> Result<Evidence, PlayBlocker> {
+        use PlayBlocker::*;
+        let (registration, profile) = selected(*selection)?;
+        if !selection.online_verified {
+            return Err(AccountVerificationRequired);
+        }
+        let observed = Clock::now();
+        Ok(Evidence {
+            issuer_session: Arc::downgrade(selection.owner),
+            profile,
+            registration,
+            mode,
+            policy_digest: [3; 32],
+            observed,
+            expires_wall: observed.wall + std::time::Duration::from_secs(60),
+            expires_monotonic: observed.monotonic + std::time::Duration::from_secs(60),
+            subscription_ends: None,
+            multiplayer_permitted: true,
+        })
     }
 }
 
@@ -281,7 +354,7 @@ pub(super) fn admit<T>(
     decision: LaunchDecision,
     selection: Selection<'_>,
     installation: Option<Installation>,
-    evidence: Option<&Evidence>,
+    policy: &dyn PolicySource,
     now: Clock,
     start: impl FnOnce() -> T,
 ) -> Result<T, PlayBlocker> {
@@ -301,11 +374,12 @@ pub(super) fn admit<T>(
     if now.wall >= decision.expires_wall || now.monotonic >= decision.expires_monotonic {
         return Err(EvidenceExpired);
     }
+    let evidence = policy.attest(&selection, decision.binding.mode)?;
     let fresh = issue(
         selection,
         decision.binding.mode,
         installation,
-        evidence,
+        Some(&evidence),
         now,
     )?;
     if fresh.binding != decision.binding {

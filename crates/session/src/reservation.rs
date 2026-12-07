@@ -428,3 +428,208 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), first.record_bytes().unwrap());
     }
 }
+
+/// How the prepared run's network boundary was observed at preparation time.
+///
+/// S0 never claims an enforced denial: [`Self::OfflineEgressDenied`] is reserved
+/// for a run whose independent egress guard has actually proven it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkBoundaryReport {
+    OfflineEgressDenied,
+    Unverified,
+}
+
+/// The admissable shape of a run. Deliberately carries no executable, path or
+/// command: the activated installation decides those, not this request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchRequest {
+    pub java_major: u16,
+}
+
+impl LaunchRequest {
+    pub fn new(java_major: u16) -> Self {
+        Self { java_major }
+    }
+}
+
+/// One run's concrete terminal result, named by the run the supervisor admitted.
+#[derive(Debug)]
+pub struct RunHandle {
+    run: Uuid,
+    report: crate::SessionReport,
+}
+
+impl RunHandle {
+    pub fn run(&self) -> Uuid {
+        self.run
+    }
+
+    pub fn report(&self) -> &crate::SessionReport {
+        &self.report
+    }
+}
+
+/// A prepared run: it has claimed the instance's protected-state lease and
+/// assigned a run ID, but has not spawned anything.
+///
+/// Dropping or cancelling a prepared reservation retires only the claim; it can
+/// never leave a process tree or a published sample behind. The single source of
+/// truth for whether protected saves may be opened still lives in
+/// [`crate::windows_state`]; this seam only lets callers prepare and inspect a
+/// run before the existing admission path takes over.
+pub struct Reservation {
+    root: PathBuf,
+    instance: Uuid,
+    run: Uuid,
+    network: NetworkBoundaryReport,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    lease: Option<crate::windows_state::StateLease>,
+}
+
+impl Reservation {
+    /// Claim the instance's protected-state lease without spawning. On builds
+    /// without the protected backend this refuses before touching the
+    /// filesystem, so no partial state is ever created off Windows.
+    pub fn prepare(root: &Path, instance: Uuid) -> Result<Self, SessionError> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let lease =
+                crate::windows_state::StateLease::acquire(root, instance).map_err(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        SessionError::Busy
+                    } else {
+                        SessionError::Isolation(error)
+                    }
+                })?;
+            Ok(Self {
+                root: root.to_path_buf(),
+                instance,
+                run: Uuid::new_v4(),
+                network: NetworkBoundaryReport::Unverified,
+                lease: Some(lease),
+            })
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            let _ = (root, instance);
+            Err(SessionError::Unsupported)
+        }
+    }
+
+    pub fn instance(&self) -> Uuid {
+        self.instance
+    }
+
+    /// The run ID reserved at preparation. The admission path names the concrete
+    /// run reported by [`RunHandle::run`]; it never reuses this placeholder.
+    pub fn run(&self) -> Uuid {
+        self.run
+    }
+
+    /// What preparation observed about egress. Preparation alone never proves a
+    /// denial, so S0 always reports [`NetworkBoundaryReport::Unverified`].
+    pub fn network(&self) -> NetworkBoundaryReport {
+        self.network
+    }
+
+    /// Release the claim without spawning or publishing anything.
+    pub fn cancel(self) {}
+
+    /// Enter the existing admission path for this prepared instance.
+    ///
+    /// S1 will hand the prepared lease straight to the supervisor; in S0 the
+    /// prepared claim is released first and the established path re-acquires it,
+    /// so every existing recovery, lock and drain rule still applies unchanged.
+    #[allow(unused_mut)]
+    pub fn start(mut self, request: LaunchRequest) -> Result<RunHandle, SessionError> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            // Release the preparation claim before the admission path locks the
+            // same instance again; holding it would report Busy against us.
+            let _ = self.lease.take();
+            let mut admitted = None;
+            let report =
+                crate::run_with_admission(&self.root, self.instance, request.java_major, |run| {
+                    admitted = Some(run)
+                })?;
+            Ok(RunHandle {
+                run: admitted.ok_or(SessionError::RecoveryRequired)?,
+                report,
+            })
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            let _ = (&self.root, self.instance, request);
+            Err(SessionError::Unsupported)
+        }
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn prepare_claims_state_without_spawning_or_creating_sample_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+        assert_eq!(reservation.instance(), instance);
+        assert_eq!(reservation.network(), NetworkBoundaryReport::Unverified);
+        assert!(root
+            .path()
+            .join("instances-v1")
+            .join(instance.to_string())
+            .join("protected-state-v1")
+            .is_dir());
+        assert!(!root.path().join("sample-sessions").exists());
+        drop(reservation);
+        assert!(!root.path().join("sample-sessions").exists());
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn cancel_releases_the_claim_without_spawning() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+        let run = reservation.run();
+        reservation.cancel();
+        assert!(!root.path().join("sample-sessions").exists());
+        // Cancelling retires the lease, so the same instance prepares again and
+        // the next preparation gets its own run ID.
+        let next = Reservation::prepare(root.path(), instance).unwrap();
+        assert_ne!(next.run(), run);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn a_second_preparation_reports_busy_without_side_effects() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let _held = Reservation::prepare(root.path(), instance).unwrap();
+        assert!(matches!(
+            Reservation::prepare(root.path(), instance),
+            Err(SessionError::Busy)
+        ));
+        assert!(!root.path().join("sample-sessions").exists());
+    }
+
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[test]
+    fn prepare_refuses_before_touching_the_filesystem_off_windows() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Reservation::prepare(root.path(), Uuid::new_v4()),
+            Err(SessionError::Unsupported)
+        ));
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+}

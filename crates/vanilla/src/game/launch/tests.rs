@@ -355,3 +355,28 @@ fn pinned_official_corpus_is_offline_deterministic() {
         }
     }
 }
+
+#[test]
+fn account_reference_exposes_only_profile_and_revision() {
+    let reference = AccountReference::new(Uuid::from_u128(4), 9).unwrap();
+    assert_eq!(reference.profile(), Uuid::from_u128(4));
+    assert_eq!(reference.revision(), 9);
+}
+
+#[test]
+fn instance_binding_carries_no_account_identity() {
+    let instance = Uuid::from_u128(5);
+    let binding = InstanceBinding {
+        instance,
+        activation_digest: [3; 32],
+    };
+    assert_eq!(binding.instance, instance);
+    assert_eq!(binding.activation_digest, [3; 32]);
+    assert_ne!(
+        binding,
+        InstanceBinding {
+            activation_digest: [4; 32],
+            ..binding
+        }
+    );
+}
