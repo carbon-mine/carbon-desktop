@@ -2,7 +2,10 @@
 use super::*;
 use crate::layout::{CONTEXT_WIDTH, LayoutStage, layout_stage, main_column_width};
 use accesskit::Role;
-use carbon_profiles::{FolderMember, MemberResolution};
+use carbon_profiles::{
+    ContentCategory, ContentFolder, ContentFolderState, ContentRootState, FolderMember,
+    MemberResolution,
+};
 use carbon_runtime::RuntimeStatus;
 use carbon_store::{Generation, Phase};
 use carbon_vanilla::{GameFileStoreState, GameFileStoreSummary};
@@ -1749,6 +1752,7 @@ impl Launcher {
                 }
             }
             Tab::Storage => main.into_any_element(),
+            Tab::Content => self.content_detail(p, cx).into_any_element(),
             Tab::Settings => col()
                 .child(
                     div()
@@ -1935,7 +1939,7 @@ impl Launcher {
                         ))
                     }),
             )
-            .child(self.workspace_tabs(&[Tab::Overview, Tab::Settings], p, cx))
+            .child(self.workspace_tabs(&[Tab::Overview, Tab::Content, Tab::Settings], p, cx))
             .when(profile.server_address.is_none(), |detail| {
                 detail.child(
                     row()
@@ -2367,6 +2371,186 @@ impl Launcher {
         stack.child(panel).into_any_element()
     }
 
+    /// Deliberately small read-only content surface. `select_tab` requests the
+    /// inventory on the background executor; rendering never walks the filesystem.
+    fn content_detail(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
+        let mut panel = col()
+            .px_5()
+            .py_4()
+            .gap_3()
+            .child(self.accessibility.text(
+                div().text_lg().font_semibold().child("Content"),
+                "content-heading",
+                "Content",
+                Role::Heading,
+            ))
+            .child(div().text_sm().text_color(p.muted).child(
+                "Read-only inventory of top-level resource packs and shader packs in this instance's game folder. Carbon does not open pack archives.",
+            ));
+        match self.content.as_ref() {
+            Some(ContentState::Ready { inventory, .. }) => {
+                if inventory.game_root == ContentRootState::Missing {
+                    panel = panel.child(
+                        self.content_status(
+                            "content-root",
+                            "This instance has no game folder yet, so there is no content to list."
+                                .to_owned(),
+                            p,
+                        ),
+                    );
+                }
+                for folder in &inventory.folders {
+                    panel = panel.child(self.content_folder(folder, p));
+                }
+            }
+            Some(ContentState::Error { .. }) => {
+                panel = panel.child(self.content_status(
+                    "content-error",
+                    "Content could not be read. Refresh content to try again.".to_owned(),
+                    p,
+                ));
+            }
+            Some(ContentState::Loading { .. }) | None => {
+                panel = panel.child(self.content_status(
+                    "content-loading",
+                    "Reading content folders…".to_owned(),
+                    p,
+                ));
+            }
+        }
+        panel
+            .child(command_row(p).child(self.command(
+                p,
+                "refresh-content",
+                "Refresh content",
+                false,
+                self.busy() || self.popup.is_some(),
+                cx,
+                |this, _, cx| this.refresh_content(cx),
+            )))
+            .into_any_element()
+    }
+
+    fn content_status(&self, id: impl Into<String>, text: String, p: Palette) -> AnyElement {
+        self.accessibility
+            .text(
+                div().text_sm().text_color(p.muted).child(text.clone()),
+                id,
+                text,
+                Role::Status,
+            )
+            .into_any_element()
+    }
+
+    fn content_folder(&self, folder: &ContentFolder, p: Palette) -> AnyElement {
+        let key = match folder.category {
+            ContentCategory::ResourcePacks => "resource-packs",
+            ContentCategory::ShaderPacks => "shader-packs",
+        };
+        let summary = match folder.state {
+            ContentFolderState::Missing => "Not present".to_owned(),
+            ContentFolderState::Empty => "Empty".to_owned(),
+            ContentFolderState::Unavailable => "Unavailable".to_owned(),
+            ContentFolderState::Listed if folder.scan_limited && folder.entries.is_empty() => {
+                "Incomplete listing".to_owned()
+            }
+            ContentFolderState::Listed if folder.omitted || folder.scan_limited => {
+                format!("{}+ listed", folder.entries.len())
+            }
+            ContentFolderState::Listed => format!("{} listed", folder.entries.len()),
+        };
+        let mut section = col().gap_1().py_2().child(
+            self.accessibility.text(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().font_semibold().child(folder.category.label()))
+                    .child(div().text_xs().text_color(p.muted).child(summary.clone())),
+                format!("content-{key}-heading"),
+                format!("{}, {summary}", folder.category.label()),
+                Role::Heading,
+            ),
+        );
+        match folder.state {
+            ContentFolderState::Missing => {
+                section = section.child(self.content_status(
+                    format!("content-{key}-missing"),
+                    "This folder is not in the instance's game folder. Carbon did not create it."
+                        .to_owned(),
+                    p,
+                ));
+            }
+            ContentFolderState::Unavailable => {
+                section = section.child(self.content_status(
+                    format!("content-{key}-unavailable"),
+                    "This folder could not be read safely. Carbon does not follow linked folders."
+                        .to_owned(),
+                    p,
+                ));
+            }
+            _ => {}
+        }
+        if folder.state == ContentFolderState::Listed {
+            if folder.entries.is_empty() {
+                section = section.child(self.content_status(
+                    format!("content-{key}-unsupported"),
+                    if folder.scan_limited {
+                        "No supported items were found before the scan stopped.".to_owned()
+                    } else {
+                        "No supported items.".to_owned()
+                    },
+                    p,
+                ));
+            }
+            for (index, entry) in folder.entries.iter().enumerate() {
+                let kind = match entry.kind {
+                    carbon_profiles::ContentEntryKind::Directory => "Folder",
+                    carbon_profiles::ContentEntryKind::Zip => "ZIP archive",
+                    carbon_profiles::ContentEntryKind::File => "File",
+                };
+                section = section.child(
+                    self.accessibility.text(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(p.stroke)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(entry.name.clone()),
+                            )
+                            .child(div().flex_none().text_xs().text_color(p.muted).child(kind)),
+                        format!("content-{key}-{index}"),
+                        format!("{}, {kind}", entry.name),
+                        Role::Label,
+                    ),
+                );
+            }
+            if folder.omitted {
+                section = section.child(self.content_status(
+                    format!("content-{key}-omitted"),
+                    format!("Only the first {} entries are shown.", folder.entries.len()),
+                    p,
+                ));
+            }
+            if folder.scan_limited {
+                section = section.child(self.content_status(
+                    format!("content-{key}-scan-limited"),
+                    "The scan stopped at its entry limit; more entries may exist.".to_owned(),
+                    p,
+                ));
+            }
+        }
+        section.into_any_element()
+    }
+
     fn setup_diagnostics(
         &self,
         p: Palette,
@@ -2554,6 +2738,7 @@ impl Launcher {
                     (_, Tab::Overview) => "Overview",
                     (_, Tab::Settings) => "Settings",
                     (_, Tab::Storage) => "Storage",
+                    (_, Tab::Content) => "Content",
                 }
                 .to_owned();
                 let item = row()
@@ -2741,6 +2926,9 @@ impl Launcher {
                     .child(self.command(p, "install-coast", "Install Coast sample", false,
                         disabled || store.instances.iter().any(|i| i.id == InstanceId::Overlap), cx,
                         |this, _, cx| this.fixture_action(Action::CreateOverlap, cx)))),
+            Tab::Content => col().px_5().py_4().gap_3()
+                .child(div().font_semibold().text_lg().child("Content"))
+                .child(div().text_sm().text_color(p.muted).child("Synthetic fixtures keep their existing storage model. A personal profile content inventory is not read here.")),
             Tab::Settings => col().px_5().py_4().gap_3()
                 .child(div().font_semibold().text_lg().child("Private fixture data"))
                 .child(col()

@@ -1342,6 +1342,7 @@ impl Launcher {
             || self.personal != entry.personal
             || self.review != entry.review
             || self.fixture != entry.fixture;
+        let changes_content = self.personal != entry.personal || self.review != entry.review;
         self.surface = entry.surface;
         self.apply_home_playback_state(cx);
         self.review = entry.review;
@@ -1350,12 +1351,21 @@ impl Launcher {
         self.tab = entry.tab;
         self.show_detail = entry.show_detail;
         self.clear_temporary_find();
+        if changes_content {
+            self.content = None;
+        }
         if entry.surface == Surface::Library {
             self.restore_library_scroll();
             if let Some(id) = self.personal
                 && !self.targets.contains_key(&id)
             {
                 self.load_targets(id, cx);
+            }
+            if self.tab == Tab::Content
+                && !self.review
+                && let Some(id) = self.personal
+            {
+                self.load_content(id, cx);
             }
         }
         if changes_surface {
