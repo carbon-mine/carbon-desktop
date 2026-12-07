@@ -155,6 +155,12 @@ A same-directory stage contains each verified new tree. The operation checks can
 
 Current private preparation targets Windows and GNU/Linux x86-64. Supported modern LWJGL native JARs belong to the ordinary ordered library classpath. If metadata requires the older extraction-classifier flow, the service reports that the layout is unsupported before beginning combined preparation. It extracts no downloaded archives and neither builds a Java command nor consumes credentials. A protected runner still has to grant the sandbox specific access to the returned game directory and verified files, supply private writable native scratch, and independently resolve launch and account requirements. [LWJGL packaged native libraries](https://github.com/LWJGL/lwjgl3/blob/master/README.md)
 
+### Installed content
+
+`carbon-content` manages only mods in `game/mods` and their disabled counterpart `content-disabled/`. The sidecar `instances-v1/<profile UUID>/content-index.json` is a bounded, schema-v1 record of exact filenames, sizes, SHA-1/SHA-512 digests, origin and enabled state. It accepts at most 4096 records, 256 MiB per file and 2 GiB in total, and is refused above 1 MiB. Parsing rejects unknown fields, unsafe path components, case-insensitive duplicates and provider identities that are not exact eight-character identifiers.
+
+`inspect` is read-only and classifies each record as ready, missing, damaged, interrupted, name-conflicting or unsupported, while listing untracked files. `verify` re-digests one ordinary file without writing. `add_local` copies exactly one `.jar` with an exclusive destination and records it as a local, enabled mod; a failed copy leaves no record. `set_enabled` moves the file between `game/mods` and `content-disabled/` after re-checking its digest, and repeating the current state is a no-op. `remove` renames the bytes into `removed/<batch>/` with a manifest before dropping the record; all operations take the shared or exclusive `view.lock` lease and use the stored generation as a compare-and-swap token. No operation opens a content file as an archive or executes it.
+
 ### Verify the private view
 
 ```sh
