@@ -4,7 +4,9 @@
 //! exclude.
 //!
 //! The lock lives at `personal/lifecycle.lock`, never follows a link or reparse
-//! point, and refuses anything that is not an ordinary regular file. A caller
+//! point, and refuses anything that is not an ordinary regular file. Every
+//! existing component of the root path is inspected first, so a linked or
+//! reparse-point root cannot redirect the lock outside the library. A caller
 //! that holds the shared guard is advertising activity on the library; a
 //! caller that holds the exclusive guard is performing a lifecycle mutation.
 //! Both acquisitions are non-blocking: contention is reported as
@@ -64,6 +66,7 @@ pub struct LifecycleLock {
 /// they are absent. A link, reparse point or special file fails closed, and a
 /// lock already held by anyone else reports [`LifecycleError::Busy`].
 pub fn try_exclusive(root: &Path) -> Result<LifecycleLock, LifecycleError> {
+    ordinary_root(root)?;
     let personal = root.join(PERSONAL);
     if !ordinary_directory(&personal)? {
         create_personal(&personal)?;
@@ -81,6 +84,7 @@ pub fn try_exclusive(root: &Path) -> Result<LifecycleLock, LifecycleError> {
 /// special path fails closed instead of being manufactured. Any exclusive
 /// holder reports [`LifecycleError::Busy`].
 pub fn try_shared(root: &Path) -> Result<LifecycleLock, LifecycleError> {
+    ordinary_root(root)?;
     let personal = root.join(PERSONAL);
     if !ordinary_directory(&personal)? {
         return Err(LifecycleError::Unavailable);
@@ -124,6 +128,33 @@ fn ordinary_directory(path: &Path) -> Result<bool, LifecycleError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(LifecycleError::Io(error)),
     }
+}
+
+/// Refuse a root whose existing components are not ordinary directories.
+///
+/// Inspecting only `root/personal` would miss a linked component above it:
+/// creating the lock would then write through the link into an unrelated
+/// directory. Ancestors are checked with `symlink_metadata`, so a symlink or
+/// reparse point is refused without following it. A missing component is not
+/// an error here; the concrete creation failure is reported by the caller. The
+/// `NotADirectory` case covers a regular file occupying an ancestor on Unix,
+/// where the operating system cannot host a library below it.
+fn ordinary_root(root: &Path) -> Result<(), LifecycleError> {
+    for ancestor in root.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() && ordinary(&meta) => {}
+            Ok(_) => return Err(LifecycleError::Unavailable),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                return Err(LifecycleError::Unavailable)
+            }
+            Err(error) => return Err(LifecycleError::Io(error)),
+        }
+    }
+    Ok(())
 }
 
 fn create_personal(path: &Path) -> Result<(), LifecycleError> {
@@ -189,9 +220,17 @@ mod tests {
         root.join(PERSONAL).join(LOCK)
     }
 
+    /// A host temp path can enter through an alias, such as `/var` on macOS.
+    /// Start synthetic roots in the named directory without relaxing the
+    /// component checks these tests exercise.
+    fn fixture_root() -> tempfile::TempDir {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        tempfile::tempdir_in(parent).unwrap()
+    }
+
     #[test]
     fn exclusive_creates_an_ordinary_lock_and_excludes_everyone() {
-        let root = tempfile::tempdir().unwrap();
+        let root = fixture_root();
         let guard = try_exclusive(root.path()).unwrap();
         assert!(root.path().join(PERSONAL).is_dir());
         assert!(lock_path(root.path()).is_file());
@@ -206,7 +245,7 @@ mod tests {
 
     #[test]
     fn shared_readers_coexist_and_exclude_a_writer() {
-        let root = tempfile::tempdir().unwrap();
+        let root = fixture_root();
         drop(try_exclusive(root.path()).unwrap());
         let first = try_shared(root.path()).unwrap();
         let second = try_shared(root.path()).unwrap();
@@ -221,7 +260,7 @@ mod tests {
 
     #[test]
     fn shared_acquisition_never_manufactures_an_absent_library() {
-        let root = tempfile::tempdir().unwrap();
+        let root = fixture_root();
         assert!(matches!(
             try_shared(root.path()),
             Err(LifecycleError::Unavailable)
@@ -231,7 +270,7 @@ mod tests {
 
     #[test]
     fn a_directory_at_the_lock_path_is_refused() {
-        let root = tempfile::tempdir().unwrap();
+        let root = fixture_root();
         fs::create_dir_all(lock_path(root.path())).unwrap();
         assert!(matches!(
             try_exclusive(root.path()),
@@ -243,12 +282,76 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_file_at_the_root_path_is_refused() {
+        let base = fixture_root();
+        let file = base.path().join("root-file");
+        fs::write(&file, b"not a directory").unwrap();
+        assert!(matches!(
+            try_exclusive(&file),
+            Err(LifecycleError::Unavailable)
+        ));
+        assert!(matches!(
+            try_shared(&file),
+            Err(LifecycleError::Unavailable)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_is_refused_without_creating_the_lock() {
+        use std::os::unix::fs::symlink;
+
+        let base = fixture_root();
+        let physical = base.path().join("physical");
+        fs::create_dir(&physical).unwrap();
+        let alias = base.path().join("alias");
+        symlink(&physical, &alias).unwrap();
+
+        // The root itself is a link: acquiring through it would write the lock
+        // and its directory into the link target.
+        assert!(matches!(
+            try_exclusive(&alias),
+            Err(LifecycleError::Unavailable)
+        ));
+        assert!(matches!(
+            try_shared(&alias),
+            Err(LifecycleError::Unavailable)
+        ));
+        assert!(!physical.join(PERSONAL).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_intermediate_component_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let base = fixture_root();
+        let physical = base.path().join("physical");
+        fs::create_dir(&physical).unwrap();
+        let alias = base.path().join("alias");
+        symlink(&physical, &alias).unwrap();
+
+        // The link is above the supplied root, so its metadata alone looks
+        // absent. Walking the intermediate components must still refuse it.
+        let nested = alias.join("nested");
+        assert!(matches!(
+            try_exclusive(&nested),
+            Err(LifecycleError::Unavailable)
+        ));
+        assert!(matches!(
+            try_shared(&nested),
+            Err(LifecycleError::Unavailable)
+        ));
+        assert!(!physical.join("nested").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_linked_lock_is_refused_without_following_it() {
         use std::os::unix::fs::symlink;
 
-        let root = tempfile::tempdir().unwrap();
+        let root = fixture_root();
         let personal = root.path().join(PERSONAL);
         fs::create_dir(&personal).unwrap();
         let target = root.path().join("target");
