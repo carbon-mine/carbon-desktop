@@ -138,7 +138,7 @@ impl Synthetic {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let profile_a = create_profile(root, VanillaVersion::Release1_20_4, "Measurement cold");
-        let profile_b = create_profile(root, VanillaVersion::Snapshot24w14a, "Measurement overlap");
+        let profile_b = create_profile(root, VanillaVersion::Release1_21_1, "Measurement overlap");
 
         let client_a = payload(0x11, 8 * KIB);
         let client_b = payload(0x12, 8 * KIB);
@@ -153,13 +153,13 @@ impl Synthetic {
             "1.20.4", "release", &client_a, &library, &logging, &index_a, "12",
         );
         let doc_b = version_doc(
-            "24w14a", "snapshot", &client_b, &library, &logging, &index_b, "13",
+            "1.21.1", "release", &client_b, &library, &logging, &index_b, "13",
         );
         publish_metadata(
             root,
             &[
                 (profile_a, "1.20.4", "release", &doc_a),
-                (profile_b, "24w14a", "snapshot", &doc_b),
+                (profile_b, "1.21.1", "release", &doc_b),
             ],
         );
 

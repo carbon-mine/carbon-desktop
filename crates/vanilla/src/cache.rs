@@ -131,18 +131,20 @@ impl Cache {
         ))
     }
 
-    pub(super) fn pin(&self, id: &str, kind: &str) -> Result<Option<Pin>, String> {
+    /// The cache holds exactly one pin per version id. The pin's own `type` classifies it; no
+    /// caller-supplied kind takes part in finding or accepting it.
+    pub(super) fn pin_any(&self, id: &str) -> Result<Option<Pin>, String> {
         let Some(raw) = read(&self.pointer(id), 4096)? else {
             return Ok(None);
         };
         Ok(serde_json::from_slice::<Pin>(&raw)
             .ok()
-            .filter(|p| p.valid_for(id, kind)))
+            .filter(|p| p.valid_for(id, &p.kind)))
     }
 
     pub(super) fn raw_version(&self, info: &PreparedVersion) -> Result<Vec<u8>, String> {
         let pin = self
-            .pin(&info.version, &info.release_type)?
+            .pin_any(&info.version)?
             .ok_or("Prepare the pinned version metadata first.")?;
         if pin.sha1 != info.metadata_sha1 {
             return Err("The version metadata changed. Review the game file plan again.".into());
@@ -153,13 +155,12 @@ impl Cache {
         Ok(raw)
     }
 
-    pub(super) fn read(
+    pub(super) fn read_any(
         &self,
         id: &str,
-        kind: &str,
         profile_id: Uuid,
     ) -> Result<Option<PreparedVersion>, String> {
-        let Some(pin) = self.pin(id, kind)? else {
+        let Some(pin) = self.pin_any(id)? else {
             return Ok(None);
         };
         let Some(raw) = read(&self.object(&pin.sha1), VERSION_LIMIT)? else {

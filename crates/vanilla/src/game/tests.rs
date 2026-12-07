@@ -918,6 +918,141 @@ fn arm64_file_plans_do_not_enable_private_game_views() {
     assert!(view::supports_layout(&plan).is_err());
 }
 
+fn modern_doc(id: &str, kind: &str) -> Value {
+    let client = b"modern client".to_vec();
+    let index = serde_json::to_vec(&json!({"objects":{}})).unwrap();
+    let library = b"modern library".to_vec();
+    json!({
+        "id": id, "type": kind, "javaVersion": {"majorVersion": 17},
+        "downloads": {"client": file(&client, "client.jar", "data")},
+        "assetIndex": file(&index, "1", "index"),
+        "libraries": [{"downloads": {"artifact": file(&library, "a/base.jar", "library")}}]
+    })
+}
+
+fn fixture_info(id: &str, kind: &str) -> PreparedVersion {
+    PreparedVersion {
+        profile_id: Uuid::nil(),
+        version: id.into(),
+        release_type: kind.into(),
+        java_major: 17,
+        client_bytes: 0,
+        client_sha1: String::new(),
+        asset_index_bytes: 0,
+        library_count: 0,
+        metadata_sha1: String::new(),
+        origin: crate::Origin::Cache,
+    }
+}
+
+fn plan_for(doc: &Value, id: &str, kind: &str) -> Result<Plan, String> {
+    Plan::version(
+        &fixture_info(id, kind),
+        &serde_json::to_vec(doc).unwrap(),
+        Platform::fixture(),
+    )
+}
+
+#[test]
+fn support_reasons_are_typed_and_messages_are_stable() {
+    for (reason, message) in [
+        (
+            UnsupportedReason::KindNotPreparable,
+            "This Minecraft version type cannot be prepared. Only releases and snapshots are supported.",
+        ),
+        (
+            UnsupportedReason::LegacyAssetLayout,
+            "Unsupported legacy asset layout or asset count.",
+        ),
+        (
+            UnsupportedReason::MissingNativeClassifier,
+            "This Minecraft version declares its native libraries only as classifiers. Game file preparation is unavailable for this metadata.",
+        ),
+        (
+            UnsupportedReason::LegacyNativeArchives,
+            "This Minecraft version requires legacy native archive extraction. Private launch preparation is unavailable for this plan.",
+        ),
+        (
+            UnsupportedReason::Platform,
+            "Private vanilla game preparation supports Windows and Linux x86-64.",
+        ),
+    ] {
+        assert_eq!(reason.message(), message);
+    }
+    for kind in ["release", "snapshot"] {
+        assert_eq!(kind_support(kind), Ok(()));
+    }
+    for kind in ["old_alpha", "old_beta", "unknown", ""] {
+        assert_eq!(
+            kind_support(kind),
+            Err(UnsupportedReason::KindNotPreparable),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn modern_metadata_is_supported_for_all_five_versions() {
+    for version in VanillaVersion::ALL {
+        let kind = if version == VanillaVersion::Snapshot24w14a {
+            "snapshot"
+        } else {
+            "release"
+        };
+        let doc = modern_doc(version.id(), kind);
+        let plan = plan_for(&doc, version.id(), kind).unwrap();
+        assert!(plan.native_archives.is_empty(), "{kind}");
+        assert!(view::supports_layout(&plan).is_ok(), "{kind}");
+    }
+}
+
+#[test]
+fn classifier_only_metadata_is_refused() {
+    let mut doc = modern_doc("1.20.4", "release");
+    let native = b"classifier".to_vec();
+    let key = format!(
+        "natives-{}-64",
+        Platform::fixture().label().split('-').next().unwrap()
+    );
+    doc["libraries"] = json!([{"downloads":{"classifiers":{}}}]);
+    doc["libraries"][0]["downloads"]["classifiers"][key.as_str()] =
+        file(&native, "c/native.jar", "library");
+    assert_eq!(
+        plan_for(&doc, "1.20.4", "release").unwrap_err(),
+        UnsupportedReason::MissingNativeClassifier.message()
+    );
+}
+
+#[test]
+fn javadoc_and_sources_classifiers_are_ignored() {
+    let mut doc = modern_doc("1.20.4", "release");
+    let jar = b"documentation".to_vec();
+    doc["libraries"] = json!([{"downloads":{"classifiers":{}}}]);
+    for key in ["javadoc", "sources"] {
+        doc["libraries"][0]["downloads"]["classifiers"][key] =
+            file(&jar, "a/source.jar", "library");
+    }
+    plan_for(&doc, "1.20.4", "release").unwrap();
+}
+
+#[test]
+fn declared_but_absent_classifier_keeps_its_own_error() {
+    let mut doc = modern_doc("1.20.4", "release");
+    let library = b"base".to_vec();
+    let os = Platform::fixture()
+        .label()
+        .split('-')
+        .next()
+        .unwrap()
+        .to_owned();
+    doc["libraries"] = json!([{"downloads":{"artifact":file(&library,"a/base.jar","library"),"classifiers":{}},"natives":{}}]);
+    doc["libraries"][0]["natives"][os.as_str()] = json!("native");
+    assert_eq!(
+        plan_for(&doc, "1.20.4", "release").unwrap_err(),
+        "Mojang metadata is missing a required native library classifier."
+    );
+}
+
 #[test]
 fn platform_rules_apply_the_last_matching_action_in_metadata_order() {
     let f = Fixture::new();

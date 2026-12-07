@@ -367,7 +367,8 @@ pub(super) fn build(
     if manifest.inherits_from.is_some() || manifest.minecraft_arguments.is_some() {
         return Err(PlanError::UnsupportedLegacy);
     }
-    if manifest.id != profile.version.id() || manifest.kind != crate::release_type(profile.version)
+    if manifest.id != profile.version.id()
+        || !crate::VersionKind::parse(&manifest.kind).preparation_supported()
     {
         return Err(PlanError::InvalidProfile);
     }

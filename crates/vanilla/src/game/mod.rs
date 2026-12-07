@@ -7,7 +7,10 @@ mod report;
 mod tests;
 mod transfer;
 mod view;
-use super::{cache, prepare, release_type, selected, PreparedVersion};
+use super::{cache, prepare, selected, PreparedVersion};
+pub(crate) use plan::kind_support;
+#[cfg(test)]
+pub(crate) use plan::UnsupportedReason;
 #[cfg(test)]
 use plan::INDEX_LIMIT;
 use plan::{Object, Plan, Platform};
@@ -155,7 +158,7 @@ pub fn has_game_install(root: &Path, profile_id: Uuid) -> Result<bool, String> {
 fn current_receipt(root: &Path, profile_id: Uuid) -> Result<Option<(Store, Receipt)>, String> {
     let version = selected(root, profile_id)?;
     let cache = cache::Cache::open(root)?;
-    let Some(pin) = cache.pin(version.id(), release_type(version))? else {
+    let Some(pin) = cache.pin_any(version.id())? else {
         return Ok(None);
     };
     let store = Store::open(root, cache.client_dir()?)?;
@@ -210,7 +213,7 @@ fn ensure_selection(root: &Path, plan: &GameFilePlan) -> Result<(), String> {
     let version = selected(root, plan.profile_id)?;
     if version.id() == plan.version
         && cache::Cache::open(root)?
-            .pin(version.id(), release_type(version))?
+            .pin_any(version.id())?
             .is_some_and(|p| p.sha1 == plan.metadata_sha1)
     {
         Ok(())
