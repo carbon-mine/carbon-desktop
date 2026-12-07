@@ -749,6 +749,7 @@ struct Launcher {
         carbon_profiles::world_preview::WorldPreviews<std::sync::Arc<gpui::RenderImage>>,
     targets: HashMap<Uuid, TargetsState>,
     search_back_to_detail: bool,
+    search_query_before_temporary_find: Option<String>,
     review: bool,
     personal: Option<Uuid>,
     fixture: InstanceId,
@@ -956,6 +957,7 @@ impl Launcher {
             world_previews: Default::default(),
             targets: HashMap::new(),
             search_back_to_detail: false,
+            search_query_before_temporary_find: None,
             review: false,
             personal,
             fixture: InstanceId::Sample,
@@ -1175,7 +1177,7 @@ impl Launcher {
         if changes_detail {
             self.begin_detail_settle();
         }
-        self.search_back_to_detail = false;
+        self.clear_temporary_find();
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         if !review {
@@ -1201,8 +1203,19 @@ impl Launcher {
         }
         let switched = self.show_surface(Surface::Library, window, cx);
         let narrow = is_narrow(window);
-        self.search_back_to_detail =
+        let entering_temporary_find =
+            narrow && return_to_detail && self.show_detail && !self.search_back_to_detail;
+        if let Some(saved) =
+            temporary_find_saved_query(entering_temporary_find, &self.search.read(cx).value())
+        {
+            self.search_query_before_temporary_find = Some(saved);
+        }
+        let next_back_to_detail =
             narrow && return_to_detail && (self.show_detail || self.search_back_to_detail);
+        if !next_back_to_detail {
+            self.search_query_before_temporary_find = None;
+        }
+        self.search_back_to_detail = next_back_to_detail;
         let reveal_search = self.show_detail && narrow;
         self.show_detail = false;
         if reveal_search || switched {
@@ -1216,9 +1229,19 @@ impl Launcher {
         cx.notify();
     }
 
+    fn clear_temporary_find(&mut self) {
+        self.search_back_to_detail = false;
+        self.search_query_before_temporary_find = None;
+    }
+
+    fn take_temporary_find_restore_query(&mut self) -> Option<String> {
+        self.search_back_to_detail = false;
+        self.search_query_before_temporary_find.take()
+    }
+
     fn focus_detail(&mut self, window: &mut Window) {
         if self.show_detail && is_narrow(window) {
-            self.search_back_to_detail = false;
+            self.clear_temporary_find();
             self.detail_focus.focus(window);
         }
     }
@@ -1445,6 +1468,7 @@ impl Launcher {
         self.personal = Some(id);
         self.review = false;
         self.show_detail = true;
+        self.clear_temporary_find();
         if !self.targets.contains_key(&id) {
             self.load_targets(id, cx);
         }
@@ -1511,7 +1535,7 @@ impl Launcher {
         self.fixture = id;
         self.review = true;
         self.show_detail = true;
-        self.search_back_to_detail = false;
+        self.clear_temporary_find();
         if changes_detail {
             self.begin_detail_settle();
         }
@@ -2595,6 +2619,16 @@ fn back_returns_to_detail(search_back_to_detail: bool, show_detail: bool, narrow
     search_back_to_detail && !show_detail && narrow
 }
 
+/// Captures the pre-Find query only when a keyboard search is starting from a
+/// compact detail pane. The saved query is restored when that temporary Find is
+/// dismissed with Back.
+fn temporary_find_saved_query(
+    entering_temporary_find: bool,
+    current_query: &str,
+) -> Option<String> {
+    entering_temporary_find.then(|| current_query.to_owned())
+}
+
 #[cfg(windows)]
 fn parent_file_dialog(dialog: rfd::AsyncFileDialog, window: &Window) -> rfd::AsyncFileDialog {
     use raw_window_handle::{
@@ -3002,6 +3036,36 @@ mod tests {
         assert!(!back_returns_to_detail(true, false, false));
         assert!(!back_returns_to_detail(true, true, true));
         assert!(!back_returns_to_detail(false, false, true));
+    }
+
+    #[test]
+    fn compact_temporary_find_back_restores_pre_find_query() {
+        assert_eq!(
+            temporary_find_saved_query(true, "fabric"),
+            Some("fabric".to_owned())
+        );
+        assert_eq!(temporary_find_saved_query(true, ""), Some(String::new()));
+        assert_eq!(temporary_find_saved_query(false, "sky"), None);
+
+        let saved = Some("fabric".to_owned());
+        assert_eq!(
+            back_returns_to_detail(true, false, true)
+                .then(|| saved.clone())
+                .flatten(),
+            Some("fabric".to_owned())
+        );
+        assert_eq!(
+            back_returns_to_detail(true, false, false)
+                .then(|| saved.clone())
+                .flatten(),
+            None
+        );
+        assert_eq!(
+            back_returns_to_detail(true, true, true)
+                .then(|| saved.clone())
+                .flatten(),
+            None
+        );
     }
 
     #[test]

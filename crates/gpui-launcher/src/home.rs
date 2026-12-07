@@ -1311,6 +1311,7 @@ impl Launcher {
             self.save_library_scroll();
         }
         self.surface = surface;
+        self.clear_temporary_find();
         // Leaving Home must retire an in-flight decode now, not on the next
         // paint. Returning Home starts the visible generation again.
         self.apply_home_playback_state(cx);
@@ -1348,7 +1349,7 @@ impl Launcher {
         self.fixture = entry.fixture;
         self.tab = entry.tab;
         self.show_detail = entry.show_detail;
-        self.search_back_to_detail = false;
+        self.clear_temporary_find();
         if entry.surface == Surface::Library {
             self.restore_library_scroll();
             if let Some(id) = self.personal
