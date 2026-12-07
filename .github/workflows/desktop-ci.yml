@@ -148,6 +148,28 @@ jobs:
           pkg-config --modversion gtk+-3.0 openssl dbus-1 \
             wayland-client xkbcommon xkbcommon-x11 xcb fontconfig vulkan
 
+      - name: Install the Linux x64 virtual-display accessibility runtime
+        if: matrix.platform == 'Linux x64'
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            at-spi2-core dbus-x11 fonts-dejavu-core gir1.2-atspi-2.0 \
+            libgl1-mesa-dri libx11-xcb1 libxcb-randr0 libxcb-render0 \
+            libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 \
+            libxcb-xkb1 libxkbcommon-x11-0 mesa-vulkan-drivers openbox \
+            python3-gi xauth xdotool xvfb
+          command -v Xvfb
+          command -v dbus-run-session
+          command -v openbox
+          command -v xdotool
+          test -x /usr/libexec/at-spi-bus-launcher
+          test -x /usr/libexec/at-spi2-registryd
+          lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -type f -name 'lvp_icd*.json' -print -quit)"
+          test -n "$lvp_icd"
+          printf 'Lavapipe ICD: %s\n' "$lvp_icd"
+          python3 -c 'import gi; gi.require_version("Atspi", "2.0"); from gi.repository import Atspi; print("AT-SPI bindings ready")'
+
       - name: Install the Rust toolchain
         run: |
           # static.rust-lang.org has intermittently failed DNS/connect lookups on
@@ -212,6 +234,120 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
           overwrite: true
+
+      - name: Smoke the Linux AT-SPI tree on a hosted virtual display
+        if: matrix.platform == 'Linux x64'
+        timeout-minutes: 15
+        env:
+          ATSPI_EVIDENCE: ${{ runner.temp }}/a11y-linux
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          GALLIUM_DRIVER: llvmpipe
+          MESA_LOADER_DRIVER_OVERRIDE: llvmpipe
+        run: |
+          set -euo pipefail
+          # Mirrors the documented Xvfb/Openbox/DBus/lavapipe check in
+          # docs/gpui-accessibility.md against the same disposable comparison
+          # library as the Windows UIA lane. This is virtual-display evidence,
+          # not physical-hardware accessibility qualification.
+          exe="$PWD/target/$CARGO_BUILD_TARGET/debug/carbon-desktop-gpui"
+          test -x "$exe"
+          evidence="$ATSPI_EVIDENCE"
+          private="$(mktemp -d)"
+          cleanup() { rm -rf -- "$private" "$evidence"; }
+          trap cleanup EXIT
+          mkdir -p "$evidence" "$private"/{home,runtime,tmp,config,cache,data}
+          chmod 700 "$private" "$private/runtime"
+          service_dir="$private/session-share/dbus-1/services"
+          mkdir -p "$service_dir"
+          printf '[D-BUS Service]\nName=org.a11y.Bus\nExec=/usr/libexec/at-spi-bus-launcher --a11y=1 --screen-reader=1\n' \
+            > "$service_dir/org.a11y.Bus.service"
+          lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -type f -name 'lvp_icd*.json' -print -quit)"
+          test -n "$lvp_icd"
+          export VK_ICD_FILENAMES="$lvp_icd"
+          export VK_DRIVER_FILES="$lvp_icd"
+          export HOME="$private/home"
+          export TMPDIR="$private/tmp"
+          export XDG_CONFIG_HOME="$private/config"
+          export XDG_CACHE_HOME="$private/cache"
+          export XDG_DATA_HOME="$private/data"
+          export XDG_RUNTIME_DIR="$private/runtime"
+          export XDG_DATA_DIRS="$private/session-share:/usr/local/share:/usr/share"
+          export XDG_CURRENT_DESKTOP=XFCE
+          export GDK_BACKEND=x11
+          export GSETTINGS_BACKEND=memory
+          export GTK_A11Y=atspi
+          unset NO_AT_BRIDGE
+
+          status=0
+          timeout --signal=TERM --kill-after=10 300 \
+            xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp -noreset' \
+            dbus-run-session -- bash -c '
+              set -euo pipefail
+              openbox --sm-disable >/dev/null 2>&1 &
+              wm=$!
+              trap "kill $wm 2>/dev/null || true" EXIT
+              sleep 1
+              kill -0 "$wm"
+              python3 scripts/check-gpui-atspi.py "$1" "$2" --activate-x11
+            ' bash "$exe" "$evidence" > "$evidence/session.log" 2>&1 || status=$?
+
+          # Keep only a sanitized, bounded tail in the job log. Raw fixture
+          # logs are never uploaded or retained as an artifact.
+          report="$evidence/report.txt"
+          if python3 - "$evidence" "$status" > "$report" 2>&1 <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          status = int(sys.argv[2])
+
+
+          def tail(path, lines=80, limit=128 * 1024):
+              if not path.is_file():
+                  return f"{path.name} was not produced."
+              with path.open("rb") as handle:
+                  handle.seek(0, os.SEEK_END)
+                  size = handle.tell()
+                  handle.seek(max(0, size - limit))
+                  data = handle.read()
+              text = data.decode("utf-8", errors="replace")
+              text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+              for value, label in (
+                  (os.environ.get("RUNNER_TEMP", ""), "<runner-temp>"),
+                  (os.environ.get("GITHUB_WORKSPACE", ""), "<workspace>"),
+                  (os.environ.get("HOME", ""), "<home>"),
+              ):
+                  if value:
+                      text = text.replace(value, label)
+              text = re.sub(r"/home/[^/\s\"']+", "<home>", text)
+              text = re.sub(r"carbon-atspi-fixture-[A-Za-z0-9_.-]+",
+                            "carbon-atspi-fixture-<redacted>", text)
+              text = re.sub(r"carbon-gpui-review-[A-Za-z0-9_.-]+",
+                            "carbon-gpui-review-<redacted>", text)
+              text = re.sub(r"/tmp/tmp\.[A-Za-z0-9_.-]+", "/tmp/<redacted>", text)
+              text = re.sub(r"/tmp/dbus-[A-Za-z0-9_.-]+", "/tmp/dbus-<redacted>", text)
+              text = re.sub(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b", "<redacted-token>", text)
+              text = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "<redacted-token>", text)
+              return "\n".join(text.splitlines()[-lines:])
+
+
+          print(f"Linux AT-SPI smoke exit status: {status}")
+          print("::group::Sanitized GPUI AT-SPI session log (tail)")
+          print(tail(root / "session.log"))
+          print("::endgroup::")
+          if status:
+              print("::group::Sanitized GPUI app log (tail)")
+              print(tail(root / "linux-app.log"))
+              print("::endgroup::")
+          PY
+          then
+            cat "$report"
+          else
+            echo "::warning::Could not sanitize the Linux accessibility diagnostics."
+          fi
+          exit "$status"
 
       - name: Test the locked Rust workspace
         run: cargo test --locked --workspace
