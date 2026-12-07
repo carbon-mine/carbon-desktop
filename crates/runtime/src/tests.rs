@@ -965,3 +965,168 @@ fn presence_observation_accepts_a_same_length_corrupt_archive_until_verification
         RuntimeStatus::RepairNeeded { .. }
     ));
 }
+
+fn pinned_spec(bytes: &[u8], format: Format) -> &'static Artifact {
+    Box::leak(Box::new(spec(bytes, format)))
+}
+
+const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[test]
+fn inventory_of_an_absent_or_empty_root_creates_nothing() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let pins = [(17, pinned_spec(b"pin witness", Format::Zip))];
+
+    assert!(inventory::inventory_with(&root, &pins).unwrap().is_empty());
+    assert!(!root.exists());
+
+    fs::create_dir(&root).unwrap();
+    assert!(inventory::inventory_with(&root, &pins).unwrap().is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn inventory_lists_two_generations_for_one_major_and_marks_only_the_pin_ready() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let old_bytes = fixture_zip(&[("marker/old", b"old pin witness")]);
+    let new_bytes = fixture_zip(&[("marker/new", b"new pin witness")]);
+    let old = pinned_spec(&old_bytes, Format::Zip);
+    let new = pinned_spec(&new_bytes, Format::Zip);
+    assert_ne!(old.sha256, new.sha256);
+    install(&root, &old_bytes, old);
+    install(&root, &new_bytes, new);
+
+    let rows = inventory::inventory_with(&root, &[(17, new)]).unwrap();
+    assert_eq!(rows.len(), 2);
+
+    let current = rows
+        .iter()
+        .find(|generation| generation.archive_sha256 == new.sha256)
+        .unwrap();
+    assert_eq!(current.major, 17);
+    assert_eq!(current.release, Some(RELEASE));
+    assert_eq!(current.archive_bytes, new_bytes.len() as u64);
+    assert_eq!(current.state, GenerationState::Ready);
+    assert_eq!(current.generation_dir, root.join(cache_name(17, new)));
+
+    let stale = rows
+        .iter()
+        .find(|generation| generation.archive_sha256 == old.sha256)
+        .unwrap();
+    assert_eq!(stale.release, None);
+    assert_eq!(stale.archive_bytes, old_bytes.len() as u64);
+    assert_eq!(stale.state, GenerationState::Unverified);
+
+    // An older generation cannot be leased by this build, even though its
+    // files are present.
+    assert!(matches!(
+        inventory::verify_with(&root, stale, new).unwrap(),
+        RuntimeStatus::RepairNeeded { .. }
+    ));
+}
+
+#[test]
+fn inventory_ignores_foreign_malformed_and_unsupported_names() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    fs::create_dir(&root).unwrap();
+    let digest = "a".repeat(64);
+    for name in [
+        "java-".to_owned(),
+        "java-17".to_owned(),
+        "java-17-not-a-digest".to_owned(),
+        format!("java-99-{digest}"),
+        format!("java-017-{digest}"),
+        format!("java-17-{}", "A".repeat(64)),
+        format!("jdk-17-{digest}"),
+        ".stage-java-17-abcdefghijkl".to_owned(),
+    ] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let pins = [(17, pinned_spec(b"pin witness", Format::Zip))];
+    assert!(inventory::inventory_with(&root, &pins).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn inventory_refuses_a_linked_generation_without_following_it() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(format!("java-17-{DIGEST_A}"))).unwrap();
+    let pins = [(17, pinned_spec(b"pin witness", Format::TarGz))];
+    assert!(matches!(
+        inventory::inventory_with(&root, &pins),
+        Err(RuntimeError::UnsafeStorage)
+    ));
+}
+
+#[test]
+fn inventory_reports_missing_parts_as_repair_needed() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let bytes = fixture_zip(&[]);
+    let pinned = pinned_spec(&bytes, Format::Zip);
+    let home = install(&root, &bytes, pinned)
+        .java_home()
+        .unwrap()
+        .to_path_buf();
+    fs::remove_file(home.join(pinned.executable())).unwrap();
+
+    let rows = inventory::inventory_with(&root, &[(17, pinned)]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, GenerationState::RepairNeeded);
+    assert_eq!(rows[0].archive_bytes, bytes.len() as u64);
+}
+
+#[test]
+fn verify_rehashes_the_pinned_generation_and_rejects_same_length_corruption() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let bytes = fixture_zip(&[]);
+    let pinned = pinned_spec(&bytes, Format::Zip);
+    install(&root, &bytes, pinned);
+
+    let rows = inventory::inventory_with(&root, &[(17, pinned)]).unwrap();
+    assert_eq!(rows[0].state, GenerationState::Ready);
+    assert!(matches!(
+        inventory::verify_with(&root, &rows[0], pinned).unwrap(),
+        RuntimeStatus::Ready { .. }
+    ));
+
+    let archive = root.join(cache_name(17, pinned)).join("source.archive");
+    let mut corrupt = fs::read(&archive).unwrap();
+    corrupt[0] ^= 0xff;
+    fs::write(&archive, corrupt).unwrap();
+
+    // The cheap inventory path still sees the expected length.
+    let rows = inventory::inventory_with(&root, &[(17, pinned)]).unwrap();
+    assert_eq!(rows[0].state, GenerationState::Ready);
+    assert!(matches!(
+        inventory::verify_with(&root, &rows[0], pinned).unwrap(),
+        RuntimeStatus::RepairNeeded { .. }
+    ));
+}
+
+#[test]
+fn verify_reports_unsupported_majors_without_touching_storage() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let generation = Generation {
+        major: 9,
+        release: None,
+        archive_sha256: DIGEST_A.to_owned(),
+        archive_bytes: 0,
+        state: GenerationState::Unverified,
+        generation_dir: root.join(format!("java-9-{DIGEST_A}")),
+    };
+    assert!(matches!(
+        verify(&root, &generation).unwrap(),
+        RuntimeStatus::Unsupported { major: 9 }
+    ));
+    assert!(!root.exists());
+}
