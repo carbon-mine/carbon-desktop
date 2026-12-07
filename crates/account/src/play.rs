@@ -259,6 +259,15 @@ impl NetworkEvidence {
         }
     }
 
+    /// Fail-closed review of an inconclusive boundary probe.
+    ///
+    /// Launch composers call this until the approved probe producer exists. It
+    /// can never turn an unreviewed observation into positive evidence, so a
+    /// host that cannot prove its boundary still refuses the launch.
+    pub fn review_inconclusive() -> Result<Self, PlayBlocker> {
+        Self::review(NetworkObservation::Unverified)
+    }
+
     /// Whether this evidence proves egress was denied at a reviewed boundary.
     #[cfg_attr(not(test), allow(dead_code))] // consumed by the 21.3 probe producer
     pub fn is_egress_denied(&self) -> bool {
@@ -378,8 +387,9 @@ impl Installation {
 #[cfg(any(test, feature = "dev-simulation"))]
 #[cfg_attr(not(test), allow(dead_code))]
 impl ActivationEvidence {
-    /// Synthetic evidence for tests and the developer simulation only.
-    pub(crate) fn fixture(instance: Uuid, activation_digest: [u8; 32]) -> Self {
+    /// Synthetic evidence for tests and marked developer roots only. A
+    /// dev-simulation build never authorizes a protected launch on its own.
+    pub fn fixture(instance: Uuid, activation_digest: [u8; 32]) -> Self {
         Self::from_verified(instance, activation_digest, [12; 32], [13; 32])
     }
 }
@@ -387,12 +397,12 @@ impl ActivationEvidence {
 #[cfg(any(test, feature = "dev-simulation"))]
 #[cfg_attr(not(test), allow(dead_code))]
 impl SavesEvidence {
-    /// Synthetic reviewed saves for tests and the developer simulation only.
-    pub(crate) fn fixture(instance: Uuid, not_symlink: bool, writable: bool) -> Self {
+    /// Synthetic reviewed saves for tests and marked developer roots only.
+    pub fn fixture(instance: Uuid, not_symlink: bool, writable: bool) -> Self {
         Self::fixture_with_owner(instance, 1000, not_symlink, writable)
     }
 
-    pub(crate) fn fixture_with_owner(
+    pub fn fixture_with_owner(
         instance: Uuid,
         owner: u32,
         not_symlink: bool,
@@ -405,8 +415,8 @@ impl SavesEvidence {
 #[cfg(any(test, feature = "dev-simulation"))]
 #[cfg_attr(not(test), allow(dead_code))]
 impl NetworkEvidence {
-    /// Synthetic offline evidence for tests and the developer simulation only.
-    pub(crate) fn fixture_offline(boundary: [u8; 32], probe_digest: [u8; 32]) -> Self {
+    /// Synthetic offline evidence for tests and marked developer roots only.
+    pub fn fixture_offline(boundary: [u8; 32], probe_digest: [u8; 32]) -> Self {
         Self::review(NetworkObservation::EgressDenied {
             boundary,
             probe_digest,
@@ -414,7 +424,7 @@ impl NetworkEvidence {
         .expect("synthetic egress evidence must be positive")
     }
 
-    pub(crate) fn fixture_online(registration: Uuid, scope_digest: [u8; 32]) -> Self {
+    pub fn fixture_online(registration: Uuid, scope_digest: [u8; 32]) -> Self {
         Self::review(NetworkObservation::ProviderScoped {
             registration,
             scope_digest,
@@ -513,6 +523,30 @@ impl LaunchDecision {
     pub fn installation_digest(&self) -> [u8; 32] {
         digest_installation(self.binding.installation)
     }
+}
+
+/// The account-owned admission boundary a launch composer calls.
+///
+/// [`Accounts`](crate::desktop::Accounts) is the production authority. It keeps
+/// the simulation gate and its own state lock; a caller outside this crate can
+/// only obtain a decision and start a process through these two calls.
+pub trait LaunchAuthority {
+    /// Requests a process-local typed decision for one play mode and the
+    /// reviewed installation this process holds.
+    fn prepare_launch(
+        &self,
+        mode: PlayMode,
+        installation: Option<&Installation>,
+    ) -> Result<LaunchDecision, PlayBlocker>;
+
+    /// Runs the final bounded native spawn admission. Keep blocking waits,
+    /// downloads, reentrant account calls and IPC outside `start`.
+    fn with_launch_authority<T>(
+        &self,
+        decision: LaunchDecision,
+        installation: Option<&Installation>,
+        start: impl FnOnce() -> T,
+    ) -> Result<T, PlayBlocker>;
 }
 
 fn digest_installation(installation: Installation) -> [u8; 32] {
@@ -751,6 +785,188 @@ pub(super) fn admit<T>(
         return Err(LaunchStateChanged);
     }
     Ok(start())
+}
+
+/// Loopback admission authority for tests and marked developer roots.
+///
+/// It issues real decisions through [`issue`] and admits them through [`admit`],
+/// so a composer under test exercises the same revision, expiry and recheck
+/// rules as the desktop authority. It never authorizes Minecraft or a protected
+/// launch on its own: it only exists when `dev-simulation` is enabled.
+#[cfg(any(test, feature = "dev-simulation"))]
+#[derive(Clone)]
+pub struct FixtureAuthority {
+    inner: Arc<FixtureAuthorityInner>,
+}
+
+#[cfg(any(test, feature = "dev-simulation"))]
+struct FixtureAuthorityInner {
+    owner: Arc<()>,
+    registration: Uuid,
+    state: std::sync::Mutex<FixtureAuthorityState>,
+    after_prepare: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+#[cfg(any(test, feature = "dev-simulation"))]
+#[derive(Clone, Copy)]
+struct FixtureAuthorityState {
+    profile: Option<Uuid>,
+    revision: u64,
+    pending: bool,
+    removal_pending: bool,
+    clock: Clock,
+}
+
+#[cfg(any(test, feature = "dev-simulation"))]
+impl FixtureAuthority {
+    /// A synthetic authority holding one selected, verified account.
+    pub fn new(profile: Uuid, registration: Uuid) -> Self {
+        Self {
+            inner: Arc::new(FixtureAuthorityInner {
+                owner: Arc::new(()),
+                registration,
+                state: std::sync::Mutex::new(FixtureAuthorityState {
+                    profile: Some(profile),
+                    revision: 1,
+                    pending: false,
+                    removal_pending: false,
+                    clock: Clock {
+                        wall: SystemTime::UNIX_EPOCH
+                            + std::time::Duration::from_secs(1_700_000_000),
+                        monotonic: Instant::now(),
+                    },
+                }),
+                after_prepare: std::sync::Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Selects another account, as a completed switch would.
+    pub fn switch(&self, profile: Uuid) {
+        let mut state = self.state();
+        state.profile = Some(profile);
+        state.revision += 1;
+    }
+
+    /// Signs the selected account out and rotates the revision.
+    pub fn sign_out(&self) {
+        let mut state = self.state();
+        state.profile = None;
+        state.revision += 1;
+    }
+
+    /// Rotates the revision, as a finished refresh would.
+    pub fn refresh(&self) {
+        self.state().revision += 1;
+    }
+
+    /// Marks a removal in progress; the selection stops being admissible.
+    pub fn remove(&self) {
+        let mut state = self.state();
+        state.removal_pending = true;
+        state.revision += 1;
+    }
+
+    /// Marks an account change in progress without rotating the revision.
+    pub fn begin_change(&self) {
+        self.state().pending = true;
+    }
+
+    /// Advances both clocks by `seconds`.
+    pub fn advance(&self, seconds: u64) {
+        let mut state = self.state();
+        state.clock.wall += std::time::Duration::from_secs(seconds);
+        state.clock.monotonic += std::time::Duration::from_secs(seconds);
+    }
+
+    /// Runs `hook` once after the next decision is issued, before admission.
+    /// Use it to model state that changes between a decision and a spawn.
+    pub fn after_prepare(&self, hook: impl Fn() + Send + 'static) {
+        *self
+            .inner
+            .after_prepare
+            .lock()
+            .expect("fixture authority hook") = Some(Box::new(hook));
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FixtureAuthorityState> {
+        self.inner.state.lock().expect("fixture authority state")
+    }
+
+    fn selection(&self, state: &FixtureAuthorityState) -> Selection<'_> {
+        Selection {
+            owner: &self.inner.owner,
+            revision: state.revision,
+            registration: Some(self.inner.registration),
+            profile: state.profile,
+            online_verified: true,
+            entitlement_denied: false,
+            pending: state.pending,
+            removal_pending: state.removal_pending,
+        }
+    }
+
+    fn evidence(&self, selection: &Selection<'_>, mode: PlayMode, now: Clock) -> Evidence {
+        let lifetime = std::time::Duration::from_secs(100);
+        Evidence {
+            issuer_session: Arc::downgrade(&self.inner.owner),
+            profile: selection.profile.unwrap_or_default(),
+            registration: selection.registration.unwrap_or_default(),
+            mode,
+            policy_digest: [0x17; 32],
+            observed: now,
+            expires_wall: now.wall + lifetime,
+            expires_monotonic: now.monotonic + lifetime,
+            subscription_ends: None,
+            multiplayer_permitted: true,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "dev-simulation"))]
+impl LaunchAuthority for FixtureAuthority {
+    fn prepare_launch(
+        &self,
+        mode: PlayMode,
+        installation: Option<&Installation>,
+    ) -> Result<LaunchDecision, PlayBlocker> {
+        let (selection, now) = {
+            let state = self.state();
+            (self.selection(&state), state.clock)
+        };
+        let evidence = self.evidence(&selection, mode, now);
+        let decision = issue(selection, mode, installation.copied(), Some(&evidence), now)?;
+        let hook = self
+            .inner
+            .after_prepare
+            .lock()
+            .expect("fixture authority hook")
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(decision)
+    }
+
+    fn with_launch_authority<T>(
+        &self,
+        decision: LaunchDecision,
+        installation: Option<&Installation>,
+        start: impl FnOnce() -> T,
+    ) -> Result<T, PlayBlocker> {
+        let (selection, now) = {
+            let state = self.state();
+            (self.selection(&state), state.clock)
+        };
+        admit(decision, selection, installation.copied(), self, now, start)
+    }
+}
+
+#[cfg(any(test, feature = "dev-simulation"))]
+impl PolicySource for FixtureAuthority {
+    fn attest(&self, selection: &Selection<'_>, mode: PlayMode) -> Result<Evidence, PlayBlocker> {
+        Ok(self.evidence(selection, mode, self.state().clock))
+    }
 }
 
 #[cfg(all(test, feature = "dev-simulation"))]

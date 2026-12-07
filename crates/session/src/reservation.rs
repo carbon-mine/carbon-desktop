@@ -536,6 +536,21 @@ impl Reservation {
         self.network
     }
 
+    /// Whether the protected-state lease proves exclusive ownership of this
+    /// exact instance. Only the platform verifier may answer `true`.
+    pub fn private_saves_verified(&self) -> bool {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            self.lease
+                .as_ref()
+                .is_some_and(|lease| lease.verify_instance(self.instance).is_ok())
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
     /// Release the claim without spawning or publishing anything.
     pub fn cancel(self) {}
 
