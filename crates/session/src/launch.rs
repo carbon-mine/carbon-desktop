@@ -1,0 +1,1005 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The typed handoff between planning and a production runner.
+//!
+//! [`LaunchSpec`] is the executable, pre-tokenized argument vector, working
+//! directory, closed environment and scoped grants a production runner needs.
+//! It carries no account identity, token value or UI text, and it is never
+//! rebuilt from a command string. Every field is validated here, before a run
+//! is admitted, so a malformed launch is refused instead of repaired.
+//!
+//! This module is a seam, not a spawn: [`LaunchSpec::command`] returns a
+//! [`std::process::Command`] built from the stored tokens, but this crate does
+//! not start a process until the Windows backend consumes it. The fixture path
+//! remains the only path that currently launches anything.
+//!
+//! Off Windows the value still builds and validates, so planning and adapter
+//! tests can construct and inspect it on every host.
+
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::{OsStr, OsString},
+    fmt, fs,
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
+
+/// The only environment keys a launch may set. Execution starts from
+/// `env_clear()` and sets exactly these; anything else is absent from the child.
+const ENVIRONMENT_ALLOWLIST: [&str; 14] = [
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "PATH",
+    "JAVA_HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOME",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// Keys that must never reach a child, even if the allowlist grows later.
+/// The allowlist already excludes them; naming them keeps the refusal explicit.
+const DENIED_ENVIRONMENT_KEYS: [&str; 13] = [
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "CLASSPATH",
+    "MODULE_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+];
+
+/// Internal, loader and allocation markers are refused by family, so a new
+/// marker cannot become a way to influence a child.
+const DENIED_ENVIRONMENT_PREFIXES: [&str; 3] = ["CARBON_", "DYLD_", "MALLOC_"];
+
+/// Allowlisted keys whose value is a host path and must therefore be absolute.
+const ABSOLUTE_ENVIRONMENT_KEYS: [&str; 10] = [
+    "SystemRoot",
+    "windir",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "JAVA_HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOME",
+];
+
+/// Why a launch was refused before admission. The categories match the
+/// `PreparedLaunch` refusal taxonomy; the message is fixed and never
+/// interpolates a path or an OS error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchSpecError {
+    /// The argument vector is empty or contains an empty or control-bearing token.
+    Token,
+    /// The executable is not an absolute, regular, non-linked file.
+    Executable,
+    /// The working directory is not an absolute, existing, non-linked directory.
+    WorkingDirectory,
+    /// The environment contains a key or value outside the allowlist.
+    Environment,
+    /// A grant root is missing, duplicated, overlapping or the filesystem root.
+    Grant,
+}
+
+impl LaunchSpecError {
+    /// The stable, hyphenated code safe to log and paste into a support bundle.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Token => "PREPARED-TOKEN-UNRESOLVED",
+            Self::Executable => "PREPARED-EXECUTABLE-UNSAFE",
+            Self::WorkingDirectory => "PREPARED-WORKDIR-UNSAFE",
+            Self::Environment => "PREPARED-ENV-REJECTED",
+            Self::Grant => "PREPARED-GRANT-REJECTED",
+        }
+    }
+
+    /// The fixed, redacted message shown to a caller.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Token => "The launch is incomplete.",
+            Self::Executable => "The Java runtime is not usable.",
+            Self::WorkingDirectory => "The game directory is not usable.",
+            Self::Environment => "The launch environment is not permitted.",
+            Self::Grant => "The launch asked for access it does not have.",
+        }
+    }
+}
+
+impl fmt::Display for LaunchSpecError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for LaunchSpecError {}
+
+/// One already-split argument. A token is moved to the child as one argument;
+/// it is never joined into a command string, quoted by us or split again.
+///
+/// Empty tokens and tokens containing control characters (including NUL) are
+/// refused. Everything else, including spaces, quotes, `%VAR%`, `&` and
+/// non-ASCII text, is preserved byte for byte.
+pub struct LaunchArg(OsString);
+
+impl LaunchArg {
+    /// Accept one already-split token, refusing an empty or control-bearing one.
+    pub fn new(value: impl Into<OsString>) -> Result<Self, LaunchSpecError> {
+        let value = value.into();
+        if value.is_empty() || value.to_string_lossy().chars().any(char::is_control) {
+            return Err(LaunchSpecError::Token);
+        }
+        Ok(Self(value))
+    }
+
+    /// The token exactly as it will be passed to the child.
+    pub fn as_os_str(&self) -> &OsStr {
+        &self.0
+    }
+}
+
+impl fmt::Debug for LaunchArg {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LaunchArg(..)")
+    }
+}
+
+/// The closed environment for one launch. Keys are canonical allowlist names,
+/// unique without regard to ASCII case, and sorted. Values are held only to be
+/// handed to the child: [`fmt::Debug`] prints keys, never values.
+pub struct LaunchEnvironment {
+    entries: BTreeMap<&'static str, OsString>,
+}
+
+impl LaunchEnvironment {
+    /// Accept only allowlisted keys, one entry per key, with safe values.
+    pub fn new<I, K, V>(variables: I) -> Result<Self, LaunchSpecError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        let mut entries = BTreeMap::new();
+        for (key, value) in variables {
+            let key = canonical_environment_key(&key.into())?;
+            let value = value.into();
+            if !environment_value_is_safe(&value) {
+                return Err(LaunchSpecError::Environment);
+            }
+            if key == "PATH" {
+                validate_path_value(&value)?;
+            }
+            if ABSOLUTE_ENVIRONMENT_KEYS.contains(&key) && !Path::new(&value).is_absolute() {
+                return Err(LaunchSpecError::Environment);
+            }
+            if entries.insert(key, value).is_some() {
+                return Err(LaunchSpecError::Environment);
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    /// The canonical allowlist keys this launch will set, sorted.
+    pub fn keys(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.entries.keys().copied()
+    }
+
+    /// One value by allowlist key, matched without regard to ASCII case.
+    pub fn get(&self, key: &str) -> Option<&OsStr> {
+        let key = canonical_environment_key(OsStr::new(key)).ok()?;
+        self.entries.get(key).map(OsString::as_os_str)
+    }
+}
+
+impl fmt::Debug for LaunchEnvironment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.keys().collect();
+        formatter
+            .debug_struct("LaunchEnvironment")
+            .field("keys", &keys)
+            .finish()
+    }
+}
+
+/// Enumerated read and write roots for one launch. Every root is canonical,
+/// disjoint from the other side and never the filesystem root. A grant is a
+/// root, not a glob: a root that contains another grant is refused.
+pub struct LaunchGrants {
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+}
+
+impl LaunchGrants {
+    /// Canonicalize, de-duplicate and make the two sides disjoint. At least one
+    /// root is required on each side.
+    pub fn new(
+        read: impl IntoIterator<Item = PathBuf>,
+        write: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<Self, LaunchSpecError> {
+        let read = canonical_grant_roots(read)?;
+        let write = canonical_grant_roots(write)?;
+        for readable in &read {
+            for writable in &write {
+                if readable.starts_with(writable) || writable.starts_with(readable) {
+                    return Err(LaunchSpecError::Grant);
+                }
+            }
+        }
+        Ok(Self { read, write })
+    }
+
+    /// The canonical read roots, in input order.
+    pub fn read(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    /// The canonical write roots, in input order.
+    pub fn write(&self) -> &[PathBuf] {
+        &self.write
+    }
+}
+
+impl fmt::Debug for LaunchGrants {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LaunchGrants")
+            .field("read", &self.read.len())
+            .field("write", &self.write.len())
+            .finish()
+    }
+}
+
+/// A validated launch handoff. Construction is the only way to build one; a
+/// value that exists has already passed every check below. It is not `Clone`,
+/// not serializable and has no `Default`.
+pub struct LaunchSpec {
+    executable: PathBuf,
+    argv: Vec<LaunchArg>,
+    working_directory: PathBuf,
+    environment: LaunchEnvironment,
+    grants: LaunchGrants,
+}
+
+impl LaunchSpec {
+    /// Validate and assemble one launch.
+    ///
+    /// The executable must be an absolute regular file inside a read grant and
+    /// outside every write grant. The working directory must be an absolute
+    /// existing directory inside a write grant. The argument vector must be
+    /// non-empty and every token already split.
+    pub fn new(
+        executable: PathBuf,
+        argv: Vec<LaunchArg>,
+        working_directory: PathBuf,
+        environment: LaunchEnvironment,
+        grants: LaunchGrants,
+    ) -> Result<Self, LaunchSpecError> {
+        if argv.is_empty() {
+            return Err(LaunchSpecError::Token);
+        }
+        let executable = canonical_file(&executable)?;
+        if !grants.read.iter().any(|root| executable.starts_with(root))
+            || grants.write.iter().any(|root| executable.starts_with(root))
+        {
+            return Err(LaunchSpecError::Executable);
+        }
+        let working_directory =
+            canonical_directory(&working_directory, LaunchSpecError::WorkingDirectory)?;
+        if !grants
+            .write
+            .iter()
+            .any(|root| working_directory.starts_with(root))
+        {
+            return Err(LaunchSpecError::WorkingDirectory);
+        }
+        Ok(Self {
+            executable,
+            argv,
+            working_directory,
+            environment,
+            grants,
+        })
+    }
+
+    /// The canonical executable inside the read grants.
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    /// The token vector, in order. The program is not included.
+    pub fn argv(&self) -> &[LaunchArg] {
+        &self.argv
+    }
+
+    /// The canonical working directory inside the write grants.
+    pub fn working_directory(&self) -> &Path {
+        &self.working_directory
+    }
+
+    /// The closed environment, values included.
+    pub fn environment(&self) -> &LaunchEnvironment {
+        &self.environment
+    }
+
+    /// The scoped read and write roots.
+    pub fn grants(&self) -> &LaunchGrants {
+        &self.grants
+    }
+
+    /// Build the command this launch describes.
+    ///
+    /// The program is the validated executable, each [`LaunchArg`] is appended
+    /// as its own argument, and the child starts from a cleared environment
+    /// containing exactly the allowlisted keys. No shell is involved and the
+    /// arguments are never joined into one string.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.executable);
+        command.args(self.argv.iter().map(LaunchArg::as_os_str));
+        command.current_dir(&self.working_directory);
+        command.env_clear();
+        for (key, value) in &self.environment.entries {
+            command.env(*key, value);
+        }
+        command
+    }
+}
+
+impl fmt::Debug for LaunchSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LaunchSpec")
+            .field("executable", &"<redacted>")
+            .field("argv", &self.argv.len())
+            .field("working_directory", &"<redacted>")
+            .field("environment", &self.environment)
+            .field("grants", &self.grants)
+            .finish()
+    }
+}
+
+fn canonical_environment_key(key: &OsStr) -> Result<&'static str, LaunchSpecError> {
+    let key = key.to_str().ok_or(LaunchSpecError::Environment)?;
+    if !key_is_identifier(key) || denied_environment_key(key) {
+        return Err(LaunchSpecError::Environment);
+    }
+    ENVIRONMENT_ALLOWLIST
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(key))
+        .ok_or(LaunchSpecError::Environment)
+}
+
+fn key_is_identifier(key: &str) -> bool {
+    if key.is_empty() || key.len() > 64 || !key.is_ascii() {
+        return false;
+    }
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn denied_environment_key(key: &str) -> bool {
+    DENIED_ENVIRONMENT_KEYS
+        .iter()
+        .any(|denied| denied.eq_ignore_ascii_case(key))
+        || DENIED_ENVIRONMENT_PREFIXES.iter().any(|prefix| {
+            key.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+}
+
+fn environment_value_is_safe(value: &OsStr) -> bool {
+    !value.is_empty() && !value.to_string_lossy().chars().any(char::is_control)
+}
+
+/// A `PATH` value is a list of absolute directories only. An empty or relative
+/// entry would add the working directory, or an attacker-chosen one, to the
+/// child's search path, so both are refused.
+fn validate_path_value(value: &OsStr) -> Result<(), LaunchSpecError> {
+    let mut entries = 0usize;
+    for entry in env::split_paths(value) {
+        entries += 1;
+        if !entry.is_absolute() || has_traversal(&entry) || is_filesystem_root(&entry) {
+            return Err(LaunchSpecError::Environment);
+        }
+    }
+    if entries == 0 {
+        return Err(LaunchSpecError::Environment);
+    }
+    Ok(())
+}
+
+fn canonical_file(path: &Path) -> Result<PathBuf, LaunchSpecError> {
+    if !path.is_absolute() || has_traversal(path) {
+        return Err(LaunchSpecError::Executable);
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|_| LaunchSpecError::Executable)?;
+    if !metadata.is_file() || is_link_like(&metadata) {
+        return Err(LaunchSpecError::Executable);
+    }
+    fs::canonicalize(path).map_err(|_| LaunchSpecError::Executable)
+}
+
+fn canonical_directory(path: &Path, error: LaunchSpecError) -> Result<PathBuf, LaunchSpecError> {
+    if !path.is_absolute() || has_traversal(path) {
+        return Err(error);
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|_| error)?;
+    if !metadata.is_dir() || is_link_like(&metadata) {
+        return Err(error);
+    }
+    let canonical = fs::canonicalize(path).map_err(|_| error)?;
+    if is_filesystem_root(&canonical) {
+        return Err(error);
+    }
+    Ok(canonical)
+}
+
+fn canonical_grant_roots(
+    roots: impl IntoIterator<Item = PathBuf>,
+) -> Result<Vec<PathBuf>, LaunchSpecError> {
+    let mut canonical = Vec::new();
+    for root in roots {
+        let root = canonical_directory(&root, LaunchSpecError::Grant)?;
+        if canonical.iter().any(|existing| existing == &root) {
+            return Err(LaunchSpecError::Grant);
+        }
+        canonical.push(root);
+    }
+    if canonical.is_empty() {
+        return Err(LaunchSpecError::Grant);
+    }
+    Ok(canonical)
+}
+
+fn has_traversal(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+}
+
+fn is_filesystem_root(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// A symlink or another reparse point can redirect a grant or an executable
+/// after validation, so neither is accepted as a root or as the executable.
+fn is_link_like(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> tempfile::TempDir {
+        // A host temp path can enter through an alias, such as `/var` on macOS.
+        let parent = env::temp_dir().canonicalize().unwrap();
+        let root = tempfile::tempdir_in(parent).unwrap();
+        fs::create_dir_all(root.path().join("runtime").join("bin")).unwrap();
+        fs::create_dir_all(root.path().join("instance").join("game")).unwrap();
+        fs::write(
+            root.path().join("runtime").join("bin").join("java.exe"),
+            b"fixture",
+        )
+        .unwrap();
+        root
+    }
+
+    fn executable(root: &Path) -> PathBuf {
+        root.join("runtime").join("bin").join("java.exe")
+    }
+
+    fn working_directory(root: &Path) -> PathBuf {
+        root.join("instance").join("game")
+    }
+
+    fn environment(root: &Path) -> LaunchEnvironment {
+        let path = env::join_paths([
+            root.join("runtime").join("bin"),
+            root.join("windows").join("System32"),
+        ])
+        .unwrap();
+        LaunchEnvironment::new(vec![
+            (
+                OsString::from("SystemRoot"),
+                root.join("windows").into_os_string(),
+            ),
+            (OsString::from("PATH"), path),
+            (OsString::from("NUMBER_OF_PROCESSORS"), OsString::from("4")),
+        ])
+        .unwrap()
+    }
+
+    fn grants(root: &Path) -> LaunchGrants {
+        LaunchGrants::new([root.join("runtime")], [working_directory(root)]).unwrap()
+    }
+
+    fn spec(root: &Path) -> LaunchSpec {
+        LaunchSpec::new(
+            executable(root),
+            vec![
+                LaunchArg::new("-Xmx1G").unwrap(),
+                LaunchArg::new("net.minecraft.client.main.Main").unwrap(),
+                LaunchArg::new("a & calc.exe").unwrap(),
+            ],
+            working_directory(root),
+            environment(root),
+            grants(root),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_valid_spec_preserves_tokens_and_builds_a_shell_free_command() {
+        let root = fixture();
+        let spec = spec(root.path());
+        assert_eq!(spec.argv().len(), 3);
+        assert_eq!(
+            spec.argv()[2].as_os_str(),
+            OsStr::new("a & calc.exe"),
+            "a token with a shell metacharacter must stay one token"
+        );
+
+        let command = spec.command();
+        assert_eq!(command.get_program(), spec.executable().as_os_str());
+        assert_eq!(
+            command.get_current_dir(),
+            Some(spec.working_directory()),
+            "the child starts in the validated working directory"
+        );
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], OsStr::new("-Xmx1G"));
+        assert_eq!(args[1], OsStr::new("net.minecraft.client.main.Main"));
+        assert_eq!(args[2], OsStr::new("a & calc.exe"));
+
+        let entries: Vec<_> = command.get_envs().collect();
+        assert_eq!(entries.len(), spec.environment().keys().count());
+        for (key, value) in entries {
+            assert!(
+                spec.environment().get(key.to_str().unwrap()).is_some(),
+                "the command sets only allowlisted keys"
+            );
+            assert!(value.is_some());
+        }
+        assert!(command.get_envs().all(|(key, _)| !key
+            .to_string_lossy()
+            .eq_ignore_ascii_case("JAVA_TOOL_OPTIONS")));
+    }
+
+    #[test]
+    fn spaces_quotes_percent_and_non_ascii_survive_as_one_token() {
+        for token in [
+            "-Dname=two words",
+            "-Dvalue=\"quoted\"",
+            "-Dliteral=%PATH%",
+            "-Dunicode=\u{00e9}\u{4e16}",
+        ] {
+            let arg = LaunchArg::new(token).unwrap();
+            assert_eq!(arg.as_os_str(), OsStr::new(token));
+        }
+    }
+
+    #[test]
+    fn the_debug_view_never_reveals_tokens_values_or_paths() {
+        let root = fixture();
+        let secret = "s3cret-token-value";
+        let spec = LaunchSpec::new(
+            executable(root.path()),
+            vec![
+                LaunchArg::new("--accessToken").unwrap(),
+                LaunchArg::new(secret).unwrap(),
+            ],
+            working_directory(root.path()),
+            environment(root.path()),
+            grants(root.path()),
+        )
+        .unwrap();
+
+        let debug = format!("{spec:?}");
+        assert!(!debug.contains(secret));
+        assert!(!debug.contains("java.exe"));
+        let root_text = root.path().to_string_lossy().into_owned();
+        assert!(!debug.contains(&root_text));
+        assert!(!format!("{:?}", spec.argv()[1]).contains(secret));
+    }
+
+    #[test]
+    fn error_codes_match_the_refusal_taxonomy() {
+        assert_eq!(LaunchSpecError::Token.code(), "PREPARED-TOKEN-UNRESOLVED");
+        assert_eq!(
+            LaunchSpecError::Executable.code(),
+            "PREPARED-EXECUTABLE-UNSAFE"
+        );
+        assert_eq!(
+            LaunchSpecError::WorkingDirectory.code(),
+            "PREPARED-WORKDIR-UNSAFE"
+        );
+        assert_eq!(LaunchSpecError::Environment.code(), "PREPARED-ENV-REJECTED");
+        assert_eq!(LaunchSpecError::Grant.code(), "PREPARED-GRANT-REJECTED");
+        assert_eq!(
+            LaunchSpecError::Token.to_string(),
+            "The launch is incomplete."
+        );
+    }
+
+    #[test]
+    fn empty_argument_vectors_are_refused() {
+        let root = fixture();
+        assert_eq!(
+            LaunchSpec::new(
+                executable(root.path()),
+                Vec::new(),
+                working_directory(root.path()),
+                environment(root.path()),
+                grants(root.path()),
+            )
+            .unwrap_err(),
+            LaunchSpecError::Token
+        );
+    }
+
+    #[test]
+    fn empty_and_control_bearing_tokens_are_refused() {
+        assert_eq!(LaunchArg::new("").unwrap_err(), LaunchSpecError::Token);
+        assert_eq!(LaunchArg::new("a\0b").unwrap_err(), LaunchSpecError::Token);
+        assert_eq!(
+            LaunchArg::new("line\nbreak").unwrap_err(),
+            LaunchSpecError::Token
+        );
+        assert_eq!(
+            LaunchArg::new("bell\u{7}").unwrap_err(),
+            LaunchSpecError::Token
+        );
+    }
+
+    #[test]
+    fn relative_missing_and_traversing_executables_are_refused() {
+        let root = fixture();
+        let build = |path: PathBuf| {
+            LaunchSpec::new(
+                path,
+                vec![LaunchArg::new("-version").unwrap()],
+                working_directory(root.path()),
+                environment(root.path()),
+                grants(root.path()),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            build(PathBuf::from("runtime/bin/java.exe")),
+            LaunchSpecError::Executable
+        );
+        assert_eq!(
+            build(root.path().join("runtime").join("missing.exe")),
+            LaunchSpecError::Executable
+        );
+        assert_eq!(
+            build(root.path().join("runtime")),
+            LaunchSpecError::Executable
+        );
+        // Build the traversal from text: `PathBuf::push("..")` normalizes a
+        // verbatim Windows path in memory, which would hide the `..` entirely.
+        let traversal = PathBuf::from(format!(
+            "{}{sep}runtime{sep}..{sep}runtime{sep}bin{sep}java.exe",
+            root.path().display(),
+            sep = std::path::MAIN_SEPARATOR
+        ));
+        assert_eq!(build(traversal), LaunchSpecError::Executable);
+    }
+
+    #[test]
+    fn an_executable_outside_the_read_grants_is_refused() {
+        let root = fixture();
+        fs::create_dir_all(root.path().join("other")).unwrap();
+        let other = LaunchGrants::new(
+            [root.path().join("other")],
+            [working_directory(root.path())],
+        )
+        .unwrap();
+        assert_eq!(
+            LaunchSpec::new(
+                executable(root.path()),
+                vec![LaunchArg::new("-version").unwrap()],
+                working_directory(root.path()),
+                environment(root.path()),
+                other,
+            )
+            .unwrap_err(),
+            LaunchSpecError::Executable
+        );
+    }
+
+    #[test]
+    fn working_directory_rules_are_enforced() {
+        let root = fixture();
+        let build = |path: PathBuf| {
+            LaunchSpec::new(
+                executable(root.path()),
+                vec![LaunchArg::new("-version").unwrap()],
+                path,
+                environment(root.path()),
+                grants(root.path()),
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            build(PathBuf::from("instance/game")),
+            LaunchSpecError::WorkingDirectory
+        );
+        assert_eq!(
+            build(root.path().join("instance")),
+            LaunchSpecError::WorkingDirectory
+        );
+        assert_eq!(
+            build(executable(root.path())),
+            LaunchSpecError::WorkingDirectory
+        );
+
+        // A directory outside every write grant cannot host the child.
+        fs::create_dir_all(root.path().join("scratch")).unwrap();
+        let narrow =
+            LaunchGrants::new([root.path().join("runtime")], [root.path().join("scratch")])
+                .unwrap();
+        assert_eq!(
+            LaunchSpec::new(
+                executable(root.path()),
+                vec![LaunchArg::new("-version").unwrap()],
+                working_directory(root.path()),
+                environment(root.path()),
+                narrow,
+            )
+            .unwrap_err(),
+            LaunchSpecError::WorkingDirectory
+        );
+    }
+
+    #[test]
+    fn secret_proxy_loader_and_internal_environment_keys_are_refused() {
+        for key in [
+            "AWS_SECRET_ACCESS_KEY",
+            "JAVA_TOOL_OPTIONS",
+            "java_tool_options",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "CLASSPATH",
+            "MODULE_PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "ALL_PROXY",
+            "CARBON_SESSION_TOKEN",
+            "MALLOC_CONF",
+        ] {
+            assert_eq!(
+                LaunchEnvironment::new([(key, "value")]).unwrap_err(),
+                LaunchSpecError::Environment,
+                "{key} must not reach a child"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_keys_are_unique_without_regard_to_case() {
+        assert_eq!(
+            LaunchEnvironment::new([
+                ("SystemRoot", env::temp_dir()),
+                ("systemroot", env::temp_dir()),
+            ])
+            .unwrap_err(),
+            LaunchSpecError::Environment
+        );
+    }
+
+    #[test]
+    fn environment_keys_are_matched_without_regard_to_case() {
+        let environment = LaunchEnvironment::new([("systemroot", env::temp_dir())]).unwrap();
+        assert!(environment.get("SYSTEMROOT").is_some());
+        assert_eq!(environment.keys().collect::<Vec<_>>(), vec!["SystemRoot"]);
+    }
+
+    #[test]
+    fn environment_values_must_be_non_empty_and_control_free() {
+        assert_eq!(
+            LaunchEnvironment::new([("TEMP", "")]).unwrap_err(),
+            LaunchSpecError::Environment
+        );
+        assert_eq!(
+            LaunchEnvironment::new([("TEMP", "a\0b")]).unwrap_err(),
+            LaunchSpecError::Environment
+        );
+        assert_eq!(
+            LaunchEnvironment::new([("NUMBER_OF_PROCESSORS", "4\n")]).unwrap_err(),
+            LaunchSpecError::Environment
+        );
+    }
+
+    #[test]
+    fn host_path_values_must_be_absolute() {
+        assert_eq!(
+            LaunchEnvironment::new([("JAVA_HOME", "relative/java")]).unwrap_err(),
+            LaunchSpecError::Environment
+        );
+        // `SystemDrive` is the one allowlisted path-like key whose normal value
+        // (`C:`) is not absolute, so it is not held to this rule.
+        assert!(LaunchEnvironment::new([("SystemDrive", "C:")]).is_ok());
+    }
+
+    #[test]
+    fn path_values_reject_relative_empty_and_root_entries() {
+        let root = fixture();
+        assert_eq!(
+            LaunchEnvironment::new([("PATH", "relative/bin")]).unwrap_err(),
+            LaunchSpecError::Environment
+        );
+
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let empty_entry = format!("{}{separator}", root.path().display());
+        assert_eq!(
+            LaunchEnvironment::new([("PATH", empty_entry)]).unwrap_err(),
+            LaunchSpecError::Environment
+        );
+
+        assert_eq!(
+            LaunchEnvironment::new([("PATH", filesystem_root())]).unwrap_err(),
+            LaunchSpecError::Environment
+        );
+
+        let traversal = format!(
+            "{}{sep}..",
+            root.path().display(),
+            sep = std::path::MAIN_SEPARATOR
+        );
+        assert_eq!(
+            LaunchEnvironment::new([("PATH", traversal)]).unwrap_err(),
+            LaunchSpecError::Environment
+        );
+
+        let accepted = env::join_paths([root.path().join("runtime").join("bin")]).unwrap();
+        assert!(LaunchEnvironment::new([("PATH", accepted)]).is_ok());
+    }
+
+    #[test]
+    fn grant_roots_must_be_absolute_existing_directories() {
+        let root = fixture();
+        assert_eq!(
+            LaunchGrants::new([PathBuf::from("runtime")], [working_directory(root.path())])
+                .unwrap_err(),
+            LaunchSpecError::Grant
+        );
+        assert_eq!(
+            LaunchGrants::new(
+                [root.path().join("missing")],
+                [working_directory(root.path())]
+            )
+            .unwrap_err(),
+            LaunchSpecError::Grant
+        );
+        assert_eq!(
+            LaunchGrants::new([executable(root.path())], [working_directory(root.path())])
+                .unwrap_err(),
+            LaunchSpecError::Grant
+        );
+        assert_eq!(
+            LaunchGrants::new(Vec::new(), [working_directory(root.path())]).unwrap_err(),
+            LaunchSpecError::Grant
+        );
+    }
+
+    #[test]
+    fn grants_cannot_duplicate_or_overlap() {
+        let root = fixture();
+        let runtime = root.path().join("runtime");
+        assert_eq!(
+            LaunchGrants::new(
+                [runtime.clone(), runtime.clone()],
+                [working_directory(root.path())]
+            )
+            .unwrap_err(),
+            LaunchSpecError::Grant
+        );
+        assert_eq!(
+            LaunchGrants::new(
+                [root.path().to_path_buf()],
+                [working_directory(root.path())]
+            )
+            .unwrap_err(),
+            LaunchSpecError::Grant,
+            "a grant that contains the write root is a recursive grant"
+        );
+        assert_eq!(
+            LaunchGrants::new([runtime.clone()], [runtime]).unwrap_err(),
+            LaunchSpecError::Grant
+        );
+    }
+
+    #[test]
+    fn the_filesystem_root_cannot_be_a_grant_or_working_directory() {
+        let root = fixture();
+        assert_eq!(
+            LaunchGrants::new([filesystem_root()], [working_directory(root.path())]).unwrap_err(),
+            LaunchSpecError::Grant
+        );
+        assert_eq!(
+            LaunchSpec::new(
+                executable(root.path()),
+                vec![LaunchArg::new("-version").unwrap()],
+                filesystem_root(),
+                environment(root.path()),
+                grants(root.path()),
+            )
+            .unwrap_err(),
+            LaunchSpecError::WorkingDirectory
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_grants_and_executables_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let root = fixture();
+        let alias = root.path().join("runtime-alias");
+        symlink(root.path().join("runtime"), &alias).unwrap();
+        assert_eq!(
+            LaunchGrants::new([alias], [working_directory(root.path())]).unwrap_err(),
+            LaunchSpecError::Grant
+        );
+
+        let java_alias = root.path().join("runtime").join("bin").join("java-alias");
+        symlink(executable(root.path()), &java_alias).unwrap();
+        assert_eq!(
+            LaunchSpec::new(
+                java_alias,
+                vec![LaunchArg::new("-version").unwrap()],
+                working_directory(root.path()),
+                environment(root.path()),
+                grants(root.path()),
+            )
+            .unwrap_err(),
+            LaunchSpecError::Executable
+        );
+    }
+
+    #[cfg(windows)]
+    fn filesystem_root() -> PathBuf {
+        let drive = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+        PathBuf::from(format!("{drive}\\"))
+    }
+
+    #[cfg(not(windows))]
+    fn filesystem_root() -> PathBuf {
+        PathBuf::from("/")
+    }
+}
