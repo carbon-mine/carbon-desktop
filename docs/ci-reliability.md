@@ -12,7 +12,7 @@ qualification or distribution signing; those remain in
 [distribution qualification](distribution-qualification.md) record.
 
 Evidence boundary: the rows below are hosted-runner observations read on
-7 December 2026 against `262dee5` and the linked GitHub Actions runs. A hosted
+7-8 December 2026 against `262dee5` and the linked GitHub Actions runs. A hosted
 run is build/test/lint evidence only. It is not a hardware qualification, a
 release approval, or a claim that a flaky failure has a known root cause.
 
@@ -58,6 +58,9 @@ gets a row.
 | R-005 | 2026-12-01 | [46622360560](https://github.com/carbon-mine/carbon-desktop/actions/runs/46622360560) | `973161e` (merge group) | Windows x64 | `Fail`; retry merge group `Pass` | Test flake, unqualified |
 | R-006 | 2026-12-01 | [46692009455](https://github.com/carbon-mine/carbon-desktop/actions/runs/46692009455) | `13ce9a0` | macOS Apple Silicon | `Cancelled` on attempts 1 and 2; attempt 3 `Pass` | Runner/capacity, unexplained |
 | R-007 | 2026-12-01 | [46546011004](https://github.com/carbon-mine/carbon-desktop/actions/runs/46546011004) | `16d802c` | README screenshots | `Skipped (expected)` | Configuration |
+| R-008 | 2026-12-04 | [47297283364](https://github.com/carbon-mine/carbon-desktop/actions/runs/47297283364) | `49761b5` | Windows x64 | `Pass` (merge group and main push) | Test flake |
+| R-009 | 2026-12-04 | [47301390445](https://github.com/carbon-mine/carbon-desktop/actions/runs/47301390445) | `84074f4` (merge group) | Windows x64 | `Fail`; gate `Fail`; requeue `Pass` | Test flake |
+| R-010 | 2026-12-04 | [47320091986](https://github.com/carbon-mine/carbon-desktop/actions/runs/47320091986) | `7da95d9` | Windows x64 | `Pass` (merge group and main push) | Test flake |
 
 Queue means run creation to job start. Duration means job start to job
 completion as reported by the Actions API. Durations include checkout, toolchain
@@ -82,9 +85,11 @@ times.
   same tree passed. The commit does not touch launcher code.
 - Action taken: reran failed jobs on the same SHA; attempt 2 passed all six jobs
   and **Desktop CI Gate**. No assertion, timeout or protection change.
-- Follow-up: measure the decoder ready-signal latency on hosted Windows runners
-  before changing the 15-second bound. An isolated Windows lane and exact-head
-  provenance are required. Do not relax the decode assertions.
+- Follow-up: the fifteen-second bound this failure hit was removed on
+  2026-12-04 by R-008, which replaced it with a three-second `READY_BUDGET`; the
+  recorded error string no longer exists at `262dee5`. Any future ready-signal
+  change still needs measured latency on hosted Windows runners, exact-head
+  provenance and an isolated lane. Do not relax the decode assertions.
 
 ### R-002 - macOS Intel rustup DNS failure
 
@@ -110,7 +115,7 @@ times.
 ### R-003 - macOS Apple Silicon cancelled on a main push
 
 - Date: 2026-11-30 22:07-22:33 UTC. Run 46523784475, revision `e7a03d5`
-  (PR #76, layout contract docs).
+  (PR #76, unused pure layout-contract module in Rust).
 - Queue / duration: the job started 1s after run creation and was cancelled
   after 15m00s with an empty step list. **Desktop CI Gate** then failed with
   `Desktop CI matrix result: abandoned`. Attempt 2 passed; the macOS Apple
@@ -150,24 +155,31 @@ times.
 ### R-005 - Windows x64 packaged-movie decode failure in a merge group
 
 - Date: 2026-12-01 10:01-10:48 UTC. Merge-group run 46622360560, revision
-  `973161e`; retry merge-group run 46625948303, revision `a486759`.
+  `973161e`; retry merge-group run 46625948303, revision `a486759`. The
+  merge-group SHA `973161e` no longer resolves in this repository, so the run
+  URL is the durable handle; `a486759` still resolves.
 - Queue / duration: Windows x64 job started 3s after run creation and failed
   after 6m36s. The first run concluded at 10:20:34. The retry's Windows x64 job
   took 11m17s and the retry concluded successfully at 10:48:47.
 - First failing step: `Test the locked Rust workspace`.
-- Recorded error: `Scenery decode worker timed out or disconnected`.
+- Recorded error (at that revision): `Scenery decode worker timed out or
+  disconnected`. The string is gone after R-008.
 - Other evidence: the other five targets passed and **Desktop CI Gate** failed.
-  The PR changed documentation only. The failed and retry merge-group commits
-  differ; the retry is therefore a new synthetic merge-group revision, not a
-  same-SHA reproduction.
+  The pull request was documentation-only by its own record; the merge-group
+  revision cannot be re-inspected, so that claim rests on the run record rather
+  than the local tree. The failed and retry merge-group commits differ; the
+  retry is therefore a new synthetic merge-group revision, not a same-SHA
+  reproduction.
 - Action taken: the protected merge-group run was retried and passed. No
   assertion, timeout or protection change.
 - Follow-up: treat this as an unqualified flake, not a proven root cause. It
-  shares the decode-worker subsystem with R-001, but the two errors differ
-  (ready timeout versus timeout/disconnect). The same evidence requirement
-  applies: observed latency distribution, recorded margin, isolated Windows
-  lane. Do not drop the six-target gate or mark gameplay qualification from a
-  green retry.
+  shares the decode-worker subsystem with R-001 and R-009. The fifteen-second
+  ready timeout that existed here has since been replaced by a three-second
+  `READY_BUDGET` with 25 ms polling (R-008), and the real-decoder tests are now
+  serialized (R-010). A future timeout or bound change still needs the observed
+  latency distribution, a recorded margin, exact-head provenance and an
+  isolated Windows lane. Do not drop the six-target gate or mark gameplay
+  qualification from a green retry.
 
 ### R-006 - macOS Apple Silicon cancelled on two attempts
 
@@ -198,6 +210,72 @@ times.
 - Action taken: none. Recorded so a skipped deployment is not mistaken for a
   failed or missing screenshot pipeline.
 - Follow-up: none.
+
+### R-008 - decode ready budget bounded to three seconds
+
+- Date: 2026-12-04 08:24-08:52 UTC. Merge-group run 47297283364 and main push
+  run 47299982785, revision `49761b5` (PR #222, CDESK-66).
+- Queue / duration: the Windows x64 job started 3s after merge-group run
+  creation and took 12m05s; on the main push it started 2s after creation and
+  took 9m30s. Both runs passed all six jobs and **Desktop CI Gate**.
+- First failing step: none on this revision. This is a mitigation row for the
+  decode-worker flake in R-001 and R-005.
+- Change: the Windows Media Foundation worker no longer waits up to fifteen
+  seconds for reader startup. It uses `READY_BUDGET: Duration =
+  Duration::from_secs(3)` with 25 ms polling
+  (`crates/gpui-launcher/src/scenery/motion.rs:195-196`), returns
+  `FrameError::TimedOut`, and bounds transient retries.
+- Other evidence: the change also releases decoder resources when Home playback
+  is suspended. Its verification was hosted Windows only; the PR leaves FPS,
+  first visible motion and physical Linux/macOS evidence open.
+- Action taken: merged after the protected merge-group run. No assertion was
+  relaxed; the ready wait became shorter and explicit.
+- Follow-up: the three-second budget is a bound, not a measured latency margin.
+  A future change still needs the observed distribution, exact-head provenance
+  and an isolated Windows lane.
+
+### R-009 - three-second ready timeout in a merge group
+
+- Date: 2026-12-04 08:52-09:07 UTC. Merge-group run 47301390445, revision
+  `84074f4` (PR #223 merge group on top of `49761b5`).
+- Queue / duration: the Windows x64 job started 2s after run creation and
+  failed after 6m09s; the gate failed at 09:07:46.
+- First failing step: `Test the locked Rust workspace`.
+- Recorded log:
+  ```text
+  test scenery::motion::tests::decodes_packaged_movies_in_process_at_the_encoded_size ... FAILED
+  called `Result::unwrap()` on an `Err` value: TimedOut
+  test result: FAILED. 28 passed; 1 failed; 4 ignored
+  ```
+- Other evidence: the other five targets passed while the gate failed on the
+  matrix result. The candidate was requeued; merge-group run 47304676585 on
+  revision `0ad4b79` passed, with Windows x64 taking 11m44s.
+- Action taken: requeued the candidate. R-010 then serialized the real-decoder
+  tests.
+- Follow-up: this is the first observed failure against the three-second
+  budget. Decoder-test contention is the remediation hypothesis, not a proven
+  cause. Do not shorten the budget or widen an assertion on this evidence.
+
+### R-010 - real Media Foundation decoder tests serialized
+
+- Date: 2026-12-04 10:53-11:10 UTC. Merge-group run 47320091986 and main push
+  run 47322738098, revision `7da95d9` (PR #227, CDESK-74).
+- Queue / duration: the Windows x64 job started 2s after run creation and took
+  11m35s on the merge group and 11m08s on the main push. Both runs passed all
+  six jobs and **Desktop CI Gate**.
+- First failing step: none on this revision. This is a mitigation row for
+  R-009.
+- Change: a test-only `decode_guard()` mutex serializes the four tests that
+  start the real Media Foundation decoder
+  (`crates/gpui-launcher/src/scenery/motion.rs`). Production deadlines, the
+  worker cap and every fixture assertion are unchanged; the guard is compiled
+  under `cfg(test)` only.
+- Other evidence: the PR cites merge-group run 47301390445 (R-009) as the
+  observed reader startup timeout. Hosted verification was still pending in the
+  PR body and is recorded here from the runs above.
+- Action taken: merged after the protected merge-group run.
+- Follow-up: none open. If a real-decoder timeout recurs, capture whether the
+  test held the guard before changing any deadline.
 
 ## Monthly measurement snapshot
 
@@ -271,7 +349,7 @@ These do not need individual flake rows unless they become frequent enough to
 affect delivery:
 
 - A newer push to the same pull request cancels the older run through
-  `cancel-in-progress: true`.
+  `cancel-in-progress` (true for every event except `merge_group`).
 - A newer main push supersedes the older main run.
 - A merge-queue candidate removed from the queue ends as cancelled or fails its
   merge-group run; check the merge-group run before requeuing.
@@ -297,8 +375,10 @@ Recorded facts:
 
 Ruled out or made unlikely:
 
-- A source regression: the revisions were documentation/workflow-only, and the
-  same trees passed on other attempts.
+- A source regression: R-003's revision added an unused pure layout-contract
+  module (`crates/gpui-launcher/src/layout.rs`, 139 lines of inert arithmetic
+  that compiles but is never called from the view), and R-006's revision was
+  documentation-only; the same trees passed on other attempts.
 - The designed `cancel-in-progress` path for R-003: no newer run existed in the
   group.
 
