@@ -30,7 +30,8 @@ pub enum SearchDescriptorError {
     InvalidQuery,
     /// The page limit is zero or above [`MAX_SEARCH_HITS`].
     InvalidLimit,
-    /// The content kind is outside mods and mod packs.
+    /// The content kind is [`ContentKind::Plugin`], which this search does not
+    /// serve.
     UnsupportedKind,
 }
 
@@ -40,7 +41,9 @@ impl fmt::Display for SearchDescriptorError {
             Self::QueryTooLong => "search query exceeds the 256-byte limit",
             Self::InvalidQuery => "search query contains control or bidirectional text",
             Self::InvalidLimit => "search page limit must be between 1 and 100",
-            Self::UnsupportedKind => "search kind must be a mod or mod pack",
+            Self::UnsupportedKind => {
+                "search kind must be a mod, mod pack, resource pack, shader pack or data pack"
+            }
         })
     }
 }
@@ -63,10 +66,13 @@ pub struct SearchDescriptor {
 impl SearchDescriptor {
     /// Build a descriptor from bounded, already-typed search input.
     ///
-    /// The query may be empty to browse a kind/filter set. The content kind must
-    /// be [`ContentKind::Mod`] or [`ContentKind::Modpack`]. A game version and
-    /// loader are optional exact filters. `limit` must be between 1 and
-    /// [`MAX_SEARCH_HITS`]. `offset` is the caller-owned, non-negative page
+    /// The query may be empty to browse a kind/filter set. The content kind may
+    /// be [`ContentKind::Mod`], [`ContentKind::Modpack`],
+    /// [`ContentKind::ResourcePack`], [`ContentKind::ShaderPack`] or
+    /// [`ContentKind::DataPack`]; [`ContentKind::Plugin`] is rejected because
+    /// this search serves client and world content, not server plugins. A game
+    /// version and loader are optional exact filters. `limit` must be between 1
+    /// and [`MAX_SEARCH_HITS`]. `offset` is the caller-owned, non-negative page
     /// offset to request; this descriptor only encodes it and does not advance
     /// or own pagination state.
     pub fn new(
@@ -93,7 +99,7 @@ impl SearchDescriptor {
         }) {
             return Err(SearchDescriptorError::InvalidQuery);
         }
-        if !matches!(kind, ContentKind::Mod | ContentKind::Modpack) {
+        if kind == ContentKind::Plugin {
             return Err(SearchDescriptorError::UnsupportedKind);
         }
         if limit == 0 || limit > MAX_SEARCH_HITS as u64 {
@@ -271,19 +277,26 @@ mod tests {
     }
 
     #[test]
-    fn only_mods_and_modpacks_are_accepted() {
+    fn every_non_plugin_content_kind_is_accepted() {
         for kind in [
+            ContentKind::Mod,
+            ContentKind::Modpack,
             ContentKind::ResourcePack,
             ContentKind::ShaderPack,
             ContentKind::DataPack,
-            ContentKind::Plugin,
         ] {
-            assert_eq!(
-                SearchDescriptor::new("forest", kind, None, None, 0, 20).unwrap_err(),
-                SearchDescriptorError::UnsupportedKind,
-                "{kind}"
-            );
+            let descriptor = SearchDescriptor::new("forest", kind, None, None, 0, 20).unwrap();
+            let expected = format!(r#"[["project_type:{}"]]"#, kind.provider_type());
+            assert_eq!(descriptor.facets(), expected.as_str(), "{kind}");
         }
+    }
+
+    #[test]
+    fn plugin_kind_is_rejected() {
+        assert_eq!(
+            SearchDescriptor::new("forest", ContentKind::Plugin, None, None, 0, 20).unwrap_err(),
+            SearchDescriptorError::UnsupportedKind
+        );
     }
 
     #[test]

@@ -9,11 +9,12 @@
 //!
 //! ## Adapter requirements
 //!
-//! The transport adapter that produces [`SearchResponseInput`] owns everything
-//! this seam deliberately does not:
+//! The bounded GET core that produces [`SearchResponseInput`]
+//! ([`crate::http::BoundedHttpGet`]) owns everything this seam deliberately does
+//! not:
 //!
 //! - request the exact descriptor URL over HTTPS with one Carbon-identifying
-//!   `User-Agent`, refusing redirects outside the reviewed host set;
+//!   `User-Agent`, refusing every redirect instead of following one;
 //! - enforce connect and total request timeouts;
 //! - pre-check a declared `Content-Length`, then read at most
 //!   [`MAX_SEARCH_RESPONSE_BYTES`] plus one byte and refuse the response if
@@ -21,13 +22,13 @@
 //! - map DNS, connect, TLS, timeout and truncated-read failures to provider
 //!   unavailability, since those never produce an HTTP status here;
 //! - carry any provider `Retry-After` header as a typed, still-unbounded
-//!   advisory through the one-attempt transport boundary. The concrete
-//!   transport enforces only fixed timeouts (five-second connect, 15-second
-//!   total request); there is no cancellation and no remaining-request
-//!   deadline. A future caller orchestration layer owns the rate-limit floor,
-//!   deadline bound, fallback, retry and cache policy and must bound every
-//!   advisory before use. None of that policy is implemented here; this module
-//!   carries no retry schedule and no credential.
+//!   advisory through the one-attempt transport boundary. The core enforces
+//!   only fixed timeouts (five-second connect, 15-second total request); there
+//!   is no cancellation and no remaining-request deadline. A future caller
+//!   orchestration layer owns the rate-limit floor, deadline bound, fallback,
+//!   retry and cache policy and must bound every advisory before use. None of
+//!   that policy is implemented here; this module carries no retry schedule and
+//!   no credential.
 
 use crate::{
     parse_search_page, SearchDescriptor, SearchError, SearchPage, MAX_SEARCH_RESPONSE_BYTES,
