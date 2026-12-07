@@ -401,6 +401,101 @@ fn review_pack() -> ImportedPack {
 }
 
 #[test]
+fn create_instance_publishes_the_complete_record_and_keeps_pack_import_defaults() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let id = Uuid::new_v4();
+    let address = ServerAddress::parse("play.example.org").unwrap();
+    let record = NewProfile::new("  Migrated world  ", VanillaVersion::Release1_20_4)
+        .with_id(id)
+        .with_memory(6144)
+        .with_window(1920, 1080)
+        .with_server_address(Some(address.clone()));
+    let created = create_instance(root, record, |stage| {
+        fs::create_dir(stage.join("game")).unwrap();
+        fs::write(stage.join("game/level.dat"), b"migrated").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(created.id, id);
+    assert_eq!(created.name, "Migrated world");
+    assert_eq!(created.version, VanillaVersion::Release1_20_4);
+    assert_eq!(
+        (
+            created.memory_mib,
+            created.window_width,
+            created.window_height
+        ),
+        (6144, 1920, 1080)
+    );
+    assert_eq!(created.server_address, Some(address));
+    assert_eq!(created.icon_id, None);
+    assert_eq!(created.imported_pack, None);
+    assert_eq!(list(root).unwrap(), vec![created.clone()]);
+    assert_eq!(
+        fs::read(
+            root.join("instances-v1")
+                .join(id.to_string())
+                .join("game/level.dat")
+        )
+        .unwrap(),
+        b"migrated"
+    );
+    assert!(!root.join("personal/pack-import.json").exists());
+    assert!(create_instance(
+        root,
+        NewProfile::new("Duplicate", VanillaVersion::Release26_3).with_id(id),
+        |_| panic!("a refused identity must not write content"),
+    )
+    .is_err());
+    assert_eq!(list(root).unwrap(), vec![created.clone()]);
+
+    // The pack importer keeps its historical defaults and pack-derived name.
+    let imported = import_instance(
+        root,
+        Uuid::new_v4(),
+        VanillaVersion::Release1_21_1,
+        review_pack(),
+        |stage| {
+            fs::create_dir(stage.join("game")).unwrap();
+            fs::write(stage.join("game/sample.txt"), b"pack canary").unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(imported.name, review_pack().name);
+    assert_eq!(imported.imported_pack, Some(review_pack()));
+    assert_eq!(imported.server_address, None);
+    assert_eq!(
+        (
+            imported.memory_mib,
+            imported.window_width,
+            imported.window_height
+        ),
+        (2048, 1280, 720)
+    );
+    assert_eq!(list(root).unwrap(), vec![created, imported]);
+}
+
+#[test]
+fn create_instance_refuses_invalid_records_before_writing_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for record in [
+        NewProfile::new("Forest", VanillaVersion::Release26_3).with_memory(0),
+        NewProfile::new("", VanillaVersion::Release26_3),
+        NewProfile::new("For\u{202e}est", VanillaVersion::Release26_3),
+    ] {
+        assert!(create_instance(root, record, |_| panic!(
+            "invalid records must not write content"
+        ))
+        .is_err());
+    }
+    assert!(list(root).unwrap().is_empty());
+    assert!(!root.join("instances-v1").exists());
+}
+
+#[test]
 fn process_import_interruption_helper() {
     let Some(root) = std::env::var_os("CARBON_PROFILE_TEST_IMPORT_ROOT") else {
         return;

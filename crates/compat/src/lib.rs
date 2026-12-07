@@ -16,6 +16,7 @@
 
 pub mod content_target;
 pub mod failure;
+pub mod paths;
 
 use std::{collections::BTreeSet, error::Error, fmt};
 
