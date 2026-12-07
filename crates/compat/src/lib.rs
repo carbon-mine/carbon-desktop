@@ -16,9 +16,15 @@
 
 pub mod content_target;
 pub mod failure;
+pub mod host;
 pub mod paths;
 
 use std::{collections::BTreeSet, error::Error, fmt};
+
+pub use host::{
+    assess_host_standing, HostClaim, HostError, HostFamily, HostQualification, HostSpec,
+    HostStanding, HostVersion, PluginId, PluginPlatform,
+};
 
 /// Maximum byte length of an exact game or loader version value.
 const MAX_IDENTITY_BYTES: usize = 128;
