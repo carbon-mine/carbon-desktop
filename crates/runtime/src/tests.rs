@@ -1065,6 +1065,57 @@ fn inventory_refuses_a_linked_generation_without_following_it() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn inventory_refuses_a_linked_bin_directory_without_following_it() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let outside = tmp.path().join("outside-bin");
+    fs::create_dir(&outside).unwrap();
+    let bytes = fixture_tar_gz(&[]);
+    let pinned = pinned_spec(&bytes, Format::TarGz);
+    let home = install(&root, &bytes, pinned)
+        .java_home()
+        .unwrap()
+        .to_path_buf();
+    fs::remove_dir_all(home.join("bin")).unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("bin")).unwrap();
+    assert!(matches!(
+        inventory::inventory_with(&root, &[(17, pinned)]),
+        Err(RuntimeError::UnsafeStorage)
+    ));
+}
+
+#[test]
+fn inventory_reports_a_file_blocking_bin_as_repair_needed_without_aborting_siblings() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let old_bytes = fixture_zip(&[("marker/old", b"old")]);
+    let new_bytes = fixture_zip(&[("marker/new", b"new")]);
+    let old = pinned_spec(&old_bytes, Format::Zip);
+    let new = pinned_spec(&new_bytes, Format::Zip);
+    let broken_home = install(&root, &old_bytes, old)
+        .java_home()
+        .unwrap()
+        .to_path_buf();
+    install(&root, &new_bytes, new);
+    fs::remove_dir_all(broken_home.join("bin")).unwrap();
+    fs::write(broken_home.join("bin"), b"not a directory").unwrap();
+
+    let rows = inventory::inventory_with(&root, &[(17, new)]).unwrap();
+    assert_eq!(rows.len(), 2);
+    let broken = rows
+        .iter()
+        .find(|generation| generation.archive_sha256 == old.sha256)
+        .unwrap();
+    let healthy = rows
+        .iter()
+        .find(|generation| generation.archive_sha256 == new.sha256)
+        .unwrap();
+    assert_eq!(broken.state, GenerationState::RepairNeeded);
+    assert_eq!(healthy.state, GenerationState::Ready);
+}
+
 #[test]
 fn inventory_reports_missing_parts_as_repair_needed() {
     let tmp = fixture_root();

@@ -170,14 +170,16 @@ fn observe(
     pinned: bool,
 ) -> Result<(GenerationState, u64), RuntimeError> {
     let home = generation.join("home");
-    let mut complete = storage::check_root(&home)?;
+    let mut complete = ordinary_dir_present(&home)?;
     let archive_bytes = archive_length(&generation.join("source.archive"))?;
     if archive_bytes == 0 || (pinned && archive_bytes != spec.archive_bytes) {
         complete = false;
     }
-    for file in ["release", spec.executable(), spec.compiler()] {
-        if !regular_file_present(&home.join(file))? {
-            complete = false;
+    if complete {
+        for file in ["release", spec.executable(), spec.compiler()] {
+            if !regular_file_present(&home, file)? {
+                complete = false;
+            }
         }
     }
     Ok((
@@ -190,6 +192,22 @@ fn observe(
     ))
 }
 
+fn ordinary_dir_present(path: &Path) -> Result<bool, RuntimeError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if storage::is_link(&metadata) => Err(RuntimeError::UnsafeStorage),
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn archive_length(path: &Path) -> Result<u64, RuntimeError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if storage::is_link(&metadata) => Err(RuntimeError::UnsafeStorage),
@@ -197,23 +215,53 @@ fn archive_length(path: &Path) -> Result<u64, RuntimeError> {
             Ok(storage::open_regular(path, false)?.metadata()?.len())
         }
         Ok(_) => Ok(0),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(0)
+        }
         Err(error) => Err(error.into()),
     }
 }
 
-fn regular_file_present(path: &Path) -> Result<bool, RuntimeError> {
-    match fs::symlink_metadata(path) {
+fn regular_file_present(home: &Path, relative: &str) -> Result<bool, RuntimeError> {
+    let rel = Path::new(relative);
+    if let Some(parent) = rel.parent() {
+        let mut current = home.to_path_buf();
+        for component in parent.components() {
+            current.push(component);
+            if !ordinary_dir_present(&current)? {
+                return Ok(false);
+            }
+        }
+    }
+    let path = home.join(rel);
+    match fs::symlink_metadata(&path) {
         Ok(metadata) if storage::is_link(&metadata) => Err(RuntimeError::UnsafeStorage),
-        Ok(metadata) if metadata.is_file() => match storage::open_regular(path, false) {
+        Ok(metadata) if metadata.is_file() => match storage::open_regular(&path, false) {
             Ok(_) => Ok(true),
-            Err(RuntimeError::Storage(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Err(RuntimeError::Storage(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
                 Ok(false)
             }
             Err(error) => Err(error),
         },
         Ok(_) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(error.into()),
     }
 }
