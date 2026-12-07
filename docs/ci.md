@@ -17,6 +17,8 @@ Each job verifies the runner and Rust host architecture, the design seed and Car
 
 Each job also runs `python scripts/check-regression-matrix.py`, which fails when a test mapped by the [CDESK-74 regression matrix](regression-matrix.md) disappears.
 
+Run failures, cancellations, retries and dependency changes are recorded in the [CI reliability ledger](ci-reliability.md), which also defines the flake policy, the dependency-review checklist and the no-cache decision. A rerun, quarantine, timeout change or workflow change must be visible there; do not silently retry a whole gate or loosen a check to absorb a flake.
+
 ## Local checks
 
 ```sh
