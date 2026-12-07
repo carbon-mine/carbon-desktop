@@ -628,6 +628,8 @@ impl Default for DiagnosticsBuffer {
     }
 }
 
+pub mod export;
+
 #[cfg(test)]
 mod tests {
     use super::*;
