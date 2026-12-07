@@ -1,8 +1,15 @@
 use crate::source::{
-    discover, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape, SourceComponent,
-    SourceSettings, WindowSize, MAX_METADATA_BYTES,
+    discover, scan_bounded, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape,
+    SourceComponent, SourceSettings, WindowSize, MAX_COMPONENT_FIELD_BYTES, MAX_DISPLAY_NAME_BYTES,
+    MAX_METADATA_BYTES,
 };
-use std::{fs, path::Path};
+use std::{
+    collections::hash_map::DefaultHasher,
+    fs,
+    hash::{Hash, Hasher},
+    path::Path,
+    time::SystemTime,
+};
 use tempfile::TempDir;
 
 const CONFIG: &str = "[General]
@@ -499,6 +506,142 @@ fn refuses_a_loose_file_under_saves() {
     );
 }
 
+#[test]
+fn refuses_a_scan_over_the_entry_limit_while_enumerating() {
+    let root = fixture("minecraft");
+    let game = root.path().join("minecraft");
+    fs::remove_file(game.join("options.txt")).unwrap();
+    fs::create_dir(game.join("options.txt")).unwrap();
+    for index in 0..20 {
+        write(&game, &format!("zz-{index}.dat"), "x");
+    }
+
+    // The first entry in sorted order is the unsupported `options.txt`
+    // directory. Collecting and sorting the whole listing before applying the
+    // cap would therefore report UnsupportedEntry instead of ScanLimitExceeded.
+    assert_eq!(
+        scan_bounded(&game, 5, 100),
+        Err(DiscoveryError::ScanLimitExceeded)
+    );
+}
+
+#[test]
+fn refuses_too_many_worlds() {
+    let root = fixture("minecraft");
+    let game = root.path().join("minecraft");
+
+    assert_eq!(
+        scan_bounded(&game, 1_000, 1),
+        Err(DiscoveryError::TooManyWorlds)
+    );
+}
+
+#[test]
+fn accepts_a_component_field_at_the_byte_limit() {
+    let root = fixture("minecraft");
+    let version = "a".repeat(MAX_COMPONENT_FIELD_BYTES);
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        pack(&format!(
+            r#"{{"uid":"net.minecraft","version":"{version}"}}"#
+        )),
+    )
+    .unwrap();
+
+    let instance = discover(root.path()).unwrap();
+    assert_eq!(instance.components[0].version, version);
+}
+
+#[test]
+fn refuses_a_component_field_over_the_byte_limit() {
+    let root = fixture("minecraft");
+    let version = "a".repeat(MAX_COMPONENT_FIELD_BYTES + 1);
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        pack(&format!(
+            r#"{{"uid":"net.minecraft","version":"{version}"}}"#
+        )),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::InvalidComponent { field: "version" })
+    );
+}
+
+#[test]
+fn refuses_a_non_ascii_component_field() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        pack(r#"{"uid":"net.minecraft","version":"1.20.1-é"}"#),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::InvalidComponent { field: "version" })
+    );
+}
+
+#[test]
+fn bounds_the_display_name_at_the_boundary() {
+    let root = fixture("minecraft");
+    let accepted = "a".repeat(MAX_DISPLAY_NAME_BYTES);
+    fs::write(
+        root.path().join("instance.cfg"),
+        config_with("name", &accepted),
+    )
+    .unwrap();
+    assert_eq!(discover(root.path()).unwrap().display_name, accepted);
+
+    let rejected = "a".repeat(MAX_DISPLAY_NAME_BYTES + 1);
+    fs::write(
+        root.path().join("instance.cfg"),
+        config_with("name", &rejected),
+    )
+    .unwrap();
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataInvalid {
+            file: "instance.cfg",
+            reason: "the instance name is invalid",
+        })
+    );
+}
+
+#[test]
+fn the_signature_detects_a_same_length_rewrite() {
+    let root = fixture("minecraft");
+    let before = signature(root.path());
+    let options = root.path().join("minecraft/options.txt");
+    let length = fs::metadata(&options).unwrap().len();
+    fs::write(&options, "j".repeat(length as usize)).unwrap();
+
+    assert_eq!(
+        signature(root.path()).len(),
+        before.len(),
+        "the signature must still list every entry"
+    );
+    assert_ne!(signature(root.path()), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_special_file_inside_the_game_directory() {
+    let root = fixture("minecraft");
+    let socket = root.path().join("minecraft/mods/socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::UnsupportedEntry {
+            path: "mods/socket".to_owned(),
+        })
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn refuses_a_linked_root() {
@@ -619,7 +762,7 @@ fn expected_components() -> Vec<SourceComponent> {
     ]
 }
 
-fn signature(root: &Path) -> Vec<(String, u64, bool)> {
+fn signature(root: &Path) -> Vec<(String, u64, bool, Option<SystemTime>, u64)> {
     let mut entries = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
@@ -636,7 +779,21 @@ fn signature(root: &Path) -> Vec<(String, u64, bool)> {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            entries.push((relative, metadata.len(), metadata.is_dir()));
+            let digest = if metadata.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                let mut hasher = DefaultHasher::new();
+                bytes.hash(&mut hasher);
+                hasher.finish()
+            } else {
+                0
+            };
+            entries.push((
+                relative,
+                metadata.len(),
+                metadata.is_dir(),
+                metadata.modified().ok(),
+                digest,
+            ));
             if metadata.is_dir() {
                 stack.push(path);
             }
@@ -649,4 +806,139 @@ fn signature(root: &Path) -> Vec<(String, u64, bool)> {
 #[cfg(unix)]
 fn symlink(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn windows_link_error_is_a_refusal(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(1314)
+}
+
+#[cfg(windows)]
+fn windows_symlink_dir(target: &Path, link: &Path, test: &str) -> bool {
+    match std::os::windows::fs::symlink_dir(target, link) {
+        Ok(()) => true,
+        Err(error) if windows_link_error_is_a_refusal(&error) => {
+            eprintln!(
+                "SKIP {test}: the OS refused to create a directory link ({error}); \
+                 developer mode may be off"
+            );
+            false
+        }
+        Err(error) => panic!("failed to create a directory link for {test}: {error}"),
+    }
+}
+
+#[cfg(windows)]
+fn windows_symlink_file(target: &Path, link: &Path, test: &str) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(error) if windows_link_error_is_a_refusal(&error) => {
+            eprintln!(
+                "SKIP {test}: the OS refused to create a file link ({error}); \
+                 developer mode may be off"
+            );
+            false
+        }
+        Err(error) => panic!("failed to create a file link for {test}: {error}"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_a_linked_root_on_windows() {
+    let parent = tempfile::tempdir().unwrap();
+    let target = fixture("minecraft");
+    let link = parent.path().join("linked-root");
+    if !windows_symlink_dir(target.path(), &link, "refuses_a_linked_root_on_windows") {
+        return;
+    }
+
+    assert_eq!(discover(&link), Err(DiscoveryError::RootLinked));
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_linked_instance_config_on_windows() {
+    let root = fixture("minecraft");
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("real-instance.cfg"), CONFIG).unwrap();
+    fs::remove_file(root.path().join("instance.cfg")).unwrap();
+    if !windows_symlink_file(
+        &outside.path().join("real-instance.cfg"),
+        &root.path().join("instance.cfg"),
+        "refuses_linked_instance_config_on_windows",
+    ) {
+        return;
+    }
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataLinked {
+            file: "instance.cfg",
+        })
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_linked_component_map_on_windows() {
+    let root = fixture("minecraft");
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("real-pack.json"), PACK).unwrap();
+    fs::remove_file(root.path().join("mmc-pack.json")).unwrap();
+    if !windows_symlink_file(
+        &outside.path().join("real-pack.json"),
+        &root.path().join("mmc-pack.json"),
+        "refuses_linked_component_map_on_windows",
+    ) {
+        return;
+    }
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataLinked {
+            file: "mmc-pack.json",
+        })
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_a_linked_game_directory_on_windows() {
+    let root = fixture("minecraft");
+    let game = root.path().join("minecraft");
+    let moved = root.path().join("game-data");
+    fs::rename(&game, &moved).unwrap();
+    if !windows_symlink_dir(&moved, &game, "refuses_a_linked_game_directory_on_windows") {
+        return;
+    }
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::GameDirectoryLinked {
+            directory: "minecraft",
+        })
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_a_link_under_mods_on_windows() {
+    let root = fixture("minecraft");
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("pack.zip"), "zip").unwrap();
+    if !windows_symlink_file(
+        &outside.path().join("pack.zip"),
+        &root.path().join("minecraft/mods/linked.jar"),
+        "refuses_a_link_under_mods_on_windows",
+    ) {
+        return;
+    }
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::LinkedEntry {
+            path: "mods/linked.jar".to_owned(),
+        })
+    );
 }

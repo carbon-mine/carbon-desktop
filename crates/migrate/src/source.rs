@@ -8,9 +8,10 @@
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, Metadata, OpenOptions},
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// Largest metadata file accepted, in bytes.
@@ -20,7 +21,10 @@ pub(crate) const MAX_METADATA_BYTES: u64 = 256 * 1024;
 const MAX_COMPONENTS: usize = 256;
 
 /// Largest component field accepted, in bytes.
-const MAX_COMPONENT_FIELD_BYTES: usize = 128;
+pub(crate) const MAX_COMPONENT_FIELD_BYTES: usize = 128;
+
+/// Largest instance display name accepted, in bytes.
+pub(crate) const MAX_DISPLAY_NAME_BYTES: usize = 256;
 
 /// Largest number of directory entries one discovery may visit.
 const MAX_SCAN_ENTRIES: usize = 65_536;
@@ -81,8 +85,14 @@ impl GameDirectory {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceComponent {
     /// Component identifier such as `net.minecraft`.
+    ///
+    /// Validated at the boundary as a safe path component: bounded ASCII
+    /// without separators, reserved device names or a trailing dot or space.
     pub uid: String,
     /// Component version string.
+    ///
+    /// Validated at the boundary as a safe path component: bounded ASCII
+    /// without separators, reserved device names or a trailing dot or space.
     pub version: String,
 }
 
@@ -137,6 +147,9 @@ pub struct SourceInstance {
     /// Launcher layout inferred from the game directory name.
     pub shape: LauncherShape,
     /// Instance name exactly as declared, before later trimming.
+    ///
+    /// Bounded in length and free of control characters. It is never used to
+    /// build a filesystem path.
     pub display_name: String,
     /// Game version declared by the `net.minecraft` component.
     pub version: String,
@@ -381,7 +394,7 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
         }
         Err(_) => return Err(DiscoveryError::RootUnreadable),
     };
-    if !ordinary(&root_metadata) {
+    if is_link(&root_metadata) {
         return Err(DiscoveryError::RootLinked);
     }
     if !root_metadata.is_dir() {
@@ -403,6 +416,12 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
         .get("name")
         .cloned()
         .ok_or(DiscoveryError::MissingName)?;
+    if !valid_display_name(&display_name) {
+        return Err(DiscoveryError::MetadataInvalid {
+            file: INSTANCE_CONFIG,
+            reason: "the instance name is invalid",
+        });
+    }
     let mut settings = source_settings(&values)?;
 
     let pack_bytes = read_metadata(root, COMPONENT_MAP)?;
@@ -494,7 +513,7 @@ fn read_metadata(root: &Path, file: &'static str) -> Result<Vec<u8>, DiscoveryEr
         }
         Err(_) => return Err(DiscoveryError::MetadataUnreadable { file }),
     };
-    if !ordinary(&metadata) {
+    if is_link(&metadata) {
         return Err(DiscoveryError::MetadataLinked { file });
     }
     if !metadata.is_file() {
@@ -512,7 +531,9 @@ fn read_metadata(root: &Path, file: &'static str) -> Result<Vec<u8>, DiscoveryEr
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK keeps a FIFO swapped in after the check from blocking the
+        // open; O_NOFOLLOW refuses a link swapped in at the same point.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -524,6 +545,24 @@ fn read_metadata(root: &Path, file: &'static str) -> Result<Vec<u8>, DiscoveryEr
         .open(&path)
         .map_err(|_| DiscoveryError::MetadataUnreadable { file })?;
 
+    // Re-check the object the handle actually points at: the path may have been
+    // swapped between the metadata check above and this open.
+    let opened = handle
+        .metadata()
+        .map_err(|_| DiscoveryError::MetadataUnreadable { file })?;
+    if is_link(&opened) {
+        return Err(DiscoveryError::MetadataLinked { file });
+    }
+    if !opened.is_file() {
+        return Err(DiscoveryError::MetadataInvalid {
+            file,
+            reason: "the path is not a regular file",
+        });
+    }
+    if opened.len() > MAX_METADATA_BYTES {
+        return Err(DiscoveryError::MetadataOversized { file });
+    }
+
     let mut bytes = Vec::new();
     let mut reader = handle.take(MAX_METADATA_BYTES + 1);
     if reader.read_to_end(&mut bytes).is_err() {
@@ -532,7 +571,7 @@ fn read_metadata(root: &Path, file: &'static str) -> Result<Vec<u8>, DiscoveryEr
     if bytes.len() as u64 > MAX_METADATA_BYTES {
         return Err(DiscoveryError::MetadataOversized { file });
     }
-    if (bytes.len() as u64) < metadata.len() {
+    if (bytes.len() as u64) < opened.len() {
         return Err(DiscoveryError::MetadataTruncated { file });
     }
     Ok(bytes)
@@ -631,9 +670,44 @@ fn number(
 }
 
 fn valid_component_field(value: &str) -> bool {
+    is_safe_path_component(value) && value.len() <= MAX_COMPONENT_FIELD_BYTES
+}
+
+/// Whether a component field may safely become one filesystem leaf.
+///
+/// Mirrors the reviewed rule in `crates/compat/src/lib.rs`: bounded ASCII from
+/// a conservative set, no trailing dot or space and no reserved DOS device name.
+/// The byte-length ceiling here is [`MAX_COMPONENT_FIELD_BYTES`].
+fn is_safe_path_component(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= MAX_COMPONENT_FIELD_BYTES
-        && value.bytes().all(|byte| byte.is_ascii_graphic())
+        && value.is_ascii()
+        && !value.ends_with(['.', ' '])
+        && !reserved_device_name(value)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+- ()[]".contains(&byte))
+}
+
+fn reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|number| number.len() == 1 && number.as_bytes()[0].is_ascii_digit())
+    })
+}
+
+fn valid_display_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_DISPLAY_NAME_BYTES
+        && !value.chars().any(char::is_control)
 }
 
 fn resolve_game_directory(root: &Path) -> Result<(GameDirectory, PathBuf), DiscoveryError> {
@@ -654,7 +728,7 @@ fn inspect_game_directory(
     let path = root.join(directory);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
-            if !ordinary(&metadata) {
+            if is_link(&metadata) {
                 return Err(DiscoveryError::GameDirectoryLinked { directory });
             }
             if !metadata.is_dir() {
@@ -668,12 +742,42 @@ fn inspect_game_directory(
 }
 
 fn scan(game: &Path) -> Result<(CategoryCounts, bool), DiscoveryError> {
+    scan_bounded(game, MAX_SCAN_ENTRIES, MAX_WORLDS)
+}
+
+/// Bounded traversal shared with the tests, which exercise the limits without
+/// materialising tens of thousands of entries.
+pub(crate) fn scan_bounded(
+    game: &Path,
+    max_entries: usize,
+    max_worlds: usize,
+) -> Result<(CategoryCounts, bool), DiscoveryError> {
     let mut counts = CategoryCounts::default();
     let mut options_file = false;
     let mut visited = 0usize;
     let mut stack = vec![game.to_path_buf()];
 
     while let Some(directory) = stack.pop() {
+        // Re-check the directory at open time: it may have been replaced after it
+        // was pushed. std exposes no handle-based directory iteration, so this
+        // revalidation is the closest available equivalent to re-checking a handle.
+        let directory_metadata =
+            fs::symlink_metadata(&directory).map_err(|_| DiscoveryError::UnreadableEntry {
+                path: relative(game, &directory),
+            })?;
+        if is_link(&directory_metadata) {
+            return Err(DiscoveryError::LinkedEntry {
+                path: relative(game, &directory),
+            });
+        }
+        if !directory_metadata.is_dir() {
+            return Err(DiscoveryError::UnsupportedEntry {
+                path: relative(game, &directory),
+            });
+        }
+
+        // Apply the entry cap while enumerating, so a hostile directory is never
+        // fully materialised or sorted before the bound fires.
         let mut names = Vec::new();
         let listing = fs::read_dir(&directory).map_err(|_| DiscoveryError::UnreadableEntry {
             path: relative(game, &directory),
@@ -682,62 +786,90 @@ fn scan(game: &Path) -> Result<(CategoryCounts, bool), DiscoveryError> {
             let entry = entry.map_err(|_| DiscoveryError::UnreadableEntry {
                 path: relative(game, &directory),
             })?;
+            visited += 1;
+            if visited > max_entries {
+                return Err(DiscoveryError::ScanLimitExceeded);
+            }
             names.push(entry.file_name());
         }
         names.sort();
 
         for name in names {
-            visited += 1;
-            if visited > MAX_SCAN_ENTRIES {
-                return Err(DiscoveryError::ScanLimitExceeded);
-            }
             let path = directory.join(&name);
             let relative = relative(game, &path);
             let metadata =
                 fs::symlink_metadata(&path).map_err(|_| DiscoveryError::UnreadableEntry {
                     path: relative.clone(),
                 })?;
-            if !ordinary(&metadata) {
+            if is_link(&metadata) {
                 return Err(DiscoveryError::LinkedEntry { path: relative });
             }
-            let depth = relative.split('/').count();
-            if depth == 1 && MAPPED_DIRECTORIES.contains(&relative.as_str()) && !metadata.is_dir() {
+            if !metadata.is_file() && !metadata.is_dir() {
                 return Err(DiscoveryError::UnsupportedEntry { path: relative });
             }
-            if relative == "options.txt" && !metadata.is_file() {
+            let suffix = path.strip_prefix(game).unwrap_or(&path);
+            let depth = suffix.components().count();
+            let first = first_name(suffix);
+            let depth_one = if depth == 1 { first } else { None };
+            if depth_one.is_some_and(mapped_directory) && !metadata.is_dir() {
                 return Err(DiscoveryError::UnsupportedEntry { path: relative });
             }
+            if depth_one.is_some_and(|name| name == OsStr::new("options.txt"))
+                && !metadata.is_file()
+            {
+                return Err(DiscoveryError::UnsupportedEntry { path: relative });
+            }
+            let world = depth == 2 && first.is_some_and(|name| name == OsStr::new("saves"));
             if metadata.is_dir() {
-                if depth == 2 && relative.starts_with("saves/") {
+                if world {
                     counts.worlds += 1;
-                    if counts.worlds > MAX_WORLDS {
+                    if counts.worlds > max_worlds {
                         return Err(DiscoveryError::TooManyWorlds);
                     }
                 }
                 stack.push(path);
                 continue;
             }
-            if !metadata.is_file() {
+            if world {
                 return Err(DiscoveryError::UnsupportedEntry { path: relative });
             }
-            if depth == 2 && relative.starts_with("saves/") {
-                return Err(DiscoveryError::UnsupportedEntry { path: relative });
-            }
-            match relative.split('/').next().unwrap_or_default() {
-                "mods" => counts.mods += 1,
-                "config" => counts.config += 1,
-                "defaultconfigs" => counts.default_configs += 1,
-                "kubejs" => counts.kubejs += 1,
-                "resourcepacks" => counts.resource_packs += 1,
-                "shaderpacks" => counts.shader_packs += 1,
-                "screenshots" => counts.screenshots += 1,
-                "options.txt" => options_file = true,
-                _ => {}
+            if let Some(first) = first {
+                if first == OsStr::new("mods") {
+                    counts.mods += 1;
+                } else if first == OsStr::new("config") {
+                    counts.config += 1;
+                } else if first == OsStr::new("defaultconfigs") {
+                    counts.default_configs += 1;
+                } else if first == OsStr::new("kubejs") {
+                    counts.kubejs += 1;
+                } else if first == OsStr::new("resourcepacks") {
+                    counts.resource_packs += 1;
+                } else if first == OsStr::new("shaderpacks") {
+                    counts.shader_packs += 1;
+                } else if first == OsStr::new("screenshots") {
+                    counts.screenshots += 1;
+                } else if first == OsStr::new("options.txt") {
+                    options_file = true;
+                }
             }
         }
     }
 
     Ok((counts, options_file))
+}
+
+/// The first component of a relative path, when it is an ordinary name.
+fn first_name(path: &Path) -> Option<&OsStr> {
+    match path.components().next() {
+        Some(Component::Normal(name)) => Some(name),
+        _ => None,
+    }
+}
+
+fn mapped_directory(name: &OsStr) -> bool {
+    MAPPED_DIRECTORIES
+        .iter()
+        .any(|mapped| name == OsStr::new(mapped))
 }
 
 fn relative(base: &Path, path: &Path) -> String {
@@ -746,21 +878,20 @@ fn relative(base: &Path, path: &Path) -> String {
         .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
 }
 
-/// Refuse links, reparse points and special files.
-fn ordinary(metadata: &Metadata) -> bool {
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        return false;
+/// Whether a metadata record is a link or Windows reparse point.
+fn is_link(metadata: &Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
+            return true;
         }
     }
-    file_type.is_file() || file_type.is_dir()
+    false
 }
 
 #[derive(Deserialize)]
