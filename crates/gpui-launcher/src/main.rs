@@ -788,6 +788,16 @@ struct Launcher {
     store: StoreCoordination,
     message: String,
     readiness: Option<(Instant, Option<PathBuf>)>,
+    /// App-side responsiveness markers are switched on for this process.
+    responsiveness: bool,
+    /// False until startup selection and loading finish, so construction never
+    /// reports an interaction marker.
+    interactions_ready: bool,
+    search_empty: bool,
+    search_started: Option<Instant>,
+    cancel_started: Option<Instant>,
+    scroll_offsets: (Point<gpui::Pixels>, Point<gpui::Pixels>),
+    scroll_changed_at: Option<Instant>,
 }
 
 impl Launcher {
@@ -824,6 +834,10 @@ impl Launcher {
             &search,
             window,
             |this, input, event: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    let query = input.read(cx).value();
+                    this.note_search_change(&query);
+                }
                 if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
                     let query = input.read(cx).value().trim().to_lowercase();
                     if this.review {
@@ -995,6 +1009,13 @@ impl Launcher {
             store: StoreCoordination::default(),
             message: initial_message,
             readiness: Some(readiness),
+            responsiveness: responsiveness_enabled(),
+            interactions_ready: false,
+            search_empty: true,
+            search_started: None,
+            cancel_started: None,
+            scroll_offsets: (Point::default(), Point::default()),
+            scroll_changed_at: None,
         };
         if let Some(id) = personal {
             launcher.choose_personal(id, cx);
@@ -1009,6 +1030,11 @@ impl Launcher {
         launcher.show_detail = false;
         #[cfg(target_os = "linux")]
         progress::observe_linux_motion(cx);
+        launcher.interactions_ready = true;
+        launcher.scroll_offsets = (
+            launcher.library_scroll.offset(),
+            launcher.detail_scroll.offset(),
+        );
         launcher
     }
 
@@ -1250,13 +1276,48 @@ impl Launcher {
         self.rail_width = clamp_rail_width(width);
     }
 
-    fn cancel_task(&self) {
+    /// Start a first-key search marker when typing turns an empty query into a
+    /// filtered one. The marker is emitted at the end of the next render, so
+    /// its elapsed value covers filtering, element construction and commit.
+    fn note_search_change(&mut self, query: &str) {
+        if !(self.responsiveness && self.interactions_ready) {
+            return;
+        }
+        let empty = query.is_empty();
+        if !empty && self.search_empty {
+            self.search_started.get_or_insert_with(Instant::now);
+        }
+        self.search_empty = empty;
+    }
+
+    /// Emit the pending first-key search marker with idle or under-load chosen
+    /// when the filtered list commits. The elapsed value runs from the change
+    /// to the end of the first render that consumed it, so it covers filtering
+    /// and element construction but not the paint.
+    fn finish_search_marker(&mut self) {
+        let Some(started) = self.search_started.take() else {
+            return;
+        };
+        let phase = if self.task.is_some() || self.fixture_task.is_some() {
+            InteractionPhase::SearchLoaded
+        } else {
+            InteractionPhase::SearchIdle
+        };
+        emit_interaction_marker(phase, started.elapsed());
+    }
+
+    fn cancel_task(&mut self) {
+        let mut requested = false;
         for task in [self.task.as_ref(), self.fixture_task.as_ref()]
             .into_iter()
             .flatten()
             .filter(|task| task.can_cancel)
         {
             task.activity.cancel.store(true, Ordering::Release);
+            requested = true;
+        }
+        if requested && self.responsiveness && self.interactions_ready {
+            self.cancel_started = Some(Instant::now());
         }
     }
 
@@ -1453,6 +1514,7 @@ impl Launcher {
     }
 
     fn choose_personal(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let _timer = self.interaction_timer(InteractionPhase::Selection);
         let changes_detail = self.personal != Some(id) || self.review;
         if changes_detail {
             self.tab = Tab::Overview;
@@ -1528,6 +1590,7 @@ impl Launcher {
     }
 
     fn choose_fixture(&mut self, id: InstanceId) {
+        let _timer = self.interaction_timer(InteractionPhase::Selection);
         let changes_detail = !self.review || self.fixture != id;
         if changes_detail {
             self.tab = Tab::Overview;
@@ -1542,6 +1605,7 @@ impl Launcher {
     }
 
     fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let _timer = self.interaction_timer(InteractionPhase::Selection);
         if self.tab != tab {
             self.tab = tab;
             self.begin_detail_settle();
@@ -1708,9 +1772,11 @@ impl Launcher {
         })
         .detach();
         let timer = cx.background_executor().clone();
+        let responsiveness = self.responsiveness;
         cx.spawn(async move |this, cx| {
             loop {
                 timer.timer(Duration::from_millis(150)).await;
+                let started = responsiveness.then(Instant::now);
                 if !this
                     .update(cx, |this, cx| {
                         let reduced = this.reduced_motion();
@@ -1737,6 +1803,12 @@ impl Launcher {
                         });
                         if changed {
                             cx.notify();
+                        }
+                        if changed && let Some(started) = started {
+                            emit_interaction_marker(
+                                InteractionPhase::ProgressRepaint,
+                                started.elapsed(),
+                            );
                         }
                         true
                     })
@@ -1804,6 +1876,11 @@ impl Launcher {
         let cancelled = task
             .as_ref()
             .is_some_and(|task| task.activity.cancel.load(Ordering::Acquire));
+        let cancel_started = if cancelled {
+            self.cancel_started.take()
+        } else {
+            None
+        };
         let requires_recheck = task
             .as_ref()
             .is_some_and(|task| task.policy.requires_recheck());
@@ -1965,6 +2042,9 @@ impl Launcher {
         if profiles_reloaded && let Some(id) = self.personal {
             self.targets.remove(&id);
             self.load_targets(id, cx);
+        }
+        if let Some(started) = cancel_started {
+            emit_interaction_marker(InteractionPhase::CancelAck, started.elapsed());
         }
     }
 
@@ -2568,7 +2648,37 @@ impl Launcher {
         }
     }
 
+    fn interaction_timer(&self, phase: InteractionPhase) -> Option<InteractionTimer> {
+        InteractionTimer::start(phase, self.responsiveness && self.interactions_ready)
+    }
+
+    /// Emit a `scroll` marker for the frame that first presents a new offset.
+    /// The elapsed value is the interval since the previous frame that
+    /// presented a different offset, which is the app-side spacing of wheel,
+    /// key and `ScrollIntoView` scroll frames. A gap longer than
+    /// `SCROLL_SAMPLE_WINDOW` starts a new burst and is not reported, so idle
+    /// time between gestures never looks like latency.
+    fn commit_scroll_marker(&mut self) {
+        if !(self.responsiveness && self.interactions_ready) {
+            return;
+        }
+        let offsets = (self.library_scroll.offset(), self.detail_scroll.offset());
+        if offsets == self.scroll_offsets {
+            return;
+        }
+        let now = Instant::now();
+        self.scroll_offsets = offsets;
+        if let Some(previous) = self.scroll_changed_at.replace(now) {
+            let gap = now - previous;
+            if gap <= SCROLL_SAMPLE_WINDOW {
+                emit_interaction_marker(InteractionPhase::Scroll, gap);
+            }
+        }
+    }
+
     fn frame_ready(&mut self, window: &mut Window) {
+        self.finish_search_marker();
+        self.commit_scroll_marker();
         if self.profiles.is_empty() || self.selected_profile().is_none() {
             return;
         }
@@ -2599,6 +2709,105 @@ impl Launcher {
                 }
             });
         }
+    }
+}
+
+/// Environment switch for the app-side responsiveness markers. It is read once
+/// at startup; an ordinary launch creates no timer and prints nothing.
+const RESPONSIVENESS_ENV: &str = "CARBON_RESPONSIVENESS";
+
+/// Longest frame-to-frame gap still treated as part of one scroll burst.
+const SCROLL_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
+
+/// The interaction phases reported by `CARBON_INTERACTION` lines. These names
+/// are part of the marker contract consumed by the responsiveness harness.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InteractionPhase {
+    SearchIdle,
+    SearchLoaded,
+    Selection,
+    Scroll,
+    ProgressRepaint,
+    CancelAck,
+}
+
+impl InteractionPhase {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::SearchIdle => "search-idle",
+            Self::SearchLoaded => "search-loaded",
+            Self::Selection => "selection",
+            Self::Scroll => "scroll",
+            Self::ProgressRepaint => "progress-repaint",
+            Self::CancelAck => "cancel-ack",
+        }
+    }
+
+    #[cfg(test)]
+    const ALL: [Self; 6] = [
+        Self::SearchIdle,
+        Self::SearchLoaded,
+        Self::Selection,
+        Self::Scroll,
+        Self::ProgressRepaint,
+        Self::CancelAck,
+    ];
+
+    #[cfg(test)]
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|phase| phase.name() == name)
+    }
+}
+
+/// True when the responsiveness markers are switched on for this process.
+fn responsiveness_enabled() -> bool {
+    std::env::var_os(RESPONSIVENESS_ENV).is_some_and(|value| value.to_str() == Some("1"))
+}
+
+fn format_interaction_marker(phase: InteractionPhase, elapsed: Duration) -> String {
+    format!(
+        "CARBON_INTERACTION {} {}\n",
+        phase.name(),
+        elapsed.as_millis()
+    )
+}
+
+#[cfg(test)]
+fn parse_interaction_marker(line: &str) -> Option<(InteractionPhase, u128)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (prefix, rest) = line.split_once(' ')?;
+    if prefix != "CARBON_INTERACTION" {
+        return None;
+    }
+    let (name, millis) = rest.split_once(' ')?;
+    Some((InteractionPhase::from_name(name)?, millis.parse().ok()?))
+}
+
+fn emit_interaction_marker(phase: InteractionPhase, elapsed: Duration) {
+    print!("{}", format_interaction_marker(phase, elapsed));
+    let _ = std::io::stdout().flush();
+}
+
+/// Times one main-thread interaction segment. The marker fires when the timer
+/// drops, so the measured work is the commit itself and the line is printed
+/// before the next paint.
+struct InteractionTimer {
+    phase: InteractionPhase,
+    started: Instant,
+}
+
+impl InteractionTimer {
+    fn start(phase: InteractionPhase, enabled: bool) -> Option<Self> {
+        enabled.then(|| Self {
+            phase,
+            started: Instant::now(),
+        })
+    }
+}
+
+impl Drop for InteractionTimer {
+    fn drop(&mut self) {
+        emit_interaction_marker(self.phase, self.started.elapsed());
     }
 }
 
@@ -3581,5 +3790,40 @@ mod tests {
         assert!(same_profile_active_work(Some(active), active));
         assert!(!same_profile_active_work(Some(active), other));
         assert!(!same_profile_active_work(None, active));
+    }
+
+    #[test]
+    fn interaction_marker_names_the_phase_and_elapsed_milliseconds() {
+        assert_eq!(
+            format_interaction_marker(InteractionPhase::SearchLoaded, Duration::from_millis(73)),
+            "CARBON_INTERACTION search-loaded 73\n"
+        );
+        assert_eq!(
+            format_interaction_marker(InteractionPhase::CancelAck, Duration::ZERO),
+            "CARBON_INTERACTION cancel-ack 0\n"
+        );
+    }
+
+    #[test]
+    fn interaction_markers_round_trip_and_ignore_other_lines() {
+        for phase in InteractionPhase::ALL {
+            let marker = format_interaction_marker(phase, Duration::from_millis(12));
+            assert_eq!(parse_interaction_marker(&marker), Some((phase, 12)));
+        }
+
+        assert_eq!(parse_interaction_marker("CARBON_LIBRARY_READY 12\n"), None);
+        assert_eq!(
+            parse_interaction_marker("CARBON_INTERACTION unknown 12\n"),
+            None
+        );
+        assert_eq!(
+            parse_interaction_marker("CARBON_INTERACTION scroll\n"),
+            None
+        );
+        assert_eq!(
+            parse_interaction_marker("CARBON_INTERACTION scroll 12 extra\n"),
+            None
+        );
+        assert_eq!(parse_interaction_marker(""), None);
     }
 }
