@@ -349,8 +349,14 @@ fn prepare_with(
         paths: &plan.paths,
     })
     .map_err(|_| "Could not encode the verified game file map.")?;
+    #[cfg(test)]
+    crate::fault::check("storeGeneration")
+        .map_err(|_| "Could not publish the verified game file map. Check free disk space.")?;
     cache::publish(&store.generation(&s.platform, &s.metadata_sha1), &manifest)?;
     let receipt = Receipt::new(s.profile_id, &s.version, &s.metadata_sha1, &s.platform);
+    #[cfg(test)]
+    crate::fault::check("storeReceipt")
+        .map_err(|_| "Could not publish game file activation. Check free disk space.")?;
     cache::publish(
         &store.receipt(s.profile_id),
         &serde_json::to_vec(&receipt).map_err(|_| "Could not encode game file activation.")?,

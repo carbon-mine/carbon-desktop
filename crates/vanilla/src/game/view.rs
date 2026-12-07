@@ -578,11 +578,17 @@ fn build_content(
         cache::directory(&staged.join(relative))?;
     }
     for (relative, source) in &layout.files {
+        #[cfg(test)]
+        crate::fault::check("viewCreate")
+            .map_err(|_| "Could not create a private game file. Check free disk space.")?;
         let mut destination = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(staged.join(relative))
             .map_err(|_| "Could not create a private game file. Check free disk space.")?;
+        #[cfg(test)]
+        crate::fault::check("viewWrite")
+            .map_err(|_| "Could not write private game content. Check free disk space.")?;
         match source {
             Source::Object(object) => {
                 let path = store.object(object, &plan.client_sha1)?;
@@ -604,6 +610,9 @@ fn build_content(
                 .write_all(raw)
                 .map_err(|_| "Could not write private version data. Check free disk space.")?,
         }
+        #[cfg(test)]
+        crate::fault::check("viewSync")
+            .map_err(|_| "Could not sync private content. Check storage and retry.")?;
         destination
             .sync_all()
             .map_err(|_| "Could not sync private content. Check storage and retry.")?;
@@ -614,6 +623,9 @@ fn build_content(
             return Err("Could not create a private game file. Check free disk space.".into());
         }
     }
+    #[cfg(test)]
+    crate::fault::check("viewDirSync")
+        .map_err(|_| "Could not sync private content. Check storage and retry.")?;
     for relative in layout.dirs.iter().rev() {
         cache::sync_dir(&staged.join(relative))?;
     }

@@ -7,6 +7,11 @@ use serde_json::{json, Value};
 use std::path::Path;
 #[cfg(any(windows, target_os = "linux"))]
 use std::{collections::HashMap, fs, io::Cursor};
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+use std::{
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha1::digest(bytes))
@@ -41,6 +46,29 @@ fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     walk(root, root, &mut snapshot);
     snapshot
 }
+
+/// Every leftover staged-object scratch file below `root`.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn part_entries(root: &Path) -> Vec<String> {
+    tree_snapshot(root)
+        .into_keys()
+        .filter(|path| path.ends_with(".game-part"))
+        .collect()
+}
+
+/// Sorted file names of the shared game-file activation receipts.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn active_entries(root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(root.join("game-files-v1/active")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 fn file(bytes: &[u8], name: &str, kind: &str) -> Value {
     let hash = digest(bytes);
     let url = match kind {
@@ -2009,4 +2037,309 @@ fn live_private_26_3_view_from_public_cache() {
         serde_json::to_string(repeated.summary()).unwrap(),
         start.elapsed()
     );
+}
+
+/// A simulated full disk at every staged-object boundary discards the scratch object, publishes
+/// no activation, leaves metadata and user-owned state unchanged, and succeeds on retry.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn simulated_disk_full_during_object_transfer_discards_stage_and_retries() {
+    for point in ["transferTempWrite", "transferTempSync", "transferPersist"] {
+        let f = Fixture::with_legacy_natives(false);
+        let root = f.temp.path();
+        let (store, plan) = f.store_plan();
+        let metadata = tree_snapshot(&root.join("vanilla-metadata-v1"));
+        {
+            let _fault = crate::fault::fail_at(point, io::ErrorKind::StorageFull);
+            let error =
+                prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap_err();
+            if point == "transferTempWrite" {
+                assert!(error.contains("free disk space"), "{point}: {error}");
+            } else {
+                assert!(error.contains("storage"), "{point}: {error}");
+            }
+            assert!(error.contains("retry"), "{point}: {error}");
+        }
+        assert!(
+            part_entries(root).is_empty(),
+            "{point}: {:?}",
+            part_entries(root)
+        );
+        assert!(active_entries(root).is_empty(), "{point}");
+        assert!(!store
+            .generation(&plan.summary.platform, &plan.summary.metadata_sha1)
+            .exists());
+        assert!(!has_game_install(root, f.profile).unwrap(), "{point}");
+        assert_eq!(
+            tree_snapshot(&root.join("vanilla-metadata-v1")),
+            metadata,
+            "{point}"
+        );
+
+        prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+        assert!(has_game_install(root, f.profile).unwrap(), "{point}");
+        assert_eq!(active_entries(root).len(), 1, "{point}");
+        assert!(part_entries(root).is_empty(), "{point}");
+    }
+}
+
+/// A simulated full disk while publishing the generation or receipt keeps the previous complete
+/// activation byte-for-byte and converges on retry without a torn record.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn simulated_disk_full_during_store_publication_keeps_previous_activation() {
+    for point in ["storeGeneration", "storeReceipt"] {
+        let f = Fixture::with_legacy_natives(false);
+        let root = f.temp.path();
+        let (store, plan) = f.store_plan();
+        prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+        let generation = store.generation(&plan.summary.platform, &plan.summary.metadata_sha1);
+        let receipt = store.receipt(f.profile);
+        let generation_bytes = fs::read(&generation).unwrap();
+        let receipt_bytes = fs::read(&receipt).unwrap();
+        let metadata = tree_snapshot(&root.join("vanilla-metadata-v1"));
+        {
+            let _fault = crate::fault::fail_at(point, io::ErrorKind::StorageFull);
+            let error =
+                prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap_err();
+            assert!(error.contains("free disk space"), "{point}: {error}");
+        }
+        assert_eq!(fs::read(&generation).unwrap(), generation_bytes, "{point}");
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes, "{point}");
+        assert_eq!(
+            tree_snapshot(generation.parent().unwrap()).len(),
+            1,
+            "{point}: no temporary generation"
+        );
+        assert_eq!(
+            tree_snapshot(receipt.parent().unwrap()).len(),
+            1,
+            "{point}: no temporary receipt"
+        );
+        assert_eq!(tree_snapshot(&root.join("vanilla-metadata-v1")), metadata);
+        assert!(has_game_install(root, f.profile).unwrap(), "{point}");
+
+        prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+        assert_eq!(fs::read(&generation).unwrap(), generation_bytes, "{point}");
+        assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes, "{point}");
+        assert!(has_game_install(root, f.profile).unwrap(), "{point}");
+    }
+}
+
+/// A simulated full disk while publishing a metadata object or its pointer leaves no pointer,
+/// no scratch file, and no readable pin; a clean retry publishes both.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn simulated_disk_full_during_metadata_cache_publish_leaves_no_pointer_and_retries() {
+    for point in [
+        "cacheObject",
+        "cachePin",
+        "cacheWrite",
+        "cacheSync",
+        "cachePersist",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cache = cache::Cache::open(root).unwrap();
+        let raw = b"verified version metadata";
+        let sha = digest(raw);
+        let pin = crate::Pin {
+            id: "1.20.4".into(),
+            kind: "release".into(),
+            url: format!("https://piston-meta.mojang.com/v1/packages/{sha}/1.20.4.json"),
+            sha1: sha.clone(),
+        };
+        {
+            let _fault = crate::fault::fail_at(point, io::ErrorKind::StorageFull);
+            let error = cache.publish(&pin, raw).unwrap_err();
+            assert!(error.contains("retry"), "{point}: {error}");
+        }
+        assert!(cache.pin_any("1.20.4").unwrap().is_none(), "{point}");
+        assert_eq!(
+            fs::read_dir(root.join("vanilla-metadata-v1/versions"))
+                .unwrap()
+                .count(),
+            0,
+            "{point}: no pointer scratch"
+        );
+        let mut objects: Vec<_> = fs::read_dir(root.join("vanilla-metadata-v1/objects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        objects.sort();
+        let expected: Vec<String> = if point == "cachePin" {
+            vec![sha.clone()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(objects, expected, "{point}");
+
+        cache.publish(&pin, raw).unwrap();
+        let published = cache.pin_any("1.20.4").unwrap().unwrap();
+        assert_eq!(published.sha1, sha, "{point}");
+        assert_eq!(
+            fs::read(root.join("vanilla-metadata-v1/objects").join(&sha)).unwrap(),
+            raw.to_vec(),
+            "{point}"
+        );
+    }
+}
+
+/// A simulated full disk while creating, writing, syncing or syncing directories in the private
+/// view removes only the stage and preserves the previous generation plus `game/` saves/settings.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn simulated_disk_full_during_view_build_preserves_previous_generation_and_user_state() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let pin = &plan.summary.metadata_sha1;
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let first = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    let owner = root.join("instances-v1").join(f.profile.to_string());
+    let content = first.paths().content_dir().to_owned();
+    let game = first.paths().game_dir().to_owned();
+    drop(first);
+
+    let options = game.join("options.txt");
+    let save = game.join("saves/Private seed/level.dat");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&options, b"renderDistance:12").unwrap();
+    fs::write(&save, b"player data").unwrap();
+    let published_game = tree_snapshot(&game);
+    let stage = owner.join(".content-stage");
+    let previous = owner.join(".content-previous");
+
+    for point in ["viewCreate", "viewWrite", "viewSync", "viewDirSync"] {
+        // A complete published tree with one unexpected entry forces the staged rebuild path.
+        let stray = content.join("stray.txt");
+        fs::write(&stray, b"unexpected entry").unwrap();
+        let published_content = tree_snapshot(&content);
+        {
+            let _fault = crate::fault::fail_at(point, io::ErrorKind::StorageFull);
+            let error = prepare_instance_view(root, f.profile, pin, |_| true).unwrap_err();
+            let expected = if matches!(point, "viewCreate" | "viewWrite") {
+                "free disk space"
+            } else {
+                "storage"
+            };
+            assert!(error.contains(expected), "{point}: {error}");
+        }
+        assert!(!stage.exists(), "{point}");
+        assert!(!previous.exists(), "{point}");
+        assert_eq!(tree_snapshot(&content), published_content, "{point}");
+        assert_eq!(tree_snapshot(&game), published_game, "{point}");
+        assert_eq!(fs::read(&options).unwrap(), b"renderDistance:12", "{point}");
+        assert_eq!(fs::read(&save).unwrap(), b"player data", "{point}");
+        assert!(has_instance_view(root, f.profile).unwrap(), "{point}");
+
+        let view = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+        assert_eq!(view.summary().copied_bytes, view.summary().total_bytes);
+        view.verify_for_launch().unwrap();
+        drop(view);
+        assert!(!stray.exists(), "{point}");
+        assert_eq!(tree_snapshot(&game), published_game, "{point}");
+        assert_eq!(fs::read(&save).unwrap(), b"player data", "{point}");
+    }
+}
+
+/// A short, oversized or failed object response publishes no object, activation or scratch file.
+/// The retry fetches exactly once more, verifies the pinned digest and completes the install.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn truncated_oversized_and_failed_downloads_leave_no_object_and_retry() {
+    for case in ["short", "long", "error"] {
+        let f = Fixture::with_legacy_natives(false);
+        let root = f.temp.path();
+        let (store, plan) = f.store_plan();
+        let target = plan.client_sha1.clone();
+        let object = &plan.objects[&target];
+        let path = store.object(object, &plan.client_sha1).unwrap();
+        let calls = AtomicUsize::new(0);
+        let fetch = |o: &Object| -> Result<Box<dyn Read + Send>, String> {
+            if o.sha1 != target {
+                return f.fetch(o);
+            }
+            if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                return f.fetch(o);
+            }
+            let exact = f.bytes[&o.sha1].clone();
+            match case {
+                "short" => Ok(Box::new(Cursor::new(exact[..exact.len() - 1].to_vec()))),
+                "long" => {
+                    let mut extra = exact;
+                    extra.push(0);
+                    Ok(Box::new(Cursor::new(extra)))
+                }
+                _ => Err(format!(
+                    "Official game download returned HTTP 503 for {}. Check access and retry.",
+                    o.sha1
+                )),
+            }
+        };
+
+        let error = prepare_with(root, &store, &plan, false, |_| true, fetch).unwrap_err();
+        if case == "error" {
+            assert!(error.contains("HTTP 503"), "{case}: {error}");
+        } else {
+            assert!(
+                error.contains("failed its pinned size or SHA-1"),
+                "{case}: {error}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
+        assert!(!path.exists(), "{case}: partial object published");
+        assert!(part_entries(root).is_empty(), "{case}");
+        assert!(active_entries(root).is_empty(), "{case}");
+        assert!(!has_game_install(root, f.profile).unwrap(), "{case}");
+
+        prepare_with(root, &store, &plan, false, |_| true, fetch).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "{case}");
+        assert_eq!(fs::read(&path).unwrap(), f.bytes[&target], "{case}");
+        assert!(has_game_install(root, f.profile).unwrap(), "{case}");
+        assert!(part_entries(root).is_empty(), "{case}");
+    }
+}
+
+/// A truncated repair of one missing shared object keeps the previous activation records
+/// byte-for-byte, publishes no partial object and fetches exactly once more on retry.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn truncated_repair_keeps_previous_activation_and_retries_once() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let generation = store.generation(&plan.summary.platform, &plan.summary.metadata_sha1);
+    let receipt = store.receipt(f.profile);
+    let generation_bytes = fs::read(&generation).unwrap();
+    let receipt_bytes = fs::read(&receipt).unwrap();
+    let target = plan.client_sha1.clone();
+    let object = &plan.objects[&target];
+    let path = store.object(object, &plan.client_sha1).unwrap();
+    fs::remove_file(&path).unwrap();
+
+    let calls = AtomicUsize::new(0);
+    let fetch = |o: &Object| -> Result<Box<dyn Read + Send>, String> {
+        if o.sha1 == target && calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let exact = f.bytes[&o.sha1].clone();
+            return Ok(Box::new(Cursor::new(exact[..exact.len() - 1].to_vec())));
+        }
+        f.fetch(o)
+    };
+    let error = prepare_with(root, &store, &plan, false, |_| true, fetch).unwrap_err();
+    assert!(error.contains("failed its pinned size or SHA-1"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!path.exists());
+    assert!(part_entries(root).is_empty());
+    assert_eq!(fs::read(&generation).unwrap(), generation_bytes);
+    assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+    assert!(has_game_install(root, f.profile).unwrap());
+
+    prepare_with(root, &store, &plan, false, |_| true, fetch).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fs::read(&path).unwrap(), f.bytes[&target]);
+    assert_eq!(fs::read(&generation).unwrap(), generation_bytes);
+    assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+    assert!(part_entries(root).is_empty());
 }

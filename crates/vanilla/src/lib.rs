@@ -2,6 +2,8 @@
 mod cache;
 mod catalog;
 mod client;
+#[cfg(test)]
+mod fault;
 mod game;
 mod provider;
 pub use catalog::{
