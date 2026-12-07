@@ -180,17 +180,17 @@ All execution cells are `Pending (Not Run)` until evidence is captured on the na
 
 These gates follow [Release promotion gates](release-gates.md). They are required before any release claim that depends on them; they are not satisfied by PR CI.
 
-| Gate | Requirement | Evidence | Owner placeholder | Status |
+| Gate | Requirement | Evidence | Named owner | Status |
 | --- | --- | --- | --- | --- |
-| Tested commit / artifact identity | Exact tested commit SHA, branch/tag context, artifact/build command, and SHA-256 for every promoted artifact. | Release record with immutable artifact hashes. | Release owner | Pending (Not Run) |
-| Green required CI | Desktop CI Gate green for the tested SHA; links to relevant runs. | CI run URLs and gate result. | Release owner | Pending (Not Run) |
-| Windows signing / SmartScreen | Authenticode signature and trust state recorded for the exact promoted Windows artifact; unsigned development builds labeled unsigned. | Signing certificate/provenance record, signature verification, observed SmartScreen state. | Release/signing owner | Pending (Not Run) |
-| macOS notarization | Not applicable to this CDESK-64 Windows/Linux qualification scope; required before any macOS release claim. | N/A for this ticket; separate macOS gate record when in scope. | Release/signing owner | N/A |
-| Linux package provenance/signing | Channel-appropriate package signing/provenance for the exact promoted Linux artifact. | Signature/provenance verification record. | Release/signing owner | Pending (Not Run) |
-| Dependency and provenance review | Dependency changes reviewed, including `Cargo.lock`; provenance for build inputs and distributable artifacts recorded. | Dependency/provenance review record. | Engineering owner | Pending (Not Run) |
-| Asset and license review | Bundled design assets and third-party material reviewed, including `design-system/source-lock.json`, `design-system/landscapes/NOTICE.md`, and `third_party/` as applicable. | Legal/review record. | Legal/review owner | Pending (Not Run) |
-| Windows native hardware qualification | Physical Windows hardware run for any Windows release claim including native gameplay or hardware-dependent behavior. | Tested SHA, OS/driver/GPU details, observed result, limitations. | Windows qualification owner | Pending (Not Run) |
-| Linux native hardware qualification | Physical Linux host run for any Linux release claim including native gameplay or hardware-dependent behavior. | Tested SHA, distro/compositor/driver details, observed result, limitations. | Linux qualification owner | Pending (Not Run) |
+| Tested commit / artifact identity | Exact tested commit SHA, branch/tag context, artifact/build command, and SHA-256 for every promoted artifact. | Release record with immutable artifact hashes. | Atharv Naphade (`OW-REL`) | Pending (Not Run) |
+| Green required CI | Desktop CI Gate green for the tested SHA; links to relevant runs. | CI run URLs and gate result. | Atharv Naphade (`OW-REL`) | Pending (Not Run) |
+| Windows signing / SmartScreen | Authenticode signature and trust state recorded for the exact promoted Windows artifact; unsigned development builds labeled unsigned. | Signing certificate/provenance record, signature verification, observed SmartScreen state. | Atharv Naphade (`OW-SIGN`) | Pending (Not Run) |
+| macOS notarization | Not applicable to this CDESK-64 Windows/Linux qualification scope; required before any macOS release claim. | N/A for this ticket; separate macOS gate record when in scope. | Atharv Naphade (`OW-SIGN`) | N/A |
+| Linux package provenance/signing | Channel-appropriate package signing/provenance for the exact promoted Linux artifact. | Signature/provenance verification record. | Atharv Naphade (`OW-SIGN`) | Pending (Not Run) |
+| Dependency and provenance review | Dependency changes reviewed, including `Cargo.lock`; provenance for build inputs and distributable artifacts recorded. | Dependency/provenance review record. | Atharv Naphade (`OW-ENG`) | Pending (Not Run) |
+| Asset and license review | Bundled design assets and third-party material reviewed, including `design-system/source-lock.json`, `design-system/landscapes/NOTICE.md`, and `third_party/` as applicable. | Legal/review record. | Atharv Naphade (`OW-LEGAL`) | Pending (Not Run) |
+| Windows native hardware qualification | Physical Windows hardware run for any Windows release claim including native gameplay or hardware-dependent behavior. | Tested SHA, OS/driver/GPU details, observed result, limitations. | Atharv Naphade (`OW-WIN`) | Pending (Not Run) |
+| Linux native hardware qualification | Physical Linux host run for any Linux release claim including native gameplay or hardware-dependent behavior. | Tested SHA, distro/compositor/driver details, observed result, limitations. | Atharv Naphade (`OW-LINUX`) | Pending (Not Run) |
 
 ## Safety and evidence rules
 
