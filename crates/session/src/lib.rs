@@ -84,6 +84,16 @@ pub fn run_with_admission(
     if !supported() {
         return Err(SessionError::Unsupported);
     }
+    // A run is shared activity on the library. Hold the lifecycle lock for the
+    // whole run so a lifecycle mutation cannot begin after this point, and fail
+    // closed when a mutation already holds it. The guard is dropped when this
+    // function returns, after the run has drained.
+    let _lifecycle = carbon_lifecycle::try_shared(root).map_err(|error| match error {
+        carbon_lifecycle::LifecycleError::Busy => SessionError::Busy,
+        _ => SessionError::Data(io::Error::other(
+            "The instance lifecycle lock is unavailable.",
+        )),
+    })?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         let mut on_admitted = on_admitted;
