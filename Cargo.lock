@@ -982,6 +982,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-lifecycle"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "carbon-pack"
 version = "0.0.0"
 dependencies = [
@@ -1030,6 +1038,7 @@ dependencies = [
 name = "carbon-session"
 version = "0.0.0"
 dependencies = [
+ "carbon-lifecycle",
  "carbon-runtime",
  "serde",
  "serde_json",
