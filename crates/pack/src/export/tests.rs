@@ -482,6 +482,62 @@ fn unsafe_instance_indexes_are_refused() {
 }
 
 #[test]
+fn unsorted_index_and_receipt_export_in_path_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let index = manifest(vec![
+        entry("mods/zeta.txt", b"zeta\n", None),
+        entry("mods/alpha.txt", b"alpha\n", None),
+    ]);
+    let overrides = [
+        ("overrides/config/zeta.txt", b"zeta=true\n" as &[u8]),
+        ("overrides/config/alpha.txt", b"alpha=true\n"),
+    ];
+    let (profile, instance) = import(&root, temp.path(), &index, &overrides);
+
+    // Import writes the receipt sorted; reorder it to prove export imposes its
+    // own order instead of trusting the stored one.
+    let receipt = instance.join(overrides::OVERRIDES_RECEIPT);
+    let mut stored: Value = serde_json::from_str(&fs::read_to_string(&receipt).unwrap()).unwrap();
+    stored["entries"].as_array_mut().unwrap().reverse();
+    fs::write(&receipt, stored.to_string()).unwrap();
+
+    let destination = temp.path().join("out.mrpack");
+    let outcome = export_instance(&root, profile.id, &opted_in(), &destination).unwrap();
+    assert_eq!(outcome.entries, 3);
+
+    let exported = read_zip(&destination);
+    let written: Value = serde_json::from_slice(&exported[INDEX]).unwrap();
+    let paths: Vec<&str> = written["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["mods/alpha.txt", "mods/zeta.txt"]);
+
+    let mut archive = ZipArchive::new(fs::File::open(&destination).unwrap()).unwrap();
+    let names: Vec<String> = (0..archive.len())
+        .map(|index| {
+            archive
+                .by_index(index)
+                .unwrap()
+                .name()
+                .unwrap()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            INDEX.to_owned(),
+            "overrides/config/alpha.txt".to_owned(),
+            "overrides/config/zeta.txt".to_owned(),
+        ]
+    );
+}
+
+#[test]
 fn destination_is_never_overwritten_without_replace_and_exports_are_deterministic() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("library");
