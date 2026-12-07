@@ -1072,7 +1072,7 @@ fn inventory_refuses_a_linked_bin_directory_without_following_it() {
     let root = tmp.path().join("runtime");
     let outside = tmp.path().join("outside-bin");
     fs::create_dir(&outside).unwrap();
-    let bytes = fixture_tar_gz(&[]);
+    let bytes = fixture_tar(&[]);
     let pinned = pinned_spec(&bytes, Format::TarGz);
     let home = install(&root, &bytes, pinned)
         .java_home()
