@@ -17,6 +17,7 @@ fn isolated() -> Accounts {
             state: Mutex::new(State::new()),
             changed: Condvar::new(),
             backend: Backend::Real,
+            policy: Box::new(play::UnavailablePolicy),
         }))),
         root: None,
         compiled: Some(CLIENT),

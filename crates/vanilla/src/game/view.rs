@@ -170,6 +170,14 @@ impl InstancePaths {
     }
 }
 
+/// Local instance identity and the exact content activation it was verified against.
+/// This intentionally carries no account identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstanceBinding {
+    pub instance: Uuid,
+    pub activation_digest: [u8; 32],
+}
+
 /// Holds the profile's view lease. Keep it alive while consuming these paths.
 #[derive(Debug)]
 pub struct PreparedInstanceView {
@@ -187,6 +195,14 @@ impl PreparedInstanceView {
 
     pub fn summary(&self) -> &InstanceViewSummary {
         &self.summary
+    }
+
+    /// The exact local instance binding this verified view authorizes.
+    pub fn binding(&self) -> InstanceBinding {
+        InstanceBinding {
+            instance: self.summary.profile_id,
+            activation_digest: super::launch::activation_digest(self),
+        }
     }
 
     pub(super) fn plan(&self) -> &Plan {

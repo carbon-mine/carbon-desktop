@@ -1,6 +1,15 @@
 use super::*;
 use std::{cell::Cell, time::Duration};
 
+/// Admission tests keep their exact synthetic evidence instead of re-issuing it.
+struct StaticPolicy<'a>(&'a Evidence);
+
+impl PolicySource for StaticPolicy<'_> {
+    fn attest(&self, _: &Selection<'_>, _: PlayMode) -> Result<Evidence, PlayBlocker> {
+        Ok(self.0.clone())
+    }
+}
+
 const API: Uuid = Uuid::from_u128(1);
 const FOREST: Uuid = Uuid::from_u128(2);
 const COAST: Uuid = Uuid::from_u128(3);
@@ -174,7 +183,7 @@ fn synthetic_offline_evidence_requires_the_native_install_saves_and_egress_bound
             permit,
             selected,
             Some(install),
-            Some(&evidence),
+            &StaticPolicy(&evidence),
             fixture.after(1),
             || "synthetic admission"
         ),
@@ -201,7 +210,7 @@ fn subscription_expiry_holds_when_the_wall_clock_stops_advancing() {
             decision,
             selected,
             install,
-            Some(&evidence),
+            &StaticPolicy(&evidence),
             at_expiry,
             || ()
         ),
@@ -242,7 +251,7 @@ fn failed_removal_never_admits_a_previously_verified_slot() {
                 permit,
                 removing,
                 install,
-                Some(&evidence),
+                &StaticPolicy(&evidence),
                 fixture.at,
                 || started.set(true)
             ),
@@ -326,7 +335,7 @@ fn stale_account_or_install_never_invokes_admission() {
                 permit,
                 current,
                 latest,
-                Some(&evidence),
+                &StaticPolicy(&evidence),
                 fixture.after(1),
                 || started.set(started.get() + 1)
             ),
@@ -343,7 +352,7 @@ fn stale_account_or_install_never_invokes_admission() {
             permit,
             selected,
             Some(install),
-            Some(&changed_policy),
+            &StaticPolicy(&changed_policy),
             fixture.after(1),
             || started.set(1)
         ),
@@ -394,7 +403,7 @@ fn authority_expiry_is_exclusive_on_wall_monotonic_and_subscription_bounds() {
             prior,
             selected,
             install,
-            Some(&subscription),
+            &StaticPolicy(&subscription),
             fixture.after(50),
             || panic!("expired admission")
         ),
@@ -424,7 +433,7 @@ fn rollback_foreign_evidence_and_definitive_denial_leave_no_offline_fallback() {
             prior,
             selected,
             install,
-            Some(&evidence),
+            &StaticPolicy(&evidence),
             Clock {
                 wall: fixture.after(9).wall,
                 monotonic: fixture.after(11).monotonic
@@ -566,4 +575,118 @@ fn synthetic_profile_and_registration_binding_mismatches_are_evidence_mismatches
         .err(),
         Some(PlayBlocker::EvidenceMismatch)
     );
+}
+
+#[test]
+fn decision_exposes_policy_expiry_and_stable_installation_digest() {
+    let fixture = Fixture::new();
+    let mode = PlayMode::OfflineSinglePlayer;
+    let evidence = fixture.evidence(mode);
+    let install = installation(mode);
+    let issue_with = |candidate| {
+        issue(
+            fixture.selection(),
+            mode,
+            Some(candidate),
+            Some(&evidence),
+            fixture.at,
+        )
+        .unwrap()
+    };
+    let decision = issue_with(install);
+    assert_eq!(decision.policy_digest(), evidence.policy_digest);
+    assert_eq!(decision.expires_wall(), evidence.expires_wall);
+    assert_eq!(
+        decision.installation_digest(),
+        issue_with(install).installation_digest()
+    );
+    for changed in [
+        Installation {
+            activation_digest: [6; 32],
+            ..install
+        },
+        Installation {
+            instance: Uuid::from_u128(99),
+            ..install
+        },
+    ] {
+        assert_ne!(
+            issue_with(changed).installation_digest(),
+            decision.installation_digest()
+        );
+    }
+    for changed in [
+        Installation {
+            private_saves_verified: false,
+            ..install
+        },
+        Installation {
+            network: NetworkBoundary::Unverified,
+            ..install
+        },
+    ] {
+        assert_ne!(digest_installation(changed), decision.installation_digest());
+    }
+}
+
+#[test]
+fn unavailable_policy_matches_missing_evidence_without_issuing() {
+    let fixture = Fixture::new();
+    for mode in [PlayMode::OfflineSinglePlayer, PlayMode::OnlineMultiplayer] {
+        assert_eq!(
+            UnavailablePolicy.attest(&fixture.selection(), mode).err(),
+            Some(missing_evidence(fixture.selection(), mode))
+        );
+        let unselected = Selection {
+            registration: None,
+            profile: None,
+            ..fixture.selection()
+        };
+        assert_eq!(
+            UnavailablePolicy.attest(&unselected, mode).err(),
+            Some(PlayBlocker::RegistrationRequired)
+        );
+    }
+}
+
+#[test]
+fn fixture_policy_issues_evidence_bound_to_the_selection() {
+    let fixture = Fixture::new();
+    let evidence = FixturePolicy
+        .attest(&fixture.selection(), PlayMode::OfflineSinglePlayer)
+        .unwrap();
+    assert_eq!(evidence.profile, FOREST);
+    assert_eq!(evidence.registration, API);
+    assert_eq!(evidence.mode, PlayMode::OfflineSinglePlayer);
+    assert!(evidence
+        .issuer_session
+        .ptr_eq(&Arc::downgrade(&fixture.owner)));
+    assert!(evidence.expires_wall > evidence.observed.wall);
+}
+
+#[test]
+fn decision_taken_before_a_refresh_cannot_start_after_it() {
+    let fixture = Fixture::new();
+    let mode = PlayMode::OfflineSinglePlayer;
+    let evidence = fixture.evidence(mode);
+    let install = Some(installation(mode));
+    let selected = fixture.selection();
+    let prior = issue(selected, mode, install, Some(&evidence), fixture.at).unwrap();
+    let refreshed = Selection {
+        revision: selected.revision + 1,
+        ..selected
+    };
+    let started = Cell::new(false);
+    assert_eq!(
+        admit(
+            prior,
+            refreshed,
+            install,
+            &StaticPolicy(&evidence),
+            fixture.after(1),
+            || started.set(true)
+        ),
+        Err(PlayBlocker::LaunchStateChanged)
+    );
+    assert!(!started.get());
 }
