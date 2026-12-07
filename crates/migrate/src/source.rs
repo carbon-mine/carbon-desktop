@@ -1,0 +1,777 @@
+//! Read-only discovery of a MultiMC-family instance.
+//!
+//! The module reads the two files every reviewed Prism and MultiMC release
+//! writes at the instance root, validates them against the reviewed contract and
+//! walks the game directory without following links. Every refusal carries a
+//! typed reason; nothing here writes, copies or repairs.
+
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, Metadata, OpenOptions},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+/// Largest metadata file accepted, in bytes.
+pub(crate) const MAX_METADATA_BYTES: u64 = 256 * 1024;
+
+/// Largest component list accepted.
+const MAX_COMPONENTS: usize = 256;
+
+/// Largest component field accepted, in bytes.
+const MAX_COMPONENT_FIELD_BYTES: usize = 128;
+
+/// Largest number of directory entries one discovery may visit.
+const MAX_SCAN_ENTRIES: usize = 65_536;
+
+/// Largest number of save directories one discovery may record.
+const MAX_WORLDS: usize = 4_096;
+
+/// Component identifier that carries the declared game version.
+const MINECRAFT_UID: &str = "net.minecraft";
+
+/// Instance settings file written by Prism and MultiMC.
+const INSTANCE_CONFIG: &str = "instance.cfg";
+
+/// Component map written by Prism and MultiMC.
+const COMPONENT_MAP: &str = "mmc-pack.json";
+
+/// Top-level names that must be directories when present.
+const MAPPED_DIRECTORIES: [&str; 8] = [
+    "mods",
+    "config",
+    "defaultconfigs",
+    "kubejs",
+    "resourcepacks",
+    "shaderpacks",
+    "saves",
+    "screenshots",
+];
+
+/// Which MultiMC-family launcher wrote the instance layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LauncherShape {
+    /// Prism writes a visible `minecraft` game directory.
+    Prism,
+    /// MultiMC writes a hidden `.minecraft` game directory.
+    MultiMc,
+}
+
+/// The conventional game directory an instance resolved to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GameDirectory {
+    /// Visible `minecraft` directory, the reviewed Prism layout.
+    Minecraft,
+    /// Hidden `.minecraft` directory, the reviewed MultiMC layout.
+    DotMinecraft,
+}
+
+impl GameDirectory {
+    /// The on-disk folder name, relative to the instance root.
+    pub fn folder_name(self) -> &'static str {
+        match self {
+            GameDirectory::Minecraft => "minecraft",
+            GameDirectory::DotMinecraft => ".minecraft",
+        }
+    }
+}
+
+/// One component entry from `mmc-pack.json`, in declared order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceComponent {
+    /// Component identifier such as `net.minecraft`.
+    pub uid: String,
+    /// Component version string.
+    pub version: String,
+}
+
+/// Window size declared by the instance, before later validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowSize {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+/// Settings the instance declares and that discovery records without judging.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceSettings {
+    /// Requested heap size in MiB, when the instance overrides memory.
+    pub memory_mib: Option<u32>,
+    /// Requested window size, when the instance overrides it.
+    pub window: Option<WindowSize>,
+    /// Whether the instance asks to launch maximized.
+    pub launch_maximized: bool,
+    /// Optional join-server address, exactly as declared.
+    pub server_address: Option<String>,
+    /// Whether a regular `options.txt` is present in the game directory.
+    pub options_file: bool,
+}
+
+/// Number of mapped regular files and directories found in the game directory.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CategoryCounts {
+    /// Regular files under `mods`.
+    pub mods: usize,
+    /// Regular files under `config`.
+    pub config: usize,
+    /// Regular files under `defaultconfigs`.
+    pub default_configs: usize,
+    /// Regular files under `kubejs`.
+    pub kubejs: usize,
+    /// Regular files under `resourcepacks`.
+    pub resource_packs: usize,
+    /// Regular files under `shaderpacks`.
+    pub shader_packs: usize,
+    /// Directories directly under `saves`.
+    pub worlds: usize,
+    /// Regular files under `screenshots`.
+    pub screenshots: usize,
+}
+
+/// One validated instance directory, ready for the preview slice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceInstance {
+    /// Launcher layout inferred from the game directory name.
+    pub shape: LauncherShape,
+    /// Instance name exactly as declared, before later trimming.
+    pub display_name: String,
+    /// Game version declared by the `net.minecraft` component.
+    pub version: String,
+    /// All components in declared order.
+    pub components: Vec<SourceComponent>,
+    /// Game directory the instance resolved to.
+    pub game_directory: GameDirectory,
+    /// Mapped content found in the game directory.
+    pub categories: CategoryCounts,
+    /// Recorded settings, including ones migration may omit.
+    pub settings: SourceSettings,
+}
+
+/// Why a directory could not be accepted as a migration source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiscoveryError {
+    /// The selected path does not exist.
+    RootMissing,
+    /// The selected path could not be inspected.
+    RootUnreadable,
+    /// The selected path is a link or reparse point.
+    RootLinked,
+    /// The selected path is not a directory.
+    RootNotDirectory,
+    /// A required metadata file is absent.
+    MetadataMissing {
+        /// File name relative to the instance root.
+        file: &'static str,
+    },
+    /// A required metadata file could not be read.
+    MetadataUnreadable {
+        /// File name relative to the instance root.
+        file: &'static str,
+    },
+    /// A required metadata file exceeds the size bound.
+    MetadataOversized {
+        /// File name relative to the instance root.
+        file: &'static str,
+    },
+    /// A metadata file ended before its declared length.
+    MetadataTruncated {
+        /// File name relative to the instance root.
+        file: &'static str,
+    },
+    /// A metadata file is a link or reparse point.
+    MetadataLinked {
+        /// File name relative to the instance root.
+        file: &'static str,
+    },
+    /// A metadata file is not in the reviewed format.
+    MetadataInvalid {
+        /// File name relative to the instance root.
+        file: &'static str,
+        /// Which part of the format failed.
+        reason: &'static str,
+    },
+    /// `instance.cfg` has no `InstanceType`.
+    MissingInstanceType,
+    /// `instance.cfg` declares an instance type other than `OneSix`.
+    UnsupportedInstanceType {
+        /// Declared instance type.
+        instance_type: String,
+    },
+    /// `instance.cfg` has no `name`.
+    MissingName,
+    /// A declared setting cannot be parsed.
+    InvalidSetting {
+        /// Setting key that failed.
+        key: &'static str,
+    },
+    /// `mmc-pack.json` has no `net.minecraft` component.
+    MissingMinecraftComponent,
+    /// `mmc-pack.json` declares one component more than once.
+    DuplicateComponent {
+        /// Repeated component identifier.
+        uid: String,
+    },
+    /// A component field is empty, oversized or not printable ASCII.
+    InvalidComponent {
+        /// Field that failed, `uid` or `version`.
+        field: &'static str,
+    },
+    /// `mmc-pack.json` declares more components than reviewed.
+    TooManyComponents,
+    /// `mmc-pack.json` uses a format version other than 1.
+    UnsupportedFormatVersion {
+        /// Declared format version.
+        format_version: u32,
+    },
+    /// `IntendedVersion` disagrees with the `net.minecraft` component.
+    VersionDisagreement {
+        /// Version declared by `IntendedVersion`.
+        declared: String,
+        /// Version declared by the component.
+        component: String,
+    },
+    /// Neither `minecraft` nor `.minecraft` exists.
+    MissingGameDirectory,
+    /// Both `minecraft` and `.minecraft` exist, so the layout is ambiguous.
+    AmbiguousGameDirectory,
+    /// The game directory is a link or reparse point.
+    GameDirectoryLinked {
+        /// Folder name that is linked.
+        directory: &'static str,
+    },
+    /// The game directory exists but is not a directory.
+    GameDirectoryNotDirectory {
+        /// Folder name that is not a directory.
+        directory: &'static str,
+    },
+    /// The game directory could not be inspected.
+    GameDirectoryUnreadable {
+        /// Folder name that could not be inspected.
+        directory: &'static str,
+    },
+    /// The game directory contains a link or reparse point.
+    LinkedEntry {
+        /// Path relative to the game directory.
+        path: String,
+    },
+    /// The game directory contains a special file or an unsupported world entry.
+    UnsupportedEntry {
+        /// Path relative to the game directory.
+        path: String,
+    },
+    /// A directory entry could not be inspected.
+    UnreadableEntry {
+        /// Path relative to the game directory.
+        path: String,
+    },
+    /// The walk visited more entries than reviewed.
+    ScanLimitExceeded,
+    /// `saves` holds more world directories than reviewed.
+    TooManyWorlds,
+}
+
+impl std::fmt::Display for DiscoveryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DiscoveryError::RootMissing => formatter.write_str("the instance path does not exist"),
+            DiscoveryError::RootUnreadable => {
+                formatter.write_str("the instance path is unreadable")
+            }
+            DiscoveryError::RootLinked => {
+                formatter.write_str("the instance path is a link or reparse point")
+            }
+            DiscoveryError::RootNotDirectory => {
+                formatter.write_str("the instance path is not a directory")
+            }
+            DiscoveryError::MetadataMissing { file } => write!(formatter, "{file} is missing"),
+            DiscoveryError::MetadataUnreadable { file } => {
+                write!(formatter, "{file} is unreadable")
+            }
+            DiscoveryError::MetadataOversized { file } => write!(formatter, "{file} is too large"),
+            DiscoveryError::MetadataTruncated { file } => write!(formatter, "{file} is truncated"),
+            DiscoveryError::MetadataLinked { file } => {
+                write!(formatter, "{file} is a link or reparse point")
+            }
+            DiscoveryError::MetadataInvalid { file, reason } => {
+                write!(formatter, "{file} is not a valid instance file: {reason}")
+            }
+            DiscoveryError::MissingInstanceType => {
+                formatter.write_str("instance.cfg does not declare InstanceType")
+            }
+            DiscoveryError::UnsupportedInstanceType { instance_type } => {
+                write!(formatter, "instance type {instance_type} is not supported")
+            }
+            DiscoveryError::MissingName => {
+                formatter.write_str("instance.cfg does not declare a name")
+            }
+            DiscoveryError::InvalidSetting { key } => {
+                write!(formatter, "instance.cfg setting {key} is invalid")
+            }
+            DiscoveryError::MissingMinecraftComponent => {
+                formatter.write_str("mmc-pack.json does not declare net.minecraft")
+            }
+            DiscoveryError::DuplicateComponent { uid } => {
+                write!(formatter, "mmc-pack.json declares {uid} more than once")
+            }
+            DiscoveryError::InvalidComponent { field } => {
+                write!(formatter, "mmc-pack.json component {field} is invalid")
+            }
+            DiscoveryError::TooManyComponents => {
+                formatter.write_str("mmc-pack.json declares too many components")
+            }
+            DiscoveryError::UnsupportedFormatVersion { format_version } => {
+                write!(
+                    formatter,
+                    "mmc-pack.json format {format_version} is not supported"
+                )
+            }
+            DiscoveryError::VersionDisagreement {
+                declared,
+                component,
+            } => write!(
+                formatter,
+                "instance.cfg declares version {declared} but mmc-pack.json declares {component}"
+            ),
+            DiscoveryError::MissingGameDirectory => {
+                formatter.write_str("the instance has neither minecraft nor .minecraft")
+            }
+            DiscoveryError::AmbiguousGameDirectory => {
+                formatter.write_str("the instance has both minecraft and .minecraft")
+            }
+            DiscoveryError::GameDirectoryLinked { directory } => {
+                write!(formatter, "{directory} is a link or reparse point")
+            }
+            DiscoveryError::GameDirectoryNotDirectory { directory } => {
+                write!(formatter, "{directory} is not a directory")
+            }
+            DiscoveryError::GameDirectoryUnreadable { directory } => {
+                write!(formatter, "{directory} is unreadable")
+            }
+            DiscoveryError::LinkedEntry { path } => {
+                write!(formatter, "{path} is a link or reparse point")
+            }
+            DiscoveryError::UnsupportedEntry { path } => {
+                write!(formatter, "{path} is not a supported entry")
+            }
+            DiscoveryError::UnreadableEntry { path } => write!(formatter, "{path} is unreadable"),
+            DiscoveryError::ScanLimitExceeded => {
+                formatter.write_str("the game directory holds too many entries")
+            }
+            DiscoveryError::TooManyWorlds => {
+                formatter.write_str("the game directory holds too many worlds")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DiscoveryError {}
+
+/// Discover one Prism or MultiMC instance selected by the user.
+///
+/// The path is the instance folder itself, not the enclosing launcher
+/// directory. Every read is bounded and read-only; a refusal never writes.
+pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
+    let root_metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(DiscoveryError::RootMissing);
+        }
+        Err(_) => return Err(DiscoveryError::RootUnreadable),
+    };
+    if !ordinary(&root_metadata) {
+        return Err(DiscoveryError::RootLinked);
+    }
+    if !root_metadata.is_dir() {
+        return Err(DiscoveryError::RootNotDirectory);
+    }
+
+    let config_bytes = read_metadata(root, INSTANCE_CONFIG)?;
+    let values = parse_instance_config(&config_bytes)?;
+    match values.get("InstanceType").map(String::as_str) {
+        Some("OneSix") => {}
+        Some(instance_type) => {
+            return Err(DiscoveryError::UnsupportedInstanceType {
+                instance_type: instance_type.to_owned(),
+            });
+        }
+        None => return Err(DiscoveryError::MissingInstanceType),
+    }
+    let display_name = values
+        .get("name")
+        .cloned()
+        .ok_or(DiscoveryError::MissingName)?;
+    let mut settings = source_settings(&values)?;
+
+    let pack_bytes = read_metadata(root, COMPONENT_MAP)?;
+    let pack: PackFile = serde_json::from_slice(&pack_bytes).map_err(|error| {
+        if error.is_eof() {
+            DiscoveryError::MetadataTruncated {
+                file: COMPONENT_MAP,
+            }
+        } else {
+            DiscoveryError::MetadataInvalid {
+                file: COMPONENT_MAP,
+                reason: "the component map is not in the reviewed format",
+            }
+        }
+    })?;
+    if pack.format_version != 1 {
+        return Err(DiscoveryError::UnsupportedFormatVersion {
+            format_version: pack.format_version,
+        });
+    }
+    if pack.components.len() > MAX_COMPONENTS {
+        return Err(DiscoveryError::TooManyComponents);
+    }
+
+    let mut components = Vec::with_capacity(pack.components.len());
+    let mut seen = BTreeSet::new();
+    for component in pack.components {
+        if !valid_component_field(&component.uid) {
+            return Err(DiscoveryError::InvalidComponent { field: "uid" });
+        }
+        if !valid_component_field(&component.version) {
+            return Err(DiscoveryError::InvalidComponent { field: "version" });
+        }
+        if !seen.insert(component.uid.clone()) {
+            return Err(DiscoveryError::DuplicateComponent { uid: component.uid });
+        }
+        components.push(SourceComponent {
+            uid: component.uid,
+            version: component.version,
+        });
+    }
+    let minecraft = components
+        .iter()
+        .find(|component| component.uid == MINECRAFT_UID)
+        .ok_or(DiscoveryError::MissingMinecraftComponent)?;
+    let version = minecraft.version.clone();
+    let declared = values
+        .get("IntendedVersion")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    if let Some(declared) = declared {
+        if declared != version.as_str() {
+            return Err(DiscoveryError::VersionDisagreement {
+                declared: declared.to_owned(),
+                component: version,
+            });
+        }
+    }
+
+    let (game_directory, game_path) = resolve_game_directory(root)?;
+    let (categories, options_file) = scan(&game_path)?;
+    settings.options_file = options_file;
+
+    Ok(SourceInstance {
+        shape: shape(game_directory),
+        display_name,
+        version,
+        components,
+        game_directory,
+        categories,
+        settings,
+    })
+}
+
+fn shape(game_directory: GameDirectory) -> LauncherShape {
+    match game_directory {
+        GameDirectory::Minecraft => LauncherShape::Prism,
+        GameDirectory::DotMinecraft => LauncherShape::MultiMc,
+    }
+}
+
+/// Read one bounded metadata file without following links.
+fn read_metadata(root: &Path, file: &'static str) -> Result<Vec<u8>, DiscoveryError> {
+    let path = root.join(file);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(DiscoveryError::MetadataMissing { file });
+        }
+        Err(_) => return Err(DiscoveryError::MetadataUnreadable { file }),
+    };
+    if !ordinary(&metadata) {
+        return Err(DiscoveryError::MetadataLinked { file });
+    }
+    if !metadata.is_file() {
+        return Err(DiscoveryError::MetadataInvalid {
+            file,
+            reason: "the path is not a regular file",
+        });
+    }
+    if metadata.len() > MAX_METADATA_BYTES {
+        return Err(DiscoveryError::MetadataOversized { file });
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself instead of its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let handle = options
+        .open(&path)
+        .map_err(|_| DiscoveryError::MetadataUnreadable { file })?;
+
+    let mut bytes = Vec::new();
+    let mut reader = handle.take(MAX_METADATA_BYTES + 1);
+    if reader.read_to_end(&mut bytes).is_err() {
+        return Err(DiscoveryError::MetadataUnreadable { file });
+    }
+    if bytes.len() as u64 > MAX_METADATA_BYTES {
+        return Err(DiscoveryError::MetadataOversized { file });
+    }
+    if (bytes.len() as u64) < metadata.len() {
+        return Err(DiscoveryError::MetadataTruncated { file });
+    }
+    Ok(bytes)
+}
+
+fn parse_instance_config(bytes: &[u8]) -> Result<BTreeMap<String, String>, DiscoveryError> {
+    let invalid = |reason: &'static str| DiscoveryError::MetadataInvalid {
+        file: INSTANCE_CONFIG,
+        reason,
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("the file is not valid UTF-8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut values = BTreeMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if !trimmed.ends_with(']') {
+                return Err(invalid("a section header is not closed"));
+            }
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| invalid("a line is not a key/value pair"))?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(invalid("a key is empty"));
+        }
+        if values.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(invalid("a key is declared more than once"));
+        }
+    }
+    Ok(values)
+}
+
+fn source_settings(values: &BTreeMap<String, String>) -> Result<SourceSettings, DiscoveryError> {
+    let memory_mib = if flag(values, "OverrideMemory")? {
+        Some(
+            number(values, "MaxMemAlloc")?
+                .ok_or(DiscoveryError::InvalidSetting { key: "MaxMemAlloc" })?,
+        )
+    } else {
+        None
+    };
+    let window = if flag(values, "OverrideWindow")? {
+        Some(WindowSize {
+            width: number(values, "MinecraftWinWidth")?.ok_or(DiscoveryError::InvalidSetting {
+                key: "MinecraftWinWidth",
+            })?,
+            height: number(values, "MinecraftWinHeight")?.ok_or(
+                DiscoveryError::InvalidSetting {
+                    key: "MinecraftWinHeight",
+                },
+            )?,
+        })
+    } else {
+        None
+    };
+    let server_address = values
+        .get("JoinServerOnLaunchAddress")
+        .filter(|value| !value.trim().is_empty())
+        .cloned();
+    Ok(SourceSettings {
+        memory_mib,
+        window,
+        launch_maximized: flag(values, "LaunchMaximized")?,
+        server_address,
+        options_file: false,
+    })
+}
+
+fn flag(values: &BTreeMap<String, String>, key: &'static str) -> Result<bool, DiscoveryError> {
+    match values.get(key).map(|value| value.trim()) {
+        None => Ok(false),
+        Some("true") | Some("1") => Ok(true),
+        Some("false") | Some("0") => Ok(false),
+        Some(_) => Err(DiscoveryError::InvalidSetting { key }),
+    }
+}
+
+fn number(
+    values: &BTreeMap<String, String>,
+    key: &'static str,
+) -> Result<Option<u32>, DiscoveryError> {
+    match values.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| DiscoveryError::InvalidSetting { key }),
+    }
+}
+
+fn valid_component_field(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_COMPONENT_FIELD_BYTES
+        && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn resolve_game_directory(root: &Path) -> Result<(GameDirectory, PathBuf), DiscoveryError> {
+    let visible = inspect_game_directory(root, "minecraft")?;
+    let hidden = inspect_game_directory(root, ".minecraft")?;
+    match (visible, hidden) {
+        (Some(_), Some(_)) => Err(DiscoveryError::AmbiguousGameDirectory),
+        (Some(path), None) => Ok((GameDirectory::Minecraft, path)),
+        (None, Some(path)) => Ok((GameDirectory::DotMinecraft, path)),
+        (None, None) => Err(DiscoveryError::MissingGameDirectory),
+    }
+}
+
+fn inspect_game_directory(
+    root: &Path,
+    directory: &'static str,
+) -> Result<Option<PathBuf>, DiscoveryError> {
+    let path = root.join(directory);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !ordinary(&metadata) {
+                return Err(DiscoveryError::GameDirectoryLinked { directory });
+            }
+            if !metadata.is_dir() {
+                return Err(DiscoveryError::GameDirectoryNotDirectory { directory });
+            }
+            Ok(Some(path))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(DiscoveryError::GameDirectoryUnreadable { directory }),
+    }
+}
+
+fn scan(game: &Path) -> Result<(CategoryCounts, bool), DiscoveryError> {
+    let mut counts = CategoryCounts::default();
+    let mut options_file = false;
+    let mut visited = 0usize;
+    let mut stack = vec![game.to_path_buf()];
+
+    while let Some(directory) = stack.pop() {
+        let mut names = Vec::new();
+        let listing = fs::read_dir(&directory).map_err(|_| DiscoveryError::UnreadableEntry {
+            path: relative(game, &directory),
+        })?;
+        for entry in listing {
+            let entry = entry.map_err(|_| DiscoveryError::UnreadableEntry {
+                path: relative(game, &directory),
+            })?;
+            names.push(entry.file_name());
+        }
+        names.sort();
+
+        for name in names {
+            visited += 1;
+            if visited > MAX_SCAN_ENTRIES {
+                return Err(DiscoveryError::ScanLimitExceeded);
+            }
+            let path = directory.join(&name);
+            let relative = relative(game, &path);
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|_| DiscoveryError::UnreadableEntry {
+                    path: relative.clone(),
+                })?;
+            if !ordinary(&metadata) {
+                return Err(DiscoveryError::LinkedEntry { path: relative });
+            }
+            let depth = relative.split('/').count();
+            if depth == 1 && MAPPED_DIRECTORIES.contains(&relative.as_str()) && !metadata.is_dir() {
+                return Err(DiscoveryError::UnsupportedEntry { path: relative });
+            }
+            if relative == "options.txt" && !metadata.is_file() {
+                return Err(DiscoveryError::UnsupportedEntry { path: relative });
+            }
+            if metadata.is_dir() {
+                if depth == 2 && relative.starts_with("saves/") {
+                    counts.worlds += 1;
+                    if counts.worlds > MAX_WORLDS {
+                        return Err(DiscoveryError::TooManyWorlds);
+                    }
+                }
+                stack.push(path);
+                continue;
+            }
+            if !metadata.is_file() {
+                return Err(DiscoveryError::UnsupportedEntry { path: relative });
+            }
+            if depth == 2 && relative.starts_with("saves/") {
+                return Err(DiscoveryError::UnsupportedEntry { path: relative });
+            }
+            match relative.split('/').next().unwrap_or_default() {
+                "mods" => counts.mods += 1,
+                "config" => counts.config += 1,
+                "defaultconfigs" => counts.default_configs += 1,
+                "kubejs" => counts.kubejs += 1,
+                "resourcepacks" => counts.resource_packs += 1,
+                "shaderpacks" => counts.shader_packs += 1,
+                "screenshots" => counts.screenshots += 1,
+                "options.txt" => options_file = true,
+                _ => {}
+            }
+        }
+    }
+
+    Ok((counts, options_file))
+}
+
+fn relative(base: &Path, path: &Path) -> String {
+    path.strip_prefix(base)
+        .map(|suffix| suffix.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
+}
+
+/// Refuse links, reparse points and special files.
+fn ordinary(metadata: &Metadata) -> bool {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    file_type.is_file() || file_type.is_dir()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackFile {
+    format_version: u32,
+    components: Vec<ComponentFile>,
+}
+
+#[derive(Deserialize)]
+struct ComponentFile {
+    uid: String,
+    version: String,
+}

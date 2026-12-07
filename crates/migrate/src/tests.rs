@@ -1,0 +1,652 @@
+use crate::source::{
+    discover, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape, SourceComponent,
+    SourceSettings, WindowSize, MAX_METADATA_BYTES,
+};
+use std::{fs, path::Path};
+use tempfile::TempDir;
+
+const CONFIG: &str = "[General]
+ConfigVersion=1.2
+InstanceType=OneSix
+name=Forest Test
+iconKey=default
+OverrideMemory=true
+MaxMemAlloc=4096
+OverrideWindow=true
+MinecraftWinWidth=1280
+MinecraftWinHeight=720
+JoinServerOnLaunchAddress=play.example.test";
+
+const PACK: &str = r#"{
+  "formatVersion": 1,
+  "components": [
+    { "uid": "net.minecraft", "version": "1.20.1" },
+    { "uid": "net.fabricmc.fabric-loader", "version": "0.15.11" }
+  ]
+}"#;
+
+const EXPECTED_CATEGORIES: CategoryCounts = CategoryCounts {
+    mods: 2,
+    config: 2,
+    default_configs: 0,
+    kubejs: 0,
+    resource_packs: 1,
+    shader_packs: 0,
+    worlds: 2,
+    screenshots: 1,
+};
+
+#[test]
+fn discovers_the_prism_layout() {
+    let root = fixture("minecraft");
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(instance.shape, LauncherShape::Prism);
+    assert_eq!(instance.game_directory, GameDirectory::Minecraft);
+    assert_eq!(instance.display_name, "Forest Test");
+    assert_eq!(instance.version, "1.20.1");
+    assert_eq!(instance.components, expected_components());
+    assert_eq!(instance.categories, EXPECTED_CATEGORIES);
+    assert_eq!(
+        instance.settings,
+        SourceSettings {
+            memory_mib: Some(4096),
+            window: Some(WindowSize {
+                width: 1280,
+                height: 720,
+            }),
+            launch_maximized: false,
+            server_address: Some("play.example.test".to_owned()),
+            options_file: true,
+        }
+    );
+}
+
+#[test]
+fn discovers_the_multimc_layout_with_identical_content() {
+    let prism = fixture("minecraft");
+    let multimc = fixture(".minecraft");
+
+    let prism = discover(prism.path()).unwrap();
+    let multimc = discover(multimc.path()).unwrap();
+
+    assert_eq!(multimc.shape, LauncherShape::MultiMc);
+    assert_eq!(multimc.game_directory, GameDirectory::DotMinecraft);
+    assert_eq!(prism.display_name, multimc.display_name);
+    assert_eq!(prism.version, multimc.version);
+    assert_eq!(prism.components, multimc.components);
+    assert_eq!(prism.categories, multimc.categories);
+    assert_eq!(prism.settings, multimc.settings);
+}
+
+#[test]
+fn refuses_a_missing_root() {
+    let root = tempfile::tempdir().unwrap();
+
+    assert_eq!(
+        discover(&root.path().join("absent")),
+        Err(DiscoveryError::RootMissing)
+    );
+}
+
+#[test]
+fn refuses_a_root_that_is_not_a_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("instance.cfg");
+    fs::write(&file, "not a directory").unwrap();
+
+    assert_eq!(discover(&file), Err(DiscoveryError::RootNotDirectory));
+}
+
+#[test]
+fn records_absent_settings_without_defaulting_them() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        "InstanceType=OneSix\nname=  Forest Test  \n",
+    )
+    .unwrap();
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(instance.display_name, "  Forest Test  ");
+    assert_eq!(instance.settings.memory_mib, None);
+    assert_eq!(instance.settings.window, None);
+    assert!(!instance.settings.launch_maximized);
+    assert_eq!(instance.settings.server_address, None);
+    assert!(instance.settings.options_file);
+}
+
+#[test]
+fn records_launch_maximized() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        format!("{CONFIG}\nLaunchMaximized=true\n"),
+    )
+    .unwrap();
+
+    let instance = discover(root.path()).unwrap();
+
+    assert!(instance.settings.launch_maximized);
+}
+
+#[test]
+fn accepts_crlf_instance_config() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        "InstanceType=OneSix\r\nname=CRLF Test\r\n\r\n[General]\r\nMaxMemAlloc=1024\r\n",
+    )
+    .unwrap();
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(instance.display_name, "CRLF Test");
+    assert_eq!(instance.settings.memory_mib, None);
+}
+
+#[test]
+fn accepts_a_matching_intended_version() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        format!("{CONFIG}\nIntendedVersion=1.20.1\n"),
+    )
+    .unwrap();
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(instance.version, "1.20.1");
+}
+
+#[test]
+fn discovery_leaves_the_source_unchanged() {
+    let root = fixture("minecraft");
+    let before = signature(root.path());
+
+    discover(root.path()).unwrap();
+
+    assert_eq!(signature(root.path()), before);
+}
+
+#[test]
+fn refuses_a_missing_instance_config() {
+    let root = fixture("minecraft");
+    fs::remove_file(root.path().join("instance.cfg")).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataMissing {
+            file: "instance.cfg",
+        })
+    );
+}
+
+#[test]
+fn refuses_a_missing_component_map() {
+    let root = fixture("minecraft");
+    fs::remove_file(root.path().join("mmc-pack.json")).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataMissing {
+            file: "mmc-pack.json",
+        })
+    );
+}
+
+#[test]
+fn refuses_oversized_metadata() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        "x".repeat(MAX_METADATA_BYTES as usize + 1),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataOversized {
+            file: "instance.cfg",
+        })
+    );
+}
+
+#[test]
+fn refuses_a_truncated_component_map() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        "{\"formatVersion\":1,\"components\":[",
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataTruncated {
+            file: "mmc-pack.json",
+        })
+    );
+}
+
+#[test]
+fn refuses_a_malformed_component_map() {
+    let root = fixture("minecraft");
+    fs::write(root.path().join("mmc-pack.json"), "{\"formatVersion\":1}").unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataInvalid {
+            file: "mmc-pack.json",
+            reason: "the component map is not in the reviewed format",
+        })
+    );
+}
+
+#[test]
+fn refuses_a_missing_instance_type() {
+    let root = fixture("minecraft");
+    fs::write(root.path().join("instance.cfg"), "name=Forest Test\n").unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MissingInstanceType)
+    );
+}
+
+#[test]
+fn refuses_an_unsupported_instance_type() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        "InstanceType=Legacy\nname=Forest Test\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::UnsupportedInstanceType {
+            instance_type: "Legacy".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn refuses_a_missing_name() {
+    let root = fixture("minecraft");
+    fs::write(root.path().join("instance.cfg"), "InstanceType=OneSix\n").unwrap();
+
+    assert_eq!(discover(root.path()), Err(DiscoveryError::MissingName));
+}
+
+#[test]
+fn refuses_a_repeated_setting() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        "InstanceType=OneSix\nname=first\nname=second\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataInvalid {
+            file: "instance.cfg",
+            reason: "a key is declared more than once",
+        })
+    );
+}
+
+#[test]
+fn refuses_settings_it_cannot_read() {
+    let cases = [
+        (config_with("MaxMemAlloc", "lots"), "MaxMemAlloc"),
+        (config_with("MinecraftWinWidth", ""), "MinecraftWinWidth"),
+        (
+            config_with("MinecraftWinHeight", "-1"),
+            "MinecraftWinHeight",
+        ),
+        (config_with("OverrideMemory", "yes"), "OverrideMemory"),
+        (config_with("OverrideWindow", "maybe"), "OverrideWindow"),
+    ];
+
+    for (text, key) in cases {
+        let root = fixture("minecraft");
+        fs::write(root.path().join("instance.cfg"), &text).unwrap();
+        assert_eq!(
+            discover(root.path()),
+            Err(DiscoveryError::InvalidSetting { key }),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn refuses_an_override_without_its_value() {
+    let root = fixture("minecraft");
+    let without = CONFIG
+        .lines()
+        .filter(|line| !line.starts_with("MaxMemAlloc="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.path().join("instance.cfg"), without).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::InvalidSetting { key: "MaxMemAlloc" })
+    );
+}
+
+#[test]
+fn refuses_a_component_map_without_minecraft() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        pack(r#"{"uid":"net.fabricmc.fabric-loader","version":"0.15.11"}"#),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MissingMinecraftComponent)
+    );
+}
+
+#[test]
+fn refuses_duplicate_components() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        pack(
+            r#"{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraft","version":"1.20.4"}"#,
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::DuplicateComponent {
+            uid: "net.minecraft".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn refuses_too_many_components() {
+    let root = fixture("minecraft");
+    let components = (0..257)
+        .map(|index| format!(r#"{{"uid":"component.{index}","version":"1"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    fs::write(root.path().join("mmc-pack.json"), pack(&components)).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::TooManyComponents)
+    );
+}
+
+#[test]
+fn refuses_an_unsupported_format_version() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        r#"{"formatVersion":2,"components":[{"uid":"net.minecraft","version":"1.20.1"}]}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::UnsupportedFormatVersion { format_version: 2 })
+    );
+}
+
+#[test]
+fn refuses_an_invalid_component_field() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        pack(r#"{"uid":"net.minecraft","version":""}"#),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::InvalidComponent { field: "version" })
+    );
+}
+
+#[test]
+fn refuses_when_intended_version_disagrees() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        format!("{CONFIG}\nIntendedVersion=1.20.4\n"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::VersionDisagreement {
+            declared: "1.20.4".to_owned(),
+            component: "1.20.1".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn refuses_a_missing_game_directory() {
+    let root = fixture("minecraft");
+    fs::remove_dir_all(root.path().join("minecraft")).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MissingGameDirectory)
+    );
+}
+
+#[test]
+fn refuses_an_ambiguous_game_directory() {
+    let root = fixture("minecraft");
+    fs::create_dir(root.path().join(".minecraft")).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::AmbiguousGameDirectory)
+    );
+}
+
+#[test]
+fn refuses_a_game_directory_that_is_a_file() {
+    let root = fixture("minecraft");
+    fs::remove_dir_all(root.path().join("minecraft")).unwrap();
+    fs::write(root.path().join("minecraft"), "not a directory").unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::GameDirectoryNotDirectory {
+            directory: "minecraft",
+        })
+    );
+}
+
+#[test]
+fn refuses_an_options_entry_that_is_not_a_file() {
+    let root = fixture("minecraft");
+    fs::remove_file(root.path().join("minecraft/options.txt")).unwrap();
+    fs::create_dir(root.path().join("minecraft/options.txt")).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::UnsupportedEntry {
+            path: "options.txt".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn refuses_a_loose_file_under_saves() {
+    let root = fixture("minecraft");
+    fs::write(root.path().join("minecraft/saves/loose.dat"), "x").unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::UnsupportedEntry {
+            path: "saves/loose.dat".to_owned(),
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_linked_root() {
+    let parent = tempfile::tempdir().unwrap();
+    let target = fixture("minecraft");
+    let link = parent.path().join("linked-root");
+    symlink(target.path(), &link);
+
+    assert_eq!(discover(&link), Err(DiscoveryError::RootLinked));
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_linked_metadata() {
+    let root = fixture("minecraft");
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("real-pack.json"), PACK).unwrap();
+    fs::remove_file(root.path().join("mmc-pack.json")).unwrap();
+    symlink(
+        &outside.path().join("real-pack.json"),
+        &root.path().join("mmc-pack.json"),
+    );
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataLinked {
+            file: "mmc-pack.json",
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_linked_game_directory() {
+    let root = fixture("minecraft");
+    let game = root.path().join("minecraft");
+    let moved = root.path().join("game-data");
+    fs::rename(&game, &moved).unwrap();
+    symlink(&moved, &game);
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::GameDirectoryLinked {
+            directory: "minecraft",
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_link_inside_the_game_directory() {
+    let root = fixture("minecraft");
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("pack.zip"), "zip").unwrap();
+    symlink(
+        &outside.path().join("pack.zip"),
+        &root.path().join("minecraft/mods/linked.jar"),
+    );
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::LinkedEntry {
+            path: "mods/linked.jar".to_owned(),
+        })
+    );
+}
+
+fn fixture(game: &str) -> TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+    write(base, "instance.cfg", CONFIG);
+    write(base, "mmc-pack.json", PACK);
+    let inside = |relative: &str| format!("{game}/{relative}");
+    write(base, &inside("mods/fabric.jar"), "a");
+    write(base, &inside("mods/other.jar"), "b");
+    write(base, &inside("config/forest.json"), "c");
+    write(base, &inside("config/nested/deep.json"), "d");
+    write(base, &inside("resourcepacks/forest/pack.mcmeta"), "e");
+    write(base, &inside("saves/world one/level.dat"), "f");
+    write(base, &inside("saves/world two/level.dat"), "g");
+    write(base, &inside("screenshots/one.png"), "h");
+    write(base, &inside("options.txt"), "i");
+    write(base, &inside("logs/latest.log"), "j");
+    root
+}
+
+fn write(root: &Path, relative: &str, contents: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+fn config_with(key: &str, value: &str) -> String {
+    CONFIG
+        .lines()
+        .map(|line| match line.split_once('=') {
+            Some((name, _)) if name == key => format!("{key}={value}"),
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn pack(components: &str) -> String {
+    format!(r#"{{"formatVersion":1,"components":[{components}]}}"#)
+}
+
+fn expected_components() -> Vec<SourceComponent> {
+    vec![
+        SourceComponent {
+            uid: "net.minecraft".to_owned(),
+            version: "1.20.1".to_owned(),
+        },
+        SourceComponent {
+            uid: "net.fabricmc.fabric-loader".to_owned(),
+            version: "0.15.11".to_owned(),
+        },
+    ]
+}
+
+fn signature(root: &Path) -> Vec<(String, u64, bool)> {
+    let mut entries = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let mut names = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        for name in names {
+            let path = directory.join(&name);
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            entries.push((relative, metadata.len(), metadata.is_dir()));
+            if metadata.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    entries.sort();
+    entries
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
