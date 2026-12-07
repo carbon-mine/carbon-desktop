@@ -1,10 +1,12 @@
 //! Review and import a bounded client-side subset of Modrinth pack format v1.
 pub mod curseforge;
+pub mod overrides;
 use carbon_compat::{
     is_safe_path_component, FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest,
     Sha512Digest,
 };
 use carbon_profiles::{ImportedPack, Profile, VanillaVersion};
+use overrides::{OverrideEntry, OverrideReceipt, RECEIPT_FORMAT};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -57,7 +59,7 @@ struct Pack {
     review: PackReview,
     version: VanillaVersion,
     index: Vec<u8>,
-    overrides: BTreeMap<String, usize>,
+    overrides: BTreeMap<String, (usize, overrides::OverrideLayer)>,
 }
 
 fn valid_path(name: &str) -> bool {
@@ -173,21 +175,21 @@ fn inspect(data: &[u8]) -> Result<Pack, String> {
         if entry.is_file() {
             let target = name
                 .strip_prefix("client-overrides/")
-                .map(|path| (path, &mut client))
+                .map(|path| (path, &mut client, overrides::OverrideLayer::Client))
                 .or_else(|| {
                     name.strip_prefix("overrides/")
-                        .map(|path| (path, &mut common))
+                        .map(|path| (path, &mut common, overrides::OverrideLayer::Common))
                 });
-            if let Some((path, group)) = target {
+            if let Some((path, group, layer)) = target {
                 check_game_path(path)?;
-                group.insert(path.to_owned(), i);
+                group.insert(path.to_owned(), (i, layer));
             }
         }
     }
     common.extend(client);
     let mut expanded = 0u64;
     let mut tree = BTreeMap::new();
-    for (path, position) in &common {
+    for (path, (position, _)) in &common {
         let entry = zip
             .by_index_raw(*position)
             .map_err(|_| "Could not inspect override.")?;
@@ -418,8 +420,10 @@ pub fn import_reviewed(
             ZipArchive::new(Cursor::new(bytes)).map_err(|_| "Could not reopen pack contents.")?;
         #[cfg(unix)]
         let mut directories = BTreeSet::from([game.clone()]);
-        for (path, position) in pack.overrides {
-            let destination = game.join(path);
+        let mut entries = Vec::with_capacity(pack.overrides.len());
+        let mut buffer = vec![0u8; 16 * 1024];
+        for (path, (position, layer)) in pack.overrides {
+            let destination = game.join(&path);
             std::fs::create_dir_all(destination.parent().ok_or("Invalid override path.")?)
                 .map_err(write_error)?;
             #[cfg(unix)]
@@ -434,16 +438,43 @@ pub fn import_reviewed(
                 .by_index(position)
                 .map_err(|_| "Could not open a client override.")?;
             let size = input.size();
-            let mut output = std::fs::File::create_new(destination).map_err(write_error)?;
-            let copied =
-                std::io::copy(&mut input.by_ref().take(size + 1), &mut output).map_err(|_| {
+            let mut output = std::fs::File::create_new(&destination).map_err(write_error)?;
+            let mut hasher = Sha256::new();
+            let mut copied = 0u64;
+            let mut reader = input.by_ref().take(size + 1);
+            loop {
+                let read = reader.read(&mut buffer).map_err(|_| {
                     "Client override failed its integrity check or could not be written."
                 })?;
+                if read == 0 {
+                    break;
+                }
+                copied += read as u64;
+                hasher.update(&buffer[..read]);
+                output.write_all(&buffer[..read]).map_err(write_error)?;
+            }
             if copied != size {
                 return Err("Incomplete client override.".into());
             }
             output.sync_all().map_err(write_error)?;
+            let sha256 = overrides::Sha256Digest::parse(&hex::encode(hasher.finalize()))
+                .ok_or("Could not record the imported pack overrides.")?;
+            entries.push(OverrideEntry {
+                path,
+                layer,
+                size,
+                sha256,
+            });
         }
+        overrides::write_receipt(
+            stage,
+            &OverrideReceipt {
+                format: RECEIPT_FORMAT,
+                source_sha256: overrides::Sha256Digest::parse(&pack.review.sha256)
+                    .ok_or("Could not record the imported pack overrides.")?,
+                entries,
+            },
+        )?;
         #[cfg(unix)]
         for dir in directories.iter().rev() {
             std::fs::File::open(dir)
