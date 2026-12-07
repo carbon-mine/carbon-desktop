@@ -1,8 +1,10 @@
-//! Pure, bounded catalog descriptor seams.
+//! Pure, bounded catalog descriptor seams with one injected search transport.
 //!
-//! This crate contains metadata-only models and checks. It performs no network,
-//! filesystem, credential, archive, install or process work, and it grants no
-//! download, connection, install, launch or compatibility authority.
+//! This crate contains metadata-only models and checks. Search transport is
+//! injected through [`SearchTransport`]; the concrete [`HttpSearchTransport`]
+//! is the only type that can perform network I/O, and constructing it sends
+//! nothing. No seam grants download, connection, install, launch or
+//! compatibility authority by itself.
 //!
 //! Search descriptor construction builds one canonical, fixed-origin Modrinth
 //! `/v2/search` request URL and deterministic facets from bounded, typed input;
@@ -12,8 +14,14 @@
 //! hits and paging metadata. The search-response companion maps one
 //! already-received status and bounded body to a typed page, rate limit,
 //! provider-unavailable, client-update or rejection outcome and checks the
-//! returned paging against the descriptor. All three seams are metadata-only
-//! and grant no network or install authority.
+//! returned paging against the descriptor. The transport companion connects a
+//! fixed descriptor to that parser through an injected transport; the concrete
+//! HTTPS transport refuses redirects, bounds connect/read time and body size,
+//! preserves a non-`200` status before reading its body, and carries a typed
+//! `Retry-After` value (numeric seconds or an HTTP-date resolved against receipt
+//! time) without retrying or applying rate-limit policy. A separate
+//! orchestration layer owns that policy and must bound every advisory before
+//! use. These seams grant no install authority.
 //!
 //! The exact-version seam parses one already-fetched provider exact-version
 //! response, checking requested identities and file metadata while leaving
@@ -30,6 +38,7 @@ mod additional_content;
 mod provider;
 mod search;
 mod search_response;
+mod search_transport;
 mod version;
 
 pub use provider::{SearchDescriptor, SearchDescriptorError, MAX_SEARCH_QUERY_BYTES};
@@ -41,6 +50,11 @@ pub use search::{
 
 pub use search_response::{
     handle_search_response, SearchResponse, SearchResponseError, SearchResponseInput,
+};
+
+pub use search_transport::{
+    HttpSearchTransport, SearchAttempt, SearchService, SearchServiceError, SearchTransport,
+    SearchTransportError, SearchTransportResponse, SEARCH_CONNECT_TIMEOUT, SEARCH_REQUEST_TIMEOUT,
 };
 
 pub use version::{
