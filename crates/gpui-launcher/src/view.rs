@@ -2928,15 +2928,18 @@ impl Render for Launcher {
                         is_narrow(win),
                     )
                 {
-                    this.search_back_to_detail = false;
+                    if let Some(query) = this.take_temporary_find_restore_query() {
+                        this.search
+                            .update(cx, |input, cx| input.set_value(&query, win, cx));
+                    }
                     this.show_detail = true;
                     this.detail_focus.focus(win);
                     cx.notify();
                 } else if this.surface == Surface::Library && this.show_detail {
-                    this.search_back_to_detail = false;
+                    this.clear_temporary_find();
                     this.find(win, cx);
                 } else {
-                    this.search_back_to_detail = false;
+                    this.clear_temporary_find();
                     if !this.history_back(win, cx) {
                         this.root_focus.focus(win);
                     }
