@@ -92,6 +92,58 @@ owner window while a child popup is open.
 This satisfies the close-guard and modality expectations on Windows, but the same
 explicit disable/restore is not implemented on Linux, Wayland, or macOS.
 
+## Owner modality checklist (Windows)
+
+`scripts/check-gpui-uia.ps1 -AssertOwnerModality` turns the Windows conventions
+above into a repeatable check. It reads the `popup::Kind` declaration from
+`crates/gpui-launcher/src/popup.rs`, maps every variant onto a table row, and
+walks the disposable review library through each reachable popup:
+
+- **Static coverage:** every declared `Kind` variant needs a row and every row
+  needs a still-declared variant, so adding or renaming a kind without updating
+  the checklist fails. Three rows are documented as unreachable from the
+  disposable flow (Server, ImportPack, CloseGuard) and are reported as skips;
+  `-RequireEveryKind` turns a skip into a failure.
+- **Structure while open:** the popup has its own HWND, distinct from the
+  launcher HWND; `GW_OWNER` is the launcher HWND; the popup HWND is enabled; the
+  launcher HWND fails `IsWindowEnabled`; and exactly one visible window other
+  than the launcher exists, titled as the row documents.
+- **Routes:** each row is opened three times, once per route. `escape` focuses a
+  labelled popup control and posts `VK_ESCAPE` into the popup HWND, `dismiss`
+  invokes the documented footer control, and `wm-close` posts `WM_CLOSE`.
+- **Release:** after every route the popup HWND must be destroyed, no window may
+  keep carrying its title, the launcher HWND must be enabled again, and the
+  launcher UIA root must report enabled.
+- **Staged dismissal:** dialogs that stage their cancel (Folders opened from
+  "New folder" first leaves the create stage and only then closes) are retried up
+  to three times on the requested route before any fallback is considered.
+- **Parent close:** with App settings open, `WM_CLOSE` is posted to the launcher;
+  the launcher must keep running and keep the popup; the popup is then dismissed
+  and the launcher must be enabled again.
+- **Evidence:** the run writes `owner-modality.json` and `owner-modality.md`
+  beside the other UIA trees in the evidence directory.
+
+Two behaviours need care when reading the report:
+
+- **AccessKit does not mirror `EnableWindow` in UIA.** `accesskit_windows` derives
+  `UIA_IsEnabled` from the AccessKit node's `is_disabled` flag
+  (`accesskit_windows-0.35.2/src/node.rs:534`), and the launcher projection does
+  not set that flag for the owner window, so the launcher reports
+  `IsEnabled=true` while Win32 has it disabled. The checklist records the UIA
+  value for transparency, asserts the Win32 owner state, and only fails on the
+  UIA mismatch with `-RequireUiaOwnerDisabled`.
+- **Focus restore needs an interactive desktop.** A session without an activatable
+  window keeps `GetForegroundWindow()` empty and `FocusedElement` pinned to an
+  unrelated HWND. The default run reports foreground and focus restore per route
+  without asserting them, and records any route that had to fall back to a later
+  route instead of failing. `-RequireInteractiveDismiss` restores the strict
+  contract: no fallbacks, foreground restored and keyboard focus back on the
+  launcher.
+
+On the `CDESK-61` S4 run all ten reachable kinds closed through the requested
+route with no fallback; foreground and focus restore stayed `False` because the
+session had no interactive desktop.
+
 ## Linux conventions
 
 - **Floating windows:** command menus and popups use `WindowKind::Floating` with
@@ -139,8 +191,8 @@ explicit disable/restore is not implemented on Linux, Wayland, or macOS.
 
 | Area | Windows | Linux X11 | Linux Wayland | macOS |
 | --- | --- | --- | --- | --- |
-| Owner disable and restore | Recorded for pickers; extend to all popup kinds | To run | Explicit gap | To run |
-| Focus restore on close | Recorded for chooser and picker | To run | Explicit | To run |
+| Owner disable and restore | Checked for every reachable popup kind by `-AssertOwnerModality`; focus restore needs an interactive desktop | To run | Explicit gap | To run |
+| Focus restore on close | Reported per route by `-AssertOwnerModality`; recorded for chooser and picker | To run | Explicit | To run |
 | Caption, border and theme | Merged; re-verify under High Contrast | Compositor dependent | Explicit | To run |
 | Close guard during protected task | Merged; keep covered | To run | Explicit | To run |
 | Screen-reader focus announcement | Open | Open | Open | Open |
