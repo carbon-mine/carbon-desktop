@@ -77,8 +77,8 @@ current baseline evidence that the feature or qualification is absent.
 
 | Gate | Required for | Current blocker evidence |
 | --- | --- | --- |
-| `GATE-HOST-WIN` | Any Windows x64 row claimed as passed | No row has a recorded physical Windows x64 run at the tested SHA. Hosted or virtual CI is build/test evidence only ([release-gates.md](release-gates.md) lines 32-35, 42-44). |
-| `GATE-HOST-LINUX` | Any Linux x64 row claimed as passed | No row has a recorded physical Linux x64 run at the tested SHA. WSL, Xvfb and CI never fill a Linux cell ([release-gates.md](release-gates.md) lines 33, 42-44). |
+| `GATE-HOST-WIN` | Any Windows x64 row claimed as passed | No row has a recorded physical Windows x64 run at the tested SHA. Hosted or virtual CI is build/test evidence only ([release-gates.md](release-gates.md) lines 49-56). |
+| `GATE-HOST-LINUX` | Any Linux x64 row claimed as passed | No row has a recorded physical Linux x64 run at the tested SHA. WSL, Xvfb and CI never fill a Linux cell ([release-gates.md](release-gates.md) line 56). |
 | `GATE-ACCOUNT` | Entitled play, save integrity, and authenticated join | Live Microsoft sign-in, entitlement and provider behavior are not qualified. An approved application registration and entitled test account are required ([account.md](account.md) line 20; [play-authorization.md](play-authorization.md) line 3). |
 | `GATE-MULTIPLAYER` | Ordinary authenticated server join | The launcher keeps **Join server** unavailable and offers **Copy server address** as a manual fallback ([multiplayer-join.md](multiplayer-join.md) line 9). |
 | `GATE-IMPL-PLAY` | Launching a real entitled Minecraft client or entering a world | The production service issues no play decisions. Offline single-player returns `OfflinePolicyUnavailable`; online multiplayer returns `OnlineSessionUnavailable` ([crates/account/src/play.rs](../crates/account/src/play.rs) lines 26-27, 169-170; [play-authorization.md](play-authorization.md) line 7). |
@@ -86,7 +86,7 @@ current baseline evidence that the feature or qualification is absent.
 | `GATE-IMPL-LOADER` | Fabric or Quilt installation and launch | Import records a loader as a pending display string and performs no installation. Vanilla preparation refuses a profile with a loader or pending files ([fabric-quilt-loader-qualification.md](discovery/fabric-quilt-loader-qualification.md) lines 52-54; [gpui.md](gpui.md) line 61). |
 | `GATE-IMPL-EXPORT` | Portable profile export and foreign-format re-import | The export document is a contract only; there is no writer, preview UI, foreign import, upload or publisher integration ([export.md](export.md) lines 3-6). |
 | `GATE-IMPL-BACKUP` | World backup create, verify and restore | The world backup service and backup/restore UI are absent; only contract types exist ([world-backups.md](world-backups.md) lines 47-48). |
-| `GATE-SIGNING`, `GATE-LICENSE`, `GATE-PUBLISH`, `GATE-UPDATER` | Publishing a distributable or making a release claim | Separate release-promotion evidence; not row acceptance evidence ([release-gates.md](release-gates.md) lines 17-24, 28-36). |
+| `GATE-SIGNING`, `GATE-LICENSE`, `GATE-PUBLISH`, `GATE-UPDATER` | Publishing a distributable or making a release claim | Separate release-promotion evidence; not row acceptance evidence ([release-gates.md](release-gates.md) lines 20-26, 49-56). |
 
 `GATE-HOST-WIN` applies to every Windows cell that is not feature-blocked. The Windows
 fixture rows are scheduled for 67-S2 and remain `Not Run` until executed. `GATE-HOST-LINUX`
@@ -231,7 +231,7 @@ metadata retrieval is recorded and explained if a row permits it; provider traff
 absent unless the row declares `provider-online`. Any unexpected Carbon-domain or
 telemetry request fails the row.
 
-**Anchors:** [release-gates.md](release-gates.md) lines 40-44; [privacy policy](../PRIVACY.md).
+**Anchors:** [release-gates.md](release-gates.md) lines 49-56; [privacy policy](../PRIVACY.md).
 
 ### A12b — No credentials or tokens in app-owned diagnostics
 
