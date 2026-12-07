@@ -13,10 +13,16 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod boundary;
+pub mod preflight;
 pub mod reservation;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
 
+pub use boundary::{BoundaryId, BoundaryKind, IsolationAvailability, ProbeKind, UnsupportedReason};
+pub use preflight::{
+    BubblewrapFacts, BubblewrapVersion, CgroupFacts, HostFacts, UserNamespaces, MINIMUM_BUBBLEWRAP,
+};
 pub use reservation::{LaunchRequest, NetworkBoundaryReport, Reservation, RunHandle};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
