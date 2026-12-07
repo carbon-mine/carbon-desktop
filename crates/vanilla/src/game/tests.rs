@@ -1585,6 +1585,150 @@ fn interrupted_copy_and_publish_restore_previous_view_and_user_state() {
     assert_eq!(tree_snapshot(&game), published_game);
 }
 
+/// Re-executed child for `abrupt_view_crashes_leave_one_complete_generation_and_preserve_user_state`.
+/// Runs one preparation against the parent's fixture and must terminate at the armed point.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn view_crash_helper() {
+    let Ok(root) = std::env::var("CARBON_VIEW_CRASH_ROOT") else {
+        return;
+    };
+    let profile = Uuid::parse_str(&std::env::var("CARBON_VIEW_CRASH_PROFILE").unwrap()).unwrap();
+    let pin = std::env::var("CARBON_VIEW_CRASH_PIN").unwrap();
+    let point = match std::env::var("CARBON_VIEW_CRASH").unwrap().as_str() {
+        "stageSynced" => "stageSynced",
+        "setAsideDone" => "setAsideDone",
+        "activateDone" => "activateDone",
+        "ownerSynced" => "ownerSynced",
+        "previousRemoved" => "previousRemoved",
+        other => panic!("unexpected private view crash point: {other}"),
+    };
+    view::exit_at(point);
+    let result = prepare_instance_view(Path::new(&root), profile, &pin, |_| true).map(|_| ());
+    panic!("private view returned {result:?} instead of stopping at {point}");
+}
+
+/// Abrupt stop at every publication boundary leaves one complete private generation, preserves
+/// the player's `game/` bytes, and converges on retry without a second copy as the only survivor.
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn abrupt_view_crashes_leave_one_complete_generation_and_preserve_user_state() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let pin = plan.summary.metadata_sha1.clone();
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let first = prepare_instance_view(root, f.profile, &pin, |_| true).unwrap();
+    let owner = root.join("instances-v1").join(f.profile.to_string());
+    let content = first.paths().content_dir().to_owned();
+    let game = first.paths().game_dir().to_owned();
+    let fresh = tree_snapshot(&content);
+    drop(first);
+
+    let options = game.join("options.txt");
+    let save = game.join("saves/Abrupt crash/level.dat");
+    fs::create_dir_all(save.parent().unwrap()).unwrap();
+    fs::write(&options, b"renderDistance:12").unwrap();
+    fs::write(&save, b"player data").unwrap();
+    let published_game = tree_snapshot(&game);
+
+    let stage = owner.join(".content-stage");
+    let previous = owner.join(".content-previous");
+    let stray = content.join("stray.txt");
+    let tree_is = |path: &Path, expected: &std::collections::BTreeMap<String, Vec<u8>>| {
+        path.is_dir() && &tree_snapshot(path) == expected
+    };
+
+    for point in [
+        "stageSynced",
+        "setAsideDone",
+        "activateDone",
+        "ownerSynced",
+        "previousRemoved",
+    ] {
+        // Publish stays current but needs a rebuild, so every point exercises a rename.
+        fs::write(&stray, b"unexpected entry").unwrap();
+        let stale = tree_snapshot(&content);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "game::tests::view_crash_helper"])
+            .env("CARBON_VIEW_CRASH", point)
+            .env("CARBON_VIEW_CRASH_ROOT", root)
+            .env("CARBON_VIEW_CRASH_PROFILE", f.profile.to_string())
+            .env("CARBON_VIEW_CRASH_PIN", &pin)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(23),
+            "{point} did not stop: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        match point {
+            "stageSynced" => {
+                assert!(tree_is(&stage, &fresh), "{point}: complete stage");
+                assert!(tree_is(&content, &stale), "{point}: published tree intact");
+                assert!(!previous.exists(), "{point}: no set-aside tree");
+            }
+            "setAsideDone" => {
+                assert!(!content.exists(), "{point}: content was set aside");
+                assert!(tree_is(&stage, &fresh), "{point}: complete stage");
+                assert!(tree_is(&previous, &stale), "{point}: previous tree intact");
+            }
+            "activateDone" | "ownerSynced" => {
+                assert!(tree_is(&content, &fresh), "{point}: complete activation");
+                assert!(
+                    tree_is(&previous, &stale),
+                    "{point}: previous tree retained"
+                );
+                assert!(!stage.exists(), "{point}: stage was activated");
+            }
+            _ => {
+                assert!(tree_is(&content, &fresh), "{point}: complete activation");
+                assert!(!previous.exists(), "{point}: previous tree removed");
+                assert!(!stage.exists(), "{point}: no stage");
+            }
+        }
+        // Exactly one complete new generation is observable, and any second tree above is the
+        // stale generation, never the only copy.
+        let complete = [&content, &stage, &previous]
+            .into_iter()
+            .filter(|path| tree_is(path.as_path(), &fresh))
+            .count();
+        assert_eq!(complete, 1, "{point}: complete generations");
+        assert_eq!(tree_snapshot(&game), published_game, "{point}: user state");
+        assert_eq!(fs::read(&options).unwrap(), b"renderDistance:12");
+        assert_eq!(fs::read(&save).unwrap(), b"player data");
+
+        // A later process converges: stage/previous are cleared, content is complete, and the
+        // recovery never rewrites the player directory.
+        let retried = prepare_instance_view(root, f.profile, &pin, |_| true).unwrap();
+        let summary = retried.summary().clone();
+        retried.verify_for_launch().unwrap();
+        drop(retried);
+        let reused = matches!(point, "activateDone" | "ownerSynced" | "previousRemoved");
+        assert_eq!(
+            summary.reused_bytes,
+            if reused { summary.total_bytes } else { 0 },
+            "{point}: retry reuse"
+        );
+        assert_eq!(
+            summary.copied_bytes,
+            if reused { 0 } else { summary.total_bytes },
+            "{point}: retry copy"
+        );
+        assert!(tree_is(&content, &fresh), "{point}: retry content");
+        assert!(!stage.exists(), "{point}: retry stage cleared");
+        assert!(!previous.exists(), "{point}: retry previous cleared");
+        assert!(has_instance_view(root, f.profile).unwrap());
+        assert_eq!(
+            tree_snapshot(&game),
+            published_game,
+            "{point}: retry user state"
+        );
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 fn private_view_refuses_legacy_native_archives() {

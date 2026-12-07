@@ -66,6 +66,40 @@ pub(super) fn interrupt_at(point: &'static str) -> Interruption {
     Interruption(point)
 }
 
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+thread_local! {
+    static EXIT_POINT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only abrupt termination at a named publication boundary, so a child process can be
+/// re-executed to prove reopen after an unclean stop. A production build compiles the check to
+/// nothing.
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn process_exit_at(point: &'static str) {
+    let armed = EXIT_POINT.with(|armed| {
+        if armed.get() == Some(point) {
+            armed.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if armed {
+        std::process::exit(23);
+    }
+}
+
+#[cfg(not(all(test, target_arch = "x86_64", any(windows, target_os = "linux"))))]
+#[inline(always)]
+fn process_exit_at(_: &'static str) {}
+
+/// Arm a one-shot abrupt exit for the next preparation in this process. Used only by the
+/// re-executed crash helper.
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(super) fn exit_at(point: &'static str) {
+    EXIT_POINT.with(|armed| armed.set(Some(point)));
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceViewSummary {
@@ -567,7 +601,11 @@ fn build_content(
     for relative in layout.dirs.iter().rev() {
         cache::sync_dir(&staged.join(relative))?;
     }
-    cache::sync_dir(staged)
+    cache::sync_dir(staged)?;
+    // Test-only abrupt stop after the complete stage tree is synced. A production build
+    // compiles this check to nothing.
+    process_exit_at("stageSynced");
+    Ok(())
 }
 
 fn recover(content: &Path, previous: &Path, staged: &Path) -> Result<(), String> {
@@ -584,17 +622,24 @@ fn recover(content: &Path, previous: &Path, staged: &Path) -> Result<(), String>
 }
 
 fn publish(content: &Path, previous: &Path, staged: &Path, owner: &Path) -> Result<(), String> {
-    if ordinary_dir(content)?
-        && (interrupted("publishSetAside") || fs::rename(content, previous).is_err())
-    {
-        return Err("Could not set aside the previous private game content.".into());
+    if ordinary_dir(content)? {
+        if interrupted("publishSetAside") || fs::rename(content, previous).is_err() {
+            return Err("Could not set aside the previous private game content.".into());
+        }
+        // Test-only abrupt stop after the previous generation is set aside.
+        process_exit_at("setAsideDone");
     }
     if interrupted("publishActivate") || fs::rename(staged, content).is_err() {
         recover(content, previous, staged)?;
         return Err("Could not publish private game content. Check storage and retry.".into());
     }
+    // Test-only abrupt stops around the final owner sync and previous-generation removal.
+    process_exit_at("activateDone");
     cache::sync_dir(owner)?;
-    remove_owned_dir(previous)
+    process_exit_at("ownerSynced");
+    remove_owned_dir(previous)?;
+    process_exit_at("previousRemoved");
+    Ok(())
 }
 
 pub(super) fn supports_layout(plan: &Plan) -> Result<(), String> {
