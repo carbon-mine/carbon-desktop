@@ -31,8 +31,14 @@
 //! offers. Each provider supplies at most one current page per merge;
 //! orchestration owns paging, provider selection, expected-provider tracking,
 //! and current-generation tracking.
+//!
+//! [`sources`] is the immutable permission registry for community sources: the
+//! only authority for a host, its per-capability status and its retention
+//! class. A capability is usable only while its grant is
+//! [`sources::SourceStatus::Qualified`].
 
 pub mod community_worlds;
+pub mod sources;
 
 mod additional_content;
 mod provider;
@@ -65,6 +71,11 @@ pub use version::{
 
 pub use additional_content::{
     match_exact_additional_content, AdditionalContentError, ExactAdditionalContentMatch,
+};
+
+pub use sources::{
+    BlockReason, Capability, CapabilityGrant, Credit, CreditRole, Field, MediaPolicy, Retention,
+    RetentionClass, SourceId, SourceIdError, SourceRecord, SourceRegistry, SourceStatus,
 };
 
 #[cfg(test)]

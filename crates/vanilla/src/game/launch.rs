@@ -3,7 +3,7 @@
 mod arguments;
 mod corpus;
 
-use super::{plan::Platform, PreparedInstanceView};
+use super::{plan::Platform, InstanceBinding, PreparedInstanceView};
 use carbon_profiles::Profile;
 use carbon_runtime::RuntimeLease;
 use serde::Serialize;
@@ -34,6 +34,16 @@ impl AccountReference {
             return Err(PlanError::AccountChanged);
         }
         Ok(Self { profile, revision })
+    }
+
+    /// The selected Minecraft account profile. This is not the local instance identity.
+    pub fn profile(&self) -> Uuid {
+        self.profile
+    }
+
+    /// The trusted selection revision the plan was built from.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 }
 
@@ -128,6 +138,19 @@ impl LaunchPlan<'_> {
 
     pub fn activation_digest(&self) -> [u8; 32] {
         self.activation_digest
+    }
+
+    /// The opaque account reference consumed by the admission bridge.
+    pub fn account(&self) -> AccountReference {
+        self.account
+    }
+
+    /// Local instance identity plus its activation digest. Account identity is separate.
+    pub fn binding(&self) -> InstanceBinding {
+        InstanceBinding {
+            instance: self.profile.id,
+            activation_digest: self.activation_digest,
+        }
     }
 
     pub fn runtime_archive_sha256(&self) -> &'static str {
