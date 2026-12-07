@@ -563,7 +563,10 @@ fn create_profile(root: &Path, row: &ProfileRow) -> Result<Uuid> {
                 row.version,
                 ImportedPack {
                     name: row.name.to_owned(),
-                    loader: pack.loader.map(str::to_owned),
+                    loader: pack.loader.map(|family| {
+                        carbon_profiles::LoaderSpec::from_provider(family, "0.16.10")
+                            .expect("development fixture loader is exact")
+                    }),
                     pending_files: pack.pending_files,
                 },
                 |_| Ok(()),
@@ -779,7 +782,10 @@ mod tests {
         );
         assert!(profiles.iter().any(|profile| {
             profile.imported_pack.as_ref().is_some_and(|pack| {
-                pack.loader.as_deref() == Some("fabric") && pack.pending_files == 3
+                pack.loader
+                    .as_ref()
+                    .is_some_and(|loader| loader.family() == carbon_profiles::LoaderFamily::Fabric)
+                    && pack.pending_files == 3
             })
         }));
         assert!(profiles.iter().any(|profile| {
@@ -795,7 +801,11 @@ mod tests {
                     let pack_matches = match (&profile.imported_pack, &row.pack) {
                         (None, None) => true,
                         (Some(profile), Some(row)) => {
-                            profile.loader.as_deref() == row.loader
+                            profile
+                                .loader
+                                .as_ref()
+                                .map(|loader| loader.family().provider_id())
+                                == row.loader
                                 && profile.pending_files == row.pending_files
                         }
                         _ => false,

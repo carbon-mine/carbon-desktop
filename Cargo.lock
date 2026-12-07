@@ -903,6 +903,8 @@ dependencies = [
 name = "carbon-compat"
 version = "0.0.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "url",
 ]
 
@@ -1010,6 +1012,7 @@ dependencies = [
 name = "carbon-profiles"
 version = "0.0.0"
 dependencies = [
+ "carbon-compat",
  "serde",
  "serde_json",
  "tempfile",

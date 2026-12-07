@@ -422,7 +422,10 @@ fn picker_refuses_a_symlink_leaf() {
 fn imported_packs_cannot_bypass_loader_and_file_requirements_via_vanilla_commands() {
     let temp = tempfile::tempdir().unwrap();
     for (loader, pending) in [
-        (Some("fabric-loader 1".to_owned()), 0),
+        (
+            Some(carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "1").unwrap()),
+            0,
+        ),
         (None, 1),
         (None, 0),
     ] {

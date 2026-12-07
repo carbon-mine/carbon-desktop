@@ -81,6 +81,106 @@ fn command_row(p: Palette) -> gpui::Div {
         .border_color(p.stroke)
 }
 
+/// One command in a ranked detail surface. A primary command is always shown
+/// inline; a secondary may move into the `More actions` overflow.
+#[derive(Clone, Debug)]
+pub(crate) struct DetailAction {
+    pub(crate) id: &'static str,
+    pub(crate) label: SharedString,
+    pub(crate) primary: bool,
+    /// A command is disabled exactly when it carries a reason, so an overflow
+    /// row can never lose the explanation that makes it unavailable.
+    pub(crate) disabled_reason: Option<SharedString>,
+}
+
+impl DetailAction {
+    pub(crate) fn primary(id: &'static str, label: impl Into<SharedString>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            primary: true,
+            disabled_reason: None,
+        }
+    }
+
+    pub(crate) fn secondary(id: &'static str, label: impl Into<SharedString>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            primary: false,
+            disabled_reason: None,
+        }
+    }
+
+    pub(crate) fn disabled_if(mut self, disabled: bool, reason: impl Into<SharedString>) -> Self {
+        if disabled {
+            self.disabled_reason = Some(reason.into());
+        }
+        self
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled_reason.is_some()
+    }
+}
+
+/// How many secondary commands stay inline at this stage. The rest move into
+/// the overflow, so widening never squeezes or clips a label.
+fn inline_budget(stage: LayoutStage, width: f32) -> usize {
+    let cap = match stage {
+        LayoutStage::Wide => 3,
+        LayoutStage::Standard => 2,
+        LayoutStage::Compact | LayoutStage::Single => 1,
+    };
+    // One command needs about 150 px. Only shrink below the stage cap when the
+    // detail column cannot seat the whole inline set.
+    cap.min((width / 150.).floor().max(1.) as usize)
+}
+
+/// Split a ranked list into stable inline and overflow sets. Primaries never
+/// overflow; secondary order is preserved in both sets.
+pub(crate) fn inline_actions(
+    stage: LayoutStage,
+    width: f32,
+    actions: &[DetailAction],
+) -> (Vec<&DetailAction>, Vec<&DetailAction>) {
+    let budget = inline_budget(stage, width);
+    let mut inline = Vec::new();
+    let mut overflow = Vec::new();
+    let mut secondaries = 0;
+    for action in actions {
+        if action.primary || secondaries < budget {
+            inline.push(action);
+            if !action.primary {
+                secondaries += 1;
+            }
+        } else {
+            overflow.push(action);
+        }
+    }
+    (inline, overflow)
+}
+
+/// The header's secondary `Targets…` command. A direct-server instance has no
+/// targets to choose, and an open dialog or file picker owns the screen until
+/// it closes. The command stays available in a world detail, which embeds the
+/// backing instance without its Play control.
+fn launch_targets_actions(
+    server_address_present: bool,
+    dialog_open: bool,
+    profile_issue: Option<&str>,
+) -> Vec<DetailAction> {
+    if server_address_present {
+        return Vec::new();
+    }
+    let reason =
+        profile_issue.map_or_else(|| "Close the open dialog first.".to_owned(), str::to_owned);
+    vec![
+        DetailAction::secondary("launch-targets", "Targets…")
+            .disabled_if(dialog_open || profile_issue.is_some(), reason),
+    ]
+}
+
 impl Launcher {
     #[expect(
         clippy::too_many_arguments,
@@ -123,6 +223,112 @@ impl Launcher {
             cx,
             action,
         )
+    }
+
+    /// Render a ranked command set: the inline prefix plus, when needed, one
+    /// `More actions` command that owns the overflow popup. The same ranked
+    /// list backs both places, so labels, order and disabled reasons agree.
+    fn ranked_actions(
+        &self,
+        p: Palette,
+        stage: LayoutStage,
+        width: f32,
+        actions: Vec<DetailAction>,
+        opener: &'static str,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let (inline, overflow) = inline_actions(stage, width, &actions);
+        let mut ranked = row().items_start().gap_2();
+        for action in inline {
+            ranked = ranked.child(self.detail_action_control(p, action, cx));
+        }
+        if !overflow.is_empty() {
+            let overflow_actions: Vec<DetailAction> = overflow.into_iter().cloned().collect();
+            ranked = ranked.child(self.command(
+                p,
+                opener,
+                "More actions",
+                false,
+                false,
+                cx,
+                move |this, window, cx| {
+                    this.open_more_actions(overflow_actions.clone(), opener, window, cx);
+                },
+            ));
+        }
+        ranked
+    }
+
+    fn detail_action_control(
+        &self,
+        p: Palette,
+        action: &DetailAction,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let id = action.id;
+        let disabled = action.is_disabled();
+        let mut control = col().gap_1().child(self.command(
+            p,
+            id,
+            action.label.clone(),
+            action.primary,
+            disabled,
+            cx,
+            move |this, window, cx| this.perform_detail_action(id, window, cx),
+        ));
+        if let Some(reason) = &action.disabled_reason {
+            control = control.child(self.accessibility.text(
+                div().text_xs().text_color(p.muted).child(reason.clone()),
+                format!("{id}-reason"),
+                reason.clone(),
+                Role::Label,
+            ));
+        }
+        control
+    }
+
+    pub(crate) fn open_more_actions(
+        &mut self,
+        actions: Vec<DetailAction>,
+        opener: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.popup.is_some() || self.picker_open {
+            return;
+        }
+        popup::open(
+            self,
+            popup::Kind::Actions(popup::ActionsDialog::new(opener, actions)),
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Run a detail command chosen inline or from the `More actions` popup.
+    pub(crate) fn perform_detail_action(
+        &mut self,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match id {
+            "play" => self.activate_primary(window, cx),
+            "launch-targets" => self.open_targets(window, cx),
+            "edit-profile" => self.editor(popup::Mode::Edit, window, cx),
+            "change-icon" => self.open_icon_picker(window, cx),
+            "clone-profile" => self.editor(popup::Mode::Clone, window, cx),
+            "open-game-folder" => self.open_game_folder(cx),
+            "reimport-pack" => self.pick(Picker::Pack, window, cx),
+            "world-open-instance" => {
+                if let Some(instance) = self.selected_world().map(|world| world.id.instance) {
+                    self.apply_library_mode(LibraryMode::Instances, cx);
+                    self.select_personal(instance, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     #[expect(
@@ -1157,7 +1363,6 @@ impl Launcher {
         status.push_str(
             "Direct world launch is unavailable until protected launch and confirmed entry are qualified.",
         );
-        let id = world.id.clone();
         col()
             .px_5()
             .py_4()
@@ -1207,18 +1412,17 @@ impl Launcher {
                     Role::Status,
                 ),
             )
-            .child(row().flex_wrap().gap_2().child(self.command(
+            .child(self.ranked_actions(
                 p,
-                "world-open-instance",
-                "Open in Instances mode",
-                false,
-                self.busy(),
+                LayoutStage::Wide,
+                150.,
+                vec![
+                    DetailAction::secondary("world-open-instance", "Open in Instances mode")
+                        .disabled_if(self.busy(), "Wait for the current task to finish."),
+                ],
+                "world-actions-more",
                 cx,
-                move |this, _, cx| {
-                    this.apply_library_mode(LibraryMode::Instances, cx);
-                    this.select_personal(id.instance, cx);
-                },
-            )))
+            ))
             .into_any_element()
     }
 
@@ -1661,7 +1865,10 @@ impl Launcher {
                             .child(detail_row("Pack", pack.name.clone(), p))
                             .child(detail_row(
                                 "Loader",
-                                pack.loader.clone().unwrap_or_else(|| "Vanilla".into()),
+                                pack.loader
+                                    .as_ref()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| "Vanilla".into()),
                                 p,
                             ))
                             .child(detail_row(
@@ -1736,11 +1943,7 @@ impl Launcher {
             Tab::Overview => {
                 let side = self.target_stack(profile, p, context_below, cx);
                 if context_below {
-                    col()
-                        .min_w_0()
-                        .child(main)
-                        .child(side)
-                        .into_any_element()
+                    col().min_w_0().child(main).child(side).into_any_element()
                 } else {
                     div()
                         .flex()
@@ -1753,60 +1956,92 @@ impl Launcher {
             }
             Tab::Storage => main.into_any_element(),
             Tab::Content => self.content_detail(p, cx).into_any_element(),
-            Tab::Settings => col()
-                .child(
-                    div()
-                        .px_5()
-                        .py_4()
-                        .text_lg()
-                        .font_semibold()
-                        .child("Instance settings"),
-                )
-                .child(
-                    col().px_5()
-                        .child(detail_row("Minecraft version", profile.version.id().into(), p))
-                        .child(detail_row("Maximum memory", format!("{} MiB", profile.memory_mib), p))
-                        .child(detail_row("Starting window", format!("{} × {}", profile.window_width, profile.window_height), p)),
-                )
-                .child(
-                    command_row(p)
-                        .child(self.command(
-                            p,
-                            "edit-profile",
-                            "Edit instance",
-                            true,
-                            self.busy(),
-                            cx,
-                            |this, win, cx| this.editor(popup::Mode::Edit, win, cx),
-                        ))
-                        .child(self.command(
-                            p, "change-icon", "Change icon", false, self.busy() || self.popup.is_some(), cx,
-                            |this, win, cx| this.open_icon_picker(win, cx),
-                        ))
-                        .when(profile.imported_pack.is_none(), |row| row.child(self.command(
-                            p,
-                            "clone-profile",
-                            "Clone instance",
-                            false,
-                            self.busy(),
-                            cx,
-                            |this, win, cx| this.editor(popup::Mode::Clone, win, cx),
-                        ))),
-                )
-                .child(div().px_5().py_3().font_semibold().child("Files"))
-                .child(command_row(p).child(self.command(
-                    p,
-                    "open-game-folder",
-                    "Open game folder",
-                    false,
-                    self.busy(),
-                    cx,
-                    |this, _, cx| this.open_game_folder(cx),
-                ))).when(profile.imported_pack.is_some(), |settings| settings
-                    .child(div().px_5().py_3().text_sm().text_color(p.muted).child("The pack defines the Minecraft version. Import it again to create an independent copy."))
-                    .child(command_row(p).child(self.command(p, "reimport-pack", "Import pack", false, self.busy(), cx,
-                        |this, window, cx| this.pick(Picker::Pack, window, cx)))))
-                .into_any_element(),
+            Tab::Settings => {
+                let busy_reason = "Wait for the current task to finish.";
+                let mut settings_actions = vec![
+                    DetailAction::primary("edit-profile", "Edit instance")
+                        .disabled_if(self.busy(), busy_reason),
+                    DetailAction::secondary("change-icon", "Change icon").disabled_if(
+                        self.busy() || self.popup.is_some(),
+                        if self.popup.is_some() {
+                            "Close the open dialog first."
+                        } else {
+                            busy_reason
+                        },
+                    ),
+                ];
+                if profile.imported_pack.is_none() {
+                    settings_actions.push(
+                        DetailAction::secondary("clone-profile", "Clone instance")
+                            .disabled_if(self.busy(), busy_reason),
+                    );
+                }
+                let mut file_actions = vec![
+                    DetailAction::secondary("open-game-folder", "Open game folder")
+                        .disabled_if(self.busy(), busy_reason),
+                ];
+                if profile.imported_pack.is_some() {
+                    file_actions.push(
+                        DetailAction::secondary("reimport-pack", "Import pack")
+                            .disabled_if(self.busy(), busy_reason),
+                    );
+                }
+                col()
+                    .child(
+                        div()
+                            .px_5()
+                            .py_4()
+                            .text_lg()
+                            .font_semibold()
+                            .child("Instance settings"),
+                    )
+                    .child(
+                        col().px_5()
+                            .child(detail_row(
+                                "Minecraft version",
+                                profile.version.id().into(),
+                                p,
+                            ))
+                            .child(detail_row(
+                                "Maximum memory",
+                                format!("{} MiB", profile.memory_mib),
+                                p,
+                            ))
+                            .child(detail_row(
+                                "Starting window",
+                                format!("{} × {}", profile.window_width, profile.window_height),
+                                p,
+                            )),
+                    )
+                    .child(command_row(p).child(self.ranked_actions(
+                        p,
+                        staged_detail.stage,
+                        staged_detail.main_width,
+                        settings_actions,
+                        "instance-settings-more",
+                        cx,
+                    )))
+                    .child(div().px_5().py_3().font_semibold().child("Files"))
+                    .when(profile.imported_pack.is_some(), |settings| {
+                        settings.child(
+                            div()
+                                .px_5()
+                                .py_3()
+                                .text_sm()
+                                .text_color(p.muted)
+                                .child("The pack defines the Minecraft version. Import it again to create an independent copy."),
+                        )
+                    })
+                    .child(command_row(p).child(self.ranked_actions(
+                        p,
+                        staged_detail.stage,
+                        staged_detail.main_width,
+                        file_actions,
+                        "instance-files-more",
+                        cx,
+                    )))
+                    .into_any_element()
+            }
         };
         let play_status = if profile.server_address.is_some() {
             "Join unavailable"
@@ -1843,6 +2078,11 @@ impl Launcher {
                 Self::activate_primary,
             )
             .with_focus_outline(p.ink());
+        let targets = launch_targets_actions(
+            profile.server_address.is_some(),
+            self.popup.is_some() || self.picker_open,
+            self.profile_issue.as_deref(),
+        );
         col()
             .child(
                 div()
@@ -1913,9 +2153,28 @@ impl Launcher {
                                     )),
                             ),
                     )
-                    .when(world_backing, |header| {
-                        header.child(
-                            col().items_end().gap_1().flex_none().child(
+                    .child(
+                        col()
+                            .items_end()
+                            .gap_1()
+                            .flex_none()
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!world_backing, |inline| inline.child(play))
+                                    .when(!targets.is_empty(), |inline| {
+                                        inline.child(self.ranked_actions(
+                                            p,
+                                            staged_detail.stage,
+                                            staged_detail.main_width,
+                                            targets,
+                                            "instance-header-more",
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .child(if world_backing {
                                 self.accessibility.text(
                                     div()
                                         .text_xs()
@@ -1924,42 +2183,18 @@ impl Launcher {
                                     "world-backing-actions",
                                     WORLD_BACKING_ACTIONS,
                                     Role::Label,
-                                ),
-                            ),
-                        )
-                    })
-                    .when(!world_backing, |header| {
-                        header.child(col().items_center().gap_1().flex_none().child(play).child(
-                            self.accessibility.text(
-                                div().text_xs().text_color(p.muted).child(play_status),
-                                "play-status",
-                                play_status,
-                                Role::Label,
-                            ),
-                        ))
-                    }),
+                                )
+                            } else {
+                                self.accessibility.text(
+                                    div().text_xs().text_color(p.muted).child(play_status),
+                                    "play-status",
+                                    play_status,
+                                    Role::Label,
+                                )
+                            }),
+                    ),
             )
             .child(self.workspace_tabs(&[Tab::Overview, Tab::Content, Tab::Settings], p, cx))
-            .when(profile.server_address.is_none(), |detail| {
-                detail.child(
-                    row()
-                        .px_5()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(p.stroke)
-                        .child(self.command(
-                            p,
-                            "launch-targets",
-                            "Targets…",
-                            false,
-                            self.popup.is_some()
-                                || self.picker_open
-                                || self.profile_issue.is_some(),
-                            cx,
-                            Self::open_targets,
-                        )),
-                )
-            })
             .when(
                 self.tab == Tab::Overview && profile.server_address.is_some(),
                 |detail| detail.child(self.server_details(profile, p, cx)),
@@ -3827,5 +4062,160 @@ mod tests {
         let text = storage_snapshot_text(&summary(GameFileStoreState::Unavailable));
         assert_eq!(text.coverage, "Unavailable");
         assert!(!text.scan_limited);
+    }
+
+    fn ranked() -> Vec<DetailAction> {
+        vec![
+            DetailAction::primary("play", "Play"),
+            DetailAction::secondary("edit-profile", "Edit instance"),
+            DetailAction::secondary("change-icon", "Change icon"),
+            DetailAction::secondary("clone-profile", "Clone instance"),
+            DetailAction::secondary("open-game-folder", "Open game folder"),
+        ]
+    }
+
+    fn ids(actions: &[&DetailAction]) -> Vec<&'static str> {
+        actions.iter().map(|action| action.id).collect()
+    }
+
+    #[test]
+    fn inline_budget_follows_the_stage() {
+        let actions = ranked();
+        assert_eq!(
+            ids(&inline_actions(LayoutStage::Wide, 1200., &actions).0),
+            ["play", "edit-profile", "change-icon", "clone-profile"]
+        );
+        assert_eq!(
+            ids(&inline_actions(LayoutStage::Standard, 772., &actions).0),
+            ["play", "edit-profile", "change-icon"]
+        );
+        assert_eq!(
+            ids(&inline_actions(LayoutStage::Compact, 506., &actions).0),
+            ["play", "edit-profile"]
+        );
+        assert_eq!(
+            ids(&inline_actions(LayoutStage::Single, 300., &actions).0),
+            ["play", "edit-profile"]
+        );
+    }
+
+    #[test]
+    fn plan_stage_boundaries_keep_the_ranked_prefix() {
+        let actions = ranked();
+        for (width, expected) in [
+            (506., vec!["play", "edit-profile"]),
+            (736., vec!["play", "edit-profile"]),
+            (846., vec!["play", "edit-profile"]),
+            (1008., vec!["play", "edit-profile", "change-icon"]),
+            (1086., vec!["play", "edit-profile", "change-icon"]),
+            (
+                1200.,
+                vec!["play", "edit-profile", "change-icon", "clone-profile"],
+            ),
+            (
+                1266.,
+                vec!["play", "edit-profile", "change-icon", "clone-profile"],
+            ),
+        ] {
+            let stage = layout_stage(width, 236.);
+            assert_eq!(
+                ids(&inline_actions(stage, width, &actions).0),
+                expected,
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn overflow_preserves_rank_order_and_labels() {
+        let actions = ranked();
+        let (inline, overflow) = inline_actions(LayoutStage::Compact, 506., &actions);
+        assert_eq!(ids(&inline), ["play", "edit-profile"]);
+        assert_eq!(
+            ids(&overflow),
+            ["change-icon", "clone-profile", "open-game-folder"]
+        );
+        assert_eq!(
+            overflow
+                .iter()
+                .map(|action| action.label.as_ref())
+                .collect::<Vec<_>>(),
+            ["Change icon", "Clone instance", "Open game folder"]
+        );
+        // The popup keeps the whole label; nothing is shortened for the row.
+        assert_eq!(overflow[2].label.as_ref(), "Open game folder");
+    }
+
+    #[test]
+    fn disabled_reason_stays_with_its_command_in_overflow() {
+        let actions = vec![
+            DetailAction::primary("edit-profile", "Edit instance"),
+            DetailAction::secondary("change-icon", "Change icon"),
+            DetailAction::secondary("clone-profile", "Clone instance")
+                .disabled_if(true, "Wait for the current task to finish."),
+        ];
+        let (inline, overflow) = inline_actions(LayoutStage::Single, 300., &actions);
+        assert_eq!(ids(&inline), ["edit-profile", "change-icon"]);
+        assert_eq!(ids(&overflow), ["clone-profile"]);
+        assert!(overflow[0].is_disabled());
+        assert_eq!(
+            overflow[0].disabled_reason.as_ref().map(AsRef::as_ref),
+            Some("Wait for the current task to finish.")
+        );
+        assert_eq!(overflow[0].label.as_ref(), "Clone instance");
+    }
+
+    #[test]
+    fn primary_commands_never_move_into_overflow() {
+        let actions = vec![
+            DetailAction::secondary("change-icon", "Change icon"),
+            DetailAction::primary("edit-profile", "Edit instance"),
+            DetailAction::secondary("clone-profile", "Clone instance"),
+        ];
+        let (inline, overflow) = inline_actions(LayoutStage::Single, 120., &actions);
+        assert!(
+            inline
+                .iter()
+                .any(|action| action.id == "edit-profile" && action.primary)
+        );
+        assert_eq!(ids(&overflow), ["clone-profile"]);
+    }
+
+    #[test]
+    fn launch_targets_stay_out_of_direct_server_details() {
+        assert!(launch_targets_actions(true, false, None).is_empty());
+    }
+
+    #[test]
+    fn launch_targets_remain_available_without_a_play_guard() {
+        let targets = launch_targets_actions(false, false, None);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "launch-targets");
+        assert_eq!(targets[0].label.as_ref(), "Targets…");
+        assert!(!targets[0].primary);
+        assert!(!targets[0].is_disabled());
+    }
+
+    #[test]
+    fn launch_targets_explain_when_a_dialog_owns_the_screen() {
+        let targets = launch_targets_actions(false, true, None);
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].is_disabled());
+        assert_eq!(
+            targets[0].disabled_reason.as_ref().map(AsRef::as_ref),
+            Some("Close the open dialog first.")
+        );
+    }
+
+    #[test]
+    fn launch_targets_carry_the_profile_issue_reason() {
+        let targets =
+            launch_targets_actions(false, false, Some("The backing instance needs review."));
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].is_disabled());
+        assert_eq!(
+            targets[0].disabled_reason.as_ref().map(AsRef::as_ref),
+            Some("The backing instance needs review.")
+        );
     }
 }
