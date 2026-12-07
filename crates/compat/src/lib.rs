@@ -15,6 +15,7 @@
 //! never produces [`CompatibilityAssessment::Qualified`].
 
 pub mod content_target;
+pub mod failure;
 
 use std::{collections::BTreeSet, error::Error, fmt};
 

@@ -1038,6 +1038,7 @@ dependencies = [
 name = "carbon-store"
 version = "0.0.0"
 dependencies = [
+ "carbon-test-origin",
  "hex",
  "serde",
  "serde_json",
@@ -1045,6 +1046,10 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "carbon-test-origin"
+version = "0.0.0"
 
 [[package]]
 name = "carbon-vanilla"
