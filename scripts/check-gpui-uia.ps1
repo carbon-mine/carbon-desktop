@@ -4,7 +4,6 @@ param(
     [switch]$ExerciseKeyboardAccelerator,
     [switch]$AssertOwnerModality,
     [switch]$RequireEveryKind,
-    [switch]$RequireUiaOwnerDisabled,
     [switch]$RequireInteractiveDismiss
 )
 $ErrorActionPreference = 'Stop'
@@ -79,16 +78,30 @@ public static class GpuiTestWindows {
         }, IntPtr.Zero);
         return result;
     }
+    public static IntPtr FindPrefix(uint process, string prefix) {
+        IntPtr result = IntPtr.Zero;
+        EnumWindows((window, unused) => {
+            uint pid;
+            GetWindowThreadProcessId(window, out pid);
+            if (pid != process) return true;
+            var text = new StringBuilder(512);
+            GetWindowText(window, text, text.Capacity);
+            if (!text.ToString().StartsWith(prefix, StringComparison.Ordinal)) return true;
+            result = window;
+            return false;
+        }, IntPtr.Zero);
+        return result;
+    }
 }
 '@
 
 function Wait-Value([scriptblock]$Read, [string]$ErrorText) {
-    $deadline = [Environment]::TickCount64 + 12000
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
     do {
         $value = & $Read
         if ($null -ne $value -and $value -ne $false) { return $value }
         Start-Sleep -Milliseconds 120
-    } while ([Environment]::TickCount64 -lt $deadline)
+    } while ($elapsed.ElapsedMilliseconds -lt 12000)
     throw $ErrorText
 }
 
@@ -104,8 +117,23 @@ function Window-For($Process, [string]$Title) {
     }
 }
 
+function Window-ForPrefix($Process, [string]$Prefix) {
+    $window = [GpuiTestWindows]::FindPrefix($Process.Id, $Prefix)
+    if ($window -ne [IntPtr]::Zero -and [GpuiTestWindows]::IsWindowVisible($window)) {
+        $uia::FromHandle($window)
+    }
+}
+
 function Invoke-Control($Element) {
     $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Open-Popup([scriptblock]$Find, [string]$ErrorText) {
+    $button = Wait-Value $Find $ErrorText
+    $button.SetFocus()
+    Wait-Value { $button.Current.HasKeyboardFocus } "The '$($button.Current.Name)' opener did not take keyboard focus." > $null
+    Invoke-Control $button
+    $button
 }
 
 function Set-Value($Element, [string]$Text) {
@@ -140,23 +168,6 @@ function Find-ControlPrefix($Root, [string]$Prefix, [string]$TypeName) {
     }
 }
 
-function Find-MainElement($Process) {
-    $Process.Refresh()
-    $titles = [GpuiTestWindows]::VisibleTitles($Process.Id) |
-        Where-Object { $_.StartsWith('Carbon Desktop', [System.StringComparison]::Ordinal) }
-    foreach ($title in $titles) {
-        $handle = [GpuiTestWindows]::Find($Process.Id, $title)
-        if ($handle -eq [IntPtr]::Zero) { continue }
-        $element = $uia::FromHandle($handle)
-        if ($element.FindAll($scope::Descendants, $everything).Count -gt 15) { return $element }
-    }
-    $fallback = $Process.MainWindowHandle
-    if ($fallback -ne [IntPtr]::Zero) {
-        $element = $uia::FromHandle($fallback)
-        if ($element.FindAll($scope::Descendants, $everything).Count -gt 15) { return $element }
-    }
-}
-
 function Find-Tab($Root, [string]$Name) {
     $item = Find-Control $Root $Name 'TabItem'
     if (!$item) { $item = Find-Control $Root $Name 'Tab' }
@@ -179,19 +190,7 @@ function Select-DetailTab($Main, [string]$Name) {
     Start-Sleep -Milliseconds 150
 }
 
-function Focused-WindowElement {
-    $element = [System.Windows.Automation.AutomationElement]::FocusedElement
-    if ($null -eq $element) { return }
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-    $node = $element
-    for ($depth = 0; $depth -lt 32; $depth++) {
-        if ($null -eq $node) { return }
-        if ($node.Current.ControlType.ProgrammaticName -eq 'ControlType.Window') { return $node }
-        $node = $walker.GetParent($node)
-    }
-}
-
-function Get-OwnedPopup($Process, $Main, [string]$Title, [string]$Kind) {
+function Get-OwnedPopup($Process, $Main, [string]$Title, [string]$Kind, $RoutedControl) {
     $popup = Wait-Value { Window-For $Process $Title } "Opening $Kind did not create a window titled '$Title'."
     $mainHwnd = [IntPtr]::new($Main.Current.NativeWindowHandle)
     $hwnd = [IntPtr]::new($popup.Current.NativeWindowHandle)
@@ -202,6 +201,8 @@ function Get-OwnedPopup($Process, $Main, [string]$Title, [string]$Kind) {
     if ([GpuiTestWindows]::IsWindowEnabled($mainHwnd)) { throw "$Kind left the launcher HWND enabled." }
     if (![GpuiTestWindows]::IsWindowEnabled($hwnd)) { throw "$Kind popup HWND is disabled." }
     if (!$popup.Current.IsEnabled) { throw "$Kind does not expose an enabled UIA root." }
+    $controlName = $RoutedControl.Current.Name
+    Wait-Value { if (-not $RoutedControl.Current.IsEnabled) { $true } } "$Kind did not disable its routed owner control '$controlName' while the popup was open." > $null
     $mainTitle = [GpuiTestWindows]::Title($mainHwnd)
     $titles = @([GpuiTestWindows]::VisibleTitles($Process.Id) | Where-Object { $_ -ne $mainTitle })
     if ($titles.Count -ne 1 -or $titles[0] -ne $Title) {
@@ -212,7 +213,9 @@ function Get-OwnedPopup($Process, $Main, [string]$Title, [string]$Kind) {
         Title = $Title
         Hwnd = $hwnd
         MainHwnd = $mainHwnd
-        OwnerUiaEnabled = $Main.Current.IsEnabled
+        OwnerUiaRootEnabled = $Main.Current.IsEnabled
+        OwnerRoutedControl = $RoutedControl
+        OwnerRoutedControlName = $controlName
     }
 }
 
@@ -252,8 +255,8 @@ function Wait-PopupGone($Opened, [int]$Seconds = 6) {
 
 # Some dialogs stage their dismissal: the first press leaves the edit stage and
 # returns the dialog to its list, and only the second press closes it. The
-# requested route is therefore retried before any fallback is considered.
-function Invoke-PopupClose($Opened, [string[]]$Dismiss, [string]$Route, [bool]$AllowFallback) {
+# requested route is retried on its own before the row fails.
+function Invoke-PopupClose($Opened, [string[]]$Dismiss, [string]$Route) {
     $attempts = 0
     while ($attempts -lt 3) {
         if (![GpuiTestWindows]::IsWindow($Opened.Hwnd)) { break }
@@ -262,21 +265,10 @@ function Invoke-PopupClose($Opened, [string[]]$Dismiss, [string]$Route, [bool]$A
         if (Wait-PopupGone $Opened) { break }
         $Opened.Element = $uia::FromHandle($Opened.Hwnd)
     }
-    if (![GpuiTestWindows]::IsWindow($Opened.Hwnd)) {
-        return [pscustomobject]@{ Route = $Route; Fallback = $false; Attempts = $attempts }
+    if ([GpuiTestWindows]::IsWindow($Opened.Hwnd)) {
+        throw "$($Opened.Title) stayed open after $attempts $Route attempts."
     }
-    if (!$AllowFallback) { throw "$($Opened.Title) stayed open after $attempts $Route attempts." }
-    foreach ($fallback in @('dismiss', 'escape', 'wm-close')) {
-        if ($fallback -eq $Route) { continue }
-        if (![GpuiTestWindows]::IsWindow($Opened.Hwnd)) { break }
-        $attempts++
-        Step-PopupRoute $Opened $Dismiss $fallback
-        if (Wait-PopupGone $Opened) {
-            return [pscustomobject]@{ Route = $fallback; Fallback = $true; Attempts = $attempts }
-        }
-        $Opened.Element = $uia::FromHandle($Opened.Hwnd)
-    }
-    throw "$($Opened.Title) survived $Route and every fallback ($attempts attempts)."
+    [pscustomobject]@{ Route = $Route; Attempts = $attempts }
 }
 
 function Test-PopupReleased($Process, $Main, $Opened, [string]$Kind, [string]$Route) {
@@ -285,13 +277,11 @@ function Test-PopupReleased($Process, $Main, $Opened, [string]$Kind, [string]$Ro
     if ($null -ne $leftover) { throw "$Kind left a window titled '$($Opened.Title)' after $Route." }
     if (![GpuiTestWindows]::IsWindowEnabled($Opened.MainHwnd)) { throw "$Kind did not re-enable the launcher after $Route." }
     if (!$Main.Current.IsEnabled) { throw "$Kind left the launcher marked disabled in UIA after $Route." }
+    $controlName = $Opened.OwnerRoutedControlName
+    $ownerEnabled = Wait-Value { if ($Opened.OwnerRoutedControl.Current.IsEnabled) { $true } } "$Kind left the routed owner control '$controlName' disabled after $Route."
+    $focusRestored = Wait-Value { if ($Opened.OwnerRoutedControl.Current.HasKeyboardFocus) { $true } } "$Kind did not restore keyboard focus to '$controlName' after $Route."
     $foreground = [GpuiTestWindows]::GetForegroundWindow() -eq $Opened.MainHwnd
-    $focused = Focused-WindowElement
-    $focusRestored = $false
-    if ($focused) {
-        try { $focusRestored = [IntPtr]::new($focused.Current.NativeWindowHandle) -eq $Opened.MainHwnd } catch { $focusRestored = $false }
-    }
-    [pscustomobject]@{ Foreground = $foreground; Focus = $focusRestored }
+    [pscustomobject]@{ Foreground = $foreground; Focus = $focusRestored; OwnerControlEnabled = $ownerEnabled }
 }
 
 function Save-Tree($Element, [string]$Path) {
@@ -314,15 +304,17 @@ $start = [Diagnostics.ProcessStartInfo]::new($exe)
 $start.UseShellExecute = $false
 $start.Environment['TEMP'] = $private
 $start.Environment['TMP'] = $private
-$start.ArgumentList.Add('--comparison-review')
-$start.ArgumentList.Add('--ready-file')
-$start.ArgumentList.Add((Join-Path $evidence ('first-frame-' + [Guid]::NewGuid().ToString('N') + '.txt')))
+$ready = Join-Path $evidence ('first-frame-' + [Guid]::NewGuid().ToString('N') + '.txt')
+# ProcessStartInfo.ArgumentList does not exist under Windows PowerShell 5.1, so
+# build a quoted command line and let the child parse it through the CRT rules.
+$start.Arguments = '--comparison-review --ready-file "{0}"' -f ($ready -replace '"', '\"')
 $process = [Diagnostics.Process]::Start($start)
 try {
     $main = Wait-Value {
         if ($process.HasExited) { throw "GPUI exited before UIA inspection with code $($process.ExitCode)." }
-        $process.Refresh()
-        if ($process.MainWindowHandle -ne [IntPtr]::Zero) { $uia::FromHandle($process.MainWindowHandle) }
+        # Process.MainWindowHandle can return an unrelated top-level window such as
+        # the UAC input-indicator overlay, so select the launcher by its title.
+        Window-ForPrefix $process 'Carbon Desktop'
     } 'GPUI main window unavailable.'
     $search = Wait-Value { Named-Control $main 'Find an instance' } 'GPUI app controls are missing from UIA.'
     $mainCount = Save-Tree $main (Join-Path $evidence 'windows-main-tree.txt')
@@ -449,67 +441,68 @@ try {
             [pscustomobject]@{
                 Kind = 'Folders'; Variant = 'Folders'; Title = 'Library folders'; Dismiss = @('Close', 'Cancel folder change'); Reachable = $true; Reason = ''
                 Prepare = { Select-Surface $main 'Library' }
-                Open = { Invoke-Control (Wait-Value { $b = Find-Control $main 'New folder' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New folder action.') }
+                Open = { Open-Popup { $b = Find-Control $main 'New folder' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New folder action.' }
             }
             [pscustomobject]@{
                 Kind = 'Profile(Create)'; Variant = 'Profile'; Title = 'New vanilla instance'; Dismiss = @('Cancel'); Reachable = $true; Reason = ''
                 Prepare = { Select-Surface $main 'Library' }
-                Open = { Invoke-Control (Wait-Value { $b = Find-Control $main 'New instance' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New instance action.') }
+                Open = { Open-Popup { $b = Find-Control $main 'New instance' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New instance action.' }
             }
             [pscustomobject]@{
                 Kind = 'Profile(Edit)'; Variant = 'Profile'; Title = 'Edit instance'; Dismiss = @('Cancel'); Reachable = $true; Reason = ''
                 Prepare = { Select-Instance; Select-DetailTab $main 'Settings' }
-                Open = { Invoke-Control (Wait-Value { $b = Find-Control $main 'Edit instance' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Edit instance action.') }
+                Open = { Open-Popup { $b = Find-Control $main 'Edit instance' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Edit instance action.' }
             }
             [pscustomobject]@{
                 Kind = 'Profile(Clone)'; Variant = 'Profile'; Title = 'Clone instance'; Dismiss = @('Cancel'); Reachable = $true; Reason = ''
                 Prepare = { Select-Instance; Select-DetailTab $main 'Settings' }
-                Open = { Invoke-Control (Wait-Value { $b = Find-Control $main 'Clone instance' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Clone instance action.') }
+                Open = { Open-Popup { $b = Find-Control $main 'Clone instance' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Clone instance action.' }
             }
             [pscustomobject]@{
                 Kind = 'Targets'; Variant = 'Targets'; Title = 'Launch targets'; Dismiss = @('Close', 'Cancel'); Reachable = $true; Reason = ''
                 Prepare = { Select-Instance; Select-DetailTab $main 'Overview' }
-                Open = { Invoke-Control (Wait-Value { $b = Find-ControlPrefix $main 'Targets' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the launch targets action.') }
+                Open = { Open-Popup { $b = Find-ControlPrefix $main 'Targets' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the launch targets action.' }
             }
             [pscustomobject]@{
                 Kind = 'Icon'; Variant = 'Icon'; Title = 'Choose instance icon'; Dismiss = @('Cancel'); Reachable = $true; Reason = ''
                 Prepare = { Select-Instance; Select-DetailTab $main 'Settings' }
-                Open = { Invoke-Control (Wait-Value { $b = Find-Control $main 'Change icon' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Change icon action.') }
+                Open = { Open-Popup { $b = Find-Control $main 'Change icon' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Change icon action.' }
             }
             [pscustomobject]@{
                 Kind = 'Settings'; Variant = 'Settings'; Title = 'App settings'; Dismiss = @('Close'); Reachable = $true; Reason = ''
                 Prepare = { Select-Surface $main 'Library' }
-                Open = { Invoke-Control (Wait-Value { $b = Find-Control $main 'App settings' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the App settings action.') }
+                Open = { Open-Popup { $b = Find-Control $main 'App settings' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the App settings action.' }
             }
             [pscustomobject]@{
                 Kind = 'Account'; Variant = 'Account'; Title = 'Minecraft account'; Dismiss = @('Close', 'Cancel'); Reachable = $true; Reason = ''
                 Prepare = { Select-Surface $main 'Library' }
                 Open = {
-                    Invoke-Control (Wait-Value {
+                    Open-Popup {
                         $b = Find-Control $main 'Minecraft account' 'Button'
                         if (!$b) { $b = Find-Control $main 'Sign in' 'Button' }
                         if ($b -and $b.Current.IsEnabled) { $b }
-                    } 'Missing the account action.')
+                    } 'Missing the account action.'
                 }
             }
             [pscustomobject]@{
                 Kind = 'Scenery'; Variant = 'Scenery'; Title = 'Home scenery'; Dismiss = @('Close'); Reachable = $true; Reason = ''
                 Prepare = { Select-Surface $main 'Home' }
-                Open = { Invoke-Control (Wait-Value { $b = Find-Control $main 'Scenery' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Scenery action.') }
+                Open = { Open-Popup { $b = Find-Control $main 'Scenery' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Scenery action.' }
             }
             [pscustomobject]@{
                 Kind = 'HomeTargets'; Variant = 'HomeTargets'; Title = 'Quick switcher'; Dismiss = @('Close'); Reachable = $true; Reason = ''
                 Prepare = { Select-Surface $main 'Home' }
                 Open = {
-                    Invoke-Control (Wait-Value {
+                    Open-Popup {
                         $b = Find-ControlPrefix $main 'Choose an instance or destination' 'Button'
                         if ($b -and $b.Current.IsEnabled) { $b }
-                    } 'Missing the Home destination picker.')
+                    } 'Missing the Home destination picker.'
                 }
             }
             [pscustomobject]@{
-                Kind = 'Server'; Variant = 'Server'; Title = 'Edit server address'; Dismiss = @('Cancel'); Reachable = $false
-                Reason = 'No UI path binds a server to an unbound profile; the disposable seed has no server-bound instance and fixtures cannot be edited without Rust changes.'
+                Kind = 'Server'; Variant = 'Server'; Title = 'Edit server address'; Dismiss = @('Cancel'); Reachable = $true; Reason = ''
+                Prepare = { Select-Instance; Select-DetailTab $main 'Settings' }
+                Open = { Open-Popup { $b = Find-Control $main 'Set server address' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Set server address action.' }
             }
             [pscustomobject]@{
                 Kind = 'ImportPack'; Variant = 'ImportPack'; Title = 'Import modpack'; Dismiss = @('Cancel'); Reachable = $false
@@ -554,7 +547,7 @@ try {
             if (!$row.Reachable) {
                 [void]$results.Add([pscustomobject]@{
                     Kind = $row.Kind; Window = $row.Title; Result = 'skipped'; Reason = $row.Reason
-                    Hwnd = $null; MainHwnd = $mainHwnd; OwnerUiaEnabled = $null; Fallbacks = 0; Routes = @()
+                    Hwnd = $null; MainHwnd = $mainHwnd; OwnerUiaRootEnabled = $null; OwnerRoutedControl = $null; Routes = @()
                 })
                 "SKIP owner modality $($row.Kind): $($row.Reason)"
                 continue
@@ -562,58 +555,48 @@ try {
             $routeRecords = New-Object System.Collections.Generic.List[object]
             foreach ($route in $routes) {
                 & $row.Prepare
-                & $row.Open
-                $opened = Get-OwnedPopup $process $main $row.Title $row.Kind
-                if ($RequireUiaOwnerDisabled -and $opened.OwnerUiaEnabled) {
-                    throw "$($row.Kind) $route named the launcher IsEnabled=true in UIA while its Win32 owner was disabled; see docs/window-conventions.md."
-                }
-                $closed = Invoke-PopupClose $opened $row.Dismiss $route (-not $RequireInteractiveDismiss)
+                $opener = & $row.Open
+                $opened = Get-OwnedPopup $process $main $row.Title $row.Kind $opener
+                $closed = Invoke-PopupClose $opened $row.Dismiss $route
                 $released = Test-PopupReleased $process $main $opened $row.Kind $route
                 if ($RequireInteractiveDismiss -and !$released.Foreground) {
                     throw "$($row.Kind) did not restore launcher foreground after $($closed.Route)."
                 }
-                if ($RequireInteractiveDismiss -and !$released.Focus) {
-                    throw "$($row.Kind) did not restore keyboard focus to the launcher after $($closed.Route)."
-                }
                 [void]$routeRecords.Add([pscustomobject]@{
                     Requested = $route
                     Route = $closed.Route
-                    Fallback = $closed.Fallback
                     Attempts = $closed.Attempts
                     Hwnd = $opened.Hwnd
                     Dismiss = ($row.Dismiss -join '|')
-                    OwnerUiaEnabled = $opened.OwnerUiaEnabled
+                    OwnerUiaRootEnabled = $opened.OwnerUiaRootEnabled
+                    OwnerRoutedControl = $opened.OwnerRoutedControlName
+                    OwnerControlEnabled = $released.OwnerControlEnabled
                     Foreground = $released.Foreground
                     Focus = $released.Focus
                 })
             }
             $hwnds = @($routeRecords | ForEach-Object { $_.Hwnd } | Sort-Object -Unique)
-            $fallbacks = @($routeRecords | Where-Object Fallback).Count
             [void]$results.Add([pscustomobject]@{
                 Kind = $row.Kind; Window = $row.Title; Result = 'verified'; Reason = ''
                 Hwnd = ($hwnds -join ',')
                 MainHwnd = $mainHwnd
-                OwnerUiaEnabled = $routeRecords[0].OwnerUiaEnabled
-                Fallbacks = $fallbacks
+                OwnerUiaRootEnabled = $routeRecords[0].OwnerUiaRootEnabled
+                OwnerRoutedControl = $routeRecords[0].OwnerRoutedControl
                 Routes = $routeRecords
             })
-            if ($fallbacks -gt 0) {
-                "PASS owner modality $($row.Kind) window='$($row.Title)' owner=$mainHwnd fallbacks=$fallbacks/$($routes.Count)"
-            } else {
-                "PASS owner modality $($row.Kind) window='$($row.Title)' owner=$mainHwnd routes=escape,dismiss,wm-close"
-            }
+            "PASS owner modality $($row.Kind) window='$($row.Title)' owner=$mainHwnd routes=escape,dismiss,wm-close"
         }
 
         $settingsRow = $table | Where-Object { $_.Kind -eq 'Settings' } | Select-Object -First 1
         & $settingsRow.Prepare
-        & $settingsRow.Open
-        $refused = Get-OwnedPopup $process $main $settingsRow.Title 'Settings'
+        $settingsOpener = & $settingsRow.Open
+        $refused = Get-OwnedPopup $process $main $settingsRow.Title 'Settings' $settingsOpener
         [GpuiTestWindows]::Close($mainHwnd)
         Start-Sleep -Milliseconds 400
         if ($process.HasExited) { throw 'The launcher exited while an owned popup was still open.' }
         if ($null -eq (Window-For $process $settingsRow.Title)) { throw 'The popup vanished when the launcher was asked to close.' }
         if ([GpuiTestWindows]::IsWindowEnabled($mainHwnd)) { throw 'The launcher re-enabled itself while the popup was still open.' }
-        $closing = Invoke-PopupClose $refused @('Close') 'dismiss' $true
+        $closing = Invoke-PopupClose $refused @('Close') 'dismiss'
         $released = Test-PopupReleased $process $main $refused 'Settings' 'parent-close-refused'
         'PASS Windows launcher refused WM_CLOSE while an owned popup was open; the popup then closed and the launcher was re-enabled.'
 
@@ -640,19 +623,20 @@ try {
             '',
             "Verified $verified popup kinds across Escape, dismiss and WM_CLOSE; $skipped kinds documented as unreachable.",
             '',
-            '| Kind | Window | Popup HWND | Owner HWND | Owner UIA IsEnabled | Routes | Fallbacks | Focus | Result |',
-            '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+            '| Kind | Window | Popup HWND | Owner HWND | Owner root UIA IsEnabled | Routed owner control | Control re-enabled | Routes | Focus | Result |',
+            '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
         )
         foreach ($row in $results) {
             $routeText = if ($row.Routes.Count -gt 0) { (@($row.Routes | ForEach-Object { $_.Route }) -join ', ') } else { '-' }
             $focusText = if ($row.Routes.Count -gt 0) { (@($row.Routes | ForEach-Object { $_.Focus }) -join ', ') } else { '-' }
-            $lines += "| $($row.Kind) | $($row.Window) | $($row.Hwnd) | $($row.MainHwnd) | $($row.OwnerUiaEnabled) | $routeText | $($row.Fallbacks) | $focusText | $($row.Result) |"
-            if ($row.Result -eq 'skipped') { $lines += "| | | | | | | | | $($row.Reason) |" }
+            $enabledText = if ($row.Routes.Count -gt 0) { (@($row.Routes | ForEach-Object { $_.OwnerControlEnabled }) -join ', ') } else { '-' }
+            $lines += "| $($row.Kind) | $($row.Window) | $($row.Hwnd) | $($row.MainHwnd) | $($row.OwnerUiaRootEnabled) | $($row.OwnerRoutedControl) | $enabledText | $routeText | $focusText | $($row.Result) |"
+            if ($row.Result -eq 'skipped') { $lines += "| | | | | | | | | | $($row.Reason) |" }
         }
         $lines += ''
-        $lines += 'Owner UIA IsEnabled is recorded for transparency: AccessKit 0.35 derives UIA_IsEnabled from AccessKit node.is_disabled (accesskit_windows node.rs:534), so the launcher reports IsEnabled=true even while Win32 has it disabled. The Win32 owner-disable assertion is authoritative; -RequireUiaOwnerDisabled turns the observation into a failure.'
+        $lines += 'AccessKit 0.35 derives UIA_IsEnabled from AccessKit node.is_disabled (accesskit_windows node.rs:534). The launcher projection marks routed controls disabled while a popup is open (crates/gpui-launcher/src/accessibility.rs), while the Role::Window root never sets that flag, so the routed owner control reports IsEnabled=false while open and true after close; the root stays enabled. This checklist asserts the routed control both when the popup opens and after every close.'
         $lines += ''
-        $lines += 'Fallbacks counts rows where the requested route did not close the dialog and a later route did. Without -RequireInteractiveDismiss a fallback is recorded instead of failing, and foreground/restore focus are reported but not asserted, so the checklist can run on sessions without an interactive desktop. Run with -RequireInteractiveDismiss on a normal desktop to prove Escape and fallback-free dismissal and focus restore.'
+        $lines += 'No route falls back to a different dismissal mechanism: Escape, the documented dismiss control and WM_CLOSE must each close the popup on their own, with the requested route retried up to three times for dialogs that stage dismissal. Foreground is recorded but only asserted with -RequireInteractiveDismiss, because a session without an interactive desktop has no foreground window. Keyboard focus returning to the opener is asserted on every route.'
         $lines | Set-Content -Encoding utf8 (Join-Path $evidence 'owner-modality.md')
         "PASS Windows owner modality checklist verified=$verified skipped=$skipped; wrote owner-modality.json and owner-modality.md."
     }
