@@ -2593,6 +2593,104 @@ impl Launcher {
             }
             return panel.child(controls);
         };
+        let validation = crate::setup_validation::section(&report.validation);
+        let validation_block = {
+            let mut block = col()
+                .min_w_0()
+                .w_full()
+                .gap_1()
+                .child(self.accessibility.text(
+                    detail_row("Validation", validation.state_label.to_owned(), p),
+                    "setup-validation-state",
+                    validation.state_text(),
+                    Role::Label,
+                ))
+                .child(
+                    self.accessibility.text(
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(p.muted)
+                            .child(validation.state_note.clone()),
+                        "setup-validation-note",
+                        validation.state_note.clone(),
+                        Role::Label,
+                    ),
+                );
+            if let (Some(effective_java), Some(effective_text)) = (
+                validation.effective_java.clone(),
+                validation.effective_java_text(),
+            ) {
+                block = block.child(self.accessibility.text(
+                    detail_row("Effective Java", effective_java, p),
+                    "setup-validation-effective-java",
+                    effective_text,
+                    Role::Label,
+                ));
+            }
+            if !validation.issues.is_empty() {
+                let mut issues = col().min_w_0().w_full().gap_1();
+                for (index, issue) in validation.issues.iter().enumerate() {
+                    let action = issue.action_text();
+                    let item = col()
+                        .min_w_0()
+                        .w_full()
+                        .gap_0p5()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(p.stroke)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_sm()
+                                .font_semibold()
+                                .child(issue.heading_text()),
+                        )
+                        .child(
+                            self.accessibility.text(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(p.muted)
+                                    .child(issue.detail.clone()),
+                                format!("setup-validation-issue-{index}-detail"),
+                                issue.detail.clone(),
+                                Role::Label,
+                            ),
+                        )
+                        .child(
+                            self.accessibility.text(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(p.muted)
+                                    .child(action.clone()),
+                                format!("setup-validation-issue-{index}-action"),
+                                action,
+                                Role::Label,
+                            ),
+                        );
+                    issues = issues.child(self.accessibility.group(
+                        item,
+                        format!("setup-validation-issue-{index}"),
+                        issue.heading_text(),
+                        Role::ListItem,
+                    ));
+                }
+                block = block.child(self.accessibility.group(
+                    issues,
+                    "setup-validation-issues",
+                    "Validation issues",
+                    Role::List,
+                ));
+            }
+            self.accessibility.group(
+                block,
+                "setup-validation",
+                "Java settings validation",
+                Role::Group,
+            )
+        };
         let runtime = &report.runtime;
         let mut java = match runtime.state {
             "compatible" => "Compatible".to_owned(),
@@ -2692,6 +2790,7 @@ impl Launcher {
             panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
         }
         panel
+            .child(validation_block)
             .child(controls
                 .child(self.command(p, "choose-java", "Choose Java folder", false, !enabled, cx,
                     |this, window, cx| this.select_java(window, cx)))
