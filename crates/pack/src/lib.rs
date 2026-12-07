@@ -1,10 +1,8 @@
 //! Review and import a bounded client-side subset of Modrinth pack format v1.
 pub mod curseforge;
 pub mod overrides;
-use carbon_compat::{
-    is_safe_path_component, FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest,
-    Sha512Digest,
-};
+pub(crate) use carbon_compat::paths::{register_path, valid_path};
+use carbon_compat::{FileIdentity, FileOrigin, GameVersion, LoaderSpec, Sha1Digest, Sha512Digest};
 use carbon_profiles::{ImportedPack, Profile, VanillaVersion};
 use overrides::{OverrideEntry, OverrideReceipt, RECEIPT_FORMAT};
 use serde::Deserialize;
@@ -60,13 +58,6 @@ struct Pack {
     version: VanillaVersion,
     index: Vec<u8>,
     overrides: BTreeMap<String, (usize, overrides::OverrideLayer)>,
-}
-
-fn valid_path(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 240
-        && name.is_ascii()
-        && name.split('/').all(is_safe_path_component)
 }
 
 fn label(s: &str) -> bool {
@@ -360,26 +351,6 @@ pub(crate) fn check_game_path(path: &str) -> Result<(), String> {
     } else {
         Err(format!("Unsupported client content path: {path}"))
     }
-}
-
-pub(crate) fn register_path(
-    paths: &mut BTreeMap<String, (String, bool)>,
-    path: &str,
-) -> Result<(), String> {
-    let mut prefix = String::new();
-    for part in path.split('/') {
-        if !prefix.is_empty() {
-            prefix.push('/');
-        }
-        prefix.push_str(part);
-        let entry = (prefix.clone(), prefix == path);
-        if let Some(old) = paths.insert(prefix.to_ascii_lowercase(), entry.clone()) {
-            if old != entry || entry.1 {
-                return Err("Client paths collide as files, directories or case aliases.".into());
-            }
-        }
-    }
-    Ok(())
 }
 
 pub fn review_file(path: &Path) -> Result<PackReview, String> {
