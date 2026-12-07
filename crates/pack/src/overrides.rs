@@ -186,7 +186,7 @@ fn valid_override_path(path: &str) -> bool {
         && check_game_path(path).is_ok()
 }
 
-fn open_regular(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
