@@ -1,4 +1,4 @@
-use super::{cache, release_type, selected, PreparedVersion};
+use super::{cache, selected, PreparedVersion};
 use serde::Serialize;
 use sha1::{Digest, Sha1};
 use std::{
@@ -79,7 +79,7 @@ fn cached_profile(
 ) -> Result<(cache::Cache, PreparedVersion), String> {
     let version = selected(root, profile_id)?;
     let cache = cache::Cache::open(root)?;
-    let metadata = cache.read(version.id(),release_type(version),profile_id)?
+    let metadata = cache.read_any(version.id(), profile_id)?
         .ok_or("Prepare verified version metadata for this profile before checking or importing its client JAR.")?;
     if metadata.client_bytes > MAX_CLIENT_BYTES {
         return Err(

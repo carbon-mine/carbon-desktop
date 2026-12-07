@@ -288,7 +288,7 @@ fn installed_pin(root: &Path, profile: &Profile) -> Result<Option<crate::Pin>, S
     let id = profile.version.id();
     Ok(cache::read(&versions.join(format!("{id}.json")), 4096)?
         .and_then(|raw| serde_json::from_slice::<crate::Pin>(&raw).ok())
-        .filter(|pin| pin.valid_for(id, crate::release_type(profile.version))))
+        .filter(|pin| pin.valid_for(id, &pin.kind)))
 }
 
 /// Lease and verify the activated private view without repairing or acquiring files.
@@ -643,13 +643,7 @@ fn publish(content: &Path, previous: &Path, staged: &Path, owner: &Path) -> Resu
 }
 
 pub(super) fn supports_layout(plan: &Plan) -> Result<(), String> {
-    if Platform::launch_platform(&plan.summary.platform).is_none() {
-        return Err("Private vanilla game preparation supports Windows and Linux x86-64.".into());
-    }
-    if !plan.native_archives.is_empty() {
-        return Err("This Minecraft version requires legacy native archive extraction. Private launch preparation is unavailable for this plan.".into());
-    }
-    Ok(())
+    super::plan::layout_support(plan).map_err(|reason| reason.message().to_owned())
 }
 
 /// Cheap setup status only. An explicit prepare fully verifies every byte again.
