@@ -65,7 +65,7 @@ pub enum SearchTransportError {
     /// No HTTP status was received: DNS, connect, TLS, timeout or truncated read.
     Unavailable,
     /// The declared or observed body exceeds
-    /// [`MAX_SEARCH_RESPONSE_BYTES`](crate::MAX_SEARCH_RESPONSE_BYTES).
+    /// [`MAX_HTTP_RESPONSE_BYTES`](crate::http::MAX_HTTP_RESPONSE_BYTES).
     ResponseTooLarge,
 }
 
@@ -166,7 +166,8 @@ pub trait SearchTransport {
 pub enum SearchServiceError {
     /// No HTTP status was received.
     Unavailable,
-    /// The declared or observed body exceeds [`MAX_SEARCH_RESPONSE_BYTES`].
+    /// The declared or observed body exceeds
+    /// [`MAX_HTTP_RESPONSE_BYTES`](crate::http::MAX_HTTP_RESPONSE_BYTES).
     ResponseTooLarge,
     /// A response was received but could not become a valid page.
     Response(SearchResponseError),
@@ -284,12 +285,22 @@ pub struct HttpSearchTransport {
     http: BoundedHttpGet,
 }
 
+/// The one `Accept` value this transport sends.
+const SEARCH_ACCEPT: &str = "application/json";
+
 impl HttpSearchTransport {
     /// Build the HTTPS client without opening a connection.
     pub fn new() -> Result<Self, SearchTransportError> {
         BoundedHttpGet::new("Carbon-Desktop-catalog-search")
             .map(|http| Self { http })
             .map_err(SearchTransportError::from)
+    }
+
+    /// The exact URL and `Accept` value sent for one descriptor. Kept separate
+    /// from [`BoundedHttpGet::get`] so a test can build the request object
+    /// without a socket while the validated `get` path stays the only sender.
+    fn request_target(request: &SearchDescriptor) -> (&str, &'static str) {
+        (request.url(), SEARCH_ACCEPT)
     }
 }
 
@@ -299,9 +310,10 @@ impl SearchTransport for HttpSearchTransport {
         request: &SearchDescriptor,
         timeout: Duration,
     ) -> Result<SearchTransportResponse, SearchTransportError> {
+        let (url, accept) = Self::request_target(request);
         let response = self
             .http
-            .get(request.url(), "application/json", timeout)
+            .get(url, accept, timeout)
             .map_err(SearchTransportError::from)?;
         let status = response.status();
         let retry_after = response.retry_after();
@@ -497,5 +509,34 @@ mod tests {
         assert!(!message.contains("forest"));
         assert!(!message.contains("modrinth"));
         assert!(!message.contains("https://"));
+    }
+
+    #[test]
+    fn concrete_transport_forwards_the_descriptor_url_and_accept_header() {
+        // Source-review gate: the client's User-Agent, HTTPS-only,
+        // redirect-refusal, referer, proxy, retry and timeout options have no
+        // public getters, so they stay reviewed in `client_builder`. This test
+        // pins what the concrete transport forwards into its one request
+        // without opening a socket.
+        let transport = HttpSearchTransport::new().unwrap();
+        let request = descriptor(40, 100);
+        let (url, accept) = HttpSearchTransport::request_target(&request);
+
+        assert_eq!(url, request.url());
+        assert_eq!(accept, "application/json");
+
+        let built = transport
+            .http
+            .request(url, accept, SEARCH_REQUEST_TIMEOUT)
+            .build()
+            .unwrap();
+
+        assert_eq!(built.method(), reqwest::Method::GET);
+        assert_eq!(built.url().as_str(), request.url());
+        assert_eq!(built.timeout(), Some(&SEARCH_REQUEST_TIMEOUT));
+        assert_eq!(
+            &built.headers()[reqwest::header::ACCEPT],
+            "application/json"
+        );
     }
 }

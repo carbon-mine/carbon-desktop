@@ -278,16 +278,21 @@ mod tests {
 
     #[test]
     fn every_non_plugin_content_kind_is_accepted() {
-        for kind in [
-            ContentKind::Mod,
-            ContentKind::Modpack,
-            ContentKind::ResourcePack,
-            ContentKind::ShaderPack,
-            ContentKind::DataPack,
+        // Pin Modrinth's literal facet strings, not `provider_type()` itself:
+        // renaming that method must fail here instead of silently sending an
+        // unknown `project_type` facet to the provider.
+        for (kind, facet) in [
+            (ContentKind::Mod, r#"[["project_type:mod"]]"#),
+            (ContentKind::Modpack, r#"[["project_type:modpack"]]"#),
+            (
+                ContentKind::ResourcePack,
+                r#"[["project_type:resourcepack"]]"#,
+            ),
+            (ContentKind::ShaderPack, r#"[["project_type:shader"]]"#),
+            (ContentKind::DataPack, r#"[["project_type:datapack"]]"#),
         ] {
             let descriptor = SearchDescriptor::new("forest", kind, None, None, 0, 20).unwrap();
-            let expected = format!(r#"[["project_type:{}"]]"#, kind.provider_type());
-            assert_eq!(descriptor.facets(), expected.as_str(), "{kind}");
+            assert_eq!(descriptor.facets(), facet, "{kind}");
         }
     }
 

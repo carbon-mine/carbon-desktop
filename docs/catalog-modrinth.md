@@ -29,7 +29,7 @@ The shell entry points stay read-only during search: `review_pack` (`crates/gpui
 
 - Facets: `categories` for the loader, `versions` for the Minecraft version, `project_type` for the content type.
 - Paginate at 100 rows per page. A page of 101 is a named typed rejection, not a silent truncation.
-- Content types in scope are mods and mod packs. Resource packs, shaders and datapacks stay out until the content-type scope is answered.
+- Content types in search scope are mods, mod packs, resource packs, shaders and datapacks. CDESK-126 owns provider/type extension and the Modrinth filters for the widened kinds.
 - CurseForge is out of scope (CDESK-39 and CDESK-43).
 
 ## Host allowlist and request budget
@@ -104,7 +104,7 @@ The caller supplies the kind explicitly and must bind it to a verified project b
 | 38-S4 | Install halves, gated on CDESK-34: "add a mod" and "create a separate pack instance" through 38-S2 and the profiles journal. | `crates/catalog/src/install.rs`, `crates/pack/src/lib.rs`, `crates/gpui-launcher/src/catalog/install.rs` |
 | 38-S5 | Evidence, owner-gated: 38-G1 live authorized-source record and 38-G2 native gameplay. | Evidence only |
 
-Non-goals: loader installation or metadata (CDESK-34); gameplay claims (38-G2) and live provider traffic in this wave (38-G1); CurseForge (CDESK-39 and CDESK-43); widening `VanillaVersion` or changing the persisted `ImportedPack` shape; resource packs, shaders and datapacks in search, acquisition or install (CDESK-126 adds metadata-only exact-version matching only); and any UI write to disk.
+Non-goals: loader installation or metadata (CDESK-34); gameplay claims (38-G2) and live provider traffic in this wave (38-G1); CurseForge (CDESK-39 and CDESK-43); widening `VanillaVersion` or changing the persisted `ImportedPack` shape; and any UI write to disk. Resource packs, shaders and datapacks are in search scope; CDESK-126 owns provider/type extension and the Modrinth filters, and acquisition or install support for those kinds stays out of scope here.
 
 **Gate 38-G1 (real authorized source) and gate 38-G2 (native gameplay) are not satisfied.** The sequencing study made no live provider request, performed no download and used no account, and this documentation slice does not change that.
 

@@ -15,8 +15,10 @@ use carbon_compat::ContentKind;
 use serde::Deserialize;
 use std::{error::Error, fmt};
 
-/// The search-page response cap. A larger body is refused before parsing.
-pub const MAX_SEARCH_RESPONSE_BYTES: usize = 1024 * 1024;
+/// The search-page response cap. This is the same one-mebibyte bound the
+/// transport enforces ([`crate::http::MAX_HTTP_RESPONSE_BYTES`]); a larger body
+/// is refused before parsing.
+pub const MAX_SEARCH_RESPONSE_BYTES: usize = crate::http::MAX_HTTP_RESPONSE_BYTES;
 
 /// The maximum number of hits one search page may carry. A page of 101 is a
 /// named rejection, not a silent truncation.
