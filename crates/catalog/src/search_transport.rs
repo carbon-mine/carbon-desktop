@@ -291,15 +291,6 @@ impl HttpSearchTransport {
             .map(|http| Self { http })
             .map_err(SearchTransportError::from)
     }
-
-    fn request(
-        &self,
-        request: &SearchDescriptor,
-        timeout: Duration,
-    ) -> reqwest::blocking::RequestBuilder {
-        self.http
-            .request(request.url(), "application/json", timeout)
-    }
 }
 
 impl SearchTransport for HttpSearchTransport {
