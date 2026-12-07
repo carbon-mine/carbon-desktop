@@ -1086,6 +1086,28 @@ fn inventory_refuses_a_linked_bin_directory_without_following_it() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn inventory_refuses_a_linked_required_file_even_when_archive_is_missing() {
+    let tmp = fixture_root();
+    let root = tmp.path().join("runtime");
+    let outside = tmp.path().join("outside-release");
+    fs::write(&outside, b"outside").unwrap();
+    let bytes = fixture_tar(&[]);
+    let pinned = pinned_spec(&bytes, Format::TarGz);
+    let home = install(&root, &bytes, pinned)
+        .java_home()
+        .unwrap()
+        .to_path_buf();
+    fs::remove_file(root.join(cache_name(17, pinned)).join("source.archive")).unwrap();
+    fs::remove_file(home.join("release")).unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("release")).unwrap();
+    assert!(matches!(
+        inventory::inventory_with(&root, &[(17, pinned)]),
+        Err(RuntimeError::UnsafeStorage)
+    ));
+}
+
 #[test]
 fn inventory_reports_a_file_blocking_bin_as_repair_needed_without_aborting_siblings() {
     let tmp = fixture_root();

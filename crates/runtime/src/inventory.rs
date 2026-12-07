@@ -170,12 +170,13 @@ fn observe(
     pinned: bool,
 ) -> Result<(GenerationState, u64), RuntimeError> {
     let home = generation.join("home");
-    let mut complete = ordinary_dir_present(&home)?;
+    let home_present = ordinary_dir_present(&home)?;
+    let mut complete = home_present;
     let archive_bytes = archive_length(&generation.join("source.archive"))?;
     if archive_bytes == 0 || (pinned && archive_bytes != spec.archive_bytes) {
         complete = false;
     }
-    if complete {
+    if home_present {
         for file in ["release", spec.executable(), spec.compiler()] {
             if !regular_file_present(&home, file)? {
                 complete = false;
