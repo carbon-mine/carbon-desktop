@@ -1661,7 +1661,10 @@ impl Launcher {
                             .child(detail_row("Pack", pack.name.clone(), p))
                             .child(detail_row(
                                 "Loader",
-                                pack.loader.clone().unwrap_or_else(|| "Vanilla".into()),
+                                pack.loader
+                                    .as_ref()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| "Vanilla".into()),
                                 p,
                             ))
                             .child(detail_row(
