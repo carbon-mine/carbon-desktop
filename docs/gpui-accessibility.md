@@ -34,3 +34,33 @@ python3 scripts/check-gpui-atspi.py ./target/debug/carbon-desktop-gpui ./.artifa
 On the shipped Linux ELF from `bf7ab16`, an unprivileged WSL2 run under Xvfb, Openbox and Mesa lavapipe exposed 125 AT-SPI nodes in the main window and 12 in the separate Create window. The client focused search, set and read back `099`, chose the matching instance, opened the form, observed rejected-name validation and focused the `26.3` option. It then edited the actual name field, saved and verified exactly one new disposable profile. The optional `--activate-x11` flag uses `xdotool` to foreground this test window by PID and title on an isolated X11 display.
 
 Orca on the focus-fixed Linux build `0e4a458` announced the selected library row, the search field and the focused Minecraft version choice in the separate New vanilla instance window. That test used a private WSL X11 desktop. The later Linux build `bf7ab16` redraws after actions sent over the accessibility bus so the provider can report updated values even when the app was idle. A complete speech walkthrough, Narrator, native Wayland, high-contrast behavior, and exact per-character geometry for the custom editor remain open. The hosted smoke is a synthetic X11 virtual display: it does not verify Orca speech output, and no Linux ARM64 or macOS lane runs an AT-SPI check.
+
+## Contrast
+
+The launcher palette is fixed: `Palette::read` in `crates/gpui-launcher/src/theme.rs` derives every role from the Light or Dark preference and the window appearance. `theme.rs` tests the exact sRGB values with WCAG 2.2 relative luminance, at the 4.5:1 minimum for normal-size text (1.4.3) and the 3:1 minimum for large text and meaningful non-text controls (1.4.11):
+
+```sh
+cargo test --locked -p carbon-desktop-gpui --lib theme::tests
+```
+
+| Pair | Light | Dark |
+| --- | ---: | ---: |
+| Body text on the window frame | 16.16:1 | 14.81:1 |
+| Body text on the surface | 18.10:1 | 13.76:1 |
+| Secondary text on the surface | 7.81:1 | 8.06:1 |
+| Secondary text on a layer | 7.36:1 | 7.43:1 |
+| Secondary text on the selected layer | 5.81:1 | 5.52:1 |
+| Primary action label, rest / hover / active | 12.27 / 17.58 / 7.81:1 | 12.57 / 15.60 / 7.61:1 |
+| Launch action label, rest / hover / active | 14.23 / 11.43 / 15.98:1 | 13.76 / 15.84 / 11.10:1 |
+| Disabled action label on its layer | 7.36:1 | 7.43:1 |
+| Control boundary on the surface | 4.48:1 | 4.74:1 |
+| Control boundary on a layer | 4.22:1 | 4.37:1 |
+| Focus ring on the surface | 17.93:1 | 13.76:1 |
+| Selection accent on the surface | 12.27:1 | 10.51:1 |
+| Primary action face on the surface | 12.27:1 | 12.57:1 |
+
+The tests cover body, secondary and warning text on the window, surface, layer and selected backgrounds; primary, launch and disabled action labels in every state; and the control outline, focus ring, selection accent and primary face against each adjacent surface. Transparent glass actions are excluded because their composited color depends on the backdrop; `src/home.rs` instead asserts glass text against the brightest supported shelf.
+
+Two gaps are recorded rather than changed here. The structural `stroke` role (1.51:1 on the surface, 1.42:1 on a layer) is the inherited seed `--border` value and draws pane dividers; enabled compact actions also reuse it as their outline, so that outline alone is below 3:1. Raising it changes the seeded grayscale design and needs a native visual pass, so it stays a follow-up to this verification-only slice.
+
+Windows High Contrast is not mapped to the GPUI palette. `high_contrast()` in `crates/gpui-launcher/src/shell/windows.rs` reads `SPI_GETHIGHCONTRAST` and applies the system colors only to the DWM frame and the native menu theme; GPUI content keeps the Light or Dark palette above, and the GPUI window appearance has no forced-colors variant. A real mapping needs a third palette plus wiring where the palette is selected, followed by a native Windows High Contrast capture, which this change does not include.
