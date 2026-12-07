@@ -161,6 +161,26 @@ pub(crate) fn inline_actions(
     (inline, overflow)
 }
 
+/// The header's secondary `Targets…` command. A direct-server instance has no
+/// targets to choose, and an open dialog or file picker owns the screen until
+/// it closes. The command stays available in a world detail, which embeds the
+/// backing instance without its Play control.
+fn launch_targets_actions(
+    server_address_present: bool,
+    dialog_open: bool,
+    profile_issue: Option<&str>,
+) -> Vec<DetailAction> {
+    if server_address_present {
+        return Vec::new();
+    }
+    let reason =
+        profile_issue.map_or_else(|| "Close the open dialog first.".to_owned(), str::to_owned);
+    vec![
+        DetailAction::secondary("launch-targets", "Targets…")
+            .disabled_if(dialog_open || profile_issue.is_some(), reason),
+    ]
+}
+
 impl Launcher {
     #[expect(
         clippy::too_many_arguments,
@@ -274,7 +294,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.popup.is_some() {
+        if self.popup.is_some() || self.picker_open {
             return;
         }
         popup::open(
@@ -2055,6 +2075,11 @@ impl Launcher {
                 Self::activate_primary,
             )
             .with_focus_outline(p.ink());
+        let targets = launch_targets_actions(
+            profile.server_address.is_some(),
+            self.popup.is_some() || self.picker_open,
+            self.profile_issue.as_deref(),
+        );
         col()
             .child(
                 div()
@@ -2125,9 +2150,28 @@ impl Launcher {
                                     )),
                             ),
                     )
-                    .when(world_backing, |header| {
-                        header.child(
-                            col().items_end().gap_1().flex_none().child(
+                    .child(
+                        col()
+                            .items_end()
+                            .gap_1()
+                            .flex_none()
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!world_backing, |inline| inline.child(play))
+                                    .when(!targets.is_empty(), |inline| {
+                                        inline.child(self.ranked_actions(
+                                            p,
+                                            staged_detail.stage,
+                                            staged_detail.main_width,
+                                            targets,
+                                            "instance-header-more",
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .child(if world_backing {
                                 self.accessibility.text(
                                     div()
                                         .text_xs()
@@ -2136,51 +2180,16 @@ impl Launcher {
                                     "world-backing-actions",
                                     WORLD_BACKING_ACTIONS,
                                     Role::Label,
-                                ),
-                            ),
-                        )
-                    })
-                    .when(!world_backing, |header| {
-                        let targets = if profile.server_address.is_none() {
-                            vec![
-                                DetailAction::secondary("launch-targets", "Targets…").disabled_if(
-                                    self.popup.is_some()
-                                        || self.picker_open
-                                        || self.profile_issue.is_some(),
-                                    self.profile_issue.clone().unwrap_or_else(|| {
-                                        "Close the open dialog first.".to_owned()
-                                    }),
-                                ),
-                            ]
-                        } else {
-                            Vec::new()
-                        };
-                        header.child(
-                            col()
-                                .items_end()
-                                .gap_1()
-                                .flex_none()
-                                .child(row().items_center().gap_2().child(play).when(
-                                    !targets.is_empty(),
-                                    |actions| {
-                                        actions.child(self.ranked_actions(
-                                            p,
-                                            staged_detail.stage,
-                                            staged_detail.main_width,
-                                            targets,
-                                            "instance-header-more",
-                                            cx,
-                                        ))
-                                    },
-                                ))
-                                .child(self.accessibility.text(
+                                )
+                            } else {
+                                self.accessibility.text(
                                     div().text_xs().text_color(p.muted).child(play_status),
                                     "play-status",
                                     play_status,
                                     Role::Label,
-                                )),
-                        )
-                    }),
+                                )
+                            }),
+                    ),
             )
             .child(self.workspace_tabs(&[Tab::Overview, Tab::Content, Tab::Settings], p, cx))
             .when(
@@ -4167,5 +4176,43 @@ mod tests {
                 .any(|action| action.id == "edit-profile" && action.primary)
         );
         assert_eq!(ids(&overflow), ["clone-profile"]);
+    }
+
+    #[test]
+    fn launch_targets_stay_out_of_direct_server_details() {
+        assert!(launch_targets_actions(true, false, None).is_empty());
+    }
+
+    #[test]
+    fn launch_targets_remain_available_without_a_play_guard() {
+        let targets = launch_targets_actions(false, false, None);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "launch-targets");
+        assert_eq!(targets[0].label.as_ref(), "Targets…");
+        assert!(!targets[0].primary);
+        assert!(!targets[0].is_disabled());
+    }
+
+    #[test]
+    fn launch_targets_explain_when_a_dialog_owns_the_screen() {
+        let targets = launch_targets_actions(false, true, None);
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].is_disabled());
+        assert_eq!(
+            targets[0].disabled_reason.as_ref().map(AsRef::as_ref),
+            Some("Close the open dialog first.")
+        );
+    }
+
+    #[test]
+    fn launch_targets_carry_the_profile_issue_reason() {
+        let targets =
+            launch_targets_actions(false, false, Some("The backing instance needs review."));
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].is_disabled());
+        assert_eq!(
+            targets[0].disabled_reason.as_ref().map(AsRef::as_ref),
+            Some("The backing instance needs review.")
+        );
     }
 }
