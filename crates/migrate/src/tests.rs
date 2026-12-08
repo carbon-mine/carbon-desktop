@@ -1,7 +1,8 @@
 use crate::source::{
-    case_collision_groups, collect_bounded_names, discover, scan_bounded, CaseCollision,
-    CategoryCounts, DiscoveryError, GameDirectory, LauncherShape, SourceComponent, SourceSettings,
-    WindowSize, MAX_COMPONENT_FIELD_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_METADATA_BYTES,
+    case_collision_groups, collect_bounded_names, discover, escape_invalid_utf8, scan_bounded,
+    CaseCollision, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape, SourceComponent,
+    SourceSettings, WindowSize, MAX_COMPONENT_FIELD_BYTES, MAX_DISPLAY_NAME_BYTES,
+    MAX_METADATA_BYTES,
 };
 use std::{
     collections::hash_map::DefaultHasher,
@@ -705,9 +706,27 @@ fn keeps_names_that_differ_in_an_invalid_byte_distinct() {
     );
 }
 
-#[cfg(unix)]
+#[test]
+fn escapes_invalid_bytes_without_touching_the_filesystem() {
+    assert_eq!(escape_invalid_utf8(b"mods/fabric.jar"), "mods/fabric.jar");
+    assert_eq!(escape_invalid_utf8(b"mods/\xFE.jar"), "mods/\\xFE.jar");
+    assert_ne!(
+        escape_invalid_utf8(b"mods/\xFE.jar"),
+        escape_invalid_utf8(b"mods/\xFF.jar"),
+        "names that differ only in an unrepresentable byte must stay distinct"
+    );
+    // A truncated multi-byte sequence reports no invalid length; every
+    // remaining byte is still escaped so nothing is silently dropped.
+    assert_eq!(escape_invalid_utf8(b"world\xE2"), "world\\xE2");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn renders_invalid_utf8_bytes_in_refusal_paths() {
+    // APFS cannot store a name that is not valid UTF-8, so the fixture's
+    // invalid-byte socket cannot exist on macOS; Linux and Windows filenames
+    // can. The portable pure-function test above keeps the rendering covered
+    // everywhere.
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     let root = fixture("minecraft");

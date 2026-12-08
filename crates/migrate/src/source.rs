@@ -1169,7 +1169,7 @@ fn relative(base: &Path, path: &Path) -> String {
 /// Valid UTF-8 is copied verbatim. Every byte of an invalid sequence is rendered
 /// as `\xNN`, so two names that differ only in an unrepresentable byte produce
 /// different text instead of one U+FFFD spelling.
-fn escape_invalid_utf8(bytes: &[u8]) -> String {
+pub(crate) fn escape_invalid_utf8(bytes: &[u8]) -> String {
     let mut rendered = String::with_capacity(bytes.len());
     let mut rest = bytes;
     loop {
