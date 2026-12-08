@@ -347,6 +347,7 @@ impl Launcher {
                         .artwork
                         .playback
                         .set_paused(!launcher.artwork.playback.paused, &launcher.root.path);
+                    launcher.apply_home_playback_state(cx);
                     cx.notify();
                 },
             ))
@@ -1310,6 +1311,10 @@ impl Launcher {
             self.save_library_scroll();
         }
         self.surface = surface;
+        self.clear_temporary_find();
+        // Leaving Home must retire an in-flight decode now, not on the next
+        // paint. Returning Home starts the visible generation again.
+        self.apply_home_playback_state(cx);
         if surface == Surface::Library {
             self.restore_library_scroll();
         }
@@ -1337,19 +1342,30 @@ impl Launcher {
             || self.personal != entry.personal
             || self.review != entry.review
             || self.fixture != entry.fixture;
+        let changes_content = self.personal != entry.personal || self.review != entry.review;
         self.surface = entry.surface;
+        self.apply_home_playback_state(cx);
         self.review = entry.review;
         self.personal = entry.personal;
         self.fixture = entry.fixture;
         self.tab = entry.tab;
         self.show_detail = entry.show_detail;
-        self.search_back_to_detail = false;
+        self.clear_temporary_find();
+        if changes_content {
+            self.content = None;
+        }
         if entry.surface == Surface::Library {
             self.restore_library_scroll();
             if let Some(id) = self.personal
                 && !self.targets.contains_key(&id)
             {
                 self.load_targets(id, cx);
+            }
+            if self.tab == Tab::Content
+                && !self.review
+                && let Some(id) = self.personal
+            {
+                self.load_content(id, cx);
             }
         }
         if changes_surface {

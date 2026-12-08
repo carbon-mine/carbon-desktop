@@ -96,13 +96,7 @@ pub fn glass_action(
 /// The selected instance's primary action. The hit area stays still as its face depresses.
 pub fn launch_action(label: &'static str, palette: Palette, disabled: bool, cx: &App) -> Button {
     let ink = action_ink(palette, Partition::Primary, disabled);
-    let face = if disabled {
-        palette.layer
-    } else if palette.dark {
-        rgb(0xe0e1dc)
-    } else {
-        rgb(0x292b2c)
-    };
+    let [face, hover, active] = launch_faces(palette, disabled);
     let lip = if disabled {
         palette.stroke
     } else if palette.dark {
@@ -125,20 +119,8 @@ pub fn launch_action(label: &'static str, palette: Palette, disabled: bool, cx: 
         .when(disabled, |d| d.border_1().border_color(palette.stroke))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .when(!disabled, |d| {
-            d.hover(|s| {
-                s.bg(if palette.dark {
-                    rgb(0xf0f0ec)
-                } else {
-                    rgb(0x383a3b)
-                })
-            })
-            .active(|s| {
-                s.top(px(2.)).bg(if palette.dark {
-                    rgb(0xcacbc7)
-                } else {
-                    rgb(0x202223)
-                })
-            })
+            d.hover(|s| s.bg(hover))
+                .active(|s| s.top(px(2.)).bg(active))
         })
         .child(crate::icons::Icon::Play.render(px(16.), ink))
         .child(label);
@@ -192,6 +174,36 @@ fn action_ink(palette: Palette, treatment: Partition, disabled: bool) -> Rgba {
     }
 }
 
+/// Base, hover and active faces of the primary action. Shared by the global theme and the
+/// action buttons so contrast checks cover the colours that are actually drawn.
+fn primary_faces(palette: Palette) -> [Rgba; 3] {
+    if palette.dark {
+        [0xd7d7d7, 0xeeeeee, 0xa8a8a8].map(rgb)
+    } else {
+        [0x353535, 0x191919, 0x525252].map(rgb)
+    }
+}
+
+/// Rest, hover and active faces of the selected instance's launch action.
+fn launch_faces(palette: Palette, disabled: bool) -> [Rgba; 3] {
+    if disabled {
+        [palette.layer; 3]
+    } else if palette.dark {
+        [0xe0e1dc, 0xf0f0ec, 0xcacbc7].map(rgb)
+    } else {
+        [0x292b2c, 0x383a3b, 0x202223].map(rgb)
+    }
+}
+
+/// Focus ring drawn around keyboard-targeted controls.
+fn focus_ring(palette: Palette) -> Rgba {
+    if palette.dark {
+        rgb(0xf4f4f4)
+    } else {
+        rgb(0x171717)
+    }
+}
+
 fn action_button(
     id: impl Into<ElementId>,
     palette: Palette,
@@ -199,11 +211,10 @@ fn action_button(
     disabled: bool,
     cx: &App,
 ) -> Button {
-    let primary = matches!(treatment, Partition::Primary);
-    let colors = match (primary, palette.dark) {
-        (true, true) => [0xd7d7d7, 0xeeeeee, 0xa8a8a8].map(rgb),
-        (true, false) => [0x353535, 0x191919, 0x525252].map(rgb),
-        (false, _) => [palette.layer, palette.selected, palette.selected],
+    let colors = if matches!(treatment, Partition::Primary) {
+        primary_faces(palette)
+    } else {
+        [palette.layer, palette.selected, palette.selected]
     };
     custom_button(
         id,
@@ -340,31 +351,12 @@ impl Palette {
         theme.colors.muted_foreground = self.muted.into();
         theme.colors.border = self.stroke.into();
         theme.colors.input = self.control_line.into();
-        theme.colors.ring = if self.dark {
-            rgb(0xf4f4f4)
-        } else {
-            rgb(0x171717)
-        }
-        .into();
-        theme.colors.primary = if self.dark {
-            rgb(0xd7d7d7)
-        } else {
-            rgb(0x353535)
-        }
-        .into();
+        theme.colors.ring = focus_ring(self).into();
+        let [primary, primary_hover, primary_active] = primary_faces(self);
+        theme.colors.primary = primary.into();
         theme.colors.primary_foreground = action_ink(self, Partition::Primary, false).into();
-        theme.colors.primary_hover = if self.dark {
-            rgb(0xeeeeee)
-        } else {
-            rgb(0x191919)
-        }
-        .into();
-        theme.colors.primary_active = if self.dark {
-            rgb(0xa8a8a8)
-        } else {
-            rgb(0x525252)
-        }
-        .into();
+        theme.colors.primary_hover = primary_hover.into();
+        theme.colors.primary_active = primary_active.into();
         theme.radius = px(0.);
         theme.font_family = if cfg!(windows) {
             "Segoe UI".into()
@@ -375,5 +367,167 @@ impl Palette {
 
     pub fn ink(self) -> Hsla {
         self.ink.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG 2.2 minimum for normal-size text.
+    const TEXT_CONTRAST: f32 = 4.5;
+    /// WCAG 2.2 minimum for large text and meaningful non-text controls.
+    const UI_CONTRAST: f32 = 3.0;
+
+    fn luminance(color: Rgba) -> f32 {
+        fn linear(channel: f32) -> f32 {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    fn contrast_ratio(foreground: Rgba, background: Rgba) -> f32 {
+        let foreground = luminance(foreground);
+        let background = luminance(background);
+        let (lighter, darker) = if foreground > background {
+            (foreground, background)
+        } else {
+            (background, foreground)
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    fn assert_contrast(theme: &str, label: &str, foreground: Rgba, background: Rgba, minimum: f32) {
+        let ratio = contrast_ratio(foreground, background);
+        assert!(
+            ratio >= minimum,
+            "{label} in the {theme} theme is {ratio:.2}:1, below the {minimum}:1 minimum"
+        );
+    }
+
+    fn with_palettes(check: impl Fn(&str, Palette)) {
+        for (theme, preference, appearance) in [
+            ("light", Preference::Light, WindowAppearance::Light),
+            ("dark", Preference::Dark, WindowAppearance::Dark),
+        ] {
+            check(theme, Palette::read(preference, appearance));
+        }
+    }
+
+    #[test]
+    fn body_and_secondary_text_meet_wcag_contrast() {
+        with_palettes(|theme, palette| {
+            let surfaces = [
+                ("window", palette.frame),
+                ("surface", palette.surface),
+                ("layer", palette.layer),
+                ("selected", palette.selected),
+            ];
+            for (name, color) in [
+                ("body", palette.ink),
+                ("secondary", palette.muted),
+                ("warning", palette.warning),
+            ] {
+                for (surface, background) in surfaces {
+                    assert_contrast(
+                        theme,
+                        &format!("{name} text on the {surface}"),
+                        color,
+                        background,
+                        TEXT_CONTRAST,
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn action_labels_meet_wcag_contrast() {
+        with_palettes(|theme, palette| {
+            let primary_ink = action_ink(palette, Partition::Primary, false);
+            let disabled_ink = action_ink(palette, Partition::Primary, true);
+            let states = ["rest", "hover", "active"];
+            for (state, face) in states.into_iter().zip(primary_faces(palette)) {
+                assert_contrast(
+                    theme,
+                    &format!("primary label at {state}"),
+                    primary_ink,
+                    face,
+                    TEXT_CONTRAST,
+                );
+            }
+            for (state, face) in states.into_iter().zip(launch_faces(palette, false)) {
+                assert_contrast(
+                    theme,
+                    &format!("launch label at {state}"),
+                    primary_ink,
+                    face,
+                    TEXT_CONTRAST,
+                );
+            }
+            assert_contrast(
+                theme,
+                "disabled action label",
+                disabled_ink,
+                palette.layer,
+                TEXT_CONTRAST,
+            );
+            assert_contrast(
+                theme,
+                "disabled launch label",
+                disabled_ink,
+                launch_faces(palette, true)[0],
+                TEXT_CONTRAST,
+            );
+        });
+    }
+
+    /// Meaningful control boundaries use `control_line`. The structural `stroke` divider is the
+    /// inherited seed `--border` role and is recorded as an exception in
+    /// `docs/gpui-accessibility.md`.
+    #[test]
+    fn control_boundaries_and_focus_meet_non_text_contrast() {
+        with_palettes(|theme, palette| {
+            for (name, surface) in [
+                ("window", palette.frame),
+                ("surface", palette.surface),
+                ("layer", palette.layer),
+            ] {
+                assert_contrast(
+                    theme,
+                    &format!("control boundary on the {name}"),
+                    palette.control_line,
+                    surface,
+                    UI_CONTRAST,
+                );
+                assert_contrast(
+                    theme,
+                    &format!("focus ring on the {name}"),
+                    focus_ring(palette),
+                    surface,
+                    UI_CONTRAST,
+                );
+            }
+            for (name, surface) in [("surface", palette.surface), ("layer", palette.layer)] {
+                assert_contrast(
+                    theme,
+                    &format!("selection accent on the {name}"),
+                    palette.accent,
+                    surface,
+                    UI_CONTRAST,
+                );
+                assert_contrast(
+                    theme,
+                    &format!("primary action on the {name}"),
+                    primary_faces(palette)[0],
+                    surface,
+                    UI_CONTRAST,
+                );
+            }
+        });
     }
 }

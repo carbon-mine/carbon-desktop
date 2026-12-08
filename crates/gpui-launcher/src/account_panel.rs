@@ -99,17 +99,14 @@ impl AccountPanel {
     }
 
     pub fn switch(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.can_check()
-            && self.snapshot.active_account != Some(id)
-            && self.account(id).is_some()
-        {
+        if self.can_switch(id) {
             self.service.switch(id);
             self.refresh(cx);
         }
     }
 
     pub fn refresh_selected(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.can_check() && self.snapshot.active_account == Some(id) {
+        if self.can_refresh(id) {
             self.service.refresh_selected();
             self.refresh(cx);
         }
@@ -214,12 +211,9 @@ impl AccountPanel {
         if let Some(simulation) = self.service.simulation() {
             simulation.set_entitlement(persona, entitlement);
         }
-        if self
-            .snapshot
-            .active_account
-            .and_then(Persona::from_profile_id)
-            == Some(persona)
-            && self.can_check()
+        if let Some(active) = self.snapshot.active_account
+            && Persona::from_profile_id(active) == Some(persona)
+            && self.can_refresh(active)
         {
             self.service.refresh_selected();
         }
@@ -270,8 +264,27 @@ impl AccountPanel {
             )
     }
 
+    /// Global exclusion while a job is in flight or the build is unconfigured.
     pub fn can_check(&self) -> bool {
-        !self.pending() && !self.unavailable() && self.snapshot.removal_retry.is_none()
+        !self.pending() && !self.unavailable()
+    }
+
+    /// Switching is scoped to a known, inactive account. A failed removal only
+    /// blocks further work for that account; other saved accounts stay usable.
+    pub fn can_switch(&self, id: Uuid) -> bool {
+        self.can_check()
+            && self.snapshot.active_account != Some(id)
+            && self.account(id).is_some()
+            && self.snapshot.removal_retry != Some(id)
+    }
+
+    /// Refreshing is scoped to the active account. The account whose credential
+    /// deletion failed must be retried or signed out rather than re-verified.
+    pub fn can_refresh(&self, id: Uuid) -> bool {
+        self.can_check()
+            && self.snapshot.active_account == Some(id)
+            && self.account(id).is_some()
+            && self.snapshot.removal_retry != Some(id)
     }
 
     pub fn can_sign_out(&self, id: Uuid) -> bool {
@@ -394,7 +407,26 @@ mod tests {
             !panel.can_add(),
             "an Add command must never stand in for a removal retry"
         );
-        assert!(!panel.can_check());
+        assert!(
+            panel.can_check(),
+            "one failed removal must not disable unrelated account checks"
+        );
+        assert!(
+            !panel.can_switch(active),
+            "the retry target is blocked from switching"
+        );
+        assert!(
+            !panel.can_refresh(active),
+            "the retry target is blocked from refreshing"
+        );
+        assert!(
+            panel.can_refresh(other),
+            "the active unaffected account can still refresh"
+        );
+        assert!(
+            !panel.can_switch(other),
+            "the active account is refreshed rather than switched"
+        );
         assert!(panel.can_sign_out(active));
         assert!(!panel.can_sign_out(other));
 
@@ -409,6 +441,76 @@ mod tests {
         panel.snapshot.active_account = Some(Uuid::new_v4());
         assert!(panel.active_account().is_none());
         assert!(!panel.signed_in());
+    }
+
+    #[test]
+    fn a_removal_retry_only_blocks_that_account_until_work_is_in_flight() {
+        let root = tempfile::tempdir().unwrap();
+        let mut panel = AccountPanel::new(root.path());
+        let retry = Uuid::new_v4();
+        let active = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        panel.snapshot.accounts = vec![
+            AccountSummary {
+                id: retry,
+                name: "Forest".into(),
+                verified: true,
+            },
+            AccountSummary {
+                id: active,
+                name: "Coast".into(),
+                verified: true,
+            },
+            AccountSummary {
+                id: other,
+                name: "Valley".into(),
+                verified: false,
+            },
+        ];
+        panel.snapshot.active_account = Some(active);
+        panel.snapshot.state = AccountState::Error;
+        panel.snapshot.removal_retry = Some(retry);
+
+        assert!(!panel.can_add(), "Add must not obscure the pending retry");
+        assert!(panel.can_check());
+        assert!(!panel.can_switch(retry), "the retry target cannot switch");
+        assert!(!panel.can_refresh(retry), "the retry target cannot refresh");
+        assert!(panel.can_refresh(active), "the active account can refresh");
+        assert!(
+            !panel.can_switch(active),
+            "the active account is not a switch target"
+        );
+        assert!(
+            panel.can_switch(other),
+            "an unaffected saved account can switch"
+        );
+        assert!(
+            !panel.can_refresh(other),
+            "only the active account refreshes"
+        );
+        assert!(panel.can_sign_out(retry));
+        assert!(
+            !panel.can_sign_out(active),
+            "another removal must wait for the retry"
+        );
+        assert!(
+            !panel.can_sign_out(other),
+            "another removal must wait for the retry"
+        );
+
+        let unknown = Uuid::new_v4();
+        assert!(!panel.can_switch(unknown));
+        assert!(!panel.can_refresh(unknown));
+        assert!(!panel.can_sign_out(unknown));
+
+        panel.snapshot.state = AccountState::Starting;
+        assert!(
+            !panel.can_check(),
+            "an in-flight job excludes every account action"
+        );
+        assert!(!panel.can_switch(other));
+        assert!(!panel.can_refresh(active));
+        assert!(!panel.can_sign_out(retry));
     }
 
     #[test]

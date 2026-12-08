@@ -335,13 +335,34 @@ mod tests {
     #[test]
     fn missing_runtime_refuses_before_creating_sample_state() {
         let root = tempfile::tempdir().unwrap();
+        // The run path initializes the cooperative lock for a library created
+        // before it existed, then refuses before any sample state is created.
         let error = crate::run(root.path(), Uuid::new_v4(), 25).unwrap_err();
         if crate::supported() {
             assert!(matches!(error, SessionError::RuntimeNotReady));
+            assert!(root
+                .path()
+                .join("personal")
+                .join("lifecycle.lock")
+                .is_file());
         } else {
             assert!(matches!(error, SessionError::Unsupported));
         }
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        assert!(!root.path().join("sample-sessions").exists());
+    }
+
+    #[test]
+    fn a_lifecycle_writer_refuses_a_run_before_creating_sample_state() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = carbon_lifecycle::try_exclusive(root.path()).unwrap();
+        let error = crate::run(root.path(), Uuid::new_v4(), 25).unwrap_err();
+        if crate::supported() {
+            assert!(matches!(error, SessionError::Busy));
+        } else {
+            assert!(matches!(error, SessionError::Unsupported));
+        }
+        assert!(!root.path().join("sample-sessions").exists());
+        drop(writer);
     }
 
     #[test]

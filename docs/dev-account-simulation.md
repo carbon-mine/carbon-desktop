@@ -26,7 +26,9 @@ All four conditions are required:
 
 There is no environment variable, stored setting or release/package switch. A
 non-feature build rejects the flag. A feature-enabled release build rejects the
-flag at the debug-build gate.
+flag at the debug-build gate. The optional removal-retry proof flag,
+`--dev-account-removal-failure`, is rejected unless `--dev-account-simulation`
+is also present, so it inherits the same four gates.
 
 Synthetic mode never reads or writes:
 
@@ -114,6 +116,50 @@ Synthetic codes are labelled **Synthetic sign-in code** and never ask for a
 Microsoft password, token or real device code. The visible account names are
 the fixed test identities below; they are not real Minecraft profiles.
 
+## Removal retry proof
+
+The developer binary can arm one deterministic synthetic removal failure for
+the CDESK-16 scoped-retry route. The extra flag is accepted only together with
+`--dev-account-simulation`, so it still requires the non-default feature, a
+debug/test build, an explicit guarded `--fixture-root` and the account-root
+marker. It changes no visible control semantics: the ordinary **Sign out…**,
+**Retry sign out…**, **Switch** and **Refresh account** actions are used.
+
+```powershell
+target\debug\carbon-desktop-gpui.exe `
+  --seed-fixtures default `
+  --fixture-root "$env:LOCALAPPDATA\CarbonDesktopOpenCode\dev-account-workflows\fixtures" `
+  --dev-account-simulation `
+  --dev-account-removal-failure
+```
+
+The failure is armed once at startup and consumed by the first removal attempt.
+The seam returns the ordinary secure-storage error before the synthetic
+credential file is read or changed. It never reaches the production vault, the
+OS credential store or a provider.
+
+1. Open **Test account** and sign in **Forest**, then add and keep **Coast**
+   active.
+2. Choose **Sign out…** for Coast and confirm. The dialog reports
+   **Secure storage could not remove this account. Try again.** Coast stays
+   saved, becomes **Active · Check required · Test**, and exposes
+   **Retry sign out…** rather than Refresh.
+3. Choose **Switch** for Forest. The unrelated saved account still switches,
+   and its **Refresh account** action remains available while Coast waits for
+   retry. Coast exposes neither Switch nor Refresh.
+4. Choose **Retry sign out…** for Coast and confirm. The ordinary successful
+   removal path deletes the synthetic credential and Coast disappears. Forest
+   remains saved.
+
+This route proves the two-persona scoped behavior natively. The simulation has
+only Forest and Coast, so a third unaffected saved account is covered by the
+panel test rather than this window route. Because the seam fails before the
+synthetic credential is cleared, it exercises retry scoping and the visible
+recovery actions, not OS-vault failure behavior or a partially cleared
+credential. The checked-in `scripts/check-gpui-uia.ps1` harness is the
+comparison-library check and does not pass these simulation flags; drive this
+route with a focused UIA client or by hand.
+
 ## Fixture identities
 
 | Persona | Profile UUID | Display name | Default synthetic entitlement |
@@ -141,15 +187,19 @@ cargo test --locked -p carbon-desktop-gpui
 Focused coverage:
 
 - `simulation::tests` exercises pending, approve, decline, expiry, two personas,
-  entitlement denial, refresh revocation and the in-process transport. The
-  simulation never constructs the HTTP client; the guarantee is structural
-  through `DeviceClient::with_transport`, not a live-network assertion.
+  entitlement denial, refresh revocation, one-shot removal failure and the
+  in-process transport. The simulation never constructs the HTTP client; the
+  guarantee is structural through `DeviceClient::with_transport`, not a
+  live-network assertion.
 - `desktop::tests::simulated_accounts_sign_in_switch_restore_deny_and_remove`
   drives the real `Accounts` worker through sign-in, switch, restart, denial,
   sign-out and denied `prepare_launch`.
+- `desktop::tests::simulated_removal_failure_is_retryable_without_blocking_the_other_account`
+  proves the failed removal preserves both saved rows, leaves the other account
+  switchable, and succeeds on retry.
 - `dev_account_simulation::tests` proves the feature/debug/flag/root gates,
-  marker provenance, refusal of an unsupported marker and refusal of the
-  ordinary per-user root.
+  marker provenance, one-shot arming, refusal of an unsupported marker and
+  refusal of the ordinary per-user root.
 
 ## Real developer end-to-end testing
 

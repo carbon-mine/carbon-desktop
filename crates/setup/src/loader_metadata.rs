@@ -2,9 +2,10 @@
 //!
 //! This is the narrow CDESK-34 preparation prerequisite: one exact
 //! [`RuntimeTarget`] is bound to one already-pinned, family-specific HTTPS
-//! [`FileIdentity`]. It records descriptor data only. It performs no fetch,
-//! byte verification, filesystem write, archive parse, process launch or
-//! qualification.
+//! [`FileIdentity`], and supplied bytes are checked against that pin. It
+//! performs no fetch, filesystem write, archive parse, process launch or
+//! qualification; verified bytes stay borrowed for later family-specific
+//! decoding.
 //!
 //! ## Deliberate gaps
 //!
@@ -20,6 +21,8 @@
 use carbon_compat::{
     FileIdentity, FileOrigin, GameVersion, LoaderFamily, LoaderSpec, RuntimeTarget,
 };
+use sha1::{Digest as _, Sha1};
+use sha2::{Digest as _, Sha512};
 use std::{error::Error, fmt};
 
 fn supported_family(family: LoaderFamily) -> bool {
@@ -56,6 +59,12 @@ pub enum LoaderMetadataError {
     UnpinnedDescriptor,
     /// A descriptor origin is not one exact HTTPS source.
     InsecureOrigin,
+    /// The supplied bytes do not match the pinned byte length.
+    LengthMismatch { expected: u64, actual: u64 },
+    /// The supplied bytes do not match the pinned SHA-1 digest.
+    Sha1Mismatch,
+    /// The supplied bytes do not match the pinned SHA-512 digest.
+    Sha512Mismatch,
 }
 
 impl fmt::Display for LoaderMetadataError {
@@ -96,6 +105,16 @@ impl fmt::Display for LoaderMetadataError {
                 .write_str("loader metadata descriptor requires a non-zero pinned byte length"),
             Self::InsecureOrigin => {
                 formatter.write_str("loader metadata descriptor requires only exact HTTPS origins")
+            }
+            Self::LengthMismatch { expected, actual } => write!(
+                formatter,
+                "loader metadata bytes are {actual} bytes, not the pinned {expected}"
+            ),
+            Self::Sha1Mismatch => {
+                formatter.write_str("loader metadata bytes do not match the pinned SHA-1 digest")
+            }
+            Self::Sha512Mismatch => {
+                formatter.write_str("loader metadata bytes do not match the pinned SHA-512 digest")
             }
         }
     }
@@ -210,6 +229,33 @@ impl PinnedLoaderMetadata {
         })
     }
 
+    /// Verify supplied bytes against the pinned length and both digests.
+    ///
+    /// The length is checked before hashing and no bytes are copied. The
+    /// returned proof borrows the pin and the supplied slice for later
+    /// family-specific decoding; it grants no write, install or launch
+    /// authority.
+    pub fn verify<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> Result<VerifiedLoaderMetadata<'a>, LoaderMetadataError> {
+        let identity = self.identity();
+        let actual = bytes.len() as u64;
+        if actual != identity.size() {
+            return Err(LoaderMetadataError::LengthMismatch {
+                expected: identity.size(),
+                actual,
+            });
+        }
+        if hex::encode(Sha1::digest(bytes)) != identity.sha1().as_str() {
+            return Err(LoaderMetadataError::Sha1Mismatch);
+        }
+        if hex::encode(Sha512::digest(bytes)) != identity.sha512().as_str() {
+            return Err(LoaderMetadataError::Sha512Mismatch);
+        }
+        Ok(VerifiedLoaderMetadata { pin: self, bytes })
+    }
+
     pub fn target(&self) -> &RuntimeTarget {
         &self.target
     }
@@ -228,6 +274,30 @@ impl PinnedLoaderMetadata {
 
     pub fn identity(&self) -> &FileIdentity {
         self.descriptor.identity()
+    }
+}
+
+/// Bytes that exactly match their pin's length and both declared digests.
+///
+/// Construction is private to this module. The value borrows the pin that
+/// verified it and the supplied bytes, so later family-specific decoding can
+/// rely on both the exact target and the verified content. It carries no
+/// acquisition, write, install or launch authority.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedLoaderMetadata<'a> {
+    pin: &'a PinnedLoaderMetadata,
+    bytes: &'a [u8],
+}
+
+impl<'a> VerifiedLoaderMetadata<'a> {
+    /// The pin whose length and digests the bytes matched.
+    pub fn pin(&self) -> &'a PinnedLoaderMetadata {
+        self.pin
+    }
+
+    /// The verified bytes, exactly as supplied.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
     }
 }
 
@@ -279,6 +349,33 @@ mod tests {
             identity("https://example.invalid/loader-metadata.json", size),
         )
         .unwrap()
+    }
+
+    const METADATA_BYTES: &[u8] = b"{\"id\":\"synthetic-loader-metadata\",\"libraries\":[]}";
+
+    fn bound(
+        game_version: &str,
+        loader: LoaderSpec,
+        identity: FileIdentity,
+    ) -> PinnedLoaderMetadata {
+        PinnedLoaderMetadata::bind(
+            target(game_version, loader.clone()),
+            LoaderMetadataDescriptor::pinned(game(game_version), loader, identity).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn matching_identity(bytes: &[u8]) -> FileIdentity {
+        FileIdentity::new(
+            FileOrigin::https("https://example.invalid/loader-metadata.json").unwrap(),
+            bytes.len() as u64,
+            Sha1Digest::parse(&hex::encode(Sha1::digest(bytes))).unwrap(),
+            Sha512Digest::parse(&hex::encode(Sha512::digest(bytes))).unwrap(),
+        )
+    }
+
+    fn matching_pin(loader: LoaderSpec) -> PinnedLoaderMetadata {
+        bound("1.21.1", loader, matching_identity(METADATA_BYTES))
     }
 
     #[test]
@@ -413,5 +510,83 @@ mod tests {
             LoaderMetadataDescriptor::pinned(game("1.21.1"), fabric("0.16.10"), mixed).unwrap_err(),
             LoaderMetadataError::InsecureOrigin
         );
+    }
+
+    #[test]
+    fn verified_bytes_match_the_pin_for_both_families() {
+        for loader in [fabric("0.16.10"), quilt("0.27.1-beta.1")] {
+            let pin = matching_pin(loader.clone());
+            let verified = pin.verify(METADATA_BYTES).unwrap();
+
+            assert_eq!(verified.bytes(), METADATA_BYTES);
+            assert_eq!(verified.pin(), &pin);
+            assert_eq!(verified.pin().loader(), &loader);
+            assert_eq!(verified.pin().identity(), pin.identity());
+        }
+    }
+
+    #[test]
+    fn wrong_length_is_refused_for_both_families() {
+        let expected = METADATA_BYTES.len() as u64 + 1;
+        for loader in [fabric("0.16.10"), quilt("0.27.1-beta.1")] {
+            let pin = bound(
+                "1.21.1",
+                loader,
+                FileIdentity::new(
+                    FileOrigin::https("https://example.invalid/loader-metadata.json").unwrap(),
+                    expected,
+                    Sha1Digest::parse(&hex::encode(Sha1::digest(METADATA_BYTES))).unwrap(),
+                    Sha512Digest::parse(&hex::encode(Sha512::digest(METADATA_BYTES))).unwrap(),
+                ),
+            );
+
+            let error = pin.verify(METADATA_BYTES).unwrap_err();
+            assert_eq!(
+                error,
+                LoaderMetadataError::LengthMismatch {
+                    expected,
+                    actual: METADATA_BYTES.len() as u64,
+                }
+            );
+            assert!(error.to_string().contains("not the pinned"), "{error}");
+        }
+    }
+
+    #[test]
+    fn each_wrong_digest_is_refused_for_both_families() {
+        let good_sha1 = || hex::encode(Sha1::digest(METADATA_BYTES));
+        let good_sha512 = || hex::encode(Sha512::digest(METADATA_BYTES));
+        let wrong_sha1 = hex::encode(Sha1::digest(b"synthetic other metadata"));
+        let wrong_sha512 = hex::encode(Sha512::digest(b"synthetic other metadata"));
+
+        for loader in [fabric("0.16.10"), quilt("0.27.1-beta.1")] {
+            let with_wrong_sha1 = bound(
+                "1.21.1",
+                loader.clone(),
+                FileIdentity::new(
+                    FileOrigin::https("https://example.invalid/loader-metadata.json").unwrap(),
+                    METADATA_BYTES.len() as u64,
+                    Sha1Digest::parse(&wrong_sha1).unwrap(),
+                    Sha512Digest::parse(&good_sha512()).unwrap(),
+                ),
+            );
+            let error = with_wrong_sha1.verify(METADATA_BYTES).unwrap_err();
+            assert_eq!(error, LoaderMetadataError::Sha1Mismatch);
+            assert!(error.to_string().contains("SHA-1"), "{error}");
+
+            let with_wrong_sha512 = bound(
+                "1.21.1",
+                loader,
+                FileIdentity::new(
+                    FileOrigin::https("https://example.invalid/loader-metadata.json").unwrap(),
+                    METADATA_BYTES.len() as u64,
+                    Sha1Digest::parse(&good_sha1()).unwrap(),
+                    Sha512Digest::parse(&wrong_sha512).unwrap(),
+                ),
+            );
+            let error = with_wrong_sha512.verify(METADATA_BYTES).unwrap_err();
+            assert_eq!(error, LoaderMetadataError::Sha512Mismatch);
+            assert!(error.to_string().contains("SHA-512"), "{error}");
+        }
     }
 }

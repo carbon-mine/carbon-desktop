@@ -184,6 +184,32 @@ impl StateLease {
         Ok(self.journal()?.map(|journal| journal.run))
     }
 
+    /// Prove that this lease still owns the exact instance's protected state.
+    /// Re-checks the pinned directory identity, the registered owner and the
+    /// journal. It never grants access, retires a journal, or infers drain.
+    pub fn verify_instance(&self, instance: Uuid) -> io::Result<()> {
+        random(instance)?;
+        if instance != self.instance {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "The protected state lease belongs to a different instance.",
+            ));
+        }
+        acl::require_low(&self.state.file)?;
+        let owner: Option<Owner> = read_json(&self.control_path.join(OWNER))?;
+        if !matches!(
+            owner,
+            Some(owner) if owner.instance == instance && owner.identity == self.state.identity
+        ) {
+            return Err(Error::other(
+                "The protected state lease no longer matches its registered owner.",
+            ));
+        }
+        // A journal that names another instance, state identity or SID is not this lease's.
+        self.journal()?;
+        Ok(())
+    }
+
     /// Undo a crash before a grant was exposed, or after durable drain was recorded.
     pub fn recover_unarmed(&mut self) -> io::Result<()> {
         if let Some(journal) = self.journal()? {

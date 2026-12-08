@@ -29,7 +29,7 @@ The shell entry points stay read-only during search: `review_pack` (`crates/gpui
 
 - Facets: `categories` for the loader, `versions` for the Minecraft version, `project_type` for the content type.
 - Paginate at 100 rows per page. A page of 101 is a named typed rejection, not a silent truncation.
-- Content types in scope are mods and mod packs. Resource packs, shaders and datapacks stay out until the content-type scope is answered.
+- Content types in search scope are mods, mod packs, resource packs, shaders and datapacks. CDESK-126 owns provider/type extension and the Modrinth filters for the widened kinds.
 - CurseForge is out of scope (CDESK-39 and CDESK-43).
 
 ## Host allowlist and request budget
@@ -41,8 +41,9 @@ The shell entry points stay read-only during search: `review_pack` (`crates/gpui
 
 ## Rate limit and retry
 
+- The one-attempt transport performs no sleep or retry. It carries a typed `Retry-After` value across its boundary and applies no floor, ceiling or fallback of its own; the concrete transport enforces only fixed timeouts (five-second connect, 15-second total request). There is no cancellation and no remaining-request deadline. The orchestration layer described below is future work, not implemented by `SearchService`: it would own the floor, deadline bound, fallback, retry and cache policy.
 - Send one Carbon-identifying User-Agent on every request.
-- Modrinth documents 300 requests per minute per IP. Treat HTTP 429 and 5xx as temporary. Honour `Retry-After` when present and syntactically valid, but bound it by policy: HTTP 429 waits at least the 30-second rate-limit floor, and HTTP 5xx waits at least the 60-second minimum temporary delay. Missing or malformed `Retry-After` falls back to that bounded delay rather than an unbounded or zero wait. The classification and parsing precedent is `crates/account/src/transport.rs:150-164`, where 429 and 5xx are temporary and `Retry-After` is parsed once; malformed advertised syntax is not trusted as an immediate retry. The floor and delay-limit precedents are `crates/account/src/device.rs:11-16`.
+- Modrinth documents 300 requests per minute per IP. The policy below is a future caller orchestration responsibility, not behaviour `SearchService` already applies: one attempt returns a parsed but unbounded `Retry-After` advisory under a fixed 15-second request timeout, with no cancellation and no remaining-request deadline. When that caller exists it should treat HTTP 429 and 5xx as temporary and honour `Retry-After` when present and syntactically valid, whether it is `delay-seconds` or an HTTP-date in any of the three RFC 9110 forms, but only for values the transport actually parses (`crates/catalog/src/search_transport.rs:366-380`), and must bound every advisory, numeric or dated, before use: HTTP 429 waits at least the 30-second rate-limit floor, HTTP 5xx waits at least the 60-second minimum temporary delay, and the caller must clamp both to the operation's remaining deadline (that clamp is not implemented here). The deadline clamp follows `DeviceLogin::reschedule` as a precedent, which limits an advertised delay to the device-login lifetime (`crates/account/src/device.rs:462-475`); without it a valid multi-year `delay-seconds` value or far-future HTTP-date could stall the caller. Missing or syntactically unusable `Retry-After` is `None` and falls back to that delay rather than an unbounded or zero wait. A valid `0` or an already-expired HTTP-date is not malformed: it remains a valid zero delay, not the fallback, and is then subject to the same floor and deadline as any other advisory. The classification and parsing precedent is `crates/account/src/transport.rs:150-164`, where 429 and 5xx are temporary and `Retry-After` is parsed once; malformed advertised syntax is not trusted as an immediate retry. The floor and delay-limit precedents are `crates/account/src/device.rs:11-16`. Two shipped parse limits are not promises of support. A digit-only `delay-seconds` value wider than `u64` (for example `18446744073709551616`) is all digits yet unrepresentable as seconds (`:368-369`), so it fails `u64` parsing and is not a date: the transport reports `None` and the caller falls back to the fixed delay instead of honouring that value. RFC 850 two-digit years follow `httpdate`'s fixed window (`70..=99` maps to 1970-1999, `00..=69` to 2000-2069) rather than RFC 9110's sliding 50-year window, and the weekday must agree with that fixed-window date; `Thursday, 06-Nov-70 08:49:37 GMT` would denote 2070 under RFC 9110 but resolves to a Friday in 1970 here (`:371`), so validation rejects it and the transport again reports `None`. Only RFC 850 dates inside that fixed century window with a consistent weekday are usable; do not treat every syntactically valid three-form date as parsed.
 - Treat HTTP 410 as "client must be updated" and do not retry it.
 - A single retry on a 5xx or transport failure follows `crates/vanilla/src/game/transfer.rs:25-59`; it is not an unbounded backoff loop.
 - No live provider traffic belongs in this wave. Gate 38-G1 requires owner approval and a real authorized source record.
@@ -86,6 +87,12 @@ Every case uses inert fixtures and injected responses. No socket is opened and n
 
 The eventual implementation runs under the locked workspace test and strict Clippy commands in [Desktop CI](ci.md) and must pass **Desktop CI Gate** on all six native platforms. This documentation-only change runs neither Cargo nor the native app.
 
+## Additional content exact-version matching (`CDESK-126`)
+
+`crates/catalog/src/additional_content.rs` adds a metadata-only match for one already-fetched exact version of a resource pack, shader pack or datapack. It reuses the exact-version parser for the provider IDs, primary file, SHA-1/SHA-512, safe file name, size and bounded input, and `assess_content_target` for the exact game version, caller-supplied shader runtime and explicit world selection. Resource packs and shader packs route to an instance; datapacks route to an explicitly selected world.
+
+The caller supplies the kind explicitly and must bind it to a verified project before matching; the exact-version payload does not establish that binding. Unsupported kinds (`mod`, `modpack`, `plugin`) and malformed or mismatched records fail closed. Provider loader families and unfamiliar loader tags are preserved by the parser but are not consulted, so mod/modpack loader-family matching never applies to these kinds. The result is descriptor metadata and a target assessment only; it asserts no authenticated provider claim, grants no install permission and writes nothing.
+
 ## Slices, ownership and gates
 
 | Slice | Scope | Files |
@@ -97,7 +104,7 @@ The eventual implementation runs under the locked workspace test and strict Clip
 | 38-S4 | Install halves, gated on CDESK-34: "add a mod" and "create a separate pack instance" through 38-S2 and the profiles journal. | `crates/catalog/src/install.rs`, `crates/pack/src/lib.rs`, `crates/gpui-launcher/src/catalog/install.rs` |
 | 38-S5 | Evidence, owner-gated: 38-G1 live authorized-source record and 38-G2 native gameplay. | Evidence only |
 
-Non-goals: loader installation or metadata (CDESK-34); gameplay claims (38-G2) and live provider traffic in this wave (38-G1); CurseForge (CDESK-39 and CDESK-43); widening `VanillaVersion` or changing the persisted `ImportedPack` shape; resource packs, shaders and datapacks; and any UI write to disk.
+Non-goals: loader installation or metadata (CDESK-34); gameplay claims (38-G2) and live provider traffic in this wave (38-G1); CurseForge (CDESK-39 and CDESK-43); widening `VanillaVersion` or changing the persisted `ImportedPack` shape; and any UI write to disk. Resource packs, shaders and datapacks are in search scope; CDESK-126 owns provider/type extension and the Modrinth filters, and acquisition or install support for those kinds stays out of scope here.
 
 **Gate 38-G1 (real authorized source) and gate 38-G2 (native gameplay) are not satisfied.** The sequencing study made no live provider request, performed no download and used no account, and this documentation slice does not change that.
 

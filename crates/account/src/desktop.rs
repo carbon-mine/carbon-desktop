@@ -1,6 +1,9 @@
 use crate::{
     client,
-    play::{self, Clock, Installation, LaunchDecision, PlayBlocker, PlayMode, Selection},
+    play::{
+        self, Clock, Installation, LaunchAuthority, LaunchDecision, PlayBlocker, PlayMode,
+        Selection,
+    },
     vault::{SavedAccounts, Secret, Vault, ACCOUNT_LIMIT},
     AccountError, AuthenticatedAccount, DeviceClient, DevicePoll,
 };
@@ -86,6 +89,7 @@ struct Core {
     state: Mutex<State>,
     changed: Condvar,
     backend: Backend,
+    policy: Box<dyn play::PolicySource>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -426,12 +430,24 @@ impl Accounts {
             }
             Some(_) => {}
         };
+        #[cfg(feature = "dev-simulation")]
+        let policy: Box<dyn play::PolicySource> = if matches!(
+            &backend,
+            Backend::Simulated(_) | Backend::SimulatedUnavailable
+        ) {
+            Box::new(play::FixturePolicy)
+        } else {
+            Box::new(play::UnavailablePolicy)
+        };
+        #[cfg(not(feature = "dev-simulation"))]
+        let policy: Box<dyn play::PolicySource> = Box::new(play::UnavailablePolicy);
         let core = Arc::new(Core {
             subject: Arc::new(()),
             registration: client_id,
             state: Mutex::new(state),
             changed: Condvar::new(),
             backend,
+            policy,
         });
         if let Some(client_id) = client_id {
             let worker = Arc::clone(&core);
@@ -563,18 +579,20 @@ impl Accounts {
     pub fn prepare_launch(
         &self,
         mode: PlayMode,
-        installation: Option<Installation>,
+        installation: Option<&Installation>,
     ) -> Result<LaunchDecision, PlayBlocker> {
         if self.is_simulated() {
             return Err(PlayBlocker::SimulationUnavailable);
         }
         let core = &self.owner.0;
         let state = core.state();
+        let selection = core.launch_selection(&state);
+        let evidence = core.policy.attest(&selection, mode)?;
         play::issue(
-            core.launch_selection(&state),
+            selection,
             mode,
-            installation,
-            None,
+            installation.copied(),
+            Some(&evidence),
             Clock::now(),
         )
     }
@@ -585,7 +603,7 @@ impl Accounts {
     pub fn with_launch_authority<T>(
         &self,
         decision: LaunchDecision,
-        installation: Option<Installation>,
+        installation: Option<&Installation>,
         start: impl FnOnce() -> T,
     ) -> Result<T, PlayBlocker> {
         if self.is_simulated() {
@@ -596,8 +614,8 @@ impl Accounts {
         play::admit(
             decision,
             core.launch_selection(&state),
-            installation,
-            None,
+            installation.copied(),
+            core.policy.as_ref(),
             Clock::now(),
             start,
         )
@@ -679,6 +697,25 @@ impl Accounts {
         open::that_detached(address).map_err(|_| {
             "The system browser could not open. Try again or use Microsoft's device sign-in page.".to_owned()
         })
+    }
+}
+
+impl LaunchAuthority for Accounts {
+    fn prepare_launch(
+        &self,
+        mode: PlayMode,
+        installation: Option<&Installation>,
+    ) -> Result<LaunchDecision, PlayBlocker> {
+        self.prepare_launch(mode, installation)
+    }
+
+    fn with_launch_authority<T>(
+        &self,
+        decision: LaunchDecision,
+        installation: Option<&Installation>,
+        start: impl FnOnce() -> T,
+    ) -> Result<T, PlayBlocker> {
+        self.with_launch_authority(decision, installation, start)
     }
 }
 
@@ -1044,7 +1081,19 @@ fn failed_verification(
 
 fn remove(core: &Core, ticket: Ticket, id: Uuid, vault: Option<&Vault>) {
     let saved = if core.state().saved.includes(id) {
-        vault.map(|vault| vault.remove(id, None)).unwrap_or(Err(()))
+        #[cfg(feature = "dev-simulation")]
+        let simulated_failure = match &core.backend {
+            Backend::Simulated(simulation) => simulation.take_removal_failure(),
+            Backend::Real | Backend::SimulatedUnavailable => false,
+        };
+        #[cfg(not(feature = "dev-simulation"))]
+        let simulated_failure = false;
+
+        if simulated_failure {
+            Err(())
+        } else {
+            vault.map(|vault| vault.remove(id, None)).unwrap_or(Err(()))
+        }
     } else {
         Ok(None)
     };

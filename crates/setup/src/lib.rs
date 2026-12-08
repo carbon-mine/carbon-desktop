@@ -5,7 +5,9 @@ mod validate;
 use carbon_profiles::{JavaChoice, VanillaVersion};
 use carbon_vanilla::launch::{preview_launch_inputs, LaunchMode, LaunchSummary, PlanError};
 pub use java::RuntimeReport;
-pub use loader_metadata::{LoaderMetadataDescriptor, LoaderMetadataError, PinnedLoaderMetadata};
+pub use loader_metadata::{
+    LoaderMetadataDescriptor, LoaderMetadataError, PinnedLoaderMetadata, VerifiedLoaderMetadata,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -342,7 +344,10 @@ mod setup_invariants {
         fs::create_dir_all(&root).unwrap();
         let pack = carbon_profiles::ImportedPack {
             name: "Synthetic loader pack".into(),
-            loader: Some("fabric-loader 0.16.10".into()),
+            loader: Some(
+                carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10")
+                    .unwrap(),
+            ),
             pending_files: 1,
         };
         let profile = carbon_profiles::import_instance(
@@ -583,7 +588,10 @@ mod setup_invariants {
         fs::create_dir_all(&pack_root).unwrap();
         let pack = carbon_profiles::ImportedPack {
             name: "Synthetic loader pack".into(),
-            loader: Some("fabric-loader 0.16.10".into()),
+            loader: Some(
+                carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10")
+                    .unwrap(),
+            ),
             pending_files: 1,
         };
         let imported = carbon_profiles::import_instance(

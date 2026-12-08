@@ -9,19 +9,26 @@
 //!
 //! ## Adapter requirements
 //!
-//! The transport adapter that produces [`SearchResponseInput`] owns everything
-//! this seam deliberately does not:
+//! The bounded GET core that produces [`SearchResponseInput`]
+//! ([`crate::http::BoundedHttpGet`]) owns everything this seam deliberately does
+//! not:
 //!
 //! - request the exact descriptor URL over HTTPS with one Carbon-identifying
-//!   `User-Agent`, refusing redirects outside the reviewed host set;
+//!   `User-Agent`, refusing every redirect instead of following one;
 //! - enforce connect and total request timeouts;
 //! - pre-check a declared `Content-Length`, then read at most
 //!   [`MAX_SEARCH_RESPONSE_BYTES`] plus one byte and refuse the response if
 //!   that extra byte arrives, so the buffer never exceeds the cap in memory;
 //! - map DNS, connect, TLS, timeout and truncated-read failures to provider
 //!   unavailability, since those never produce an HTTP status here;
-//! - decide `Retry-After`, rate-limit floor, retry and cache policy. This module
-//!   carries no retry schedule and no credential.
+//! - carry any provider `Retry-After` header as a typed, still-unbounded
+//!   advisory through the one-attempt transport boundary. The core enforces
+//!   only fixed timeouts (five-second connect, 15-second total request); there
+//!   is no cancellation and no remaining-request deadline. A future caller
+//!   orchestration layer owns the rate-limit floor, deadline bound, fallback,
+//!   retry and cache policy and must bound every advisory before use. None of
+//!   that policy is implemented here; this module carries no retry schedule and
+//!   no credential.
 
 use crate::{
     parse_search_page, SearchDescriptor, SearchError, SearchPage, MAX_SEARCH_RESPONSE_BYTES,
@@ -62,7 +69,14 @@ impl<'a> SearchResponseInput<'a> {
 pub enum SearchResponse {
     /// HTTP 200 with one page whose offset and limit match the request.
     Page(SearchPage),
-    /// HTTP 429. The adapter applies the rate-limit floor before any retry.
+    /// HTTP 429. This unit variant records only the status; it does not carry
+    /// the provider's `Retry-After` value. The parsed, still-unbounded advisory
+    /// is carried by [`crate::SearchAttempt`] across the one-attempt transport
+    /// boundary, which enforces only fixed timeouts (five-second connect,
+    /// 15-second total request) with no cancellation and no remaining-request
+    /// deadline. The rate-limit floor, deadline bound and retry belong to a
+    /// future caller orchestration layer that must bound every advisory before
+    /// use.
     RateLimited,
     /// HTTP 5xx. The adapter may treat this as a temporary provider failure.
     ProviderUnavailable,
