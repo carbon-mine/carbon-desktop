@@ -992,6 +992,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-migrate"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "carbon-pack"
 version = "0.0.0"
 dependencies = [
