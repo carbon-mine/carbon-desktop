@@ -1,10 +1,11 @@
 use crate::source::{
-    discover, scan_bounded, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape,
-    SourceComponent, SourceSettings, WindowSize, MAX_COMPONENT_FIELD_BYTES, MAX_DISPLAY_NAME_BYTES,
-    MAX_METADATA_BYTES,
+    case_collision_groups, discover, scan_bounded, CaseCollision, CategoryCounts, DiscoveryError,
+    GameDirectory, LauncherShape, SourceComponent, SourceSettings, WindowSize,
+    MAX_COMPONENT_FIELD_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_METADATA_BYTES,
 };
 use std::{
     collections::hash_map::DefaultHasher,
+    ffi::OsString,
     fs,
     hash::{Hash, Hasher},
     path::Path,
@@ -137,6 +138,20 @@ fn records_launch_maximized() {
     let instance = discover(root.path()).unwrap();
 
     assert!(instance.settings.launch_maximized);
+
+    fs::write(
+        root.path().join("instance.cfg"),
+        format!(
+            "{}\nLaunchMaximized=true\n",
+            CONFIG.replace("OverrideWindow=true", "OverrideWindow=false")
+        ),
+    )
+    .unwrap();
+
+    let inactive = discover(root.path()).unwrap();
+
+    assert_eq!(inactive.settings.window, None);
+    assert!(!inactive.settings.launch_maximized);
 }
 
 #[test]
@@ -426,6 +441,45 @@ fn refuses_an_invalid_component_field() {
 }
 
 #[test]
+fn refuses_a_minecraft_component_without_a_declared_version() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        pack(r#"{"uid":"net.minecraft","cachedVersion":"1.20.1"}"#),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::InvalidComponent { field: "version" })
+    );
+}
+
+#[test]
+fn accepts_a_resolved_only_non_minecraft_component() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("mmc-pack.json"),
+        pack(
+            r#"{"uid":"net.minecraft","version":"1.20.1"},
+               {"uid":"net.fabricmc.fabric-loader","cachedVersion":"0.15.11"}"#,
+        ),
+    )
+    .unwrap();
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(
+        instance.components[1],
+        SourceComponent {
+            uid: "net.fabricmc.fabric-loader".to_owned(),
+            version: None,
+            cached_version: Some("0.15.11".to_owned()),
+        }
+    );
+}
+
+#[test]
 fn refuses_when_intended_version_disagrees() {
     let root = fixture("minecraft");
     fs::write(
@@ -526,6 +580,55 @@ fn refuses_a_scan_over_the_entry_limit_while_enumerating() {
 }
 
 #[test]
+fn groups_case_only_collisions_from_sibling_names() {
+    let names = vec![
+        OsString::from("A.jar"),
+        OsString::from("a.jar"),
+        OsString::from("b.jar"),
+    ];
+
+    let collisions = case_collision_groups(Path::new("game"), Path::new("game/mods"), &names);
+
+    assert_eq!(
+        collisions,
+        vec![CaseCollision {
+            paths: vec!["mods/A.jar".to_owned(), "mods/a.jar".to_owned()],
+        }]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn records_case_only_collisions_in_the_record() {
+    let root = fixture("minecraft");
+    write(root.path(), "minecraft/mods/Example.jar", "x");
+    write(root.path(), "minecraft/mods/example.jar", "y");
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(
+        instance.case_collisions,
+        vec![CaseCollision {
+            paths: vec!["mods/Example.jar".to_owned(), "mods/example.jar".to_owned()],
+        }]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preserves_backslashes_in_unix_refusal_paths() {
+    let root = fixture("minecraft");
+    write(root.path(), "minecraft/saves/logs\\old", "x");
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::UnsupportedEntry {
+            path: "saves/logs\\old".to_owned(),
+        })
+    );
+}
+
+#[test]
 fn refuses_too_many_worlds() {
     let root = fixture("minecraft");
     let game = root.path().join("minecraft");
@@ -549,7 +652,10 @@ fn accepts_a_component_field_at_the_byte_limit() {
     .unwrap();
 
     let instance = discover(root.path()).unwrap();
-    assert_eq!(instance.components[0].version, version);
+    assert_eq!(
+        instance.components[0].version.as_deref(),
+        Some(version.as_str())
+    );
 }
 
 #[test]
@@ -655,6 +761,22 @@ fn refuses_a_linked_root() {
 
 #[cfg(unix)]
 #[test]
+fn refuses_a_root_beneath_a_linked_directory() {
+    let holder = tempfile::tempdir().unwrap();
+    let source = fixture("minecraft");
+    let instance = holder.path().join("instance");
+    fs::rename(source.path(), &instance).unwrap();
+    let link = holder.path().join("linked");
+    symlink(holder.path(), &link);
+
+    assert_eq!(
+        discover(&link.join("instance")),
+        Err(DiscoveryError::RootAncestorLinked)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn refuses_linked_metadata() {
     let root = fixture("minecraft");
     let outside = tempfile::tempdir().unwrap();
@@ -753,11 +875,13 @@ fn expected_components() -> Vec<SourceComponent> {
     vec![
         SourceComponent {
             uid: "net.minecraft".to_owned(),
-            version: "1.20.1".to_owned(),
+            version: Some("1.20.1".to_owned()),
+            cached_version: None,
         },
         SourceComponent {
             uid: "net.fabricmc.fabric-loader".to_owned(),
-            version: "0.15.11".to_owned(),
+            version: Some("0.15.11".to_owned()),
+            cached_version: None,
         },
     ]
 }
@@ -818,6 +942,12 @@ fn windows_symlink_dir(target: &Path, link: &Path, test: &str) -> bool {
     match std::os::windows::fs::symlink_dir(target, link) {
         Ok(()) => true,
         Err(error) if windows_link_error_is_a_refusal(&error) => {
+            if std::env::var_os("CI").is_some() {
+                panic!(
+                    "{test}: CI refused to create a directory link ({error}); \
+                     the link-refusal assertion did not run"
+                );
+            }
             eprintln!(
                 "SKIP {test}: the OS refused to create a directory link ({error}); \
                  developer mode may be off"
@@ -833,6 +963,12 @@ fn windows_symlink_file(target: &Path, link: &Path, test: &str) -> bool {
     match std::os::windows::fs::symlink_file(target, link) {
         Ok(()) => true,
         Err(error) if windows_link_error_is_a_refusal(&error) => {
+            if std::env::var_os("CI").is_some() {
+                panic!(
+                    "{test}: CI refused to create a file link ({error}); \
+                     the link-refusal assertion did not run"
+                );
+            }
             eprintln!(
                 "SKIP {test}: the OS refused to create a file link ({error}); \
                  developer mode may be off"
@@ -854,6 +990,28 @@ fn refuses_a_linked_root_on_windows() {
     }
 
     assert_eq!(discover(&link), Err(DiscoveryError::RootLinked));
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_a_root_beneath_a_linked_directory_on_windows() {
+    let holder = tempfile::tempdir().unwrap();
+    let source = fixture("minecraft");
+    let instance = holder.path().join("instance");
+    fs::rename(source.path(), &instance).unwrap();
+    let link = holder.path().join("linked");
+    if !windows_symlink_dir(
+        holder.path(),
+        &link,
+        "refuses_a_root_beneath_a_linked_directory_on_windows",
+    ) {
+        return;
+    }
+
+    assert_eq!(
+        discover(&link.join("instance")),
+        Err(DiscoveryError::RootAncestorLinked)
+    );
 }
 
 #[cfg(windows)]

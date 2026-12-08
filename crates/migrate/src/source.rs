@@ -8,7 +8,7 @@
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, Metadata, OpenOptions},
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -89,11 +89,17 @@ pub struct SourceComponent {
     /// Validated at the boundary as a safe path component: bounded ASCII
     /// without separators, reserved device names or a trailing dot or space.
     pub uid: String,
-    /// Component version string.
+    /// Declared component version string, absent when the launcher wrote only a
+    /// resolved version.
     ///
-    /// Validated at the boundary as a safe path component: bounded ASCII
-    /// without separators, reserved device names or a trailing dot or space.
-    pub version: String,
+    /// When present, validated at the boundary as a safe path component: bounded
+    /// ASCII without separators, reserved device names or a trailing dot or
+    /// space.
+    pub version: Option<String>,
+    /// Resolved version the launcher cached, when it wrote one.
+    ///
+    /// Validated at the boundary the same way as [`SourceComponent::version`].
+    pub cached_version: Option<String>,
 }
 
 /// Window size declared by the instance, before later validation.
@@ -141,6 +147,13 @@ pub struct CategoryCounts {
     pub screenshots: usize,
 }
 
+/// Sibling entries whose names differ only by letter case.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaseCollision {
+    /// Colliding paths relative to the game directory, in sorted order.
+    pub paths: Vec<String>,
+}
+
 /// One validated instance directory, ready for the preview slice.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceInstance {
@@ -159,6 +172,11 @@ pub struct SourceInstance {
     pub game_directory: GameDirectory,
     /// Mapped content found in the game directory.
     pub categories: CategoryCounts,
+    /// Sibling entries that differ only by letter case.
+    ///
+    /// Recorded during the scan so the pure preview can list the collisions the
+    /// copy step will refuse without opening the source again.
+    pub case_collisions: Vec<CaseCollision>,
     /// Recorded settings, including ones migration may omit.
     pub settings: SourceSettings,
 }
@@ -172,6 +190,8 @@ pub enum DiscoveryError {
     RootUnreadable,
     /// The selected path is a link or reparse point.
     RootLinked,
+    /// An ancestor of the selected path is a link or reparse point.
+    RootAncestorLinked,
     /// The selected path is not a directory.
     RootNotDirectory,
     /// A required metadata file is absent.
@@ -229,7 +249,7 @@ pub enum DiscoveryError {
     },
     /// A component field is empty, oversized or not printable ASCII.
     InvalidComponent {
-        /// Field that failed, `uid` or `version`.
+        /// Field that failed, `uid`, `version` or `cachedVersion`.
         field: &'static str,
     },
     /// `mmc-pack.json` declares more components than reviewed.
@@ -295,6 +315,9 @@ impl std::fmt::Display for DiscoveryError {
             }
             DiscoveryError::RootLinked => {
                 formatter.write_str("the instance path is a link or reparse point")
+            }
+            DiscoveryError::RootAncestorLinked => {
+                formatter.write_str("an ancestor of the instance path is a link or reparse point")
             }
             DiscoveryError::RootNotDirectory => {
                 formatter.write_str("the instance path is not a directory")
@@ -400,6 +423,7 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
     if !root_metadata.is_dir() {
         return Err(DiscoveryError::RootNotDirectory);
     }
+    reject_linked_ancestors(root)?;
 
     let config_bytes = read_metadata(root, INSTANCE_CONFIG)?;
     let values = parse_instance_config(&config_bytes)?;
@@ -452,8 +476,22 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
         if !valid_component_field(&component.uid) {
             return Err(DiscoveryError::InvalidComponent { field: "uid" });
         }
-        if !valid_component_field(&component.version) {
+        if let Some(version) = component.version.as_deref() {
+            if !valid_component_field(version) {
+                return Err(DiscoveryError::InvalidComponent { field: "version" });
+            }
+        } else if component.uid == MINECRAFT_UID {
+            // Only the game component carries the declared game version.
             return Err(DiscoveryError::InvalidComponent { field: "version" });
+        }
+        if component
+            .cached_version
+            .as_deref()
+            .is_some_and(|cached| !valid_component_field(cached))
+        {
+            return Err(DiscoveryError::InvalidComponent {
+                field: "cachedVersion",
+            });
         }
         if !seen.insert(component.uid.clone()) {
             return Err(DiscoveryError::DuplicateComponent { uid: component.uid });
@@ -461,13 +499,17 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
         components.push(SourceComponent {
             uid: component.uid,
             version: component.version,
+            cached_version: component.cached_version,
         });
     }
     let minecraft = components
         .iter()
         .find(|component| component.uid == MINECRAFT_UID)
         .ok_or(DiscoveryError::MissingMinecraftComponent)?;
-    let version = minecraft.version.clone();
+    let version = minecraft
+        .version
+        .clone()
+        .ok_or(DiscoveryError::InvalidComponent { field: "version" })?;
     let declared = values
         .get("IntendedVersion")
         .map(|value| value.trim())
@@ -482,7 +524,7 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
     }
 
     let (game_directory, game_path) = resolve_game_directory(root)?;
-    let (categories, options_file) = scan(&game_path)?;
+    let (categories, options_file, case_collisions) = scan(&game_path)?;
     settings.options_file = options_file;
 
     Ok(SourceInstance {
@@ -492,8 +534,35 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
         components,
         game_directory,
         categories,
+        case_collisions,
         settings,
     })
+}
+
+/// Reject a selected path that resolves through a linked ancestor.
+///
+/// `symlink_metadata` on the root only describes the final name, so an instance
+/// selected below a linked directory would otherwise be followed. Walk the
+/// ancestors that already exist and refuse when any of them is a link or
+/// reparse point. The walk stops at the volume root, which is the one ancestor
+/// discovery does not validate as part of the selection.
+fn reject_linked_ancestors(root: &Path) -> Result<(), DiscoveryError> {
+    for ancestor in root.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            break;
+        }
+        let metadata = match fs::symlink_metadata(ancestor) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(DiscoveryError::RootMissing);
+            }
+            Err(_) => return Err(DiscoveryError::RootUnreadable),
+        };
+        if is_link(&metadata) {
+            return Err(DiscoveryError::RootAncestorLinked);
+        }
+    }
+    Ok(())
 }
 
 fn shape(game_directory: GameDirectory) -> LauncherShape {
@@ -619,7 +688,8 @@ fn source_settings(values: &BTreeMap<String, String>) -> Result<SourceSettings, 
     } else {
         None
     };
-    let window = if flag(values, "OverrideWindow")? {
+    let override_window = flag(values, "OverrideWindow")?;
+    let window = if override_window {
         Some(WindowSize {
             width: number(values, "MinecraftWinWidth")?.ok_or(DiscoveryError::InvalidSetting {
                 key: "MinecraftWinWidth",
@@ -640,7 +710,9 @@ fn source_settings(values: &BTreeMap<String, String>) -> Result<SourceSettings, 
     Ok(SourceSettings {
         memory_mib,
         window,
-        launch_maximized: flag(values, "LaunchMaximized")?,
+        // Prism ignores the local maximize value unless the window override is
+        // active, so an inactive value is not an instance request.
+        launch_maximized: override_window && flag(values, "LaunchMaximized")?,
         server_address,
         options_file: false,
     })
@@ -741,7 +813,7 @@ fn inspect_game_directory(
     }
 }
 
-fn scan(game: &Path) -> Result<(CategoryCounts, bool), DiscoveryError> {
+fn scan(game: &Path) -> Result<(CategoryCounts, bool, Vec<CaseCollision>), DiscoveryError> {
     scan_bounded(game, MAX_SCAN_ENTRIES, MAX_WORLDS)
 }
 
@@ -751,9 +823,10 @@ pub(crate) fn scan_bounded(
     game: &Path,
     max_entries: usize,
     max_worlds: usize,
-) -> Result<(CategoryCounts, bool), DiscoveryError> {
+) -> Result<(CategoryCounts, bool, Vec<CaseCollision>), DiscoveryError> {
     let mut counts = CategoryCounts::default();
     let mut options_file = false;
+    let mut case_collisions = Vec::new();
     let mut visited = 0usize;
     let mut stack = vec![game.to_path_buf()];
 
@@ -782,6 +855,20 @@ pub(crate) fn scan_bounded(
         let listing = fs::read_dir(&directory).map_err(|_| DiscoveryError::UnreadableEntry {
             path: relative(game, &directory),
         })?;
+        // Re-check the directory once its handle is open. `ReadDir` exposes no
+        // handle in std, and children must still be addressed by pathname, so
+        // this narrows the window where a directory is replaced by a link but
+        // cannot close it. A link swapped in after this check can still redirect
+        // the child `symlink_metadata` calls below to another tree.
+        let opened_metadata =
+            fs::symlink_metadata(&directory).map_err(|_| DiscoveryError::UnreadableEntry {
+                path: relative(game, &directory),
+            })?;
+        if is_link(&opened_metadata) {
+            return Err(DiscoveryError::LinkedEntry {
+                path: relative(game, &directory),
+            });
+        }
         for entry in listing {
             let entry = entry.map_err(|_| DiscoveryError::UnreadableEntry {
                 path: relative(game, &directory),
@@ -793,6 +880,7 @@ pub(crate) fn scan_bounded(
             names.push(entry.file_name());
         }
         names.sort();
+        case_collisions.extend(case_collision_groups(game, &directory, &names));
 
         for name in names {
             let path = directory.join(&name);
@@ -855,7 +943,34 @@ pub(crate) fn scan_bounded(
         }
     }
 
-    Ok((counts, options_file))
+    Ok((counts, options_file, case_collisions))
+}
+
+/// Group sibling names that collide when compared case-insensitively.
+pub(crate) fn case_collision_groups(
+    game: &Path,
+    directory: &Path,
+    names: &[OsString],
+) -> Vec<CaseCollision> {
+    let mut folded: BTreeMap<String, Vec<&OsStr>> = BTreeMap::new();
+    for name in names {
+        folded
+            .entry(name.to_string_lossy().to_lowercase())
+            .or_default()
+            .push(name.as_os_str());
+    }
+    let mut collisions = Vec::new();
+    for group in folded.into_values() {
+        if group.len() > 1 {
+            collisions.push(CaseCollision {
+                paths: group
+                    .into_iter()
+                    .map(|name| relative(game, &directory.join(name)))
+                    .collect(),
+            });
+        }
+    }
+    collisions
 }
 
 /// The first component of a relative path, when it is an ordinary name.
@@ -872,10 +987,22 @@ fn mapped_directory(name: &OsStr) -> bool {
         .any(|mapped| name == OsStr::new(mapped))
 }
 
+#[cfg(windows)]
 fn relative(base: &Path, path: &Path) -> String {
+    let render = |suffix: &Path| suffix.to_string_lossy().replace('\\', "/");
     path.strip_prefix(base)
-        .map(|suffix| suffix.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
+        .map(render)
+        .unwrap_or_else(|_| render(path))
+}
+
+#[cfg(not(windows))]
+fn relative(base: &Path, path: &Path) -> String {
+    // Native separators are already `/`; do not rewrite a literal backslash
+    // inside a single Unix component, which is a legal file name.
+    path.strip_prefix(base)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Whether a metadata record is a link or Windows reparse point.
@@ -904,5 +1031,7 @@ struct PackFile {
 #[derive(Deserialize)]
 struct ComponentFile {
     uid: String,
-    version: String,
+    version: Option<String>,
+    #[serde(rename = "cachedVersion")]
+    cached_version: Option<String>,
 }

@@ -32,8 +32,8 @@
 pub mod source;
 
 pub use source::{
-    discover, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape, SourceComponent,
-    SourceInstance, SourceSettings, WindowSize,
+    discover, CaseCollision, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape,
+    SourceComponent, SourceInstance, SourceSettings, WindowSize,
 };
 
 #[cfg(test)]
