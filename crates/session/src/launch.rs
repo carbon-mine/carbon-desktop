@@ -496,11 +496,15 @@ fn canonical_file(path: &Path) -> Result<PathBuf, LaunchSpecError> {
     // program name that is not already an executable image.
     #[cfg(windows)]
     {
-        if unexpected_executable_extension(path) {
-            return Err(LaunchSpecError::UnexpectedExecutableExtension);
-        }
         if windows_shell_launcher_extension(path) {
             return Err(LaunchSpecError::ShellLauncher);
+        }
+        // Win32 drops a trailing dot or space from the final component, so a
+        // name such as `java.bat.` does not describe the file the filesystem
+        // will resolve. Leave those spellings to the recheck below instead of
+        // judging the raw name.
+        if !win32_trims_trailing_dot_or_space(path) && unexpected_executable_extension(path) {
+            return Err(LaunchSpecError::UnexpectedExecutableExtension);
         }
     }
     let canonical = fs::canonicalize(path).map_err(|_| LaunchSpecError::Executable)?;
@@ -543,6 +547,16 @@ fn windows_shell_launcher_extension(path: &Path) -> bool {
     ["cmd", "bat", "ps1", "com"]
         .iter()
         .any(|blocked| extension.eq_ignore_ascii_case(blocked))
+}
+
+/// Win32 strips trailing dots and spaces from the final component, so such a
+/// name does not describe the file the filesystem resolves. The canonicalized
+/// path is rechecked instead.
+#[cfg(windows)]
+fn win32_trims_trailing_dot_or_space(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.ends_with('.') || name.ends_with(' '))
 }
 
 /// A directory path is inspected only after trailing separators are removed.
@@ -668,6 +682,18 @@ mod tests {
             b"fixture",
         )
         .unwrap();
+        root
+    }
+
+    /// `fixture` canonicalizes its parent, which makes every Windows path
+    /// verbatim (`\\?\`). Win32 does not strip a trailing dot or space from a
+    /// verbatim path, so canonicalization would not rewrite the name. This
+    /// fixture keeps a non-verbatim root so the recheck sees the rewritten name.
+    #[cfg(windows)]
+    fn unverbatim_fixture() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("runtime").join("bin")).unwrap();
+        fs::create_dir_all(root.path().join("instance").join("game")).unwrap();
         root
     }
 
@@ -967,6 +993,37 @@ mod tests {
             grants(root.path()),
         )
         .is_ok());
+    }
+
+    /// Win32 drops a trailing dot or space from the final component, so
+    /// `java.bat.` and `java.bat ` both resolve to the batch file. The
+    /// canonicalized path must be rechecked or those names slip past the
+    /// pre-canonicalize test.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_canonicalized_shell_and_unexpected_launchers() {
+        let root = unverbatim_fixture();
+        let bin = root.path().join("runtime").join("bin");
+        let build = |name: &str| {
+            LaunchSpec::new(
+                bin.join(name),
+                vec![LaunchArg::new("-version").unwrap()],
+                working_directory(root.path()),
+                environment(root.path()),
+                grants(root.path()),
+            )
+            .unwrap_err()
+        };
+
+        fs::write(bin.join("java.bat."), b"fixture").unwrap();
+        assert_eq!(build("java.bat."), LaunchSpecError::ShellLauncher);
+        fs::write(bin.join("java.bat "), b"fixture").unwrap();
+        assert_eq!(build("java.bat "), LaunchSpecError::ShellLauncher);
+        fs::write(bin.join("java."), b"fixture").unwrap();
+        assert_eq!(
+            build("java."),
+            LaunchSpecError::UnexpectedExecutableExtension
+        );
     }
 
     #[test]
