@@ -417,6 +417,16 @@ impl std::error::Error for DiscoveryError {}
 /// The path is the instance folder itself, not the enclosing launcher
 /// directory. Every read is bounded and read-only; a refusal never writes.
 pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
+    // Normalize away a trailing `.` or separator before either check. The
+    // metadata check would otherwise follow `linked/.` to the link's target
+    // while `Path::ancestors` dropped the `.` and never inspected `linked`.
+    // Discovery and scanning then use the same normalized path.
+    let normalized = root.components().collect::<PathBuf>();
+    let root = if normalized.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        normalized.as_path()
+    };
     let root_metadata = match fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -721,6 +731,9 @@ fn decode_ini_value(raw: &str) -> Result<String, &'static str> {
                     '?' => decoded.push('?'),
                     '\'' => decoded.push('\''),
                     '\\' => decoded.push('\\'),
+                    // MultiMC writes a `#` in an instance name as `\#`; accept
+                    // it as the literal character instead of refusing the file.
+                    '#' => decoded.push('#'),
                     'x' => {
                         let mut value = 0u32;
                         let mut digits = 0;

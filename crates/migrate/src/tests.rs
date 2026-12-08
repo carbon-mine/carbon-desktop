@@ -130,6 +130,20 @@ fn decodes_escaped_characters_in_a_quoted_instance_name() {
 }
 
 #[test]
+fn decodes_a_multimc_hash_escape() {
+    let root = fixture(".minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        config_with("name", r"Forest \# Test"),
+    )
+    .unwrap();
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(instance.display_name, "Forest # Test");
+}
+
+#[test]
 fn refuses_an_unclosed_quoted_setting() {
     let root = fixture("minecraft");
     fs::write(
@@ -930,6 +944,23 @@ fn refuses_a_linked_root() {
     symlink(target.path(), &link);
 
     assert_eq!(discover(&link), Err(DiscoveryError::RootLinked));
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_linked_root_with_a_trailing_dot_or_separator() {
+    let parent = temp_root();
+    let target = fixture("minecraft");
+    let link = parent.path().join("linked-root");
+    symlink(target.path(), &link);
+
+    assert_eq!(discover(&link.join(".")), Err(DiscoveryError::RootLinked));
+
+    let with_separator = format!("{}/", link.display());
+    assert_eq!(
+        discover(Path::new(&with_separator)),
+        Err(DiscoveryError::RootLinked)
+    );
 }
 
 #[cfg(unix)]
