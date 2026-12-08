@@ -1,5 +1,6 @@
 //! Review and import a bounded client-side subset of Modrinth pack format v1.
 pub mod curseforge;
+pub mod export;
 pub mod overrides;
 pub(crate) use carbon_compat::paths::{register_path, valid_path};
 #[cfg(test)]
