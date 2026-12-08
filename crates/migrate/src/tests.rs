@@ -601,6 +601,14 @@ fn groups_case_only_collisions_from_sibling_names() {
 #[test]
 fn records_case_only_collisions_in_the_record() {
     let root = fixture("minecraft");
+    if volume_is_case_insensitive(root.path()) {
+        // A case-insensitive volume stores `Example.jar` and `example.jar` as
+        // one entry, so a listing can never expose two sibling names that
+        // differ only by case and no collision can be recorded. Hosted macOS
+        // runners use such a volume by default; the pure-function test above
+        // keeps the grouping logic covered everywhere.
+        return;
+    }
     write(root.path(), "minecraft/mods/Example.jar", "x");
     write(root.path(), "minecraft/mods/example.jar", "y");
 
@@ -866,6 +874,33 @@ fn write(root: &Path, relative: &str, contents: &str) {
     let path = root.join(relative);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
+}
+
+#[cfg(unix)]
+/// Probes the volume holding the fixture root, so the answer describes the
+/// filesystem the tests actually write to instead of guessing from the target
+/// OS. Two spellings of one name resolve to the same file identity only where
+/// names are matched case-insensitively.
+fn volume_is_case_insensitive(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let identity = |path: &Path| {
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+    };
+    let lowered = root.join(format!("case-probe-{}", std::process::id()));
+    let flipped = root.join(format!("Case-probe-{}", std::process::id()));
+
+    if fs::write(&lowered, "probe").is_err() {
+        return false;
+    }
+    let insensitive = match (identity(&lowered), identity(&flipped)) {
+        (Some(created), Some(candidate)) => created == candidate,
+        _ => false,
+    };
+    let _ = fs::remove_file(&lowered);
+    insensitive
 }
 
 fn config_with(key: &str, value: &str) -> String {
