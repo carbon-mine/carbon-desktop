@@ -497,6 +497,23 @@ fn tokenize(
     Ok(argv)
 }
 
+/// Lay the realized argv out in the order the JVM expects: every JVM option,
+/// then exactly one main-class token, then the game arguments. A main class
+/// placed first would turn the options into application arguments.
+fn realize_argv(
+    jvm: &[JvmArgument],
+    main_class: &str,
+    game: &[GameArgument],
+    game_dir: &Path,
+    assets_dir: &Path,
+    runtime_root: &Path,
+) -> Result<Vec<LaunchToken>, PlayError> {
+    let mut argv = tokenize(jvm, &[], game_dir, assets_dir, runtime_root)?;
+    argv.push(LaunchToken::plain(main_class));
+    argv.extend(tokenize(&[], game, game_dir, assets_dir, runtime_root)?);
+    Ok(argv)
+}
+
 fn runtime_root(executable: &Path) -> Result<PathBuf, PlayError> {
     executable
         .parent()
@@ -564,15 +581,14 @@ fn realize(
 ) -> Result<LaunchCommand, PlayError> {
     let executable = plan.executable().to_path_buf();
     let runtime_root = runtime_root(&executable)?;
-    let mut argv = Vec::with_capacity(plan.jvm_arguments().len() + plan.game_arguments().len() + 1);
-    argv.push(LaunchToken::plain(plan.main_class()));
-    argv.extend(tokenize(
+    let argv = realize_argv(
         plan.jvm_arguments(),
+        plan.main_class(),
         plan.game_arguments(),
         view.paths().game_dir(),
         view.paths().assets_dir(),
         &runtime_root,
-    )?);
+    )?;
     let binding = plan.binding();
     Ok(LaunchCommand {
         executable,
@@ -1369,6 +1385,66 @@ mod tests {
         }
         assert_eq!(tokens[3].class, TokenClass::Path);
         assert_eq!(tokens[4].class, TokenClass::Secret);
+    }
+
+    #[test]
+    fn the_main_class_follows_the_jvm_options() {
+        let jvm = [
+            JvmArgument::Value(OsString::from("-Xmx1G")),
+            JvmArgument::Value(OsString::from("-cp")),
+            JvmArgument::Value(OsString::from("Synthetic Classpath")),
+        ];
+        let game = [
+            GameArgument::Value(OsString::from("--gameDir")),
+            GameArgument::GameDirectory,
+        ];
+        let tokens = realize_argv(
+            &jvm,
+            "net.minecraft.client.main.Main",
+            &game,
+            Path::new("Synthetic Game"),
+            Path::new("Synthetic Assets"),
+            Path::new("Synthetic Runtime"),
+        )
+        .unwrap();
+
+        let text: Vec<Option<&OsStr>> = tokens
+            .iter()
+            .map(|token| match &token.value {
+                TokenValue::Text(value) => Some(value.as_os_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text[0], Some(OsStr::new("-Xmx1G")), "argv starts with -Xmx");
+        assert_eq!(
+            text[1],
+            Some(OsStr::new("-cp")),
+            "then the classpath option"
+        );
+
+        let main = OsStr::new("net.minecraft.client.main.Main");
+        let positions: Vec<usize> = text
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value == Some(main))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(positions, vec![jvm.len()], "the main class occurs once");
+        let main_position = positions[0];
+        assert!(
+            main_position > jvm.len() - 1,
+            "the main class follows the last JVM option"
+        );
+        let first_game = jvm.len() + 1;
+        assert_eq!(
+            text[first_game],
+            Some(OsStr::new("--gameDir")),
+            "the game arguments follow the main class"
+        );
+        assert!(
+            main_position < first_game,
+            "the main class precedes the first game argument"
+        );
     }
 
     #[test]

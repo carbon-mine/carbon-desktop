@@ -830,13 +830,12 @@ fn names_a_home_directory(root: &Path) -> bool {
 
 /// The policy for one grant root. `requested` is the path as the caller gave it
 /// and `canonical` is the same root after resolution. The canonical path is
-/// what the protected set contains, but the home-shape test also runs on the
-/// requested path: on Fedora Silverblue `/home` is itself a symlink to
-/// `/var/home`, so `/home/alice` canonicalizes to `/var/home/alice` and the
-/// lexical parents would miss it precisely on the host that needs the guard.
-/// Testing the requested path covers any symlinked home parent instead of
-/// hard-coding one distro's target (`/var/home`), which would only move the gap
-/// to the next distribution.
+/// what the protected set contains. The home-shape test runs on both paths so
+/// either spelling is refused: on Fedora Silverblue `/home` is itself a symlink
+/// to `/var/home`, and both `/home/alice` and `/var/home/alice` name the same
+/// account home. Testing the requested path therefore covers any symlinked home
+/// parent, while the conventional parents list also names `/var/home` so the
+/// canonical spelling is refused directly.
 fn canonical_grant_refusal(
     requested: &Path,
     canonical: &Path,
