@@ -2,9 +2,9 @@
 //!
 //! This crate contains metadata-only models and checks. Search transport is
 //! injected through [`SearchTransport`]; the concrete [`HttpSearchTransport`]
-//! is the only type that can perform network I/O, and constructing it sends
-//! nothing. No seam grants download, connection, install, launch or
-//! compatibility authority by itself.
+//! is its only implementation, and [`http::BoundedHttpGet`] is the only type
+//! that can open a socket. Constructing either sends nothing. No seam grants
+//! download, connection, install, launch or compatibility authority by itself.
 //!
 //! Search descriptor construction builds one canonical, fixed-origin Modrinth
 //! `/v2/search` request URL and deterministic facets from bounded, typed input;
@@ -36,8 +36,15 @@
 //! only authority for a host, its per-capability status and its retention
 //! class. A capability is usable only while its grant is
 //! [`sources::SourceStatus::Qualified`].
+//!
+//! [`http`] is the provider-agnostic bounded HTTPS GET core. It owns the only
+//! client that opens a socket and enforces the `https`-only origin, redirect
+//! refusal, connect and total timeouts, the one-mebibyte body cap and typed
+//! `Retry-After` parsing. Provider adapters such as the Modrinth search
+//! transport delegate to it and keep their own fixed request shape.
 
 pub mod community_worlds;
+pub mod http;
 pub mod sources;
 
 mod additional_content;

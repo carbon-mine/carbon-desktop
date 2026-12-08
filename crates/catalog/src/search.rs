@@ -1,4 +1,4 @@
-//! Parse one bounded Modrinth project-search page for mods and mod packs.
+//! Parse one bounded Modrinth project-search page for supported content kinds.
 //!
 //! The parser is discovery only. It accepts already-fetched bytes, preserves the
 //! stable provider project id and bounded display/author fields, and records the
@@ -15,8 +15,10 @@ use carbon_compat::ContentKind;
 use serde::Deserialize;
 use std::{error::Error, fmt};
 
-/// The search-page response cap. A larger body is refused before parsing.
-pub const MAX_SEARCH_RESPONSE_BYTES: usize = 1024 * 1024;
+/// The search-page response cap. This is the same one-mebibyte bound the
+/// transport enforces ([`crate::http::MAX_HTTP_RESPONSE_BYTES`]); a larger body
+/// is refused before parsing.
+pub const MAX_SEARCH_RESPONSE_BYTES: usize = crate::http::MAX_HTTP_RESPONSE_BYTES;
 
 /// The maximum number of hits one search page may carry. A page of 101 is a
 /// named rejection, not a silent truncation.
@@ -35,7 +37,7 @@ pub enum SearchError {
     MalformedResponse,
     /// A hit project id is not an eight-character provider id.
     InvalidProjectId,
-    /// A hit names a project type outside mods and mod packs.
+    /// A hit names a plugin or an unknown provider project type.
     UnsupportedProjectType,
     /// A hit title is empty, overlong or contains unsafe display text.
     InvalidTitle,
@@ -59,7 +61,9 @@ impl fmt::Display for SearchError {
             Self::InvalidProjectId => {
                 "search hit project id must be eight ASCII alphanumeric characters"
             }
-            Self::UnsupportedProjectType => "search hit project type is outside mods and mod packs",
+            Self::UnsupportedProjectType => {
+                "search hit project type is a plugin or unknown provider value"
+            }
             Self::InvalidTitle => {
                 "search hit title is empty, overlong or contains unsafe display text"
             }
@@ -109,8 +113,9 @@ impl SearchHit {
         &self.project_id
     }
 
-    /// The typed content kind. Only [`ContentKind::Mod`] and
-    /// [`ContentKind::Modpack`] reach a parsed page.
+    /// The typed content kind. [`ContentKind::Plugin`] never reaches a parsed
+    /// page; the other five variants are preserved exactly as the provider
+    /// reported them.
     pub fn project_type(&self) -> ContentKind {
         self.project_type
     }
@@ -215,9 +220,8 @@ fn parse_hit(raw: RawHit) -> Result<SearchHit, SearchError> {
     let project_id =
         ProviderProjectId::parse(&raw.project_id).map_err(|_| SearchError::InvalidProjectId)?;
     let project_type = match ContentKind::from_provider_type(&raw.project_type) {
-        Some(ContentKind::Mod) => ContentKind::Mod,
-        Some(ContentKind::Modpack) => ContentKind::Modpack,
-        _ => return Err(SearchError::UnsupportedProjectType),
+        Some(ContentKind::Plugin) | None => return Err(SearchError::UnsupportedProjectType),
+        Some(kind) => kind,
     };
     if !valid_text(&raw.title, MAX_TITLE_BYTES, false) {
         return Err(SearchError::InvalidTitle);
@@ -240,9 +244,9 @@ fn parse_hit(raw: RawHit) -> Result<SearchHit, SearchError> {
 /// Parse one project-search response from bounded bytes.
 ///
 /// The response's `hits`, `offset`, `limit` and `total_hits` fields are
-/// required. Unknown fields are ignored. Only mod and mod-pack rows are
-/// accepted, and more than [`MAX_SEARCH_HITS`] rows or a row count above the
-/// declared limit is refused.
+/// required. Unknown fields are ignored. Every content kind except
+/// [`ContentKind::Plugin`] is accepted, and more than
+/// [`MAX_SEARCH_HITS`] rows or a row count above the declared limit is refused.
 pub fn parse_search_page(bytes: &[u8]) -> Result<SearchPage, SearchError> {
     if bytes.len() > MAX_SEARCH_RESPONSE_BYTES {
         return Err(SearchError::ResponseTooLarge);
@@ -413,15 +417,8 @@ mod tests {
     }
 
     #[test]
-    fn project_types_outside_mods_and_modpacks_are_rejected() {
-        for project_type in [
-            "resourcepack",
-            "shader",
-            "datapack",
-            "plugin",
-            "",
-            "texture",
-        ] {
+    fn plugins_and_unknown_project_types_are_rejected() {
+        for project_type in ["plugin", "", "texture"] {
             let value = page_value(
                 vec![hit_value(PROJECT_ID, project_type, "Synthetic forest")],
                 0,
@@ -433,6 +430,26 @@ mod tests {
                 SearchError::UnsupportedProjectType,
                 "{project_type}"
             );
+        }
+    }
+
+    #[test]
+    fn every_non_plugin_project_type_is_preserved() {
+        for (project_type, expected) in [
+            ("mod", ContentKind::Mod),
+            ("modpack", ContentKind::Modpack),
+            ("resourcepack", ContentKind::ResourcePack),
+            ("shader", ContentKind::ShaderPack),
+            ("datapack", ContentKind::DataPack),
+        ] {
+            let value = page_value(
+                vec![hit_value(PROJECT_ID, project_type, "Synthetic content")],
+                0,
+                10,
+                1,
+            );
+            let parsed = parse_search_page(&encoded(&value)).unwrap();
+            assert_eq!(parsed.hits()[0].project_type(), expected, "{project_type}");
         }
     }
 
