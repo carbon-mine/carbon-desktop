@@ -7,13 +7,23 @@
 //! rebuilt from a command string. Every field is validated here, before a run
 //! is admitted, so a malformed launch is refused instead of repaired.
 //!
-//! This module is a seam, not a spawn: [`LaunchSpec::command`] returns a
+//! This module is a seam, not a spawn: the crate consumes a value once into a
 //! [`std::process::Command`] built from the stored tokens, but this crate does
 //! not start a process until the Windows backend consumes it. The fixture path
 //! remains the only path that currently launches anything.
 //!
 //! Off Windows the value still builds and validates, so planning and adapter
 //! tests can construct and inspect it on every host.
+//!
+//! ## Open contract items for S23-2b
+//!
+//! - Offline plans must not emit empty `--clientId`/`--xuid` tokens. The empty
+//!   token refusal is part of the contract; the planner either omits those
+//!   tokens or supplies explicit placeholder values.
+//! - `TokenClass` is not carried yet: every [`LaunchArg`] is redacted the same
+//!   way, so a consumer cannot yet tell a secret slot from a flag.
+//! - The `PreparedLaunch` refusal taxonomy reference in this module lands with
+//!   the S23-2a documentation PR; until then the codes here are the local copy.
 
 use std::{
     collections::BTreeMap,
@@ -83,6 +93,7 @@ const ABSOLUTE_ENVIRONMENT_KEYS: [&str; 10] = [
 /// `PreparedLaunch` refusal taxonomy; the message is fixed and never
 /// interpolates a path or an OS error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LaunchSpecError {
     /// The argument vector is empty or contains an empty or control-bearing token.
     Token,
@@ -147,7 +158,8 @@ impl LaunchArg {
     }
 
     /// The token exactly as it will be passed to the child.
-    pub fn as_os_str(&self) -> &OsStr {
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
+    pub(crate) fn as_os_str(&self) -> &OsStr {
         &self.0
     }
 }
@@ -216,16 +228,20 @@ impl fmt::Debug for LaunchEnvironment {
 }
 
 /// Enumerated read and write roots for one launch. Every root is canonical,
-/// disjoint from the other side and never the filesystem root. A grant is a
-/// root, not a glob: a root that contains another grant is refused.
+/// disjoint from the other side, never the filesystem root and never the user
+/// home or a platform app-config directory. A grant is a root, not a glob: a
+/// root that contains another grant is refused.
+///
+/// The instance root is not refused here because the seam does not carry the
+/// instance identity; refusing it is an S23-2b gate.
 pub struct LaunchGrants {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
 }
 
 impl LaunchGrants {
-    /// Canonicalize, de-duplicate and make the two sides disjoint. At least one
-    /// root is required on each side.
+    /// Canonicalize and reject duplicate roots, then make the two sides
+    /// disjoint. At least one root is required on each side.
     pub fn new(
         read: impl IntoIterator<Item = PathBuf>,
         write: impl IntoIterator<Item = PathBuf>,
@@ -315,38 +331,51 @@ impl LaunchSpec {
         })
     }
 
-    /// The canonical executable inside the read grants.
-    pub fn executable(&self) -> &Path {
+    /// The canonical executable inside the read grants. Crate-internal
+    /// inspection only; the handoff surface does not expose it.
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
+    pub(crate) fn executable(&self) -> &Path {
         &self.executable
     }
 
-    /// The token vector, in order. The program is not included.
-    pub fn argv(&self) -> &[LaunchArg] {
+    /// The token vector, in order. The program is not included. Crate-internal
+    /// inspection only; the handoff surface does not expose it.
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
+    pub(crate) fn argv(&self) -> &[LaunchArg] {
         &self.argv
     }
 
-    /// The canonical working directory inside the write grants.
-    pub fn working_directory(&self) -> &Path {
+    /// The canonical working directory inside the write grants. Crate-internal
+    /// inspection only; the handoff surface does not expose it.
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
+    pub(crate) fn working_directory(&self) -> &Path {
         &self.working_directory
     }
 
-    /// The closed environment, values included.
-    pub fn environment(&self) -> &LaunchEnvironment {
+    /// The closed environment, values included. Crate-internal inspection
+    /// only; the handoff surface does not expose it.
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
+    pub(crate) fn environment(&self) -> &LaunchEnvironment {
         &self.environment
     }
 
-    /// The scoped read and write roots.
-    pub fn grants(&self) -> &LaunchGrants {
+    /// The scoped read and write roots. Crate-internal inspection only; the
+    /// handoff surface does not expose it.
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
+    pub(crate) fn grants(&self) -> &LaunchGrants {
         &self.grants
     }
 
-    /// Build the command this launch describes.
+    /// Consume the handoff into the command it describes.
     ///
-    /// The program is the validated executable, each [`LaunchArg`] is appended
-    /// as its own argument, and the child starts from a cleared environment
-    /// containing exactly the allowlisted keys. No shell is involved and the
-    /// arguments are never joined into one string.
-    pub fn command(&self) -> Command {
+    /// This value is move-only and single-use: call this once, immediately
+    /// before spawning, and do not retain the resulting [`Command`] for a
+    /// second run. The program is the validated executable, each [`LaunchArg`]
+    /// is appended as its own argument, and the child starts from a cleared
+    /// environment containing exactly the allowlisted keys. No shell is
+    /// involved and the arguments are never joined into one string.
+    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
+    pub(crate) fn into_command(self) -> Command {
         let mut command = Command::new(&self.executable);
         command.args(self.argv.iter().map(LaunchArg::as_os_str));
         command.current_dir(&self.working_directory);
@@ -455,9 +484,13 @@ fn canonical_directory(path: &Path, error: LaunchSpecError) -> Result<PathBuf, L
 fn canonical_grant_roots(
     roots: impl IntoIterator<Item = PathBuf>,
 ) -> Result<Vec<PathBuf>, LaunchSpecError> {
+    let protected = protected_grant_roots();
     let mut canonical = Vec::new();
     for root in roots {
         let root = canonical_directory(&root, LaunchSpecError::Grant)?;
+        if protected.iter().any(|refused| refused == &root) {
+            return Err(LaunchSpecError::Grant);
+        }
         if canonical.iter().any(|existing| existing == &root) {
             return Err(LaunchSpecError::Grant);
         }
@@ -467,6 +500,30 @@ fn canonical_grant_roots(
         return Err(LaunchSpecError::Grant);
     }
     Ok(canonical)
+}
+
+/// The host home and app-config directories a grant must never name. They come
+/// from the environment because the seam does not carry a path service; a
+/// missing or non-existent value cannot be a canonical grant either.
+fn protected_grant_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in [
+        "USERPROFILE",
+        "HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+    ] {
+        if let Some(root) = env::var_os(key).and_then(|value| fs::canonicalize(value).ok()) {
+            roots.push(root);
+        }
+    }
+    if let Some(root) =
+        env::var_os("HOME").and_then(|home| fs::canonicalize(Path::new(&home).join(".config")).ok())
+    {
+        roots.push(root);
+    }
+    roots
 }
 
 fn has_traversal(path: &Path) -> bool {
@@ -567,11 +624,15 @@ mod tests {
             "a token with a shell metacharacter must stay one token"
         );
 
-        let command = spec.command();
-        assert_eq!(command.get_program(), spec.executable().as_os_str());
+        let executable = spec.executable().to_path_buf();
+        let working_directory = spec.working_directory().to_path_buf();
+        let environment_keys: Vec<&'static str> = spec.environment().keys().collect();
+
+        let command = spec.into_command();
+        assert_eq!(command.get_program(), executable.as_os_str());
         assert_eq!(
             command.get_current_dir(),
-            Some(spec.working_directory()),
+            Some(working_directory.as_path()),
             "the child starts in the validated working directory"
         );
         let args: Vec<&OsStr> = command.get_args().collect();
@@ -581,10 +642,13 @@ mod tests {
         assert_eq!(args[2], OsStr::new("a & calc.exe"));
 
         let entries: Vec<_> = command.get_envs().collect();
-        assert_eq!(entries.len(), spec.environment().keys().count());
+        assert_eq!(entries.len(), environment_keys.len());
         for (key, value) in entries {
+            let key = key.to_str().unwrap();
             assert!(
-                spec.environment().get(key.to_str().unwrap()).is_some(),
+                environment_keys
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(key)),
                 "the command sets only allowlisted keys"
             );
             assert!(value.is_some());
@@ -942,6 +1006,29 @@ mod tests {
             LaunchGrants::new([runtime.clone()], [runtime]).unwrap_err(),
             LaunchSpecError::Grant
         );
+    }
+
+    #[test]
+    fn the_user_home_and_app_config_directories_cannot_be_grants() {
+        for key in [
+            "USERPROFILE",
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+        ] {
+            let Some(value) = env::var_os(key) else {
+                continue;
+            };
+            let Ok(root) = fs::canonicalize(value) else {
+                continue;
+            };
+            assert_eq!(
+                canonical_grant_roots([root]),
+                Err(LaunchSpecError::Grant),
+                "{key} must not be a grant root"
+            );
+        }
     }
 
     #[test]
