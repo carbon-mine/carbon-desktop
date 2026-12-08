@@ -117,7 +117,7 @@ pub enum LaunchSpecError {
     /// The executable is a batch, script or legacy launcher a shell would run.
     ShellLauncher,
     /// The Windows executable has no extension, so a `.exe` sibling could be resolved.
-    ExtensionlessExecutable,
+    UnexpectedExecutableExtension,
     /// The working directory is not an absolute, existing, non-linked directory.
     WorkingDirectory,
     /// The environment contains a key or value outside the allowlist.
@@ -135,7 +135,7 @@ impl LaunchSpecError {
             Self::Token => "PREPARED-TOKEN-UNRESOLVED",
             Self::Executable => "PREPARED-EXECUTABLE-UNSAFE",
             Self::ShellLauncher => "PREPARED-EXECUTABLE-SHELL",
-            Self::ExtensionlessExecutable => "PREPARED-EXECUTABLE-EXTENSION",
+            Self::UnexpectedExecutableExtension => "PREPARED-EXECUTABLE-EXTENSION",
             Self::WorkingDirectory => "PREPARED-WORKDIR-UNSAFE",
             Self::Environment => "PREPARED-ENV-REJECTED",
             Self::Grant => "PREPARED-GRANT-REJECTED",
@@ -149,7 +149,7 @@ impl LaunchSpecError {
             Self::Token => "The launch is incomplete.",
             Self::Executable => "The Java runtime is not usable.",
             Self::ShellLauncher => "The Java runtime must be an executable file.",
-            Self::ExtensionlessExecutable => "The Java runtime path is incomplete.",
+            Self::UnexpectedExecutableExtension => "The Java runtime path must be an .exe file.",
             Self::WorkingDirectory => "The game directory is not usable.",
             Self::Environment => "The launch environment is not permitted.",
             Self::Grant => "The launch asked for access it does not have.",
@@ -492,12 +492,12 @@ fn canonical_file(path: &Path) -> Result<PathBuf, LaunchSpecError> {
     // Name-shape checks come after the file check so a directory or a missing
     // path keeps the general executable refusal. Both run before the path is
     // canonicalized, and again after it, because Win32 can normalize a trailing
-    // dot or space onto a batch file and `CreateProcess` can append `.exe` to an
-    // extensionless program.
+    // dot or space onto a batch file and `CreateProcess` appends `.exe` to a
+    // program name that is not already an executable image.
     #[cfg(windows)]
     {
-        if is_extensionless_executable(path) {
-            return Err(LaunchSpecError::ExtensionlessExecutable);
+        if unexpected_executable_extension(path) {
+            return Err(LaunchSpecError::UnexpectedExecutableExtension);
         }
         if windows_shell_launcher_extension(path) {
             return Err(LaunchSpecError::ShellLauncher);
@@ -512,18 +512,23 @@ fn canonical_file(path: &Path) -> Result<PathBuf, LaunchSpecError> {
         if windows_shell_launcher_extension(&canonical) {
             return Err(LaunchSpecError::ShellLauncher);
         }
-        if is_extensionless_executable(&canonical) {
-            return Err(LaunchSpecError::ExtensionlessExecutable);
+        if unexpected_executable_extension(&canonical) {
+            return Err(LaunchSpecError::UnexpectedExecutableExtension);
         }
     }
     Ok(canonical)
 }
 
-/// Windows `CreateProcess` may append `.exe` to an extensionless program, so an
-/// extensionless path can resolve to a sibling that was never validated.
+/// Windows `CreateProcess` appends `.exe` to a name that already has an
+/// unreviewed extension (`java.bak` probes `java.bak.exe`), so only an `.exe`
+/// path names the file that was validated. The Java runtime is always an
+/// executable image in this contract.
 #[cfg(any(windows, test))]
-fn is_extensionless_executable(path: &Path) -> bool {
-    path.extension().is_none()
+fn unexpected_executable_extension(path: &Path) -> bool {
+    !path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
 }
 
 /// Windows `Command` can route a batch or script launcher through a command
@@ -804,7 +809,7 @@ mod tests {
             "PREPARED-EXECUTABLE-SHELL"
         );
         assert_eq!(
-            LaunchSpecError::ExtensionlessExecutable.code(),
+            LaunchSpecError::UnexpectedExecutableExtension.code(),
             "PREPARED-EXECUTABLE-EXTENSION"
         );
         assert_eq!(
@@ -916,14 +921,16 @@ mod tests {
     }
 
     #[test]
-    fn extensionless_executables_are_detected() {
-        assert!(is_extensionless_executable(Path::new("java")));
-        assert!(!is_extensionless_executable(Path::new("java.exe")));
+    fn unexpected_executable_extensions_are_detected() {
+        assert!(unexpected_executable_extension(Path::new("java")));
+        assert!(unexpected_executable_extension(Path::new("java.bak")));
+        assert!(!unexpected_executable_extension(Path::new("java.exe")));
+        assert!(!unexpected_executable_extension(Path::new("java.EXE")));
     }
 
     #[cfg(windows)]
     #[test]
-    fn windows_refuses_shell_and_extensionless_launchers() {
+    fn windows_refuses_shell_and_unexpected_launchers() {
         let root = fixture();
         let bin = root.path().join("runtime").join("bin");
         let build = |name: &str| {
@@ -947,7 +954,10 @@ mod tests {
         assert_eq!(build("java.com"), LaunchSpecError::ShellLauncher);
 
         fs::write(bin.join("java"), b"fixture").unwrap();
-        assert_eq!(build("java"), LaunchSpecError::ExtensionlessExecutable);
+        assert_eq!(
+            build("java"),
+            LaunchSpecError::UnexpectedExecutableExtension
+        );
 
         assert!(LaunchSpec::new(
             bin.join("java.exe"),
