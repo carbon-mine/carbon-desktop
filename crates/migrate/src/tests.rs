@@ -1,7 +1,7 @@
 use crate::source::{
-    case_collision_groups, discover, scan_bounded, CaseCollision, CategoryCounts, DiscoveryError,
-    GameDirectory, LauncherShape, SourceComponent, SourceSettings, WindowSize,
-    MAX_COMPONENT_FIELD_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_METADATA_BYTES,
+    case_collision_groups, collect_bounded_names, discover, scan_bounded, CaseCollision,
+    CategoryCounts, DiscoveryError, GameDirectory, LauncherShape, SourceComponent, SourceSettings,
+    WindowSize, MAX_COMPONENT_FIELD_BYTES, MAX_DISPLAY_NAME_BYTES, MAX_METADATA_BYTES,
 };
 use std::{
     collections::hash_map::DefaultHasher,
@@ -33,6 +33,18 @@ const PACK: &str = r#"{
   ]
 }"#;
 
+const QUOTED_CONFIG: &str = "[General]
+ConfigVersion=1.2
+InstanceType=OneSix
+name=\"Forest, Test\"
+iconKey=default
+OverrideMemory=true
+MaxMemAlloc=4096
+OverrideWindow=true
+MinecraftWinWidth=1280
+MinecraftWinHeight=720
+JoinServerOnLaunchAddress=play.example.test";
+
 const EXPECTED_CATEGORIES: CategoryCounts = CategoryCounts {
     mods: 2,
     config: 2,
@@ -56,6 +68,10 @@ fn discovers_the_prism_layout() {
     assert_eq!(instance.version, "1.20.1");
     assert_eq!(instance.components, expected_components());
     assert_eq!(instance.categories, EXPECTED_CATEGORIES);
+    assert_eq!(
+        instance.mod_files,
+        vec!["mods/fabric.jar".to_owned(), "mods/other.jar".to_owned()]
+    );
     assert_eq!(
         instance.settings,
         SourceSettings {
@@ -86,6 +102,48 @@ fn discovers_the_multimc_layout_with_identical_content() {
     assert_eq!(prism.components, multimc.components);
     assert_eq!(prism.categories, multimc.categories);
     assert_eq!(prism.settings, multimc.settings);
+}
+
+#[test]
+fn decodes_a_quoted_instance_name() {
+    let root = fixture("minecraft");
+    fs::write(root.path().join("instance.cfg"), QUOTED_CONFIG).unwrap();
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(instance.display_name, "Forest, Test");
+}
+
+#[test]
+fn decodes_escaped_characters_in_a_quoted_instance_name() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        config_with("name", r#""Forest \"The\" Test""#),
+    )
+    .unwrap();
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(instance.display_name, r#"Forest "The" Test"#);
+}
+
+#[test]
+fn refuses_an_unclosed_quoted_setting() {
+    let root = fixture("minecraft");
+    fs::write(
+        root.path().join("instance.cfg"),
+        config_with("name", r#""Forest Test"#),
+    )
+    .unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::MetadataInvalid {
+            file: "instance.cfg",
+            reason: "a quoted value is not closed",
+        })
+    );
 }
 
 #[test]
@@ -576,6 +634,94 @@ fn refuses_a_scan_over_the_entry_limit_while_enumerating() {
     assert_eq!(
         scan_bounded(&game, 5, 100),
         Err(DiscoveryError::ScanLimitExceeded)
+    );
+}
+
+#[test]
+fn bounds_the_bounded_collection_at_the_limit() {
+    let mut pulled = 0usize;
+    let entries = std::iter::from_fn(|| {
+        pulled += 1;
+        (pulled <= 20).then_some(Ok::<usize, DiscoveryError>(pulled))
+    });
+
+    let collected: Result<Vec<usize>, DiscoveryError> = collect_bounded_names(entries, 5);
+
+    assert_eq!(collected, Err(DiscoveryError::ScanLimitExceeded));
+    assert_eq!(
+        pulled, 6,
+        "the collection must stop at the first entry past the limit"
+    );
+}
+
+#[test]
+fn accepts_a_bounded_collection_of_exactly_the_limit() {
+    let entries = (1..=5).map(Ok::<usize, DiscoveryError>);
+
+    let collected = collect_bounded_names(entries, 5).unwrap();
+
+    assert_eq!(collected, vec![1, 2, 3, 4, 5]);
+}
+
+#[cfg(unix)]
+#[test]
+fn retains_mod_names_the_destination_validator_refuses() {
+    let root = fixture("minecraft");
+    write(root.path(), "minecraft/mods/bad?.jar", "x");
+
+    let instance = discover(root.path()).unwrap();
+
+    assert_eq!(
+        instance.mod_files,
+        vec![
+            "mods/bad?.jar".to_owned(),
+            "mods/fabric.jar".to_owned(),
+            "mods/other.jar".to_owned(),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_names_that_differ_in_an_invalid_byte_distinct() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let names = vec![
+        OsString::from_vec(vec![0xFF, b'.', b'j', b'a', b'r']),
+        OsString::from_vec(vec![0xFE, b'.', b'j', b'a', b'r']),
+        OsString::from_vec(vec![0xFF, b'.', b'J', b'A', b'R']),
+    ];
+
+    let collisions = case_collision_groups(Path::new("game"), Path::new("game/mods"), &names);
+
+    // The name holding 0xFE differs from the 0xFF name only in the invalid
+    // byte, so a lossy key would group all three; the lossless key keeps it
+    // apart while the two 0xFF names still group by letter case.
+    assert_eq!(
+        collisions,
+        vec![CaseCollision {
+            paths: vec!["mods/\\xFF.jar".to_owned(), "mods/\\xFF.JAR".to_owned()],
+        }]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn renders_invalid_utf8_bytes_in_refusal_paths() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let root = fixture("minecraft");
+    let socket = root
+        .path()
+        .join("minecraft/mods")
+        .join(OsStr::from_bytes(&[0xFE]));
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    assert_eq!(
+        discover(root.path()),
+        Err(DiscoveryError::UnsupportedEntry {
+            path: "mods/\\xFE".to_owned(),
+        })
     );
 }
 

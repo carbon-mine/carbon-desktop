@@ -172,6 +172,13 @@ pub struct SourceInstance {
     pub game_directory: GameDirectory,
     /// Mapped content found in the game directory.
     pub categories: CategoryCounts,
+    /// Every regular file under `mods`, as rendered relative paths in sorted
+    /// order.
+    ///
+    /// The pure preview checks these names against the destination path rules,
+    /// so it can list a refused mod by name and reconcile `categories.mods`
+    /// with what publication accepts without reopening the source.
+    pub mod_files: Vec<String>,
     /// Sibling entries that differ only by letter case.
     ///
     /// Recorded during the scan so the pure preview can list the collisions the
@@ -524,8 +531,8 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
     }
 
     let (game_directory, game_path) = resolve_game_directory(root)?;
-    let (categories, options_file, case_collisions) = scan(&game_path)?;
-    settings.options_file = options_file;
+    let scanned = scan(&game_path)?;
+    settings.options_file = scanned.options_file;
 
     Ok(SourceInstance {
         shape: shape(game_directory),
@@ -533,8 +540,9 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
         version,
         components,
         game_directory,
-        categories,
-        case_collisions,
+        categories: scanned.categories,
+        mod_files: scanned.mod_files,
+        case_collisions: scanned.case_collisions,
         settings,
     })
 }
@@ -672,11 +680,90 @@ fn parse_instance_config(bytes: &[u8]) -> Result<BTreeMap<String, String>, Disco
         if key.is_empty() {
             return Err(invalid("a key is empty"));
         }
-        if values.insert(key.to_owned(), value.to_owned()).is_some() {
+        let value = decode_ini_value(value).map_err(invalid)?;
+        if values.insert(key.to_owned(), value).is_some() {
             return Err(invalid("a key is declared more than once"));
         }
     }
     Ok(values)
+}
+
+/// Decode the string representation `QSettings` writes into `instance.cfg`.
+///
+/// Prism writes the file through Qt's `QSettings` INI backend, which quotes a
+/// value containing `,`, `;`, `=` or surrounding spaces and escapes quotes,
+/// backslashes and control characters. A plain value is kept exactly as
+/// written, including its surrounding whitespace, because the preview owns
+/// trimming. An escape that cannot be decoded is refused rather than repaired.
+fn decode_ini_value(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim_start_matches([' ', '\t']);
+    if !trimmed.starts_with('"') && !trimmed.contains('\\') {
+        return Ok(raw.to_owned());
+    }
+
+    let mut decoded = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '\\' => {
+                let escape = chars.next().ok_or("a value ends in an escape")?;
+                match escape {
+                    'a' => decoded.push('\u{7}'),
+                    'b' => decoded.push('\u{8}'),
+                    'f' => decoded.push('\u{c}'),
+                    'n' => decoded.push('\n'),
+                    'r' => decoded.push('\r'),
+                    't' => decoded.push('\t'),
+                    'v' => decoded.push('\u{b}'),
+                    '"' => decoded.push('"'),
+                    '?' => decoded.push('?'),
+                    '\'' => decoded.push('\''),
+                    '\\' => decoded.push('\\'),
+                    'x' => {
+                        let mut value = 0u32;
+                        let mut digits = 0;
+                        while let Some(digit) = chars.peek().and_then(|next| next.to_digit(16)) {
+                            chars.next();
+                            value = value
+                                .checked_mul(16)
+                                .and_then(|value| value.checked_add(digit))
+                                .ok_or("a hex escape is too large")?;
+                            digits += 1;
+                        }
+                        if digits == 0 {
+                            return Err("a hex escape has no digits");
+                        }
+                        decoded
+                            .push(char::from_u32(value).ok_or("a hex escape is not a character")?);
+                    }
+                    '0'..='7' => {
+                        let mut value = escape.to_digit(8).expect("octal digit");
+                        for _ in 0..2 {
+                            match chars.peek().and_then(|next| next.to_digit(8)) {
+                                Some(digit) => {
+                                    chars.next();
+                                    value = value.wrapping_mul(8).wrapping_add(digit);
+                                }
+                                None => break,
+                            }
+                        }
+                        decoded.push(
+                            char::from_u32(value).ok_or("an octal escape is not a character")?,
+                        );
+                    }
+                    '\n' | '\r' => {}
+                    _ => return Err("a value holds an unknown escape"),
+                }
+            }
+            _ => decoded.push(ch),
+        }
+    }
+    if quoted {
+        return Err("a quoted value is not closed");
+    }
+    Ok(decoded)
 }
 
 fn source_settings(values: &BTreeMap<String, String>) -> Result<SourceSettings, DiscoveryError> {
@@ -813,8 +900,40 @@ fn inspect_game_directory(
     }
 }
 
-fn scan(game: &Path) -> Result<(CategoryCounts, bool, Vec<CaseCollision>), DiscoveryError> {
+fn scan(game: &Path) -> Result<Scanned, DiscoveryError> {
     scan_bounded(game, MAX_SCAN_ENTRIES, MAX_WORLDS)
+}
+
+/// Everything one bounded walk of the game directory records.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Scanned {
+    /// Mapped content found in the game directory.
+    pub(crate) categories: CategoryCounts,
+    /// Whether a regular `options.txt` is present.
+    pub(crate) options_file: bool,
+    /// Sibling entries that differ only by letter case.
+    pub(crate) case_collisions: Vec<CaseCollision>,
+    /// Regular files under `mods`, as rendered relative paths in sorted order.
+    pub(crate) mod_files: Vec<String>,
+}
+
+/// Collect at most `limit` entries, refusing as soon as one more is pulled.
+///
+/// The cap is applied while pulling, so a hostile listing is never fully
+/// collected or sorted before the refusal. Exactly one entry past the limit is
+/// inspected, which is how the overflow is detected.
+pub(crate) fn collect_bounded_names<T>(
+    entries: impl IntoIterator<Item = Result<T, DiscoveryError>>,
+    limit: usize,
+) -> Result<Vec<T>, DiscoveryError> {
+    let mut names = Vec::new();
+    for entry in entries {
+        if names.len() == limit {
+            return Err(DiscoveryError::ScanLimitExceeded);
+        }
+        names.push(entry?);
+    }
+    Ok(names)
 }
 
 /// Bounded traversal shared with the tests, which exercise the limits without
@@ -823,10 +942,11 @@ pub(crate) fn scan_bounded(
     game: &Path,
     max_entries: usize,
     max_worlds: usize,
-) -> Result<(CategoryCounts, bool, Vec<CaseCollision>), DiscoveryError> {
+) -> Result<Scanned, DiscoveryError> {
     let mut counts = CategoryCounts::default();
     let mut options_file = false;
     let mut case_collisions = Vec::new();
+    let mut mod_files = Vec::new();
     let mut visited = 0usize;
     let mut stack = vec![game.to_path_buf()];
 
@@ -851,7 +971,6 @@ pub(crate) fn scan_bounded(
 
         // Apply the entry cap while enumerating, so a hostile directory is never
         // fully materialised or sorted before the bound fires.
-        let mut names = Vec::new();
         let listing = fs::read_dir(&directory).map_err(|_| DiscoveryError::UnreadableEntry {
             path: relative(game, &directory),
         })?;
@@ -869,16 +988,18 @@ pub(crate) fn scan_bounded(
                 path: relative(game, &directory),
             });
         }
-        for entry in listing {
-            let entry = entry.map_err(|_| DiscoveryError::UnreadableEntry {
-                path: relative(game, &directory),
-            })?;
-            visited += 1;
-            if visited > max_entries {
-                return Err(DiscoveryError::ScanLimitExceeded);
-            }
-            names.push(entry.file_name());
-        }
+        let directory_path = relative(game, &directory);
+        let mut names = collect_bounded_names(
+            listing.map(|entry| {
+                entry
+                    .map(|entry| entry.file_name())
+                    .map_err(|_| DiscoveryError::UnreadableEntry {
+                        path: directory_path.clone(),
+                    })
+            }),
+            max_entries.saturating_sub(visited),
+        )?;
+        visited += names.len();
         names.sort();
         case_collisions.extend(case_collision_groups(game, &directory, &names));
 
@@ -924,6 +1045,7 @@ pub(crate) fn scan_bounded(
             if let Some(first) = first {
                 if first == OsStr::new("mods") {
                     counts.mods += 1;
+                    mod_files.push(relative);
                 } else if first == OsStr::new("config") {
                     counts.config += 1;
                 } else if first == OsStr::new("defaultconfigs") {
@@ -943,7 +1065,13 @@ pub(crate) fn scan_bounded(
         }
     }
 
-    Ok((counts, options_file, case_collisions))
+    mod_files.sort();
+    Ok(Scanned {
+        categories: counts,
+        options_file,
+        case_collisions,
+        mod_files,
+    })
 }
 
 /// Group sibling names that collide when compared case-insensitively.
@@ -952,10 +1080,10 @@ pub(crate) fn case_collision_groups(
     directory: &Path,
     names: &[OsString],
 ) -> Vec<CaseCollision> {
-    let mut folded: BTreeMap<String, Vec<&OsStr>> = BTreeMap::new();
+    let mut folded: BTreeMap<Vec<u8>, Vec<&OsStr>> = BTreeMap::new();
     for name in names {
         folded
-            .entry(name.to_string_lossy().to_lowercase())
+            .entry(collision_key(name.as_os_str()))
             .or_default()
             .push(name.as_os_str());
     }
@@ -971,6 +1099,32 @@ pub(crate) fn case_collision_groups(
         }
     }
     collisions
+}
+
+/// A lossless, case-folded key for one sibling name.
+///
+/// A name that is valid UTF-8 is folded with `str::to_lowercase`, so `A.jar`
+/// and `a.jar` stay in one group. A name that is not valid UTF-8 is keyed by
+/// its native encoded bytes with a distinct prefix and ASCII-only folding, so
+/// two names differing only in an unrepresentable byte are never collapsed into
+/// one U+FFFD key. The prefix keeps the two key spaces disjoint.
+fn collision_key(name: &OsStr) -> Vec<u8> {
+    let mut key = Vec::with_capacity(name.len() + 1);
+    match name.to_str() {
+        Some(text) => {
+            key.push(0);
+            key.extend_from_slice(text.to_lowercase().as_bytes());
+        }
+        None => {
+            key.push(1);
+            key.extend(
+                name.as_encoded_bytes()
+                    .iter()
+                    .map(|byte| byte.to_ascii_lowercase()),
+            );
+        }
+    }
+    key
 }
 
 /// The first component of a relative path, when it is an ordinary name.
@@ -989,20 +1143,52 @@ fn mapped_directory(name: &OsStr) -> bool {
 
 #[cfg(windows)]
 fn relative(base: &Path, path: &Path) -> String {
-    let render = |suffix: &Path| suffix.to_string_lossy().replace('\\', "/");
-    path.strip_prefix(base)
-        .map(render)
-        .unwrap_or_else(|_| render(path))
+    let suffix = path.strip_prefix(base).unwrap_or(path);
+    // Windows names are UTF-16; the encoded form is WTF-8 with `\` separators.
+    // Rewrite the separator byte before rendering so an escape we add cannot be
+    // confused with a separator.
+    let bytes = suffix
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+        .collect::<Vec<_>>();
+    escape_invalid_utf8(&bytes)
 }
 
 #[cfg(not(windows))]
 fn relative(base: &Path, path: &Path) -> String {
     // Native separators are already `/`; do not rewrite a literal backslash
     // inside a single Unix component, which is a legal file name.
-    path.strip_prefix(base)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned()
+    let suffix = path.strip_prefix(base).unwrap_or(path);
+    escape_invalid_utf8(suffix.as_os_str().as_encoded_bytes())
+}
+
+/// Render native path bytes without collapsing distinct names together.
+///
+/// Valid UTF-8 is copied verbatim. Every byte of an invalid sequence is rendered
+/// as `\xNN`, so two names that differ only in an unrepresentable byte produce
+/// different text instead of one U+FFFD spelling.
+fn escape_invalid_utf8(bytes: &[u8]) -> String {
+    let mut rendered = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                rendered.push_str(valid);
+                return rendered;
+            }
+            Err(error) => {
+                let (valid, invalid) = rest.split_at(error.valid_up_to());
+                rendered.push_str(std::str::from_utf8(valid).expect("valid UTF-8 prefix"));
+                let length = error.error_len().unwrap_or(invalid.len());
+                for byte in &invalid[..length] {
+                    rendered.push_str(&format!("\\x{byte:02X}"));
+                }
+                rest = &invalid[length..];
+            }
+        }
+    }
 }
 
 /// Whether a metadata record is a link or Windows reparse point.
