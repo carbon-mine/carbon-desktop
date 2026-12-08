@@ -443,16 +443,74 @@ pub enum NetworkBoundaryReport {
     Unverified,
 }
 
-/// The admissable shape of a run. Deliberately carries no executable, path or
-/// command: the activated installation decides those, not this request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The roots a composer asks the runner to authorize for one launch.
+///
+/// These are requested roots, not the authorized set: admission intersects
+/// them with the installation grant and the live private-save and network
+/// observations. Paths are redacted from [`fmt::Debug`]; only the category
+/// counts are printable.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequestedGrants {
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+}
+
+impl RequestedGrants {
+    pub fn new(
+        read: impl IntoIterator<Item = PathBuf>,
+        write: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        Self {
+            read: read.into_iter().collect(),
+            write: write.into_iter().collect(),
+        }
+    }
+
+    /// No roots requested; used by the fixture backend until the native runner
+    /// consumes the set.
+    pub fn empty() -> Self {
+        Self::new([], [])
+    }
+
+    pub fn read(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    pub fn write(&self) -> &[PathBuf] {
+        &self.write
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty() && self.write.is_empty()
+    }
+}
+
+impl std::fmt::Debug for RequestedGrants {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RequestedGrants")
+            .field("read", &self.read.len())
+            .field("write", &self.write.len())
+            .finish()
+    }
+}
+
+/// The admissable shape of a run. Deliberately carries no executable or
+/// command: the activated installation decides those, not this request. The
+/// requested roots let the runner intersect what the launch needs with what
+/// admission authorized instead of re-deriving the set from the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub java_major: u16,
+    pub requested_grants: RequestedGrants,
 }
 
 impl LaunchRequest {
-    pub fn new(java_major: u16) -> Self {
-        Self { java_major }
+    pub fn new(java_major: u16, requested_grants: RequestedGrants) -> Self {
+        Self {
+            java_major,
+            requested_grants,
+        }
     }
 }
 

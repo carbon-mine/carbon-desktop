@@ -11,11 +11,18 @@
 use carbon_account::desktop::Accounts;
 use carbon_account::play::{Installation, LaunchAuthority, PlayBlocker, PlayMode};
 use carbon_profiles::Profile;
-use carbon_session::{LaunchRequest, NetworkBoundaryReport, RunHandle, SessionError};
-use carbon_vanilla::launch::{plan_launch, AccountReference, LaunchMode, LaunchPlan, PlanError};
+use carbon_session::{
+    LaunchArg, LaunchEnvironment, LaunchGrants, LaunchRequest, LaunchSpec, LaunchSpecError,
+    NetworkBoundaryReport, RequestedGrants, RunHandle, SessionError,
+};
+use carbon_vanilla::launch::{
+    plan_launch, AccountReference, GameArgument, IdentitySlot, JvmArgument, LaunchMode, LaunchPlan,
+    PlanError,
+};
 use carbon_vanilla::{InstanceBinding, PreparedInstanceView};
+use std::ffi::OsString;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Failure to compose one launch. Each variant preserves its origin vocabulary.
@@ -27,6 +34,8 @@ pub enum PlayError {
     Plan(PlanError),
     /// The verified Java lease could not be acquired.
     Runtime(carbon_runtime::RuntimeError),
+    /// The realized handoff failed its own validation.
+    Spec(LaunchSpecError),
     /// Reservation preparation, cancellation or spawn failure.
     Session(SessionError),
 }
@@ -37,6 +46,7 @@ impl fmt::Display for PlayError {
             Self::Denied(blocker) => fmt::Display::fmt(blocker, f),
             Self::Plan(error) => fmt::Display::fmt(error, f),
             Self::Runtime(error) => fmt::Display::fmt(error, f),
+            Self::Spec(error) => fmt::Display::fmt(error, f),
             Self::Session(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -209,7 +219,10 @@ impl LocalLease {
             Self::Native { view, runtime } => {
                 let plan =
                     plan_launch(profile, view, runtime, mode, account).map_err(PlayError::Plan)?;
-                Ok(PlannedLaunch::Native(Box::new(plan)))
+                Ok(PlannedLaunch::Native {
+                    plan: Box::new(plan),
+                    view,
+                })
             }
             #[cfg(test)]
             Self::Fixture(fixture) => {
@@ -235,7 +248,12 @@ impl LocalLease {
 /// One verified plan. It borrows the leases it was built from, like
 /// [`LaunchPlan`], so the composer cannot recheck against released inputs.
 enum PlannedLaunch<'a> {
-    Native(Box<LaunchPlan<'a>>),
+    Native {
+        plan: Box<LaunchPlan<'a>>,
+        // The plan does not expose the game directory, but the verified view
+        // does. Keep the same borrow alive instead of re-deriving paths later.
+        view: &'a PreparedInstanceView,
+    },
     #[cfg(test)]
     Fixture(FixturePlan),
 }
@@ -243,7 +261,7 @@ enum PlannedLaunch<'a> {
 impl PlannedLaunch<'_> {
     fn instance(&self) -> Uuid {
         match self {
-            Self::Native(plan) => plan.instance(),
+            Self::Native { plan, .. } => plan.instance(),
             #[cfg(test)]
             Self::Fixture(plan) => plan.instance,
         }
@@ -251,7 +269,7 @@ impl PlannedLaunch<'_> {
 
     fn account(&self) -> AccountReference {
         match self {
-            Self::Native(plan) => plan.account(),
+            Self::Native { plan, .. } => plan.account(),
             #[cfg(test)]
             Self::Fixture(plan) => plan.account,
         }
@@ -264,11 +282,328 @@ impl PlannedLaunch<'_> {
         account: AccountReference,
     ) -> Result<(), PlanError> {
         match self {
-            Self::Native(plan) => plan.recheck(profile, activation_digest, account),
+            Self::Native { plan, .. } => plan.recheck(profile, activation_digest, account),
             #[cfg(test)]
             Self::Fixture(plan) => plan.recheck(),
         }
     }
+
+    /// Realize exactly once, after the recheck and inside the admission
+    /// closure, then hand only the requested roots across the session seam.
+    fn admit(&self, java_major: u16) -> Result<LaunchRequest, PlayError> {
+        match self {
+            Self::Native { plan, view } => {
+                let command = realize(plan, view, java_major)?;
+                let request = LaunchRequest::new(java_major, command.requested_grants());
+                // Consume the handoff into the validated S22-1 spec now, in the
+                // same closure, so no second argument builder can run later.
+                command.into_spec().map_err(PlayError::Spec)?;
+                Ok(request)
+            }
+            #[cfg(test)]
+            Self::Fixture(_) => Ok(LaunchRequest::new(java_major, RequestedGrants::empty())),
+        }
+    }
+}
+
+/// What a realized token names. It is a redaction label, never a resolver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TokenClass {
+    Plain,
+    Path,
+    Secret,
+}
+
+/// One realized argv element. The value is moved to the child as one argument.
+struct LaunchToken {
+    value: TokenValue,
+    class: TokenClass,
+}
+
+enum TokenValue {
+    Text(OsString),
+    Path(PathBuf),
+    Secret(LaunchSecret),
+}
+
+/// An identity slot, never a credential. There is no constructor that takes a
+/// resolved value.
+struct LaunchSecret {
+    slot: IdentitySlot,
+}
+
+impl LaunchSecret {
+    fn label(&self) -> &'static str {
+        match self.slot {
+            IdentitySlot::PlayerName => "PlayerName",
+            IdentitySlot::PlayerUuid => "PlayerUuid",
+            IdentitySlot::SessionAccess => "SessionAccess",
+            IdentitySlot::ClientId => "ClientId",
+            IdentitySlot::XboxUserId => "XboxUserId",
+        }
+    }
+}
+
+/// Digests and non-secret revisions bound to this realization.
+struct LaunchBinding {
+    instance: Uuid,
+    activation: [u8; 32],
+    mode: LaunchMode,
+    runtime_major: u16,
+    runtime_sha256: String,
+}
+
+impl fmt::Debug for LaunchBinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LaunchBinding")
+            .field("instance", &self.instance)
+            .field("activation", &format_args!("{:02x?}", self.activation))
+            .field("mode", &self.mode)
+            .field("runtime_major", &self.runtime_major)
+            .field("runtime_sha256", &self.runtime_sha256)
+            .finish()
+    }
+}
+
+/// A launch realized exactly once inside the admission closure. It is
+/// move-only: [`Self::into_spec`] consumes it into the S22-1 handoff.
+struct LaunchCommand {
+    executable: PathBuf,
+    argv: Vec<LaunchToken>,
+    working_directory: PathBuf,
+    environment: LaunchEnvironment,
+    requested_grants: RequestedGrants,
+    binding: LaunchBinding,
+}
+
+impl LaunchCommand {
+    fn requested_grants(&self) -> RequestedGrants {
+        self.requested_grants.clone()
+    }
+
+    /// Consume the realized command into the validated session spec. Tokens
+    /// are translated once, in order, and never joined into a command string.
+    fn into_spec(self) -> Result<LaunchSpec, LaunchSpecError> {
+        let mut argv = Vec::with_capacity(self.argv.len());
+        for token in self.argv {
+            argv.push(token.into_arg()?);
+        }
+        let grants = LaunchGrants::new(
+            self.requested_grants.read().iter().cloned(),
+            self.requested_grants.write().iter().cloned(),
+        )?;
+        LaunchSpec::new(
+            self.executable,
+            argv,
+            self.working_directory,
+            self.environment,
+            grants,
+        )
+    }
+}
+
+impl LaunchToken {
+    fn plain(value: impl Into<OsString>) -> Self {
+        Self {
+            value: TokenValue::Text(value.into()),
+            class: TokenClass::Plain,
+        }
+    }
+
+    fn path(value: PathBuf) -> Self {
+        Self {
+            value: TokenValue::Path(value),
+            class: TokenClass::Path,
+        }
+    }
+
+    fn secret(slot: IdentitySlot) -> Self {
+        Self {
+            value: TokenValue::Secret(LaunchSecret { slot }),
+            class: TokenClass::Secret,
+        }
+    }
+
+    fn into_arg(self) -> Result<LaunchArg, LaunchSpecError> {
+        match self.value {
+            TokenValue::Text(value) => LaunchArg::new(value),
+            TokenValue::Path(value) => LaunchArg::path(value.into_os_string()),
+            TokenValue::Secret(secret) => LaunchArg::secret(secret.label()),
+        }
+    }
+}
+
+impl fmt::Debug for LaunchToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LaunchToken")
+            .field("class", &self.class)
+            .finish()
+    }
+}
+
+impl fmt::Debug for LaunchCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let classes: Vec<TokenClass> = self.argv.iter().map(|token| token.class).collect();
+        formatter
+            .debug_struct("LaunchCommand")
+            .field("executable", &"<redacted>")
+            .field("argv", &classes)
+            .field("working_directory", &"<redacted>")
+            .field("environment", &self.environment)
+            .field("requested_grants", &self.requested_grants)
+            .field("binding", &self.binding)
+            .finish()
+    }
+}
+
+/// Build the token vector from the resolved plan, never from text. Paths are
+/// taken from the verified view or the leased runtime; an unresolved native
+/// extraction refuses the build rather than becoming a placeholder.
+fn tokenize(
+    jvm: &[JvmArgument],
+    game: &[GameArgument],
+    game_dir: &Path,
+    assets_dir: &Path,
+    runtime_root: &Path,
+) -> Result<Vec<LaunchToken>, PlayError> {
+    let mut argv = Vec::with_capacity(jvm.len() + game.len());
+    for argument in jvm {
+        match argument {
+            JvmArgument::Value(value) => argv.push(LaunchToken::plain(value.clone())),
+            JvmArgument::ReadOnlyNativeSearch { subdirectory } => {
+                let native_root = subdirectory.map_or_else(
+                    || runtime_root.to_path_buf(),
+                    |subdirectory| runtime_root.join(subdirectory),
+                );
+                let mut value = OsString::from("-Djava.library.path=");
+                value.push(native_root.into_os_string());
+                argv.push(LaunchToken::path(PathBuf::from(value)));
+            }
+            JvmArgument::UnresolvedNativeExtraction { .. } => {
+                return Err(PlayError::Plan(PlanError::UnsupportedArgument));
+            }
+        }
+    }
+    for argument in game {
+        match argument {
+            GameArgument::Value(value) => argv.push(LaunchToken::plain(value.clone())),
+            GameArgument::GameDirectory => argv.push(LaunchToken::path(game_dir.to_path_buf())),
+            GameArgument::AssetsDirectory => argv.push(LaunchToken::path(assets_dir.to_path_buf())),
+            GameArgument::Identity(slot) => argv.push(LaunchToken::secret(*slot)),
+        }
+    }
+    Ok(argv)
+}
+
+/// Lay the realized argv out in the order the JVM expects: every JVM option,
+/// then exactly one main-class token, then the game arguments. A main class
+/// placed first would turn the options into application arguments.
+fn realize_argv(
+    jvm: &[JvmArgument],
+    main_class: &str,
+    game: &[GameArgument],
+    game_dir: &Path,
+    assets_dir: &Path,
+    runtime_root: &Path,
+) -> Result<Vec<LaunchToken>, PlayError> {
+    let mut argv = tokenize(jvm, &[], game_dir, assets_dir, runtime_root)?;
+    argv.push(LaunchToken::plain(main_class));
+    argv.extend(tokenize(&[], game, game_dir, assets_dir, runtime_root)?);
+    Ok(argv)
+}
+
+fn runtime_root(executable: &Path) -> Result<PathBuf, PlayError> {
+    executable
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or(PlayError::Plan(PlanError::MissingMaterial))
+}
+
+fn requested_grants(
+    view: &PreparedInstanceView,
+    runtime_root: &Path,
+) -> Result<RequestedGrants, PlayError> {
+    let paths = view.paths();
+    let version = paths
+        .version_metadata()
+        .parent()
+        .ok_or(PlayError::Plan(PlanError::MissingMaterial))?;
+    Ok(RequestedGrants::new(
+        [
+            runtime_root.to_path_buf(),
+            version.to_path_buf(),
+            paths.libraries_dir().to_path_buf(),
+            paths.assets_dir().to_path_buf(),
+        ],
+        [paths.game_dir().to_path_buf()],
+    ))
+}
+
+/// Build the closed environment from host OS facts and the leased runtime. A
+/// per-run profile and scratch directory are not created in this slice, so
+/// those keys are omitted rather than pointed at the real profile.
+fn launch_environment(runtime_root: &Path) -> Result<LaunchEnvironment, LaunchSpecError> {
+    let mut variables: Vec<(&'static str, OsString)> = Vec::new();
+    for key in [
+        "SystemRoot",
+        "windir",
+        "SystemDrive",
+        "ComSpec",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            variables.push((key, value));
+        }
+    }
+    variables.push(("JAVA_HOME", runtime_root.as_os_str().to_os_string()));
+    let mut path = runtime_root.join("bin").into_os_string();
+    if cfg!(windows) {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            path.push(";");
+            path.push(system_root);
+            path.push("\\System32");
+        }
+    }
+    variables.push(("PATH", path));
+    LaunchEnvironment::new(variables)
+}
+
+/// Realize one launch from the verified plan and view. Called only inside the
+/// account admission closure, after the plan's recheck has passed.
+fn realize(
+    plan: &LaunchPlan<'_>,
+    view: &PreparedInstanceView,
+    runtime_major: u16,
+) -> Result<LaunchCommand, PlayError> {
+    let executable = plan.executable().to_path_buf();
+    let runtime_root = runtime_root(&executable)?;
+    let argv = realize_argv(
+        plan.jvm_arguments(),
+        plan.main_class(),
+        plan.game_arguments(),
+        view.paths().game_dir(),
+        view.paths().assets_dir(),
+        &runtime_root,
+    )?;
+    let binding = plan.binding();
+    Ok(LaunchCommand {
+        executable,
+        argv,
+        working_directory: view.paths().game_dir().to_path_buf(),
+        environment: launch_environment(&runtime_root).map_err(PlayError::Spec)?,
+        requested_grants: requested_grants(view, &runtime_root)?,
+        binding: LaunchBinding {
+            instance: binding.instance,
+            activation: binding.activation_digest,
+            mode: plan.mode(),
+            runtime_major,
+            runtime_sha256: plan.runtime_archive_sha256().to_owned(),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -403,12 +738,11 @@ impl<B: SessionBackend, E: Environment> Composer<B, E> {
             return Err(PlayError::Denied(PlayBlocker::LaunchStateChanged));
         }
 
-        let request = LaunchRequest::new(lease.runtime_major());
         let admission = accounts.with_launch_authority(decision, Some(&installation), || {
             recheck_then_start(
                 || plan.recheck(profile, binding.activation_digest, reference),
+                || plan.admit(lease.runtime_major()),
                 reservation,
-                request,
             )
         });
         match admission {
@@ -444,14 +778,15 @@ fn map_mode(mode: PlayMode) -> LaunchMode {
     }
 }
 
-/// Recheck inside admission, then start. A failed recheck drops the reservation
-/// without spawning anything.
+/// Recheck inside admission, then realize the handoff once and start. A failed
+/// recheck drops the reservation without spawning or realizing anything.
 fn recheck_then_start<R: SessionReservation>(
     recheck: impl FnOnce() -> Result<(), PlanError>,
+    realize: impl FnOnce() -> Result<LaunchRequest, PlayError>,
     reservation: R,
-    request: LaunchRequest,
 ) -> Result<R::Handle, PlayError> {
     recheck().map_err(PlayError::Plan)?;
+    let request = realize()?;
     reservation.start(request).map_err(PlayError::Session)
 }
 
@@ -462,6 +797,7 @@ mod tests {
         ActivationEvidence, FixtureAuthority, NetworkEvidence, SavesEvidence,
     };
     use carbon_profiles::VanillaVersion;
+    use std::ffi::OsStr;
     use std::sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -1018,5 +1354,177 @@ mod tests {
             map_mode(PlayMode::OnlineMultiplayer),
             LaunchMode::OnlineMultiplayer
         ));
+    }
+
+    #[test]
+    fn an_argument_with_metacharacters_stays_one_token() {
+        let runtime = Path::new("Synthetic Runtime");
+        let tokens = tokenize(
+            &[
+                JvmArgument::Value(OsString::from("-Xmx1G")),
+                JvmArgument::ReadOnlyNativeSearch {
+                    subdirectory: Some("natives"),
+                },
+            ],
+            &[
+                GameArgument::Value(OsString::from("a & calc.exe")),
+                GameArgument::GameDirectory,
+                GameArgument::Identity(IdentitySlot::SessionAccess),
+            ],
+            Path::new("Synthetic Game"),
+            Path::new("Synthetic Assets"),
+            runtime,
+        )
+        .unwrap();
+        assert_eq!(tokens.len(), 5, "each realized argument stays a token");
+        assert_eq!(tokens[0].class, TokenClass::Plain);
+        assert_eq!(tokens[1].class, TokenClass::Path);
+        match &tokens[2].value {
+            TokenValue::Text(value) => assert_eq!(value, OsStr::new("a & calc.exe")),
+            _ => panic!("a game value must remain one text token"),
+        }
+        assert_eq!(tokens[3].class, TokenClass::Path);
+        assert_eq!(tokens[4].class, TokenClass::Secret);
+    }
+
+    #[test]
+    fn the_main_class_follows_the_jvm_options() {
+        let jvm = [
+            JvmArgument::Value(OsString::from("-Xmx1G")),
+            JvmArgument::Value(OsString::from("-cp")),
+            JvmArgument::Value(OsString::from("Synthetic Classpath")),
+        ];
+        let game = [
+            GameArgument::Value(OsString::from("--gameDir")),
+            GameArgument::GameDirectory,
+        ];
+        let tokens = realize_argv(
+            &jvm,
+            "net.minecraft.client.main.Main",
+            &game,
+            Path::new("Synthetic Game"),
+            Path::new("Synthetic Assets"),
+            Path::new("Synthetic Runtime"),
+        )
+        .unwrap();
+
+        let text: Vec<Option<&OsStr>> = tokens
+            .iter()
+            .map(|token| match &token.value {
+                TokenValue::Text(value) => Some(value.as_os_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text[0], Some(OsStr::new("-Xmx1G")), "argv starts with -Xmx");
+        assert_eq!(
+            text[1],
+            Some(OsStr::new("-cp")),
+            "then the classpath option"
+        );
+
+        let main = OsStr::new("net.minecraft.client.main.Main");
+        let positions: Vec<usize> = text
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value == Some(main))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(positions, vec![jvm.len()], "the main class occurs once");
+        let main_position = positions[0];
+        assert!(
+            main_position > jvm.len() - 1,
+            "the main class follows the last JVM option"
+        );
+        let first_game = jvm.len() + 1;
+        assert_eq!(
+            text[first_game],
+            Some(OsStr::new("--gameDir")),
+            "the game arguments follow the main class"
+        );
+        assert!(
+            main_position < first_game,
+            "the main class precedes the first game argument"
+        );
+    }
+
+    #[test]
+    fn an_unresolved_native_extraction_refuses_the_realization() {
+        let refused = tokenize(
+            &[JvmArgument::UnresolvedNativeExtraction {
+                property: "java.library.path",
+                subdirectory: None,
+            }],
+            &[],
+            Path::new("Synthetic Game"),
+            Path::new("Synthetic Assets"),
+            Path::new("Synthetic Runtime"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            refused,
+            PlayError::Plan(PlanError::UnsupportedArgument)
+        ));
+    }
+
+    #[test]
+    fn the_launch_environment_is_closed_to_the_runtime() {
+        let runtime = std::env::current_dir().unwrap().join("Synthetic Runtime");
+        let environment = launch_environment(&runtime).unwrap();
+        let mut expected: Vec<&str> = [
+            "SystemRoot",
+            "windir",
+            "SystemDrive",
+            "ComSpec",
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+        ]
+        .into_iter()
+        .filter(|key| std::env::var_os(key).is_some())
+        .collect();
+        expected.extend(["JAVA_HOME", "PATH"]);
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(environment.keys().collect::<Vec<_>>(), expected);
+        assert_eq!(environment.get("JAVA_HOME"), Some(runtime.as_os_str()));
+        assert!(environment.get("JAVA_TOOL_OPTIONS").is_none());
+        assert!(
+            environment.get("TEMP").is_none(),
+            "no per-run scratch exists, so the host TEMP is not inherited"
+        );
+        let path = environment.get("PATH").unwrap().to_string_lossy();
+        assert!(path.starts_with(&*runtime.join("bin").to_string_lossy()));
+    }
+
+    #[test]
+    fn redacted_output_never_shows_tokens_paths_or_secrets() {
+        let secret = "synthetic-session-secret";
+        let token = LaunchToken::plain(secret);
+        assert!(!format!("{token:?}").contains(secret));
+
+        let command = LaunchCommand {
+            executable: PathBuf::from("Synthetic Secret Runtime/bin/java.exe"),
+            argv: vec![
+                LaunchToken::secret(IdentitySlot::SessionAccess),
+                LaunchToken::path(PathBuf::from("Synthetic Secret Runtime/natives")),
+                LaunchToken::plain(secret),
+            ],
+            working_directory: PathBuf::from("Synthetic Secret Runtime/game"),
+            environment: LaunchEnvironment::new(std::iter::empty::<(&str, &str)>()).unwrap(),
+            requested_grants: RequestedGrants::empty(),
+            binding: LaunchBinding {
+                instance: Uuid::from_u128(1),
+                activation: [0xAB; 32],
+                mode: LaunchMode::OfflineSinglePlayer,
+                runtime_major: 21,
+                runtime_sha256: "synthetic-sha".to_owned(),
+            },
+        };
+        let debug = format!("{command:?}");
+        assert!(debug.contains("Secret"), "the secret class is visible");
+        assert!(debug.contains("Path"), "path classes are visible");
+        assert!(debug.contains("Plain"), "plain classes are visible");
+        assert!(!debug.contains("Synthetic Secret Runtime"));
+        assert!(!debug.contains(secret));
+        assert!(!debug.contains("SessionAccess"));
     }
 }
