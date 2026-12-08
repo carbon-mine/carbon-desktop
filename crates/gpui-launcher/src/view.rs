@@ -2603,7 +2603,13 @@ impl Launcher {
                     ),
                 ),
         };
-        stack.child(panel).into_any_element()
+        let mut stack = stack.child(panel);
+        if let Some(screenshots) = self.screenshot_panel.as_ref()
+            && screenshots.read(cx).instance() == profile.id
+        {
+            stack = stack.child(screenshots.clone());
+        }
+        stack.into_any_element()
     }
 
     /// Deliberately small read-only content surface. `select_tab` requests the
@@ -3344,6 +3350,15 @@ impl Render for Launcher {
             stage,
             main_width: main_column_width(content_width, self.rail_width, stage),
         };
+        let screenshot_visible = self.surface == Surface::Library
+            && self.tab == Tab::Overview
+            && (!narrow || self.show_detail)
+            && self.screenshot_subject().is_some();
+        if self.screenshot_sync_needed(screenshot_visible) {
+            cx.defer_in(window, move |this, _, cx| {
+                this.sync_screenshot_inventory(screenshot_visible, cx)
+            });
+        }
         let account = self.account.read(cx);
         let account_name = account.active_account().map(|active| active.name.clone());
         let have_detail = if self.review {
