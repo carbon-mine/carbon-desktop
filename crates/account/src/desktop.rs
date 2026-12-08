@@ -576,7 +576,7 @@ impl Accounts {
     pub fn prepare_launch(
         &self,
         mode: PlayMode,
-        installation: Option<Installation>,
+        installation: Option<&Installation>,
     ) -> Result<LaunchDecision, PlayBlocker> {
         if self.is_simulated() {
             return Err(PlayBlocker::SimulationUnavailable);
@@ -585,7 +585,13 @@ impl Accounts {
         let state = core.state();
         let selection = core.launch_selection(&state);
         let evidence = core.policy.attest(&selection, mode)?;
-        play::issue(selection, mode, installation, Some(&evidence), Clock::now())
+        play::issue(
+            selection,
+            mode,
+            installation.copied(),
+            Some(&evidence),
+            Clock::now(),
+        )
     }
 
     /// Runs the final bounded native spawn admission under the account state lock.
@@ -594,7 +600,7 @@ impl Accounts {
     pub fn with_launch_authority<T>(
         &self,
         decision: LaunchDecision,
-        installation: Option<Installation>,
+        installation: Option<&Installation>,
         start: impl FnOnce() -> T,
     ) -> Result<T, PlayBlocker> {
         if self.is_simulated() {
@@ -605,7 +611,7 @@ impl Accounts {
         play::admit(
             decision,
             core.launch_selection(&state),
-            installation,
+            installation.copied(),
             core.policy.as_ref(),
             Clock::now(),
             start,
