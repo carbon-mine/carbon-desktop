@@ -33,7 +33,9 @@ vanilla, runtime and session vocabularies at once
 PlaySession::begin
   └─ carbon-play Composer::begin
        Environment::lease             verified view + RuntimeLease
+       Environment::grant_available   refuse before preparation without reviewed evidence
        SessionBackend::prepare        Reservation: protected-state claim, no process
+       Environment::installation      Installation from lease, private saves and network
        Accounts::prepare_launch       LaunchDecision for one Installation
        accounts.with_launch_authority(decision, Some(&installation), || {
            PlannedLaunch<'a>::recheck account reference, activation, view, runtime
@@ -66,7 +68,9 @@ Who produces what:
 The reservation is prepared by `SessionBackend::prepare` and belongs to the
 admission scope. Merged code claims it immediately before the closure and moves
 it in (`crates/play/src/lib.rs:372-375,407-412`); `start` is legal only inside
-that closure, and no claim outlives the admission that authorizes it. Moving
+that closure, releases the prepared claim and re-acquires it through the
+existing admission path (`crates/session/src/reservation.rs:566-575`), and no
+claim outlives the admission that authorizes it. Moving
 `prepare` itself inside the closure also satisfies the contract but is not
 required, because it would hold the account lock across filesystem work. No
 host-owned value carries the claim.
@@ -75,10 +79,12 @@ host-owned value carries the claim.
 `{ java_major: u16 }`. `LaunchCommand` is the contract value defined below. It
 is realized inside admission from the rechecked plan and consumed there; it is
 never carried out of the composer. Until S23-2b wires the adapter,
-`PlaySession::begin` remains a fixture path: the native environment returns
-`PlayBlocker::InstallationRequired` because no reviewed activation, private-save
-or egress producer exists in this slice
-(`crates/play/src/lib.rs:338-344`).
+`PlaySession::begin` refuses before it can compose a `LaunchCommand`: the native
+environment returns `PlayBlocker::IsolationRequired` from
+`Environment::grant_available` because no reviewed activation, private-save or
+egress producer exists in this slice
+(`crates/play/src/lib.rs:324-326, 341-342, 369-375`). The fixed fixture run
+reached through `carbon-session` remains the only process-starting path.
 
 ## Lifetime and consumption
 
@@ -154,7 +160,8 @@ pub struct LaunchBinding {
     activation: [u8; 32],
     mode: LaunchMode,
     policy: [u8; 32],
-    registration: u64,
+    /// Non-secret revision counter; the registration id is bound separately.
+    account_revision: u64,
     installation: [u8; 32],
     runtime_major: u16,
     runtime_sha256: [u8; 32],
@@ -168,7 +175,7 @@ pub struct LaunchBinding {
 | `working_directory` | Absolute; equals `<instance>/game`; exists; writable under the authorized grant; not a reparse point; not the instance root |
 | `environment` | Keys unique case-insensitively, ASCII identifier shape, all on the allowlist; no key inherited implicitly; no secret value type |
 | `requested_grants` | Every root absolute and enumerated; no duplicates; read set covers the executable, main class, libraries and assets; write set covers `game/` and one per-run scratch; network is `Denied` unless a reviewed boundary authorizes more |
-| `binding` | Digests and non-secret revisions only; no account UUID, player name or access token |
+| `binding` | Digests and non-secret revisions only, including the non-secret `account_revision`; no account UUID, player name, registration id or access token |
 
 Deliberately absent: session token, player name, player UUID, account UUID,
 registration id, e-mail, refresh token, launcher version string, raw override
@@ -239,8 +246,9 @@ either is an open decision, not a current guarantee.
 
 Two sets exist, and they are not the same value:
 
-- **Requested roots** are declared by the plan in `LaunchRequest` and carried
-  in `LaunchCommand.requested_grants`. They say what the launch needs.
+- **Requested roots** are declared by the composer in `LaunchRequest` and
+  carried in `LaunchCommand.requested_grants`; the plan does not construct the
+  request (`crates/play/src/lib.rs:406`). They say what the launch needs.
 - **Authorized roots** are derived at admission from the `Installation` grant
   and the reservation's live private-save and network observations. They say
   what the account service and protected state actually allow.
@@ -293,7 +301,7 @@ What exists today, and what it does not cover:
 | --- | --- | --- |
 | Windows job object | sample-fixture process-tree containment: one process, kill-on-last-close, observed refusals | file opens, child-spawned system tools, network |
 | Protected-state lease | exclusive ownership of the sample instance state; private save directory verification | other instances, user home, app configuration |
-| Grant list | declarative roots checked by Carbon before spawn | OS ACLs: no AppContainer or restricted token is implemented, so the child runs as the user |
+| Grant list | declarative roots checked by Carbon before spawn | OS ACLs: the launch runner applies no AppContainer or restricted token, so its child would run as the user; the sample fixture child does run in an AppContainer plus a job object (`crates/session/src/windows/sandbox.rs:404-424`) |
 | Network boundary | composer refuses `Unverified` | egress filtering; `Denied` has no OS mechanism |
 | Off-Windows builds | `Reservation::prepare` refuses before touching the filesystem; Linux preflight validates Bubblewrap host facts | no macOS containment; the Linux seam is not wired to the composer |
 
@@ -312,12 +320,12 @@ The merged composer reports failures through `PlayError`
 
 | Merged surface | Raised when | Earlier draft label |
 | --- | --- | --- |
-| `PlayError::Denied(PlayBlocker::InstallationRequired)` | no reviewed installation or activation; fixture host | `PREPARED-AUTHORITY-ABSENT` |
+| `PlayError::Denied(PlayBlocker::InstallationRequired)` | failed verified view lease (`crates/play/src/lib.rs:313-314`) | `PREPARED-AUTHORITY-ABSENT` |
 | `PlayError::Denied(PlayBlocker::EvidenceExpired)` | decision expired | `PREPARED-DECISION-EXPIRED` |
 | `PlayError::Denied(PlayBlocker::EvidenceMismatch)` | grant or evidence bound to another account or instance | `PREPARED-BINDING-MISMATCH` |
 | `PlayError::Denied(PlayBlocker::LaunchStateChanged)` | account or installed view changed after the decision | `PREPARED-BINDING-STALE` |
 | `PlayError::Denied(PlayBlocker::PrivateSavesRequired)` | private saves not verified | `PREPARED-GRANT-REJECTED` |
-| `PlayError::Denied(PlayBlocker::IsolationRequired)` | required boundary not established | `PREPARED-AUTHORITY-ABSENT` |
+| `PlayError::Denied(PlayBlocker::IsolationRequired)` | unreviewed installation or egress evidence; fixture host; required boundary not established | `PREPARED-AUTHORITY-ABSENT` |
 | `PlayError::Denied(PlayBlocker::SimulationUnavailable)` | synthetic developer account | `PREPARED-LAUNCH-DISABLED` |
 | `PlayError::Plan(PlanError::GenerationChanged)` | installed view changed between plan and admission | `PREPARED-BINDING-STALE` |
 | `PlayError::Plan(PlanError::ContentChanged)` | view no longer verifies for launch | `PREPARED-WORKDIR-UNSAFE` |
@@ -408,7 +416,7 @@ Producer (`carbon-play`, S23-2b):
 | G13 live private-save and network facts | flip save ownership or boundary after prepare | gate refuses; zero attempts | S22-1 |
 | G14 path recheck | swap a junction or symlink after the command is built | gate refuses; zero attempts | S23-2b |
 
-Every gate uses synthetic inputs and a fake JVM. They do not establish that
+Every gate uses synthetic inputs. They do not establish that
 Minecraft starts, that the account service issues production decisions, that a
 pack cannot load native code, or that egress is filtered; those remain CDESK-22
 acceptance and S23-4 qualification items. WSL filesystem checks are not evidence

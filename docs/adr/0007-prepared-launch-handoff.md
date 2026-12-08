@@ -5,9 +5,10 @@ Status: **Proposed** — contract decision for CDESK-23 S23-2a, written against
 but nothing constructs, serializes or consumes the handoff value defined here.
 No owner has adopted the contract, and no execution path is authorized by it.
 S23-3 records ratification after S22-1 and S23-2b. Today the composer's native
-host refuses with `PlayBlocker::InstallationRequired`, and the demo runner
-remains a labelled fixture. Until S23-3 ratifies, the S23-2b adapter stays
-gated. ADR 0003 stays gated.
+host refuses with `PlayBlocker::IsolationRequired` at `grant_available`, before
+it prepares a reservation (`crates/play/src/lib.rs:324-326, 341-342, 369-375`),
+and the demo runner remains a labelled fixture. Until S23-3 ratifies, the S23-2b
+adapter stays gated. ADR 0003 stays gated.
 
 ## Context
 
@@ -166,8 +167,8 @@ The contract makes no claim about launching Minecraft. The fixture runner stays
 the only process-starting path, and the "one recorded real launch" evidence
 remains a CDESK-22 acceptance item. It also makes no claim about containment
 that the code does not provide: a job object contains processes, not file opens;
-grants are declarative until an OS boundary exists; `Denied` egress is
-unenforced until S23-4; and pack-controlled `-agentpath:`/`-javaagent:`
+grants are declarative until the launch runner adopts an OS boundary; `Denied`
+egress is unenforced until S23-4; and pack-controlled `-agentpath:`/`-javaagent:`
 arguments are outside this slice and remain an open policy decision.
 
 Verification of the eventual implementation is a fixed set of gates, all with
