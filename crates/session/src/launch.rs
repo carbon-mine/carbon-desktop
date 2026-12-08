@@ -31,10 +31,12 @@
 //!   the other link-shaped executable refusals.
 //! - When `HOME` is unset or empty on a non-Windows host, the protected set
 //!   cannot name the account home. A grant that is a home directory by platform
-//!   convention — `/root`, a direct child of `/home` or `/Users`, or those
-//!   parent directories themselves — is then refused rather than silently
-//!   omitted. The seam still does not consult passwd, so this is a refusal, not
-//!   a lookup.
+//!   convention — `/root`, a direct child of `/home`, `/var/home` or `/Users`,
+//!   or those parent directories themselves — is then refused rather than
+//!   silently omitted. `/var/home` is the resolved spelling of `/home` on
+//!   image-based Fedora hosts, so a planner that hands over the resolved path
+//!   is refused too. The seam still does not consult passwd, so this is a
+//!   refusal, not a lookup.
 //! - On Windows the lexical home parents are Unix conventions, so when both
 //!   `USERPROFILE` and `HOME` are unset or empty, a grant of `C:\Users\<name>`
 //!   is not refused by shape. Naming the Windows profile directory needs an
@@ -746,7 +748,7 @@ fn is_absent_or_empty(value: Option<&OsStr>) -> bool {
 /// `HOME` is unset every direct child — and the parent itself, which reaches
 /// every child — is refused, because the seam cannot tell which one is the
 /// account's own home and will not guess.
-const HOME_DIRECTORY_PARENTS: [&str; 2] = ["/home", "/Users"];
+const HOME_DIRECTORY_PARENTS: [&str; 3] = ["/home", "/var/home", "/Users"];
 
 /// Home directories that are not a child of a conventional parent.
 const HOME_DIRECTORY_ROOTS: [&str; 1] = ["/root"];
@@ -1651,13 +1653,38 @@ mod tests {
         let requested = Path::new("/home/alice");
         let canonical = Path::new("/var/home/alice");
         assert!(
-            !names_a_home_directory(canonical),
-            "the resolved path has no conventional parent, which is the gap"
+            names_a_home_directory(canonical),
+            "the resolved spelling is a conventional home child as well"
         );
         assert_eq!(
             canonical_grant_refusal(requested, canonical, &[], true),
             Some(LaunchSpecError::Grant),
             "the requested path names the home even when its parent is a symlink"
+        );
+    }
+
+    #[test]
+    fn the_resolved_var_home_spelling_is_refused_without_home() {
+        // A planner may hand over the already-resolved spelling instead of the
+        // symlinked one; both the child and the parent must still refuse.
+        let child = Path::new("/var/home/alice");
+        let parent = Path::new("/var/home");
+        assert!(names_a_home_directory(child));
+        assert!(names_a_home_directory(parent));
+        assert_eq!(
+            canonical_grant_refusal(child, child, &[], true),
+            Some(LaunchSpecError::Grant),
+            "a resolved home child is refused when HOME is unset"
+        );
+        assert_eq!(
+            canonical_grant_refusal(parent, parent, &[], true),
+            Some(LaunchSpecError::Grant),
+            "the resolved home parent is refused when HOME is unset"
+        );
+        assert_eq!(
+            canonical_grant_refusal(child, child, &[], false),
+            None,
+            "a resolved host does not refuse by shape alone"
         );
     }
 
