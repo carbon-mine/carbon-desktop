@@ -3,7 +3,13 @@
 //!
 //! [`LaunchSpec`] is the executable, pre-tokenized argument vector, working
 //! directory, closed environment and scoped grants a production runner needs.
-//! It carries no account identity, token value or UI text, and it is never
+//! It carries no account identity or UI text, and no field names a token
+//! value; the argv is an opaque list of already-split tokens. The environment
+//! allowlist refuses secret-class keys, but argv is not typed that way: a plan
+//! can still place a credential in argv as a plain argument. `LaunchSpec`'s own
+//! `Debug` is redacted, but the seam cannot stop a consumer from logging the
+//! raw token vector or the built [`Command`] in `Debug`, and a credential in
+//! argv is visible to the operating system regardless. The spec is never
 //! rebuilt from a command string. Every field is validated here, before a run
 //! is admitted, so a malformed launch is refused instead of repaired.
 //!
@@ -22,6 +28,15 @@
 //!   tokens or supplies explicit placeholder values.
 //! - `TokenClass` is not carried yet: every [`LaunchArg`] is redacted the same
 //!   way, so a consumer cannot yet tell a secret slot from a flag.
+//! - A hard-linked executable is not detected. The executable check refuses a
+//!   symlink or reparse point but does not inspect the link count, and the read
+//!   grants cannot distinguish a hard-linked sibling. Refuse an executable
+//!   with more than one hard link in the S23-2b runner as a hardening step.
+//! - `protected_grant_roots` reads the home and app-config roots from
+//!   `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA` and `XDG_CONFIG_HOME`.
+//!   On Linux, when `HOME` is unset the protected set omits the account home;
+//!   this seam does not consult passwd. The S23-2b composer must refuse a grant
+//!   that names a home directory on such a host rather than invent a lookup.
 //! - The `PreparedLaunch` refusal taxonomy reference in this module lands with
 //!   the S23-2a documentation PR; until then the codes here are the local copy.
 
@@ -99,12 +114,18 @@ pub enum LaunchSpecError {
     Token,
     /// The executable is not an absolute, regular, non-linked file.
     Executable,
+    /// The executable is a batch, script or legacy launcher a shell would run.
+    ShellLauncher,
+    /// The Windows executable has no extension, so a `.exe` sibling could be resolved.
+    ExtensionlessExecutable,
     /// The working directory is not an absolute, existing, non-linked directory.
     WorkingDirectory,
     /// The environment contains a key or value outside the allowlist.
     Environment,
-    /// A grant root is missing, duplicated, overlapping or the filesystem root.
+    /// A grant root is missing, duplicated, overlapping across sides or the filesystem root.
     Grant,
+    /// One grant root contains another root on the same side.
+    NestedGrant,
 }
 
 impl LaunchSpecError {
@@ -113,9 +134,12 @@ impl LaunchSpecError {
         match self {
             Self::Token => "PREPARED-TOKEN-UNRESOLVED",
             Self::Executable => "PREPARED-EXECUTABLE-UNSAFE",
+            Self::ShellLauncher => "PREPARED-EXECUTABLE-SHELL",
+            Self::ExtensionlessExecutable => "PREPARED-EXECUTABLE-EXTENSION",
             Self::WorkingDirectory => "PREPARED-WORKDIR-UNSAFE",
             Self::Environment => "PREPARED-ENV-REJECTED",
             Self::Grant => "PREPARED-GRANT-REJECTED",
+            Self::NestedGrant => "PREPARED-GRANT-NESTED",
         }
     }
 
@@ -124,9 +148,12 @@ impl LaunchSpecError {
         match self {
             Self::Token => "The launch is incomplete.",
             Self::Executable => "The Java runtime is not usable.",
+            Self::ShellLauncher => "The Java runtime must be an executable file.",
+            Self::ExtensionlessExecutable => "The Java runtime path is incomplete.",
             Self::WorkingDirectory => "The game directory is not usable.",
             Self::Environment => "The launch environment is not permitted.",
             Self::Grant => "The launch asked for access it does not have.",
+            Self::NestedGrant => "The launch asked for access it does not have.",
         }
     }
 }
@@ -230,7 +257,8 @@ impl fmt::Debug for LaunchEnvironment {
 /// Enumerated read and write roots for one launch. Every root is canonical,
 /// disjoint from the other side, never the filesystem root and never the user
 /// home or a platform app-config directory. A grant is a root, not a glob: a
-/// root that contains another grant is refused.
+/// root that contains another root on the same side is refused, and a root
+/// that equals or overlaps the other side is refused.
 ///
 /// The instance root is not refused here because the seam does not carry the
 /// instance identity; refusing it is an S23-2b gate.
@@ -240,8 +268,8 @@ pub struct LaunchGrants {
 }
 
 impl LaunchGrants {
-    /// Canonicalize and reject duplicate roots, then make the two sides
-    /// disjoint. At least one root is required on each side.
+    /// Canonicalize and reject duplicate or nested roots on each side, then
+    /// make the two sides disjoint. At least one root is required on each side.
     pub fn new(
         read: impl IntoIterator<Item = PathBuf>,
         write: impl IntoIterator<Item = PathBuf>,
@@ -431,9 +459,14 @@ fn environment_value_is_safe(value: &OsStr) -> bool {
     !value.is_empty() && !value.to_string_lossy().chars().any(char::is_control)
 }
 
-/// A `PATH` value is a list of absolute directories only. An empty or relative
-/// entry would add the working directory, or an attacker-chosen one, to the
-/// child's search path, so both are refused.
+/// A `PATH` value is checked lexically: a non-empty list of absolute
+/// directories, each without a `.` or `..` component and not a filesystem root.
+/// An empty or relative entry would add the working directory, or an
+/// attacker-chosen one, to the child's search path, so both are refused.
+///
+/// This does not prove that a directory exists, that it is the runtime's own
+/// Java directory, or that a later symlink or junction cannot redirect it. The
+/// runner rechecks containment at every gate that touches the filesystem.
 fn validate_path_value(value: &OsStr) -> Result<(), LaunchSpecError> {
     let mut entries = 0usize;
     for entry in env::split_paths(value) {
@@ -452,26 +485,84 @@ fn canonical_file(path: &Path) -> Result<PathBuf, LaunchSpecError> {
     if !path.is_absolute() || has_traversal(path) {
         return Err(LaunchSpecError::Executable);
     }
+    #[cfg(windows)]
+    {
+        if is_extensionless_executable(path) {
+            return Err(LaunchSpecError::ExtensionlessExecutable);
+        }
+        if windows_shell_launcher_extension(path) {
+            return Err(LaunchSpecError::ShellLauncher);
+        }
+    }
     let metadata = fs::symlink_metadata(path).map_err(|_| LaunchSpecError::Executable)?;
     if !metadata.is_file() || is_link_like(&metadata) {
         return Err(LaunchSpecError::Executable);
     }
-    fs::canonicalize(path).map_err(|_| LaunchSpecError::Executable)
+    let canonical = fs::canonicalize(path).map_err(|_| LaunchSpecError::Executable)?;
+    // Win32 normalizes a trailing dot or space, so a name such as `java.bat.`
+    // can reach the batch file after the first check. Recheck the path the
+    // filesystem actually resolved.
+    #[cfg(windows)]
+    {
+        if windows_shell_launcher_extension(&canonical) {
+            return Err(LaunchSpecError::ShellLauncher);
+        }
+        if is_extensionless_executable(&canonical) {
+            return Err(LaunchSpecError::ExtensionlessExecutable);
+        }
+    }
+    Ok(canonical)
 }
 
+/// Windows `CreateProcess` may append `.exe` to an extensionless program, so an
+/// extensionless path can resolve to a sibling that was never validated.
+#[cfg(any(windows, test))]
+fn is_extensionless_executable(path: &Path) -> bool {
+    path.extension().is_none()
+}
+
+/// Windows `Command` can route a batch or script launcher through a command
+/// interpreter. `.com` is a legacy DOS program rather than the reviewed Java
+/// runtime, so it is refused with the same group. The helper is available to
+/// tests on every host; only the Windows validation path acts on it.
+#[cfg(any(windows, test))]
+fn windows_shell_launcher_extension(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(OsStr::to_str) else {
+        return false;
+    };
+    ["cmd", "bat", "ps1", "com"]
+        .iter()
+        .any(|blocked| extension.eq_ignore_ascii_case(blocked))
+}
+
+/// A directory path is inspected only after trailing separators are removed.
+/// On Unix, `symlink_metadata("link/")` follows the link because the trailing
+/// separator forces directory resolution; without this, a symlinked grant with
+/// a trailing `/` would pass the link check. A filesystem root keeps its
+/// separator because it has no final component to retain.
 fn canonical_directory(path: &Path, error: LaunchSpecError) -> Result<PathBuf, LaunchSpecError> {
     if !path.is_absolute() || has_traversal(path) {
         return Err(error);
     }
-    let metadata = fs::symlink_metadata(path).map_err(|_| error)?;
+    let path = trim_trailing_separators(path);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| error)?;
     if !metadata.is_dir() || is_link_like(&metadata) {
         return Err(error);
     }
-    let canonical = fs::canonicalize(path).map_err(|_| error)?;
+    let canonical = fs::canonicalize(&path).map_err(|_| error)?;
     if is_filesystem_root(&canonical) {
         return Err(error);
     }
     Ok(canonical)
+}
+
+/// Remove trailing separators without touching the final component. A path that
+/// is already a filesystem root has no final component and is returned as-is.
+fn trim_trailing_separators(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 fn canonical_grant_roots(
@@ -486,6 +577,14 @@ fn canonical_grant_roots(
         }
         if canonical.iter().any(|existing| existing == &root) {
             return Err(LaunchSpecError::Grant);
+        }
+        // A duplicate stays the general grant refusal; a strict subset on the
+        // same side is the dedicated nested-root refusal.
+        if canonical
+            .iter()
+            .any(|existing| existing.starts_with(&root) || root.starts_with(existing))
+        {
+            return Err(LaunchSpecError::NestedGrant);
         }
         canonical.push(root);
     }
@@ -696,11 +795,20 @@ mod tests {
             "PREPARED-EXECUTABLE-UNSAFE"
         );
         assert_eq!(
+            LaunchSpecError::ShellLauncher.code(),
+            "PREPARED-EXECUTABLE-SHELL"
+        );
+        assert_eq!(
+            LaunchSpecError::ExtensionlessExecutable.code(),
+            "PREPARED-EXECUTABLE-EXTENSION"
+        );
+        assert_eq!(
             LaunchSpecError::WorkingDirectory.code(),
             "PREPARED-WORKDIR-UNSAFE"
         );
         assert_eq!(LaunchSpecError::Environment.code(), "PREPARED-ENV-REJECTED");
         assert_eq!(LaunchSpecError::Grant.code(), "PREPARED-GRANT-REJECTED");
+        assert_eq!(LaunchSpecError::NestedGrant.code(), "PREPARED-GRANT-NESTED");
         assert_eq!(
             LaunchSpecError::Token.to_string(),
             "The launch is incomplete."
@@ -770,6 +878,80 @@ mod tests {
             sep = std::path::MAIN_SEPARATOR
         ));
         assert_eq!(build(traversal), LaunchSpecError::Executable);
+    }
+
+    #[test]
+    fn windows_shell_launcher_extensions_are_refused() {
+        for path in [
+            Path::new("java.cmd"),
+            Path::new("java.CMD"),
+            Path::new("java.bat"),
+            Path::new("java.BAT"),
+            Path::new("java.ps1"),
+            Path::new("java.com"),
+        ] {
+            assert!(
+                windows_shell_launcher_extension(path),
+                "{} must be treated as a shell launcher",
+                path.display()
+            );
+        }
+        for path in [
+            Path::new("java.exe"),
+            Path::new("java.EXE"),
+            Path::new("java"),
+            Path::new("java.exe.bak"),
+        ] {
+            assert!(
+                !windows_shell_launcher_extension(path),
+                "{} must not be treated as a shell launcher",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn extensionless_executables_are_detected() {
+        assert!(is_extensionless_executable(Path::new("java")));
+        assert!(!is_extensionless_executable(Path::new("java.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_shell_and_extensionless_launchers() {
+        let root = fixture();
+        let bin = root.path().join("runtime").join("bin");
+        let build = |name: &str| {
+            LaunchSpec::new(
+                bin.join(name),
+                vec![LaunchArg::new("-version").unwrap()],
+                working_directory(root.path()),
+                environment(root.path()),
+                grants(root.path()),
+            )
+            .unwrap_err()
+        };
+
+        fs::write(bin.join("java.cmd"), b"fixture").unwrap();
+        assert_eq!(build("java.cmd"), LaunchSpecError::ShellLauncher);
+        fs::write(bin.join("java.bat"), b"fixture").unwrap();
+        assert_eq!(build("java.bat"), LaunchSpecError::ShellLauncher);
+        fs::write(bin.join("java.ps1"), b"fixture").unwrap();
+        assert_eq!(build("java.ps1"), LaunchSpecError::ShellLauncher);
+        fs::write(bin.join("java.com"), b"fixture").unwrap();
+        assert_eq!(build("java.com"), LaunchSpecError::ShellLauncher);
+
+        fs::write(bin.join("java"), b"fixture").unwrap();
+        assert_eq!(build("java"), LaunchSpecError::ExtensionlessExecutable);
+
+        assert!(LaunchSpec::new(
+            bin.join("java.exe"),
+            vec![LaunchArg::new("-version").unwrap()],
+            working_directory(root.path()),
+            environment(root.path()),
+            grants(root.path()),
+        )
+        .is_ok());
     }
 
     #[test]
@@ -869,19 +1051,24 @@ mod tests {
 
     #[test]
     fn environment_keys_are_unique_without_regard_to_case() {
+        // A non-path value keeps this test meaningful even when `TMPDIR` makes
+        // `env::temp_dir()` relative and therefore unusable for `SystemRoot`.
         assert_eq!(
-            LaunchEnvironment::new([
-                ("SystemRoot", env::temp_dir()),
-                ("systemroot", env::temp_dir()),
-            ])
-            .unwrap_err(),
+            LaunchEnvironment::new([("NUMBER_OF_PROCESSORS", "1"), ("number_of_processors", "2"),])
+                .unwrap_err(),
             LaunchSpecError::Environment
         );
     }
 
     #[test]
     fn environment_keys_are_matched_without_regard_to_case() {
-        let environment = LaunchEnvironment::new([("systemroot", env::temp_dir())]).unwrap();
+        // `SystemRoot` must be absolute, but `env::temp_dir()` can be relative
+        // when `TMPDIR` is relative. Canonicalize it when possible; otherwise
+        // skip rather than assert against a host-dependent value.
+        let Some(temp) = env::temp_dir().canonicalize().ok() else {
+            return;
+        };
+        let environment = LaunchEnvironment::new([("systemroot", temp)]).unwrap();
         assert!(environment.get("SYSTEMROOT").is_some());
         assert_eq!(environment.keys().collect::<Vec<_>>(), vec!["SystemRoot"]);
     }
@@ -1002,6 +1189,52 @@ mod tests {
     }
 
     #[test]
+    fn grants_cannot_nest_on_the_same_side() {
+        let root = fixture();
+        let runtime = root.path().join("runtime");
+        let bin = runtime.join("bin");
+
+        assert_eq!(
+            LaunchGrants::new(
+                [runtime.clone(), bin.clone()],
+                [working_directory(root.path())]
+            )
+            .unwrap_err(),
+            LaunchSpecError::NestedGrant
+        );
+        assert_eq!(
+            LaunchGrants::new(
+                [bin.clone(), runtime.clone()],
+                [working_directory(root.path())]
+            )
+            .unwrap_err(),
+            LaunchSpecError::NestedGrant
+        );
+
+        let game = working_directory(root.path());
+        let scratch = game.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        assert_eq!(
+            LaunchGrants::new([runtime.clone()], [game.clone(), scratch.clone()]).unwrap_err(),
+            LaunchSpecError::NestedGrant
+        );
+        assert_eq!(
+            LaunchGrants::new([runtime.clone()], [scratch, game]).unwrap_err(),
+            LaunchSpecError::NestedGrant
+        );
+
+        // Cross-side equality and nesting keep the general grant refusal.
+        assert_eq!(
+            LaunchGrants::new([runtime.clone()], [bin]).unwrap_err(),
+            LaunchSpecError::Grant
+        );
+        assert_eq!(
+            LaunchGrants::new([runtime.clone()], [runtime]).unwrap_err(),
+            LaunchSpecError::Grant
+        );
+    }
+
+    #[test]
     fn the_user_home_and_app_config_directories_cannot_be_grants() {
         for key in [
             "USERPROFILE",
@@ -1053,7 +1286,16 @@ mod tests {
         let alias = root.path().join("runtime-alias");
         symlink(root.path().join("runtime"), &alias).unwrap();
         assert_eq!(
-            LaunchGrants::new([alias], [working_directory(root.path())]).unwrap_err(),
+            LaunchGrants::new([alias.clone()], [working_directory(root.path())]).unwrap_err(),
+            LaunchSpecError::Grant
+        );
+        // A trailing separator must not make the metadata check follow the link
+        // to its target before the link itself is refused.
+        let alias_with_separator =
+            PathBuf::from(format!("{}{}", alias.display(), std::path::MAIN_SEPARATOR));
+        assert_eq!(
+            LaunchGrants::new([alias_with_separator], [working_directory(root.path())])
+                .unwrap_err(),
             LaunchSpecError::Grant
         );
 
