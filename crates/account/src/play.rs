@@ -800,11 +800,14 @@ pub struct FixtureAuthority {
 }
 
 #[cfg(any(test, feature = "dev-simulation"))]
+type PrepareHook = Box<dyn FnOnce(&FixtureAuthority) + Send>;
+
+#[cfg(any(test, feature = "dev-simulation"))]
 struct FixtureAuthorityInner {
     owner: Arc<()>,
     registration: Uuid,
     state: std::sync::Mutex<FixtureAuthorityState>,
-    after_prepare: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
+    after_prepare: std::sync::Mutex<Option<PrepareHook>>,
 }
 
 #[cfg(any(test, feature = "dev-simulation"))]
@@ -881,7 +884,8 @@ impl FixtureAuthority {
 
     /// Runs `hook` once after the next decision is issued, before admission.
     /// Use it to model state that changes between a decision and a spawn.
-    pub fn after_prepare(&self, hook: impl Fn() + Send + 'static) {
+    /// The hook receives this authority so it does not have to retain a clone.
+    pub fn after_prepare(&self, hook: impl FnOnce(&FixtureAuthority) + Send + 'static) {
         *self
             .inner
             .after_prepare
@@ -924,6 +928,19 @@ impl FixtureAuthority {
 }
 
 #[cfg(any(test, feature = "dev-simulation"))]
+struct FixturePolicyAt<'a> {
+    authority: &'a FixtureAuthority,
+    now: Clock,
+}
+
+#[cfg(any(test, feature = "dev-simulation"))]
+impl PolicySource for FixturePolicyAt<'_> {
+    fn attest(&self, selection: &Selection<'_>, mode: PlayMode) -> Result<Evidence, PlayBlocker> {
+        Ok(self.authority.evidence(selection, mode, self.now))
+    }
+}
+
+#[cfg(any(test, feature = "dev-simulation"))]
 impl LaunchAuthority for FixtureAuthority {
     fn prepare_launch(
         &self,
@@ -943,7 +960,7 @@ impl LaunchAuthority for FixtureAuthority {
             .expect("fixture authority hook")
             .take();
         if let Some(hook) = hook {
-            hook();
+            hook(self);
         }
         Ok(decision)
     }
@@ -954,11 +971,21 @@ impl LaunchAuthority for FixtureAuthority {
         installation: Option<&Installation>,
         start: impl FnOnce() -> T,
     ) -> Result<T, PlayBlocker> {
-        let (selection, now) = {
-            let state = self.state();
-            (self.selection(&state), state.clock)
+        let state = self.state();
+        let selection = self.selection(&state);
+        let now = state.clock;
+        let policy = FixturePolicyAt {
+            authority: self,
+            now,
         };
-        admit(decision, selection, installation.copied(), self, now, start)
+        admit(
+            decision,
+            selection,
+            installation.copied(),
+            &policy,
+            now,
+            start,
+        )
     }
 }
 

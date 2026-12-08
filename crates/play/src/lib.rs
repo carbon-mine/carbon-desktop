@@ -153,6 +153,12 @@ trait Environment {
         profile: &Profile,
     ) -> Result<LocalLease, PlayError>;
 
+    /// Whether this host can build a reviewed installation grant at all.
+    ///
+    /// A host that cannot must refuse before the backend prepares a
+    /// reservation, because preparation may create protected state.
+    fn grant_available(&self) -> Result<(), PlayError>;
+
     /// Build the account installation grant from the leased identity, the
     /// reservation's private-saves proof and its observed boundary.
     fn installation(
@@ -315,6 +321,10 @@ impl Environment for NativeEnvironment {
         })
     }
 
+    fn grant_available(&self) -> Result<(), PlayError> {
+        unreviewed_installation().map(|_| ())
+    }
+
     fn installation(
         &self,
         _lease: &LocalLease,
@@ -356,6 +366,9 @@ impl<B: SessionBackend, E: Environment> Composer<B, E> {
         mode: PlayMode,
     ) -> Result<<B::Reservation as SessionReservation>::Handle, PlayError> {
         let lease = self.environment.lease(root, runtime_root, profile)?;
+        // A host without a reviewed grant must refuse before preparation:
+        // preparing claims protected state that it could never admit.
+        self.environment.grant_available()?;
         let reservation = self
             .backend
             .prepare(root, profile.id)
@@ -561,6 +574,10 @@ mod tests {
             }))
         }
 
+        fn grant_available(&self) -> Result<(), PlayError> {
+            Ok(())
+        }
+
         fn installation(
             &self,
             lease: &LocalLease,
@@ -576,6 +593,42 @@ mod tests {
             let saves = SavesEvidence::fixture(instance, true, private_saves_verified);
             let evidence = NetworkEvidence::fixture_offline([11; 32], [12; 32]);
             Installation::reviewed(&activation, saves, evidence).map_err(PlayError::Denied)
+        }
+    }
+
+    struct UnavailableEnvironment {
+        generation: Arc<AtomicU64>,
+    }
+
+    impl Environment for UnavailableEnvironment {
+        fn lease(
+            &self,
+            _root: &Path,
+            _runtime_root: &Path,
+            profile: &Profile,
+        ) -> Result<LocalLease, PlayError> {
+            Ok(LocalLease::Fixture(FixtureLease {
+                binding: InstanceBinding {
+                    instance: profile.id,
+                    activation_digest: [7; 32],
+                },
+                runtime_major: 21,
+                generation: Arc::clone(&self.generation),
+                after_plan: None,
+            }))
+        }
+
+        fn grant_available(&self) -> Result<(), PlayError> {
+            Err(PlayError::Denied(PlayBlocker::IsolationRequired))
+        }
+
+        fn installation(
+            &self,
+            _lease: &LocalLease,
+            _private_saves_verified: bool,
+            _network: NetworkBoundaryReport,
+        ) -> Result<Installation, PlayError> {
+            unreachable!("unavailable host must refuse before building a grant")
         }
     }
 
@@ -659,6 +712,39 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_native_grant_refuses_before_preparing_protected_state() {
+        let account = Uuid::new_v4();
+        let instance = Uuid::new_v4();
+        let profile = profile(instance);
+        let root = std::env::temp_dir().join(format!("carbon-play-{}", Uuid::new_v4()));
+        let instance_root = root.join("instances-v1").join(instance.to_string());
+        std::fs::create_dir_all(&instance_root).unwrap();
+        let composer = Composer::new(
+            NativeSession,
+            UnavailableEnvironment {
+                generation: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        let accounts = FixtureAuthority::new(account, Uuid::new_v4());
+
+        let result = composer.begin(
+            &accounts,
+            &root,
+            &root,
+            account,
+            &profile,
+            PlayMode::OfflineSinglePlayer,
+        );
+
+        assert!(matches!(
+            result,
+            Err(PlayError::Denied(PlayBlocker::IsolationRequired))
+        ));
+        assert!(!instance_root.join("protected-state-v1").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn view_drift_between_decision_and_admission_never_starts() {
         let account = Uuid::new_v4();
         let instance = Uuid::new_v4();
@@ -695,8 +781,7 @@ mod tests {
         let profile = profile(instance);
         let (composer, starts) = composer(offline(), true, Knobs::none());
         let accounts = FixtureAuthority::new(account, Uuid::new_v4());
-        let clock = accounts.clone();
-        accounts.after_prepare(move || clock.advance(120));
+        accounts.after_prepare(|fixture| fixture.advance(120));
 
         let result = begin(&composer, &accounts, account, &profile);
 
@@ -714,8 +799,7 @@ mod tests {
         let profile = profile(instance);
         let (composer, starts) = composer(offline(), true, Knobs::none());
         let accounts = FixtureAuthority::new(account, Uuid::new_v4());
-        let authority = accounts.clone();
-        accounts.after_prepare(move || authority.sign_out());
+        accounts.after_prepare(|fixture| fixture.sign_out());
 
         let result = begin(&composer, &accounts, account, &profile);
 
@@ -733,8 +817,7 @@ mod tests {
         let profile = profile(instance);
         let (composer, starts) = composer(offline(), true, Knobs::none());
         let accounts = FixtureAuthority::new(account, Uuid::new_v4());
-        let authority = accounts.clone();
-        accounts.after_prepare(move || authority.refresh());
+        accounts.after_prepare(|fixture| fixture.refresh());
 
         let result = begin(&composer, &accounts, account, &profile);
 
@@ -752,8 +835,7 @@ mod tests {
         let profile = profile(instance);
         let (composer, starts) = composer(offline(), true, Knobs::none());
         let accounts = FixtureAuthority::new(account, Uuid::new_v4());
-        let authority = accounts.clone();
-        accounts.after_prepare(move || authority.remove());
+        accounts.after_prepare(|fixture| fixture.remove());
 
         let result = begin(&composer, &accounts, account, &profile);
 
@@ -771,8 +853,7 @@ mod tests {
         let profile = profile(instance);
         let (composer, starts) = composer(offline(), true, Knobs::none());
         let accounts = FixtureAuthority::new(account, Uuid::new_v4());
-        let authority = accounts.clone();
-        accounts.after_prepare(move || authority.begin_change());
+        accounts.after_prepare(|fixture| fixture.begin_change());
 
         let result = begin(&composer, &accounts, account, &profile);
 

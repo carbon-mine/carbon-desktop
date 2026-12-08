@@ -536,14 +536,16 @@ impl Reservation {
         self.network
     }
 
-    /// Whether the protected-state lease proves exclusive ownership of this
-    /// exact instance. Only the platform verifier may answer `true`.
+    /// Whether the protected-state lease proves clean exclusive ownership of
+    /// this exact instance. Only the platform verifier may answer `true`, and
+    /// a prior run's unresolved journal keeps the answer false.
     pub fn private_saves_verified(&self) -> bool {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
-            self.lease
-                .as_ref()
-                .is_some_and(|lease| lease.verify_instance(self.instance).is_ok())
+            self.lease.as_ref().is_some_and(|lease| {
+                lease.verify_instance(self.instance).is_ok()
+                    && matches!(lease.unfinished_run(), Ok(None))
+            })
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         {
@@ -598,6 +600,7 @@ mod seam_tests {
         let reservation = Reservation::prepare(root.path(), instance).unwrap();
         assert_eq!(reservation.instance(), instance);
         assert_eq!(reservation.network(), NetworkBoundaryReport::Unverified);
+        assert!(reservation.private_saves_verified());
         assert!(root
             .path()
             .join("instances-v1")
@@ -607,6 +610,25 @@ mod seam_tests {
         assert!(!root.path().join("sample-sessions").exists());
         drop(reservation);
         assert!(!root.path().join("sample-sessions").exists());
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn pending_recovery_is_not_reported_as_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        {
+            let mut lease =
+                crate::windows_state::StateLease::acquire(root.path(), instance).unwrap();
+            lease.prepare(Uuid::new_v4()).unwrap();
+        }
+
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+
+        assert!(!reservation.private_saves_verified());
+        reservation.cancel();
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
