@@ -485,6 +485,15 @@ fn canonical_file(path: &Path) -> Result<PathBuf, LaunchSpecError> {
     if !path.is_absolute() || has_traversal(path) {
         return Err(LaunchSpecError::Executable);
     }
+    let metadata = fs::symlink_metadata(path).map_err(|_| LaunchSpecError::Executable)?;
+    if !metadata.is_file() || is_link_like(&metadata) {
+        return Err(LaunchSpecError::Executable);
+    }
+    // Name-shape checks come after the file check so a directory or a missing
+    // path keeps the general executable refusal. Both run before the path is
+    // canonicalized, and again after it, because Win32 can normalize a trailing
+    // dot or space onto a batch file and `CreateProcess` can append `.exe` to an
+    // extensionless program.
     #[cfg(windows)]
     {
         if is_extensionless_executable(path) {
@@ -493,10 +502,6 @@ fn canonical_file(path: &Path) -> Result<PathBuf, LaunchSpecError> {
         if windows_shell_launcher_extension(path) {
             return Err(LaunchSpecError::ShellLauncher);
         }
-    }
-    let metadata = fs::symlink_metadata(path).map_err(|_| LaunchSpecError::Executable)?;
-    if !metadata.is_file() || is_link_like(&metadata) {
-        return Err(LaunchSpecError::Executable);
     }
     let canonical = fs::canonicalize(path).map_err(|_| LaunchSpecError::Executable)?;
     // Win32 normalizes a trailing dot or space, so a name such as `java.bat.`
