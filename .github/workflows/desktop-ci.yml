@@ -150,15 +150,36 @@ jobs:
 
       - name: Install the Linux x64 virtual-display accessibility runtime
         if: matrix.platform == 'Linux x64'
-        timeout-minutes: 10
+        # The archived Ubuntu mirrors used by hosted runners intermittently
+        # stall on individual archives (Ign:/Get: with 30s waits). At the old
+        # 10-minute cap that aborted the step before any project code ran and
+        # failed the whole group (2026-12-08 runs 48089160022 and 48095077099).
+        # Retry the mirror fetch, bound each archive's deadline, and leave
+        # headroom above the observed slow run.
+        timeout-minutes: 30
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            at-spi2-core dbus-x11 fonts-dejavu-core gir1.2-atspi-2.0 \
-            libgl1-mesa-dri libx11-xcb1 libxcb-randr0 libxcb-render0 \
-            libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 \
-            libxcb-xkb1 libxkbcommon-x11-0 mesa-vulkan-drivers openbox \
-            python3-gi xauth xdotool xvfb
+          apt_get() {
+            sudo apt-get -o Acquire::Retries=5 \
+              -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@"
+          }
+          for attempt in 1 2 3; do
+            if apt_get update && apt_get install --yes --no-install-recommends \
+              at-spi2-core dbus-x11 fonts-dejavu-core gir1.2-atspi-2.0 \
+              libgl1-mesa-dri libx11-xcb1 libxcb-randr0 libxcb-render0 \
+              libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 \
+              libxcb-xkb1 libxkbcommon-x11-0 mesa-vulkan-drivers openbox \
+              python3-gi xauth xdotool xvfb; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::apt install of the virtual-display runtime failed after $attempt attempts"
+              exit 1
+            fi
+            echo "apt install failed (attempt $attempt); retrying in $((attempt * 20))s" >&2
+            sleep $((attempt * 20))
+          done
           command -v Xvfb
           command -v dbus-run-session
           command -v openbox
