@@ -359,13 +359,6 @@ impl LaunchSpec {
         &self.environment
     }
 
-    /// The scoped read and write roots. Crate-internal inspection only; the
-    /// handoff surface does not expose it.
-    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
-    pub(crate) fn grants(&self) -> &LaunchGrants {
-        &self.grants
-    }
-
     /// Consume the handoff into the command it describes.
     ///
     /// This value is move-only and single-use: call this once, immediately
