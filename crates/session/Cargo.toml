@@ -11,6 +11,14 @@ serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 uuid = { version = "1", features = ["serde", "v4"] }
 
+[target.'cfg(windows)'.dependencies]
+# `std::os::windows::fs::MetadataExt::number_of_links` is still unstable
+# (rust-lang/rust#63010), so the launch seam reads the link count from a handle.
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+] }
+
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 carbon-runtime = { path = "../runtime" }
 serde_json = "1"
