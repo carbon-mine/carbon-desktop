@@ -1020,6 +1020,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-play"
+version = "0.0.0"
+dependencies = [
+ "carbon-account",
+ "carbon-profiles",
+ "carbon-runtime",
+ "carbon-session",
+ "carbon-vanilla",
+ "uuid",
+]
+
+[[package]]
 name = "carbon-profiles"
 version = "0.0.0"
 dependencies = [

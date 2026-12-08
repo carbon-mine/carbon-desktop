@@ -1,6 +1,9 @@
 use crate::{
     client,
-    play::{self, Clock, Installation, LaunchDecision, PlayBlocker, PlayMode, Selection},
+    play::{
+        self, Clock, Installation, LaunchAuthority, LaunchDecision, PlayBlocker, PlayMode,
+        Selection,
+    },
     vault::{SavedAccounts, Secret, Vault, ACCOUNT_LIMIT},
     AccountError, AuthenticatedAccount, DeviceClient, DevicePoll,
 };
@@ -694,6 +697,25 @@ impl Accounts {
         open::that_detached(address).map_err(|_| {
             "The system browser could not open. Try again or use Microsoft's device sign-in page.".to_owned()
         })
+    }
+}
+
+impl LaunchAuthority for Accounts {
+    fn prepare_launch(
+        &self,
+        mode: PlayMode,
+        installation: Option<&Installation>,
+    ) -> Result<LaunchDecision, PlayBlocker> {
+        self.prepare_launch(mode, installation)
+    }
+
+    fn with_launch_authority<T>(
+        &self,
+        decision: LaunchDecision,
+        installation: Option<&Installation>,
+        start: impl FnOnce() -> T,
+    ) -> Result<T, PlayBlocker> {
+        self.with_launch_authority(decision, installation, start)
     }
 }
 

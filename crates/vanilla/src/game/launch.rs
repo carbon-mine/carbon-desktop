@@ -340,6 +340,13 @@ fn summarize(
     }
 }
 
+/// The reviewed Java major for this profile and verified view.
+///
+/// This is a read-only audit of the pinned metadata: it does not lease a runtime.
+pub fn java_major(profile: &Profile, view: &PreparedInstanceView) -> Result<u16, PlanError> {
+    audited_inputs(profile, view).map(|(_, java_major)| java_major)
+}
+
 /// Verify the managed runtime and summarize arguments for the selected installed view.
 pub fn preview_launch_inputs(
     profile: &Profile,
