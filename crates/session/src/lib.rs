@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A labelled window for the repository-owned isolation fixture. No Minecraft launches.
+//! [`launch`] validates the typed handoff a production runner will consume.
 use serde::Serialize;
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 use std::path::PathBuf;
@@ -14,12 +15,14 @@ use std::{
 use uuid::Uuid;
 
 pub mod boundary;
+pub mod launch;
 pub mod preflight;
 pub mod reservation;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
 
 pub use boundary::{BoundaryId, BoundaryKind, IsolationAvailability, ProbeKind, UnsupportedReason};
+pub use launch::{LaunchArg, LaunchEnvironment, LaunchGrants, LaunchSpec, LaunchSpecError};
 pub use preflight::{
     BubblewrapFacts, BubblewrapVersion, CgroupFacts, HostFacts, UserNamespaces, MINIMUM_BUBBLEWRAP,
 };
