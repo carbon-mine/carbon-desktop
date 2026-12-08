@@ -628,7 +628,11 @@ impl Default for DiagnosticsBuffer {
     }
 }
 
+pub mod adapter;
 pub mod export;
+
+#[cfg(test)]
+mod canary;
 
 #[cfg(test)]
 mod tests {
