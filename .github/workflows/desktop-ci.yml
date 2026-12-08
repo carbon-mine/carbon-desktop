@@ -138,13 +138,34 @@ jobs:
 
       - name: Install Linux native development dependencies
         if: runner.os == 'Linux'
+        # The same archived Ubuntu mirrors stall for this step, and it has no
+        # timeout of its own, so a hung apt run can hold the job to its
+        # 60-minute cap (push run 48100650233, job 147598732824 sat here for
+        # over 20 minutes). Mirror the bounded, retried pattern from the
+        # virtual-display step below.
+        timeout-minutes: 30
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            build-essential pkg-config libssl-dev libgtk-3-dev \
-            librsvg2-dev libxdo-dev libdbus-1-dev \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
-            libfontconfig1-dev libvulkan-dev
+          apt_get() {
+            sudo apt-get -o Acquire::Retries=5 \
+              -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@"
+          }
+          for attempt in 1 2 3; do
+            if apt_get update && apt_get install --yes --no-install-recommends \
+              build-essential pkg-config libssl-dev libgtk-3-dev \
+              librsvg2-dev libxdo-dev libdbus-1-dev \
+              libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+              libfontconfig1-dev libvulkan-dev; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::apt install of the native development dependencies failed after $attempt attempts"
+              exit 1
+            fi
+            echo "apt install failed (attempt $attempt); retrying in $((attempt * 20))s" >&2
+            sleep $((attempt * 20))
+          done
           pkg-config --modversion gtk+-3.0 openssl dbus-1 \
             wayland-client xkbcommon xkbcommon-x11 xcb fontconfig vulkan
 
