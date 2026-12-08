@@ -27,12 +27,20 @@
 //!   the generic empty-token check, so a relaxed generic check cannot admit an
 //!   empty identity. The planner must still omit those options or supply
 //!   non-empty values; this seam does not carry the online/offline mode.
-//! - An executable with more than one hard link is refused with the other
-//!   link-shaped executable refusals.
-//! - When `HOME` is unset on a non-Windows host, the protected set cannot name
-//!   the account home. A grant that is a home directory by platform convention
-//!   is then refused rather than silently omitted; the seam still does not
-//!   consult passwd, so this is a refusal, not a lookup.
+//! - An executable that does not have exactly one hard link is refused with
+//!   the other link-shaped executable refusals.
+//! - When `HOME` is unset or empty on a non-Windows host, the protected set
+//!   cannot name the account home. A grant that is a home directory by platform
+//!   convention — `/root`, a direct child of `/home` or `/Users`, or those
+//!   parent directories themselves — is then refused rather than silently
+//!   omitted. The seam still does not consult passwd, so this is a refusal, not
+//!   a lookup.
+//! - On Windows the lexical home parents are Unix conventions, so when both
+//!   `USERPROFILE` and `HOME` are unset or empty, a grant of `C:\Users\<name>`
+//!   is not refused by shape. Naming the Windows profile directory needs an
+//!   account lookup (`SHGetKnownFolderPath`, or the process token) that this
+//!   slice deliberately does not carry; the desktop environment normally always
+//!   sets `USERPROFILE`, so the gap is a stated limit rather than a silent one.
 //! - `TokenClass` is not carried yet: every [`LaunchArg`] is redacted the same
 //!   way, so a consumer cannot yet tell a secret slot from a flag.
 
@@ -192,7 +200,6 @@ impl LaunchArg {
     }
 
     /// The token exactly as it will be passed to the child.
-    #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
     pub(crate) fn as_os_str(&self) -> &OsStr {
         &self.0
     }
@@ -313,8 +320,24 @@ impl LaunchGrants {
         read: impl IntoIterator<Item = PathBuf>,
         write: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self, LaunchSpecError> {
-        let read = canonical_grant_roots(read)?;
-        let write = canonical_grant_roots(write)?;
+        Self::with_host_policy(
+            read,
+            write,
+            &protected_grant_roots(),
+            account_home_is_unresolved(),
+        )
+    }
+
+    /// The same checks with the host policy injected, so the unresolved-home
+    /// branch can be tested without reading or mutating the environment.
+    fn with_host_policy(
+        read: impl IntoIterator<Item = PathBuf>,
+        write: impl IntoIterator<Item = PathBuf>,
+        protected: &[PathBuf],
+        home_is_unresolved: bool,
+    ) -> Result<Self, LaunchSpecError> {
+        let read = canonical_grant_roots(read, protected, home_is_unresolved)?;
+        let write = canonical_grant_roots(write, protected, home_is_unresolved)?;
         for readable in &read {
             for writable in &write {
                 if readable.starts_with(writable) || writable.starts_with(readable) {
@@ -631,27 +654,29 @@ fn trim_trailing_separators(path: &Path) -> PathBuf {
 
 fn canonical_grant_roots(
     roots: impl IntoIterator<Item = PathBuf>,
+    protected: &[PathBuf],
+    home_is_unresolved: bool,
 ) -> Result<Vec<PathBuf>, LaunchSpecError> {
-    let protected = protected_grant_roots();
-    let home_is_unresolved = account_home_is_unresolved();
     let mut canonical: Vec<PathBuf> = Vec::new();
     for root in roots {
-        let root = canonical_directory(&root, LaunchSpecError::Grant)?;
-        if let Some(error) = canonical_grant_refusal(&root, &protected, home_is_unresolved) {
+        let resolved = canonical_directory(&root, LaunchSpecError::Grant)?;
+        if let Some(error) =
+            canonical_grant_refusal(&root, &resolved, protected, home_is_unresolved)
+        {
             return Err(error);
         }
-        if canonical.iter().any(|existing| existing == &root) {
+        if canonical.iter().any(|existing| existing == &resolved) {
             return Err(LaunchSpecError::Grant);
         }
         // A duplicate stays the general grant refusal; a strict subset on the
         // same side is the dedicated nested-root refusal.
         if canonical
             .iter()
-            .any(|existing| existing.starts_with(&root) || root.starts_with(existing))
+            .any(|existing| existing.starts_with(&resolved) || resolved.starts_with(existing))
         {
             return Err(LaunchSpecError::NestedGrant);
         }
-        canonical.push(root);
+        canonical.push(resolved);
     }
     if canonical.is_empty() {
         return Err(LaunchSpecError::Grant);
@@ -660,11 +685,11 @@ fn canonical_grant_roots(
 }
 
 /// The host home and app-config directories a grant must never name. They come
-/// from the environment because the seam does not carry a path service; a
-/// missing or non-existent value cannot be a canonical grant either. On a
-/// non-Windows host with `HOME` unset this list cannot include the account
-/// home, so [`account_home_is_unresolved`] makes the caller refuse home-shaped
-/// roots instead of leaving the home unprotected.
+/// from the environment because the seam does not carry a path service; an
+/// unset, empty or non-existent value cannot be a canonical grant either. On a
+/// non-Windows host with `HOME` unset or empty this list cannot include the
+/// account home, so [`account_home_is_unresolved`] makes the caller refuse
+/// home-shaped roots instead of leaving the home unprotected.
 fn protected_grant_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for key in [
@@ -687,23 +712,40 @@ fn protected_grant_roots() -> Vec<PathBuf> {
 }
 
 /// Whether this seam cannot name the account home. Windows reads it from
-/// `USERPROFILE`, so its behaviour does not change; elsewhere `HOME` is the
-/// only source and an unset value leaves the home unknown. Passwd is never
-/// consulted, so this is a refusal condition, not a lookup.
+/// `USERPROFILE` (or `HOME` as a fallback), so it is unresolved only when both
+/// are missing; elsewhere `HOME` is the only source and a missing value leaves
+/// the home unknown. An empty value is treated exactly like a missing one: a
+/// service manager can pass `HOME=` and `fs::canonicalize("")` cannot recover a
+/// path, so the protected set would silently lose the home while this check
+/// still claimed it was known. Passwd is never consulted, so this is a refusal
+/// condition, not a lookup.
 fn account_home_is_unresolved() -> bool {
-    #[cfg(windows)]
-    {
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        env::var_os("HOME").is_none()
-    }
+    home_is_unresolved(
+        env::var_os("USERPROFILE").as_deref(),
+        env::var_os("HOME").as_deref(),
+    )
+}
+
+/// The unresolved-home rule with the environment values supplied by the caller.
+#[cfg(windows)]
+fn home_is_unresolved(user_profile: Option<&OsStr>, home: Option<&OsStr>) -> bool {
+    is_absent_or_empty(user_profile) && is_absent_or_empty(home)
+}
+
+/// The unresolved-home rule with the environment values supplied by the caller.
+#[cfg(not(windows))]
+fn home_is_unresolved(_user_profile: Option<&OsStr>, home: Option<&OsStr>) -> bool {
+    is_absent_or_empty(home)
+}
+
+fn is_absent_or_empty(value: Option<&OsStr>) -> bool {
+    value.is_none_or(OsStr::is_empty)
 }
 
 /// The conventional parent directories of a per-account home directory. When
-/// `HOME` is unset every direct child is refused, because the seam cannot tell
-/// which one is the account's own home and will not guess.
+/// `HOME` is unset every direct child — and the parent itself, which reaches
+/// every child — is refused, because the seam cannot tell which one is the
+/// account's own home and will not guess.
 const HOME_DIRECTORY_PARENTS: [&str; 2] = ["/home", "/Users"];
 
 /// Home directories that are not a child of a conventional parent.
@@ -712,26 +754,42 @@ const HOME_DIRECTORY_ROOTS: [&str; 1] = ["/root"];
 /// Whether `root` is a home directory by platform convention. Purely lexical:
 /// it never consults passwd or the filesystem, so it cannot invent a lookup.
 fn names_a_home_directory(root: &Path) -> bool {
+    let is_a_home_parent = HOME_DIRECTORY_PARENTS
+        .iter()
+        .any(|known| Path::new(known) == root);
     let parent_is_a_home_parent = root.parent().is_some_and(|parent| {
         HOME_DIRECTORY_PARENTS
             .iter()
             .any(|known| Path::new(known) == parent)
     });
-    parent_is_a_home_parent
+    is_a_home_parent
+        || parent_is_a_home_parent
         || HOME_DIRECTORY_ROOTS
             .iter()
             .any(|known| Path::new(known) == root)
 }
 
-/// The policy for one canonical root: a protected host directory is refused,
-/// and so is a home-shaped root when the account home is unknown.
+/// The policy for one grant root. `requested` is the path as the caller gave it
+/// and `canonical` is the same root after resolution. The canonical path is
+/// what the protected set contains, but the home-shape test also runs on the
+/// requested path: on Fedora Silverblue `/home` is itself a symlink to
+/// `/var/home`, so `/home/alice` canonicalizes to `/var/home/alice` and the
+/// lexical parents would miss it precisely on the host that needs the guard.
+/// Testing the requested path covers any symlinked home parent instead of
+/// hard-coding one distro's target (`/var/home`), which would only move the gap
+/// to the next distribution.
 fn canonical_grant_refusal(
-    root: &Path,
+    requested: &Path,
+    canonical: &Path,
     protected: &[PathBuf],
     home_is_unresolved: bool,
 ) -> Option<LaunchSpecError> {
-    let protected = protected.iter().any(|refused| refused == root);
-    let unresolved_home = home_is_unresolved && names_a_home_directory(root);
+    let requested = trim_trailing_separators(requested);
+    let protected = protected
+        .iter()
+        .any(|refused| refused == canonical || refused.as_path() == requested);
+    let unresolved_home = home_is_unresolved
+        && (names_a_home_directory(&requested) || names_a_home_directory(canonical));
     (protected || unresolved_home).then_some(LaunchSpecError::Grant)
 }
 
@@ -790,12 +848,12 @@ fn has_multiple_hard_links(_path: &Path, _metadata: &fs::Metadata) -> bool {
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
             return true;
         }
-        information.nNumberOfLinks > 1
+        information.nNumberOfLinks != 1
     }
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::MetadataExt;
-        _metadata.nlink() > 1
+        _metadata.nlink() != 1
     }
 }
 
@@ -1531,7 +1589,11 @@ mod tests {
                 continue;
             };
             assert_eq!(
-                canonical_grant_roots([root]),
+                canonical_grant_roots(
+                    [root],
+                    &protected_grant_roots(),
+                    account_home_is_unresolved()
+                ),
                 Err(LaunchSpecError::Grant),
                 "{key} must not be a grant root"
             );
@@ -1544,30 +1606,107 @@ mod tests {
         assert!(names_a_home_directory(home));
         assert!(names_a_home_directory(Path::new("/root")));
         assert!(names_a_home_directory(Path::new("/Users/someone")));
-        assert!(!names_a_home_directory(Path::new("/home")));
+        // The parent itself reaches every account home below it, so it is a
+        // home directory by convention too.
+        assert!(names_a_home_directory(Path::new("/home")));
+        assert!(names_a_home_directory(Path::new("/Users")));
         assert!(!names_a_home_directory(Path::new("/home/someone/game")));
         assert!(!names_a_home_directory(Path::new(r"C:\Users\someone")));
 
         assert_eq!(
-            canonical_grant_refusal(home, &[], true),
+            canonical_grant_refusal(home, home, &[], true),
             Some(LaunchSpecError::Grant),
             "a home-shaped root must be refused when HOME is unset"
         );
         assert_eq!(
-            canonical_grant_refusal(home, &[], false),
+            canonical_grant_refusal(home, home, &[], false),
             None,
             "a resolved host does not refuse a home-shaped path by shape alone"
         );
         assert_eq!(
-            canonical_grant_refusal(home, &[home.to_path_buf()], false),
+            canonical_grant_refusal(home, home, &[home.to_path_buf()], false),
             Some(LaunchSpecError::Grant),
             "the resolved home is still refused through the protected set"
         );
         assert_eq!(
-            canonical_grant_refusal(Path::new("/home/someone/game"), &[], true),
+            canonical_grant_refusal(
+                Path::new("/home/someone/game"),
+                Path::new("/home/someone/game"),
+                &[],
+                true
+            ),
             None,
             "a grant below the home directory is not the home itself"
         );
+        assert_eq!(
+            canonical_grant_refusal(Path::new("/home"), Path::new("/home"), &[], true),
+            Some(LaunchSpecError::Grant),
+            "the unresolved home parent is refused as well"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_home_parent_is_still_refused_lexically() {
+        // Fedora Silverblue and Kinoite: /home -> /var/home.
+        let requested = Path::new("/home/alice");
+        let canonical = Path::new("/var/home/alice");
+        assert!(
+            !names_a_home_directory(canonical),
+            "the resolved path has no conventional parent, which is the gap"
+        );
+        assert_eq!(
+            canonical_grant_refusal(requested, canonical, &[], true),
+            Some(LaunchSpecError::Grant),
+            "the requested path names the home even when its parent is a symlink"
+        );
+    }
+
+    #[test]
+    fn an_empty_home_value_counts_as_unresolved() {
+        assert!(home_is_unresolved(None, None));
+        assert!(home_is_unresolved(None, Some(OsStr::new(""))));
+        assert!(!home_is_unresolved(None, Some(OsStr::new("/home/someone"))));
+        #[cfg(windows)]
+        {
+            assert!(home_is_unresolved(Some(OsStr::new("")), None));
+            assert!(home_is_unresolved(
+                Some(OsStr::new("")),
+                Some(OsStr::new(""))
+            ));
+            assert!(!home_is_unresolved(
+                Some(OsStr::new(r"C:\Users\someone")),
+                Some(OsStr::new(""))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unresolved_home_refuses_a_home_parent_as_a_grant_end_to_end() {
+        let parent = HOME_DIRECTORY_PARENTS
+            .iter()
+            .map(PathBuf::from)
+            .find(|candidate| {
+                fs::symlink_metadata(candidate)
+                    .map(|metadata| metadata.is_dir() && !is_link_like(&metadata))
+                    .unwrap_or(false)
+            });
+
+        let Some(parent) = parent else {
+            // No conventional home parent on this host; the shape rule is
+            // still covered by the unit tests above.
+            return;
+        };
+
+        let write = fs::canonicalize("/tmp").expect("a unix host has a temporary directory");
+        assert_eq!(
+            LaunchGrants::with_host_policy([parent.clone()], [write.clone()], &[], true)
+                .unwrap_err(),
+            LaunchSpecError::Grant,
+            "the unresolved flag must reach the Grant refusal end to end"
+        );
+        LaunchGrants::with_host_policy([parent], [write], &[], false)
+            .expect("a resolved host admits the same parent");
     }
 
     #[test]
