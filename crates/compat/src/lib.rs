@@ -48,10 +48,16 @@ pub enum CompatibilityError {
     InvalidFileOrigin,
     /// A file identity requires at least one origin.
     EmptyFileOrigins,
-    /// A SHA-1 or SHA-512 value had the wrong shape.
+    /// A SHA-1, SHA-256 or SHA-512 value had the wrong shape.
     InvalidDigest,
     /// A provider claim did not contain any exact game version.
     EmptyCompatibilityClaim,
+    /// A required Java major version was zero.
+    InvalidJavaMajor,
+    /// A loader artifact declared no bytes.
+    InvalidArtifactLength,
+    /// An exact loader target was bound to a different runtime target.
+    LoaderTargetMismatch,
 }
 
 impl fmt::Display for CompatibilityError {
@@ -75,6 +81,11 @@ impl fmt::Display for CompatibilityError {
             Self::InvalidDigest => "file digest has the wrong length or is not hexadecimal",
             Self::EmptyCompatibilityClaim => {
                 "provider compatibility claim requires at least one exact game version"
+            }
+            Self::InvalidJavaMajor => "required Java major version must be a positive value",
+            Self::InvalidArtifactLength => "loader artifact must declare at least one byte",
+            Self::LoaderTargetMismatch => {
+                "loader target does not match the exact runtime target"
             }
         })
     }
@@ -191,7 +202,10 @@ impl fmt::Display for LoaderVersion {
 
 /// The loader families Carbon recognises as distinct identities.
 ///
-/// Forge-family processor execution remains a separate qualification concern.
+/// Forge and NeoForge are separate identities. They have different pack keys,
+/// metadata, processors and artifacts; Carbon never aliases one to the other or
+/// falls back between them. Forge-family processor execution remains a separate
+/// qualification concern.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum LoaderFamily {
     Fabric,
@@ -286,6 +300,55 @@ impl LoaderSpec {
 impl fmt::Display for LoaderSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} {}", self.family.pack_key(), self.version)
+    }
+}
+
+impl serde::Serialize for LoaderSpec {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("LoaderSpec", 2)?;
+        state.serialize_field("family", self.family.pack_key())?;
+        state.serialize_field("version", self.version.as_str())?;
+        state.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LoaderSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Typed {
+            family: String,
+            version: String,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Typed(Typed),
+            Legacy(String),
+        }
+
+        let (family, version) = match Repr::deserialize(deserializer)? {
+            Repr::Typed(typed) => (typed.family, typed.version),
+            Repr::Legacy(legacy) => {
+                let (family, version) = legacy.split_once(' ').ok_or_else(|| {
+                    serde::de::Error::custom(CompatibilityError::UnknownLoaderFamily)
+                })?;
+                (family.to_owned(), version.to_owned())
+            }
+        };
+        let family = LoaderFamily::from_pack_key(&family)
+            .or_else(|| LoaderFamily::from_provider_id(&family))
+            .ok_or_else(|| serde::de::Error::custom(CompatibilityError::UnknownLoaderFamily))?;
+        let version = LoaderVersion::parse(&version).map_err(serde::de::Error::custom)?;
+        Ok(Self::new(family, version))
     }
 }
 
@@ -423,6 +486,11 @@ impl FileOrigin {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether this exact source passes the HTTPS acquisition policy.
+    pub fn is_https(&self) -> bool {
+        Self::https(&self.0).is_ok()
+    }
 }
 
 impl fmt::Display for FileOrigin {
@@ -446,6 +514,26 @@ impl Sha1Digest {
 }
 
 impl fmt::Display for Sha1Digest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// An exact SHA-256 file digest, stored as lowercase hexadecimal.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Sha256Digest(String);
+
+impl Sha256Digest {
+    pub fn parse(value: &str) -> Result<Self, CompatibilityError> {
+        digest(value, 64).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Sha256Digest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
@@ -660,6 +748,180 @@ impl RuntimeTarget {
     }
 }
 
+/// A platform and architecture for which loader identity was recorded.
+///
+/// Only combinations with a native launcher test path are represented. Adding a
+/// platform is additive; no platform is inferred from the host or another one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum LoaderPlatform {
+    WindowsX86_64,
+    LinuxX86_64,
+}
+
+impl LoaderPlatform {
+    pub const ALL: [Self; 2] = [Self::WindowsX86_64, Self::LinuxX86_64];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WindowsX86_64 => "windows-x86_64",
+            Self::LinuxX86_64 => "linux-x86_64",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "windows-x86_64" => Some(Self::WindowsX86_64),
+            "linux-x86_64" => Some(Self::LinuxX86_64),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for LoaderPlatform {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+/// One exact loader artifact for one exact runtime target.
+///
+/// The game version lives here rather than in [`LoaderSpec`], so a loader build
+/// cannot be detached from the game version and platform it was qualified for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoaderTarget {
+    loader: LoaderSpec,
+    game_version: GameVersion,
+    java_major: u16,
+    platform: LoaderPlatform,
+    artifact_origin: FileOrigin,
+    artifact_sha256: Sha256Digest,
+    artifact_size: u64,
+}
+
+impl LoaderTarget {
+    /// Record one exact loader target. The artifact origin must satisfy the
+    /// HTTPS acquisition policy, and the artifact must declare bytes.
+    pub fn new(
+        loader: LoaderSpec,
+        game_version: GameVersion,
+        java_major: u16,
+        platform: LoaderPlatform,
+        artifact_origin: FileOrigin,
+        artifact_sha256: Sha256Digest,
+        artifact_size: u64,
+    ) -> Result<Self, CompatibilityError> {
+        if java_major == 0 {
+            return Err(CompatibilityError::InvalidJavaMajor);
+        }
+        if artifact_size == 0 {
+            return Err(CompatibilityError::InvalidArtifactLength);
+        }
+        if !artifact_origin.is_https() {
+            return Err(CompatibilityError::InvalidFileOrigin);
+        }
+        Ok(Self {
+            loader,
+            game_version,
+            java_major,
+            platform,
+            artifact_origin,
+            artifact_sha256,
+            artifact_size,
+        })
+    }
+
+    /// Bind a loader artifact to the runtime target's exact game version and
+    /// loader build. Binding never substitutes a different family or version.
+    pub fn bind(
+        runtime: &RuntimeTarget,
+        loader: LoaderSpec,
+        java_major: u16,
+        platform: LoaderPlatform,
+        artifact_origin: FileOrigin,
+        artifact_sha256: Sha256Digest,
+        artifact_size: u64,
+    ) -> Result<Self, CompatibilityError> {
+        if runtime.loader() != Some(&loader) {
+            return Err(CompatibilityError::LoaderTargetMismatch);
+        }
+        Self::new(
+            loader,
+            runtime.game_version().clone(),
+            java_major,
+            platform,
+            artifact_origin,
+            artifact_sha256,
+            artifact_size,
+        )
+    }
+
+    pub fn loader(&self) -> &LoaderSpec {
+        &self.loader
+    }
+
+    pub fn game_version(&self) -> &GameVersion {
+        &self.game_version
+    }
+
+    pub fn java_major(&self) -> u16 {
+        self.java_major
+    }
+
+    pub fn platform(&self) -> LoaderPlatform {
+        self.platform
+    }
+
+    pub fn artifact_origin(&self) -> &FileOrigin {
+        &self.artifact_origin
+    }
+
+    pub fn artifact_sha256(&self) -> &Sha256Digest {
+        &self.artifact_sha256
+    }
+
+    pub fn artifact_size(&self) -> u64 {
+        self.artifact_size
+    }
+
+    /// Whether this target is the exact runtime target, including family,
+    /// build and game version.
+    pub fn matches_runtime(&self, runtime: &RuntimeTarget) -> bool {
+        self.game_version == *runtime.game_version() && runtime.loader() == Some(&self.loader)
+    }
+}
+
+/// How far one exact [`LoaderTarget`] has been qualified.
+///
+/// A later state never widens the target: every variant carries the exact
+/// target that reached it. Only [`Self::GameplayQualified`] permits launch, and
+/// only when the requested target is identical to the recorded one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LoaderQualification {
+    Unqualified,
+    MetadataQualified(LoaderTarget),
+    ProcessorQualified(LoaderTarget),
+    LaunchQualified(LoaderTarget),
+    GameplayQualified(LoaderTarget),
+}
+
+impl LoaderQualification {
+    pub fn target(&self) -> Option<&LoaderTarget> {
+        match self {
+            Self::Unqualified => None,
+            Self::MetadataQualified(target)
+            | Self::ProcessorQualified(target)
+            | Self::LaunchQualified(target)
+            | Self::GameplayQualified(target) => Some(target),
+        }
+    }
+
+    /// Whether this qualification permits launching exactly this target.
+    /// Metadata, processor and launch evidence on their own never do.
+    pub fn permits_launch(&self, target: &LoaderTarget) -> bool {
+        matches!(self, Self::GameplayQualified(qualified) if qualified == target)
+    }
+}
+
 /// Carbon's own qualification state. A qualification is scoped to one exact
 /// runtime target; it is never inferred from a provider claim.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -727,6 +989,7 @@ mod tests {
     use super::*;
 
     const SHA1: &str = "1405f71d09f4bb2ddec7ac1b1b86e4dc414a9fcb";
+    const SHA256: &str = "2a5f8f4d1c9a1f0d68c2b5e7c4d3a2b1e0f9d8c7b6a5e4d3c2b1a0987654321f";
     const SHA512: &str = "54e9cbff620dd44b88d61ae04859d808f6d21b5127b061343eb6928604d123d14432d051dd1783f263299e4f2b25a8ea9628967c837e6e10334eb251860bd524";
 
     fn game(value: &str) -> GameVersion {
@@ -739,6 +1002,23 @@ mod tests {
 
     fn origin(value: &str) -> FileOrigin {
         FileOrigin::https(value).unwrap()
+    }
+
+    fn sha256() -> Sha256Digest {
+        Sha256Digest::parse(SHA256).unwrap()
+    }
+
+    fn loader_target(family: &str, version: &str) -> LoaderTarget {
+        LoaderTarget::new(
+            LoaderSpec::from_provider(family, version).unwrap(),
+            game("1.21.1"),
+            21,
+            LoaderPlatform::WindowsX86_64,
+            origin("https://example.invalid/loader.jar"),
+            sha256(),
+            1024,
+        )
+        .unwrap()
     }
 
     fn file(size: u64) -> FileIdentity {
@@ -1065,5 +1345,175 @@ mod tests {
             assess_compatibility(&target, &contradictory, &stale),
             CompatibilityAssessment::Incompatible
         );
+    }
+
+    #[test]
+    fn loader_spec_serde_round_trips_typed_identity_and_migrates_legacy_strings() {
+        let forge = LoaderSpec::from_pack_dependency("forge", "1.21.1-47.2.0").unwrap();
+        let neoforge = LoaderSpec::from_pack_dependency("neoforge", "1.21.1-47.2.0").unwrap();
+        assert_ne!(forge, neoforge);
+        assert_eq!(
+            serde_json::to_value(&forge).unwrap(),
+            serde_json::json!({"family": "forge", "version": "1.21.1-47.2.0"})
+        );
+        assert_eq!(
+            serde_json::from_value::<LoaderSpec>(serde_json::json!({
+                "family": "neoforge",
+                "version": "21.1.1"
+            }))
+            .unwrap(),
+            LoaderSpec::from_provider("neoforge", "21.1.1").unwrap()
+        );
+
+        let legacy =
+            serde_json::from_value::<LoaderSpec>(serde_json::json!("neoforge 21.1.1")).unwrap();
+        assert_eq!(legacy.family(), LoaderFamily::NeoForge);
+        assert_eq!(legacy.version().as_str(), "21.1.1");
+        let legacy_forge =
+            serde_json::from_value::<LoaderSpec>(serde_json::json!("forge 47.2.0")).unwrap();
+        assert_eq!(legacy_forge.family(), LoaderFamily::Forge);
+
+        for value in [
+            serde_json::json!({"family": "forge-neoforge", "version": "1.0"}),
+            serde_json::json!({"family": "forge", "version": "1.0", "extra": true}),
+            serde_json::json!({"family": "forge", "version": ""}),
+            serde_json::json!({"family": "forge", "version": " 47.2.0"}),
+            serde_json::json!({"family": "NeoForge", "version": "1.0"}),
+            serde_json::json!("forge-neoforge 1.0"),
+            serde_json::json!("neoforge"),
+            serde_json::json!("unknown 1.0"),
+        ] {
+            assert!(
+                serde_json::from_value::<LoaderSpec>(value.clone()).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn forge_and_neoforge_targets_are_distinct_and_bind_only_to_their_runtime() {
+        let forge = LoaderSpec::from_provider("forge", "1.0").unwrap();
+        let neoforge = LoaderSpec::from_provider("neoforge", "1.0").unwrap();
+        let runtime = RuntimeTarget::new(game("1.21.1"), Some(forge.clone()));
+        let target = LoaderTarget::bind(
+            &runtime,
+            forge.clone(),
+            21,
+            LoaderPlatform::LinuxX86_64,
+            origin("https://example.invalid/forge.jar"),
+            sha256(),
+            2048,
+        )
+        .unwrap();
+        assert_eq!(target.loader(), &forge);
+        assert_eq!(target.game_version().as_str(), "1.21.1");
+        assert_eq!(target.java_major(), 21);
+        assert_eq!(target.platform(), LoaderPlatform::LinuxX86_64);
+        assert_eq!(target.artifact_sha256(), &sha256());
+        assert_eq!(target.artifact_size(), 2048);
+        assert!(target.matches_runtime(&runtime));
+
+        assert_eq!(
+            LoaderTarget::bind(
+                &runtime,
+                neoforge.clone(),
+                21,
+                LoaderPlatform::LinuxX86_64,
+                origin("https://example.invalid/neoforge.jar"),
+                sha256(),
+                2048,
+            ),
+            Err(CompatibilityError::LoaderTargetMismatch)
+        );
+
+        let neo_runtime = RuntimeTarget::new(game("1.21.1"), Some(neoforge.clone()));
+        let neo_target = LoaderTarget::bind(
+            &neo_runtime,
+            neoforge,
+            21,
+            LoaderPlatform::LinuxX86_64,
+            origin("https://example.invalid/neoforge.jar"),
+            sha256(),
+            2048,
+        )
+        .unwrap();
+        assert_ne!(target, neo_target);
+        assert!(!neo_target.matches_runtime(&runtime));
+        assert_eq!(neo_target.loader().family(), LoaderFamily::NeoForge);
+    }
+
+    #[test]
+    fn loader_targets_reject_missing_bytes_java_https_and_sha256() {
+        let loader = LoaderSpec::from_provider("forge", "1.0").unwrap();
+        assert_eq!(
+            LoaderTarget::new(
+                loader.clone(),
+                game("1.21.1"),
+                0,
+                LoaderPlatform::WindowsX86_64,
+                origin("https://example.invalid/loader.jar"),
+                sha256(),
+                1,
+            ),
+            Err(CompatibilityError::InvalidJavaMajor)
+        );
+        assert_eq!(
+            LoaderTarget::new(
+                loader.clone(),
+                game("1.21.1"),
+                21,
+                LoaderPlatform::WindowsX86_64,
+                origin("https://example.invalid/loader.jar"),
+                sha256(),
+                0,
+            ),
+            Err(CompatibilityError::InvalidArtifactLength)
+        );
+        assert_eq!(
+            LoaderTarget::new(
+                loader,
+                game("1.21.1"),
+                21,
+                LoaderPlatform::WindowsX86_64,
+                FileOrigin::declared("http://example.invalid/loader.jar").unwrap(),
+                sha256(),
+                1,
+            ),
+            Err(CompatibilityError::InvalidFileOrigin)
+        );
+        assert_eq!(
+            Sha256Digest::parse(SHA1),
+            Err(CompatibilityError::InvalidDigest)
+        );
+        assert_eq!(
+            Sha256Digest::parse(&"z".repeat(64)),
+            Err(CompatibilityError::InvalidDigest)
+        );
+        for platform in LoaderPlatform::ALL {
+            assert_eq!(LoaderPlatform::parse(platform.label()), Some(platform));
+        }
+        assert_eq!(LoaderPlatform::parse("windows-aarch64"), None);
+    }
+
+    #[test]
+    fn only_gameplay_qualification_permits_launch_for_the_exact_target() {
+        let forge = loader_target("forge", "47.2.0");
+        let neoforge = loader_target("neoforge", "21.1.1");
+        let states = [
+            LoaderQualification::Unqualified,
+            LoaderQualification::MetadataQualified(forge.clone()),
+            LoaderQualification::ProcessorQualified(forge.clone()),
+            LoaderQualification::LaunchQualified(forge.clone()),
+            LoaderQualification::GameplayQualified(forge.clone()),
+        ];
+        for (position, state) in states.iter().enumerate() {
+            assert_eq!(
+                state.permits_launch(&forge),
+                position == states.len() - 1,
+                "{state:?}"
+            );
+            assert_eq!(state.target().is_some(), position > 0);
+        }
+        assert!(!LoaderQualification::GameplayQualified(forge).permits_launch(&neoforge));
     }
 }

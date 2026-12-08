@@ -204,6 +204,9 @@ jobs:
         run: |
           "$PYTHON" scripts/stage-gpui-review-directory.py --self-test
 
+      - name: Check the regression matrix
+        run: '"$PYTHON" scripts/check-regression-matrix.py'
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 

@@ -11,6 +11,7 @@ mod targets;
 pub mod validation;
 pub mod world_backup;
 pub mod world_preview;
+pub use carbon_compat::{LoaderFamily, LoaderSpec};
 pub use content::{
     content_inventory, ContentCategory, ContentEntry, ContentEntryKind, ContentFolder,
     ContentFolderState, ContentInventory, ContentRootState,
@@ -79,7 +80,7 @@ impl VanillaVersion {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedPack {
     pub name: String,
-    pub loader: Option<String>,
+    pub loader: Option<LoaderSpec>,
     pub pending_files: usize,
 }
 
