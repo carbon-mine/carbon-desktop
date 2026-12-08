@@ -26,7 +26,9 @@ pub use launch::{LaunchArg, LaunchEnvironment, LaunchGrants, LaunchSpec, LaunchS
 pub use preflight::{
     BubblewrapFacts, BubblewrapVersion, CgroupFacts, HostFacts, UserNamespaces, MINIMUM_BUBBLEWRAP,
 };
-pub use reservation::{LaunchRequest, NetworkBoundaryReport, Reservation, RunHandle};
+pub use reservation::{
+    LaunchRequest, NetworkBoundaryReport, RequestedGrants, Reservation, RunHandle,
+};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod windows_state;

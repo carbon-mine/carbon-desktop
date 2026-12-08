@@ -4,13 +4,13 @@
 //! [`LaunchSpec`] is the executable, pre-tokenized argument vector, working
 //! directory, closed environment and scoped grants a production runner needs.
 //! It carries no account identity or UI text, and no field names a token
-//! value; the argv is an opaque list of already-split tokens. The environment
-//! allowlist refuses secret-class keys, but argv is not typed that way: a plan
-//! can still place a credential in argv as a plain argument. `LaunchSpec`'s own
-//! `Debug` is redacted, but the seam cannot stop a consumer from logging the
-//! raw token vector or the built [`Command`] in `Debug`, and a credential in
-//! argv is visible to the operating system regardless. The spec is never
-//! rebuilt from a command string. Every field is validated here, before a run
+//! value; the argv is an opaque list of already-split tokens. Each token now
+//! carries a [`TokenClass`] so a `Secret` slot is distinguishable from a flag
+//! in redacted output; the class does not make a credential in argv invisible
+//! to the operating system. `LaunchSpec`'s own `Debug` is redacted, but the
+//! seam cannot stop a consumer from logging the raw token vector or the built
+//! [`Command`] in `Debug`. The spec is never rebuilt from a command string.
+//! Every field is validated here, before a run
 //! is admitted, so a malformed launch is refused instead of repaired.
 //!
 //! This module is a seam, not a spawn: the crate consumes a value once into a
@@ -43,8 +43,12 @@
 //!   account lookup (`SHGetKnownFolderPath`, or the process token) that this
 //!   slice deliberately does not carry; the desktop environment normally always
 //!   sets `USERPROFILE`, so the gap is a stated limit rather than a silent one.
-//! - `TokenClass` is not carried yet: every [`LaunchArg`] is redacted the same
-//!   way, so a consumer cannot yet tell a secret slot from a flag.
+//! - A grant that equals the instance root is refused once the working
+//!   directory fixes that root as its parent. The seam still does not carry the
+//!   instance UUID, so the refusal is structural rather than an identity check.
+//! - [`LaunchArg`] carries a [`TokenClass`] so redaction can name a token's
+//!   class without printing its value. The class is a label, not a resolver:
+//!   a `Secret` token still holds only a slot name until the runner fills it.
 
 use std::{
     collections::BTreeMap,
@@ -183,33 +187,65 @@ impl fmt::Display for LaunchSpecError {
 
 impl std::error::Error for LaunchSpecError {}
 
+/// What a token names, for redacted reporting only. The class never changes
+/// how a token is passed: every token is still one argv element.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TokenClass {
+    Plain,
+    Path,
+    Secret,
+}
+
 /// One already-split argument. A token is moved to the child as one argument;
 /// it is never joined into a command string, quoted by us or split again.
 ///
 /// Empty tokens and tokens containing control characters (including NUL) are
 /// refused. Everything else, including spaces, quotes, `%VAR%`, `&` and
 /// non-ASCII text, is preserved byte for byte.
-pub struct LaunchArg(OsString);
+pub struct LaunchArg {
+    value: OsString,
+    class: TokenClass,
+}
 
 impl LaunchArg {
     /// Accept one already-split token, refusing an empty or control-bearing one.
     pub fn new(value: impl Into<OsString>) -> Result<Self, LaunchSpecError> {
+        Self::classified(value, TokenClass::Plain)
+    }
+
+    /// Accept one already-split path token. The class changes redaction only.
+    pub fn path(value: impl Into<OsString>) -> Result<Self, LaunchSpecError> {
+        Self::classified(value, TokenClass::Path)
+    }
+
+    /// Accept an identity slot name. The value is a slot, never a credential;
+    /// the runner resolves it at spawn.
+    pub fn secret(value: impl Into<OsString>) -> Result<Self, LaunchSpecError> {
+        Self::classified(value, TokenClass::Secret)
+    }
+
+    fn classified(value: impl Into<OsString>, class: TokenClass) -> Result<Self, LaunchSpecError> {
         let value = value.into();
         if value.is_empty() || value.to_string_lossy().chars().any(char::is_control) {
             return Err(LaunchSpecError::Token);
         }
-        Ok(Self(value))
+        Ok(Self { value, class })
     }
 
     /// The token exactly as it will be passed to the child.
     pub(crate) fn as_os_str(&self) -> &OsStr {
-        &self.0
+        &self.value
+    }
+
+    /// The token's redaction class.
+    pub(crate) fn class(&self) -> TokenClass {
+        self.class
     }
 }
 
 impl fmt::Debug for LaunchArg {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("LaunchArg(..)")
+        write!(formatter, "LaunchArg({:?})", self.class())
     }
 }
 
@@ -308,8 +344,9 @@ impl fmt::Debug for LaunchEnvironment {
 /// root that contains another root on the same side is refused, and a root
 /// that equals or overlaps the other side is refused.
 ///
-/// The instance root is not refused here because the seam does not carry the
-/// instance identity; refusing it is an S23-2b gate.
+/// The instance root is refused structurally: once the working directory is
+/// known, its parent is the instance root, and no grant may equal it. The seam
+/// still does not carry the instance UUID, so this is not an identity check.
 pub struct LaunchGrants {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
@@ -389,7 +426,8 @@ impl LaunchSpec {
     /// inside a read grant and outside every write grant. The working directory
     /// must be an absolute existing directory inside a write grant. The
     /// argument vector must be non-empty, every token already split, and no
-    /// `--clientId`/`--xuid` value may be empty.
+    /// `--clientId`/`--xuid` value may be empty. A grant equal to the working
+    /// directory's parent is refused as the instance root.
     pub fn new(
         executable: PathBuf,
         argv: Vec<LaunchArg>,
@@ -408,6 +446,18 @@ impl LaunchSpec {
         }
         let working_directory =
             canonical_directory(&working_directory, LaunchSpecError::WorkingDirectory)?;
+        // `<instance>/game` fixes the instance root as its parent. A grant for
+        // that parent would admit the whole instance, so refuse it even though
+        // the seam has no instance UUID to compare.
+        if working_directory.parent().is_some_and(|instance_root| {
+            grants
+                .read
+                .iter()
+                .chain(grants.write.iter())
+                .any(|root| root == instance_root)
+        }) {
+            return Err(LaunchSpecError::Grant);
+        }
         if !grants
             .write
             .iter()
@@ -462,6 +512,13 @@ impl LaunchSpec {
     /// involved and the arguments are never joined into one string.
     #[cfg_attr(not(test), allow(dead_code))] // consumed by the S23-2b runner
     pub(crate) fn into_command(self) -> Command {
+        debug_assert!(
+            !self
+                .argv
+                .iter()
+                .any(|argument| argument.class == TokenClass::Secret),
+            "a secret token is a slot; the runner resolves it before spawn"
+        );
         let mut command = Command::new(&self.executable);
         command.args(self.argv.iter().map(LaunchArg::as_os_str));
         command.current_dir(&self.working_directory);
@@ -1016,6 +1073,24 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_token_is_classified_and_redacted() {
+        let secret = "s3cret-slot-material";
+        let argument = LaunchArg::secret(secret).unwrap();
+        assert_eq!(argument.class(), TokenClass::Secret);
+        assert_eq!(argument.as_os_str(), OsStr::new(secret));
+        let debug = format!("{argument:?}");
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("Secret"));
+
+        let plain = LaunchArg::new("--accessToken").unwrap();
+        assert_eq!(plain.class(), TokenClass::Plain);
+        assert!(format!("{plain:?}").contains("Plain"));
+        let path = LaunchArg::path("/runtime/bin").unwrap();
+        assert_eq!(path.class(), TokenClass::Path);
+        assert!(format!("{path:?}").contains("Path"));
+    }
+
+    #[test]
     fn error_codes_match_the_earlier_draft_mapping() {
         assert_eq!(LaunchSpecError::Token.code(), "PREPARED-TOKEN-UNRESOLVED");
         assert_eq!(
@@ -1089,11 +1164,17 @@ mod tests {
         for argv in [
             vec![
                 LaunchArg::new("--clientId").unwrap(),
-                LaunchArg(OsString::new()),
+                LaunchArg {
+                    value: OsString::new(),
+                    class: TokenClass::Plain,
+                },
             ],
             vec![
                 LaunchArg::new("--xuid").unwrap(),
-                LaunchArg(OsString::new()),
+                LaunchArg {
+                    value: OsString::new(),
+                    class: TokenClass::Plain,
+                },
             ],
             vec![LaunchArg::new("--clientId=").unwrap()],
             vec![LaunchArg::new("--xuid=").unwrap()],
@@ -1358,6 +1439,29 @@ mod tests {
             )
             .unwrap_err(),
             LaunchSpecError::WorkingDirectory
+        );
+    }
+
+    #[test]
+    fn the_instance_root_cannot_be_a_grant() {
+        let root = fixture();
+        let instance_root = root.path().join("instance");
+        // The write grant is the instance root itself, not merely a parent of
+        // the working directory; the seam must refuse it without needing the
+        // instance UUID.
+        let grants =
+            LaunchGrants::new([root.path().join("runtime")], [instance_root.clone()]).unwrap();
+        assert_eq!(
+            LaunchSpec::new(
+                executable(root.path()),
+                vec![LaunchArg::new("-version").unwrap()],
+                working_directory(root.path()),
+                environment(root.path()),
+                grants,
+            )
+            .unwrap_err(),
+            LaunchSpecError::Grant,
+            "a grant equal to the working directory's parent is the instance root"
         );
     }
 
