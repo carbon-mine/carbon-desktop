@@ -34,6 +34,14 @@ pub(crate) fn artifact(major: u16) -> Option<&'static Artifact> {
     artifact_for(major, std::env::consts::ARCH, std::env::consts::OS)
 }
 
+/// Every pinned major for the current host, paired with its artifact.
+pub(crate) fn host_pins() -> Vec<(u16, &'static Artifact)> {
+    [17, 21, 25]
+        .into_iter()
+        .filter_map(|major| artifact(major).map(|spec| (major, spec)))
+        .collect()
+}
+
 /// Pin lookup for an explicit architecture and OS pair.
 ///
 /// `artifact` passes the compiled-in host triple here, so behaviour is

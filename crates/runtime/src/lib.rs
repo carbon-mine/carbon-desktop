@@ -2,10 +2,13 @@
 //! On-demand preparation of pinned Eclipse Temurin runtimes. This crate never launches Java.
 mod archive;
 mod artifact;
+mod inventory;
 mod storage;
 
 #[cfg(test)]
 mod tests;
+
+pub use inventory::{inventory, verify, Generation, GenerationState};
 
 use artifact::{artifact, Artifact};
 use serde::Serialize;
