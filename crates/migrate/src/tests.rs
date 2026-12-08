@@ -90,7 +90,7 @@ fn discovers_the_multimc_layout_with_identical_content() {
 
 #[test]
 fn refuses_a_missing_root() {
-    let root = tempfile::tempdir().unwrap();
+    let root = temp_root();
 
     assert_eq!(
         discover(&root.path().join("absent")),
@@ -100,7 +100,7 @@ fn refuses_a_missing_root() {
 
 #[test]
 fn refuses_a_root_that_is_not_a_directory() {
-    let root = tempfile::tempdir().unwrap();
+    let root = temp_root();
     let file = root.path().join("instance.cfg");
     fs::write(&file, "not a directory").unwrap();
 
@@ -751,7 +751,7 @@ fn refuses_a_special_file_inside_the_game_directory() {
 #[cfg(unix)]
 #[test]
 fn refuses_a_linked_root() {
-    let parent = tempfile::tempdir().unwrap();
+    let parent = temp_root();
     let target = fixture("minecraft");
     let link = parent.path().join("linked-root");
     symlink(target.path(), &link);
@@ -762,7 +762,7 @@ fn refuses_a_linked_root() {
 #[cfg(unix)]
 #[test]
 fn refuses_a_root_beneath_a_linked_directory() {
-    let holder = tempfile::tempdir().unwrap();
+    let holder = temp_root();
     let source = fixture("minecraft");
     let instance = holder.path().join("instance");
     fs::rename(source.path(), &instance).unwrap();
@@ -779,7 +779,7 @@ fn refuses_a_root_beneath_a_linked_directory() {
 #[test]
 fn refuses_linked_metadata() {
     let root = fixture("minecraft");
-    let outside = tempfile::tempdir().unwrap();
+    let outside = temp_root();
     fs::write(outside.path().join("real-pack.json"), PACK).unwrap();
     fs::remove_file(root.path().join("mmc-pack.json")).unwrap();
     symlink(
@@ -816,7 +816,7 @@ fn refuses_a_linked_game_directory() {
 #[test]
 fn refuses_a_link_inside_the_game_directory() {
     let root = fixture("minecraft");
-    let outside = tempfile::tempdir().unwrap();
+    let outside = temp_root();
     fs::write(outside.path().join("pack.zip"), "zip").unwrap();
     symlink(
         &outside.path().join("pack.zip"),
@@ -831,8 +831,20 @@ fn refuses_a_link_inside_the_game_directory() {
     );
 }
 
+// Temp roots must not inherit linked ancestors from the platform temp location
+// (macOS `/var` is a symlink to `/private/var`), so tests that intend to
+// exercise link rejection create their own links instead.
+fn temp_root() -> TempDir {
+    tempfile::tempdir_in(
+        std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical temp dir"),
+    )
+    .unwrap()
+}
+
 fn fixture(game: &str) -> TempDir {
-    let root = tempfile::tempdir().unwrap();
+    let root = temp_root();
     let base = root.path();
     write(base, "instance.cfg", CONFIG);
     write(base, "mmc-pack.json", PACK);
@@ -982,7 +994,7 @@ fn windows_symlink_file(target: &Path, link: &Path, test: &str) -> bool {
 #[cfg(windows)]
 #[test]
 fn refuses_a_linked_root_on_windows() {
-    let parent = tempfile::tempdir().unwrap();
+    let parent = temp_root();
     let target = fixture("minecraft");
     let link = parent.path().join("linked-root");
     if !windows_symlink_dir(target.path(), &link, "refuses_a_linked_root_on_windows") {
@@ -995,7 +1007,7 @@ fn refuses_a_linked_root_on_windows() {
 #[cfg(windows)]
 #[test]
 fn refuses_a_root_beneath_a_linked_directory_on_windows() {
-    let holder = tempfile::tempdir().unwrap();
+    let holder = temp_root();
     let source = fixture("minecraft");
     let instance = holder.path().join("instance");
     fs::rename(source.path(), &instance).unwrap();
@@ -1018,7 +1030,7 @@ fn refuses_a_root_beneath_a_linked_directory_on_windows() {
 #[test]
 fn refuses_linked_instance_config_on_windows() {
     let root = fixture("minecraft");
-    let outside = tempfile::tempdir().unwrap();
+    let outside = temp_root();
     fs::write(outside.path().join("real-instance.cfg"), CONFIG).unwrap();
     fs::remove_file(root.path().join("instance.cfg")).unwrap();
     if !windows_symlink_file(
@@ -1041,7 +1053,7 @@ fn refuses_linked_instance_config_on_windows() {
 #[test]
 fn refuses_linked_component_map_on_windows() {
     let root = fixture("minecraft");
-    let outside = tempfile::tempdir().unwrap();
+    let outside = temp_root();
     fs::write(outside.path().join("real-pack.json"), PACK).unwrap();
     fs::remove_file(root.path().join("mmc-pack.json")).unwrap();
     if !windows_symlink_file(
@@ -1083,7 +1095,7 @@ fn refuses_a_linked_game_directory_on_windows() {
 #[test]
 fn refuses_a_link_under_mods_on_windows() {
     let root = fixture("minecraft");
-    let outside = tempfile::tempdir().unwrap();
+    let outside = temp_root();
     fs::write(outside.path().join("pack.zip"), "zip").unwrap();
     if !windows_symlink_file(
         &outside.path().join("pack.zip"),
