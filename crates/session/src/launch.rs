@@ -569,7 +569,7 @@ fn canonical_grant_roots(
     roots: impl IntoIterator<Item = PathBuf>,
 ) -> Result<Vec<PathBuf>, LaunchSpecError> {
     let protected = protected_grant_roots();
-    let mut canonical = Vec::new();
+    let mut canonical: Vec<PathBuf> = Vec::new();
     for root in roots {
         let root = canonical_directory(&root, LaunchSpecError::Grant)?;
         if protected.iter().any(|refused| refused == &root) {
