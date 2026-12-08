@@ -7,17 +7,28 @@
 //! Scope: the copy-and-verify fallback only. No hardlink, reflink or dedup reuse is measured,
 //! claimed or assumed anywhere in this module. Keeping the harness in its own file keeps the
 //! workload disjoint from the fault-injection tests in `game::tests`.
+//!
+//! Every test prints one `CARBON_VANILLA_MEASURE=<json>` line so a run can be archived without
+//! the pretty debug block. The JSON is `camelCase`: `objectCount` and `totalBytes` from the plan,
+//! then `phases` with `phase`, `elapsedMs`, `fetchedBytes`, `reusedBytes`, `copiedBytes`,
+//! `totalBytes`, `objectCount`, `allocatedObjectBytes` and `allocatedViewBytes`. The two
+//! `allocated*` fields are `null` when the filesystem cannot report physical allocation; absence
+//! is never reported as zero.
+//!
+//! `CARBON_VANILLA_MEASURE_KIB` scales every synthetic object (default 8 KiB, clamped to
+//! 1..=4096) so an evidence run can reach a declared total without changing the default suite.
 
 use super::{
     cache, prepare_with, resolve, view, GameFilesPrepared, InstanceViewSummary, Object, Plan,
     Platform, Store,
 };
 use carbon_profiles::{ProfileAction, VanillaVersion};
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    env, fs,
     io::{self, Cursor, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -25,6 +36,20 @@ use std::{
 use uuid::Uuid;
 
 const KIB: usize = 1024;
+/// Default object scale in KiB: one unit is 8 KiB, so the default client jar is 64 KiB.
+const MEASURE_KIB_DEFAULT: usize = 8;
+/// Upper bound for the object scale; 4096 KiB per unit puts the client jar at 32 MiB.
+const MEASURE_KIB_MAX: usize = 4096;
+
+/// Opt-in object scale. Unset or unparseable values select the default; values outside the
+/// documented range are clamped rather than rejected so a typo still measures something.
+fn measure_kib() -> usize {
+    env::var("CARBON_VANILLA_MEASURE_KIB")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(MEASURE_KIB_DEFAULT)
+        .clamp(1, MEASURE_KIB_MAX)
+}
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha1::digest(bytes))
@@ -140,13 +165,14 @@ impl Synthetic {
         let profile_a = create_profile(root, VanillaVersion::Release1_20_4, "Measurement cold");
         let profile_b = create_profile(root, VanillaVersion::Release1_21_1, "Measurement overlap");
 
-        let client_a = payload(0x11, 8 * KIB);
-        let client_b = payload(0x12, 8 * KIB);
-        let library = payload(0x21, 4 * KIB);
-        let logging = payload(0x22, KIB);
-        let shared = payload(0x31, 4 * KIB);
-        let asset_a = payload(0x32, 2 * KIB);
-        let asset_b = payload(0x33, 2 * KIB);
+        let unit = measure_kib() * KIB;
+        let client_a = payload(0x11, 8 * unit);
+        let client_b = payload(0x12, 8 * unit);
+        let library = payload(0x21, 4 * unit);
+        let logging = payload(0x22, unit);
+        let shared = payload(0x31, 4 * unit);
+        let asset_a = payload(0x32, 2 * unit);
+        let asset_b = payload(0x33, 2 * unit);
         let index_a = asset_index(&[("shared", &shared), ("a-only", &asset_a)]);
         let index_b = asset_index(&[("shared", &shared), ("b-only", &asset_b)]);
         let doc_a = version_doc(
@@ -271,7 +297,16 @@ fn cache_allocation(store: &Store, plans: &[&Plan]) -> Option<u64> {
     Some(total)
 }
 
-#[derive(Debug)]
+/// Serialize a `Duration` as whole milliseconds.
+fn duration_millis<S>(elapsed: &Duration, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_u64(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Counts {
     fetched_bytes: u64,
     reused_bytes: u64,
@@ -307,10 +342,13 @@ impl From<&InstanceViewSummary> for Counts {
 /// One measured phase. Counter names follow the production reports: `fetched_bytes` and
 /// `reused_bytes` from `GameFilesPrepared`, `copied_bytes` and `reused_bytes` from
 /// `InstanceViewSummary`, and `object_count` / `allocated_object_bytes` from `Metrics`.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PhaseMeasurement {
     phase: &'static str,
+    #[serde(rename = "elapsedMs", serialize_with = "duration_millis")]
     elapsed: Duration,
+    #[serde(flatten)]
     counts: Counts,
     allocated_object_bytes: Option<u64>,
     allocated_view_bytes: Option<u64>,
@@ -334,7 +372,8 @@ impl PhaseMeasurement {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ReuseReport {
     object_count: u32,
     total_bytes: u64,
@@ -357,6 +396,15 @@ impl ReuseReport {
     fn last(&self) -> &PhaseMeasurement {
         self.phases.last().expect("a recorded measurement phase")
     }
+}
+
+/// Print the machine-readable record for one test. A single `CARBON_VANILLA_MEASURE=` line keeps
+/// the archive grep-friendly while the debug block above stays readable.
+fn emit(report: &ReuseReport) {
+    println!(
+        "CARBON_VANILLA_MEASURE={}",
+        serde_json::to_string(report).expect("a serializable reuse report")
+    );
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -491,6 +539,7 @@ fn vanilla_reuse_benchmark_reports_cold_repeat_and_overlap() {
     }
 
     println!("{report:#?}");
+    emit(&report);
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -590,6 +639,7 @@ fn private_copy_fallback_copies_then_reuses_all_bytes() {
     assert_eq!(tree_allocation(&content), Some(copy_allocation));
     assert_eq!(report.phases.len(), 3);
     println!("{report:#?}");
+    emit(&report);
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -645,6 +695,7 @@ fn corrupt_private_view_recopies_only_from_the_verified_cache() {
         .is_some_and(|bytes| bytes >= repaired.summary().total_bytes));
     println!("recopy phase completed in {:?}", recopy.elapsed);
     println!("{report:#?}");
+    emit(&report);
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -671,7 +722,16 @@ fn no_hardlink_guard_holds_after_measurement() {
     assert_ne!(fs::read(&client).unwrap(), original);
 
     // Repairing the view restores the copy and still leaves the cache untouched.
+    let mut report = ReuseReport::new(&plan);
+    let started = Instant::now();
     let repaired = view::materialize(root, &store, &plan, &pin, |_| true).unwrap();
+    report.record(PhaseMeasurement::measure(
+        "guard-recopy",
+        started.elapsed(),
+        repaired.summary().into(),
+        cache_allocation(&store, &[&plan]),
+        tree_allocation(&content),
+    ));
     assert_eq!(fs::read(&client).unwrap(), original);
     assert_eq!(fs::read(&shared).unwrap(), original);
     assert_eq!(
@@ -685,4 +745,5 @@ fn no_hardlink_guard_holds_after_measurement() {
     let private = tree_allocation(&content).unwrap();
     assert!(private >= repaired.summary().total_bytes);
     assert!(cached >= plan.index.size);
+    emit(&report);
 }
