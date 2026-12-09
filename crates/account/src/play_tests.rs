@@ -1051,8 +1051,7 @@ fn blockers_are_redacted_and_admission_writes_no_local_artifact() {
         "\"accountVerificationRequired\""
     );
     assert_eq!(
-        serde_json::to_string(&PlayBlocker::SimulationUnavailable)
-            .expect("blocker must serialize"),
+        serde_json::to_string(&PlayBlocker::SimulationUnavailable).expect("blocker must serialize"),
         "\"simulationUnavailable\""
     );
 }
