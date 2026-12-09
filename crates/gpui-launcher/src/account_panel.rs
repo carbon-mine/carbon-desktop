@@ -568,4 +568,85 @@ mod tests {
             "The sign-in worker could not start."
         );
     }
+
+    /// Every serialized field name must stay free of credential vocabulary.
+    fn assert_no_credential_field_names(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, nested) in map {
+                    let key = key.to_ascii_lowercase();
+                    assert!(
+                        !key.contains("token")
+                            && !key.contains("secret")
+                            && !key.contains("credential")
+                            && !key.contains("password"),
+                        "the account projection must not gain a credential field: {key}"
+                    );
+                    assert_no_credential_field_names(nested);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_no_credential_field_names(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The account projection is the only state the panel renders or
+    /// serializes. This is a structural, tempdir-only check: it does not
+    /// exercise the OS keychain or a live provider, and no credential is ever
+    /// asserted absent from storage that the panel does not own.
+    #[test]
+    fn account_projections_never_expose_synthetic_credentials_from_a_fixture_root() {
+        let root = tempfile::tempdir().unwrap();
+        let token = "synthetic-refresh-token-4f8c2d9b";
+        std::fs::write(
+            root.path().join("synthetic-credentials.json"),
+            format!(r#"{{"kind":"synthetic","refresh_token":"{token}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("credentials.json"),
+            format!(r#"{{"access_token":"{token}"}}"#),
+        )
+        .unwrap();
+
+        let id = Uuid::new_v4();
+        let projected = AccountView {
+            state: AccountState::SignedIn,
+            message: "Minecraft: Java Edition account verified.".into(),
+            name: Some("Forest".into()),
+            user_code: Some("ABCD-1234".into()),
+            accounts: vec![AccountSummary {
+                id,
+                name: "Forest".into(),
+                verified: true,
+            }],
+            active_account: Some(id),
+            cancellable: false,
+            removal_retry: None,
+        };
+
+        let panel = AccountPanel::new(root.path());
+        for rendered in [
+            serde_json::to_string(&projected).unwrap(),
+            serde_json::to_string(&panel.snapshot).unwrap(),
+            panel.snapshot.message.clone(),
+            panel.toolbar_label().to_owned(),
+            panel.play_hint().to_owned(),
+            panel.sign_in_label().unwrap_or_default().to_owned(),
+            panel.unavailable_message().to_owned(),
+            panel.browser_error.clone().unwrap_or_default(),
+        ] {
+            assert!(
+                !rendered.contains(token),
+                "panel state must never echo credential material: {rendered}"
+            );
+        }
+
+        assert_no_credential_field_names(&serde_json::to_value(&projected).unwrap());
+        assert_no_credential_field_names(&serde_json::to_value(&panel.snapshot).unwrap());
+    }
 }
