@@ -149,7 +149,8 @@ without a boundary.
   private-save ownership and network boundary immediately before spawn. A
   `LaunchCommand` built before those facts changed is refused, not repaired.
 - **I7 — Fail closed and typed.** Every refusal is a `PlayError::Denied(PlayBlocker)`,
-  `PlayError::Plan`, `PlayError::Runtime` or `PlayError::Session`. The
+  `PlayError::Plan`, `PlayError::Runtime`, `PlayError::Session` or
+  `PlayError::Spec(LaunchSpecError)`. The
   `PREPARED-*` names from the earlier draft are a documented mapping only; they
   are not a second taxonomy, a log key or a support-bundle code. Messages
   contain no path, token or account value, and every refusal happens before any
@@ -245,3 +246,13 @@ true after the seam was rewritten.
 - "S22-1 has landed" read against "the reader arrives with S22-1". The seam
   landed in #273/#275/#280; the runner-side reader and grant intersection are
   stated as remaining S22-1 work.
+
+### 2026-12-09 — NVIDIA GLM exact-head review of PR #282
+
+Verdict READY WITH NITS at `66e1a59`; all corrections verified against code.
+
+- The reservation move site was cited as `725-732, 739-747`; `739-747` is the
+  installation-grant region. Corrected to `725-732, 766-772`.
+- `LaunchRequest` prose omitted the scratch field; the handoff now names it.
+- I7 listed four `PlayError` variants; `PlayError::Spec(LaunchSpecError)` is now
+  included.

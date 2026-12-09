@@ -79,7 +79,7 @@ Who produces what:
 
 The reservation is prepared by `SessionBackend::prepare` and belongs to the
 admission scope. Merged code claims it immediately before the closure and moves
-it in (`crates/play/src/lib.rs:725-732, 739-747`); `start` is legal only inside
+it in (`crates/play/src/lib.rs:725-732, 766-772`); `start` is legal only inside
 that closure, releases the prepared claim and re-acquires it through the
 existing admission path (`crates/session/src/reservation.rs:662-703`), and no
 claim outlives the admission that authorizes it. Moving
@@ -88,7 +88,7 @@ required, because it would hold the account lock across filesystem work. No
 host-owned value carries the claim.
 
 `LaunchRequest` is the admissible shape, not the realized command: it carries
-`java_major` and the requested grant roots
+`java_major`, the requested grant roots and the per-run scratch path
 (`crates/session/src/reservation.rs:503-506`). `LaunchCommand` is the contract
 value defined below. It is realized inside admission from the rechecked plan
 and consumed there; it is never carried out of the composer. S23-2b wired the
