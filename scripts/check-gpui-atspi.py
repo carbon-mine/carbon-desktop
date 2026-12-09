@@ -192,8 +192,8 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
             assert focus is not None and focus.grab_focus()
             set_text(search, "099")
             verify_focus(search, "Search")
-            option = wait(lambda: named(main, "Review instance 099, Vanilla 24w14a"),
-                          "Filtered profile missing.")
+            option_name = "Review instance 099, Vanilla 24w14a"
+            option = wait(lambda: named(main, option_name), "Filtered profile missing.")
             if activate_x11:
                 # CDESK-62 real-keyboard leg. The filtered entry must not
                 # already hold focus, so the FOCUSED assertions below can only
@@ -203,22 +203,27 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                 # visit tab stops in paint order, and the single-line search
                 # propagates the tab keybinding to the Root handler, so the
                 # instance row painted after the search input is next.
+                def focus_is(name, expected=True):
+                    control = named(main, name)
+                    return control is not None and has_state(control, Atspi.StateType.FOCUSED) == expected
+
                 foreground("Carbon Desktop")
-                wait(lambda: not has_state(option, Atspi.StateType.FOCUSED),
+                wait(lambda: focus_is(option_name, False),
                      lambda: f"Filtered entry already focused before any keypress; "
                              f"focus sits on {focused_names(main)}.", seconds=3)
-                wait(lambda: has_state(search, Atspi.StateType.FOCUSED),
+                wait(lambda: focus_is("Find an instance"),
                      lambda: f"Search lost focus before the keyboard leg; "
                              f"focus sits on {focused_names(main)}.", seconds=3)
                 key("Tab")
-                wait(lambda: has_state(option, Atspi.StateType.FOCUSED),
+                wait(lambda: focus_is(option_name),
                      lambda: "Tab from the search did not focus the filtered entry; "
                              f"focus sits on {focused_names(main)}.", seconds=10)
                 key("shift+Tab")
-                wait(lambda: has_state(search, Atspi.StateType.FOCUSED),
+                wait(lambda: focus_is("Find an instance"),
                      lambda: "Shift+Tab from the filtered entry did not return focus to "
                              f"the search; focus sits on {focused_names(main)}.", seconds=10)
                 print("PASS real-keyboard Tab to the filtered entry and Shift+Tab return.")
+                option = wait(lambda: named(main, option_name), "Filtered profile missing after keyboard traversal.")
             activate(option)
             wait(lambda: named(main, "Review instance 099", "heading"),
                  "AT-SPI selection did not update the real profile detail.")
