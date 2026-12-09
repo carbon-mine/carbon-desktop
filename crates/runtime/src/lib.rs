@@ -517,3 +517,228 @@ fn exists(path: &Path) -> Result<bool, RuntimeError> {
         Err(e) => Err(e.into()),
     }
 }
+
+// Offline invariants for the managed JDK boundary. Every fixture lives in a
+// disposable temp directory, uses synthetic witnesses, and never downloads or
+// launches Java.
+#[cfg(test)]
+mod invariants {
+    use super::*;
+    use artifact::Format;
+
+    const RELEASE: &str = "17.0.invariant+1";
+
+    fn fixture_root() -> tempfile::TempDir {
+        // Match the test fixtures in `tests.rs`: start below the canonical temp
+        // directory without relaxing the private-root checks.
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        tempfile::tempdir_in(parent).unwrap()
+    }
+
+    fn pinned(bytes: &[u8], format: Format) -> Artifact {
+        Artifact {
+            release: RELEASE,
+            format,
+            url: "https://github.com/adoptium/temurin17-binaries/releases/download/invariant",
+            archive_bytes: bytes.len() as u64,
+            sha256: Box::leak(hex::encode(Sha256::digest(bytes)).into_boxed_str()),
+        }
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// Build a generation directory named for the pin with the minimum files
+    /// the fast presence check inspects. No real archive is parsed.
+    fn fabricate(root: &Path, major: u16, spec: &Artifact, archive: &[u8]) -> (PathBuf, PathBuf) {
+        let generation = root.join(cache_name(major, spec));
+        let home = generation.join("home");
+        // Preparation creates this lock before publishing; read-only inspection
+        // opens it without creating anything.
+        write_file(&root.join(format!("java-{major}.lock")), b"");
+        write_file(&generation.join("source.archive"), archive);
+        write_file(&home.join("release"), b"JAVA_VERSION=\"17.0.invariant\"\n");
+        write_file(&home.join(spec.executable()), b"inert java witness");
+        write_file(&home.join(spec.compiler()), b"inert javac witness");
+        (generation, home)
+    }
+
+    #[test]
+    fn managed_home_reports_ready_only_with_release_and_jdk_executables() {
+        let tmp = fixture_root();
+        let root = tmp.path().join("runtime");
+        fs::create_dir_all(&root).unwrap();
+        let archive = b"pinned archive witness".as_slice();
+        let spec = pinned(archive, Format::Zip);
+
+        let absent = installed_pinned(&tmp.path().join("absent"), 17, &spec).unwrap();
+        assert!(matches!(&absent, RuntimeStatus::Available { .. }));
+        assert!(absent.java_home().is_none());
+
+        let (generation, home) = fabricate(&root, 17, &spec, archive);
+        let ready = installed_pinned(&root, 17, &spec).unwrap();
+        assert_eq!(ready.java_home(), Some(home.as_path()));
+        assert_eq!(ready.java_home(), Some(generation.join("home").as_path()));
+
+        for missing in ["release", "bin/java.exe", "bin/javac.exe"] {
+            fs::remove_file(home.join(missing)).unwrap();
+            let status = installed_pinned(&root, 17, &spec).unwrap();
+            assert!(
+                matches!(&status, RuntimeStatus::RepairNeeded { major: 17, .. }),
+                "missing {missing} was not reported for repair"
+            );
+            assert!(status.java_home().is_none());
+            write_file(&home.join(missing), b"restored witness");
+        }
+        assert_eq!(
+            installed_pinned(&root, 17, &spec).unwrap().java_home(),
+            Some(home.as_path())
+        );
+    }
+
+    #[test]
+    fn non_regular_executables_are_refused_by_the_managed_home() {
+        let tmp = fixture_root();
+        let root = tmp.path().join("runtime");
+        fs::create_dir_all(&root).unwrap();
+        let archive = b"pinned archive witness".as_slice();
+        let spec = pinned(archive, Format::Zip);
+        let (_generation, home) = fabricate(&root, 17, &spec, archive);
+        let java = home.join(spec.executable());
+
+        fs::remove_file(&java).unwrap();
+        fs::create_dir(&java).unwrap();
+        assert!(matches!(
+            &installed_pinned(&root, 17, &spec).unwrap(),
+            RuntimeStatus::RepairNeeded { .. }
+        ));
+        fs::remove_dir(&java).unwrap();
+        write_file(&java, b"restored witness");
+
+        // A hard link would give the executable a second name; the checker
+        // requires a single-link regular file.
+        fs::remove_file(&java).unwrap();
+        fs::hard_link(home.join("release"), &java).unwrap();
+        assert!(
+            !matches!(
+                &installed_pinned(&root, 17, &spec).unwrap(),
+                RuntimeStatus::Ready { .. }
+            ),
+            "hardlinked executable was accepted"
+        );
+        fs::remove_file(&java).unwrap();
+        write_file(&java, b"restored witness");
+
+        assert!(matches!(
+            &installed_pinned(&root, 17, &spec).unwrap(),
+            RuntimeStatus::Ready { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_home_and_executable_are_refused() {
+        let tmp = fixture_root();
+        let root = tmp.path().join("runtime");
+        fs::create_dir_all(&root).unwrap();
+        let archive = b"pinned archive witness".as_slice();
+        let spec = pinned(archive, Format::Zip);
+        let (_generation, home) = fabricate(&root, 17, &spec, archive);
+
+        let java = home.join(spec.executable());
+        fs::remove_file(&java).unwrap();
+        std::os::unix::fs::symlink(home.join("release"), &java).unwrap();
+        assert!(
+            !matches!(
+                &installed_pinned(&root, 17, &spec).unwrap(),
+                RuntimeStatus::Ready { .. }
+            ),
+            "symlinked executable was accepted"
+        );
+
+        let physical = tmp.path().join("physical-home");
+        fs::rename(&home, &physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &home).unwrap();
+        assert!(matches!(
+            installed_pinned(&root, 17, &spec),
+            Err(RuntimeError::UnsafeStorage)
+        ));
+    }
+
+    #[test]
+    fn pin_length_and_digest_mismatches_are_refused() {
+        let tmp = fixture_root();
+        let root = tmp.path().join("runtime");
+        fs::create_dir_all(&root).unwrap();
+        let archive = b"pinned archive witness".as_slice();
+        let spec = pinned(archive, Format::Zip);
+
+        // A generation named for the pin but holding a different archive
+        // length is repair state, not a ready runtime.
+        let (generation, _home) = fabricate(&root, 17, &spec, b"short");
+        assert!(matches!(
+            &installed_pinned(&root, 17, &spec).unwrap(),
+            RuntimeStatus::RepairNeeded { .. }
+        ));
+
+        // Same length, different bytes: the digest check refuses the cache
+        // before any archive parsing.
+        let mut altered = archive.to_vec();
+        let last = altered.len() - 1;
+        altered[last] ^= 0x01;
+        fs::write(generation.join("source.archive"), &altered).unwrap();
+        assert!(matches!(
+            &inspect_supported(&root, 17, &spec).unwrap(),
+            RuntimeStatus::RepairNeeded { .. }
+        ));
+
+        assert!(matches!(
+            verify_pin(&spec, &altered, &mut |_, _| true),
+            Err(RuntimeError::Integrity)
+        ));
+        assert!(matches!(
+            verify_pin(&spec, b"short", &mut |_, _| true),
+            Err(RuntimeError::Integrity)
+        ));
+        verify_pin(&spec, archive, &mut |_, _| true).unwrap();
+    }
+
+    #[test]
+    fn errors_keep_temp_paths_out_of_user_facing_text() {
+        let tmp = fixture_root();
+        let secret = tmp.path().join("private-account-name");
+        let secret_text = secret.display().to_string();
+
+        let leaked =
+            RuntimeError::Storage(io::Error::other(format!("open failed for {secret_text}")));
+        assert_eq!(
+            leaked.to_string(),
+            "Could not read or write the Java cache. Check free space and permissions, then retry."
+        );
+
+        for error in [
+            RuntimeError::Busy,
+            RuntimeError::Cancelled,
+            RuntimeError::UnsafeStorage,
+            RuntimeError::Storage(io::Error::other(secret_text.clone())),
+            RuntimeError::SourceRejected,
+            RuntimeError::Integrity,
+            RuntimeError::Unavailable,
+            RuntimeError::Archive("archive layout is not supported"),
+        ] {
+            let message = error.to_string();
+            assert!(!message.is_empty());
+            assert!(!message.contains("private-account-name"));
+            assert!(!message.contains(&secret_text));
+        }
+
+        // A real refusal raised from a temp-only root must not echo that root.
+        let blocked = tmp.path().join("blocked-root");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let error = installed_pinned(&blocked, 17, &pinned(b"archive", Format::Zip)).unwrap_err();
+        assert!(matches!(error, RuntimeError::UnsafeStorage));
+        assert!(!error.to_string().contains(&blocked.display().to_string()));
+    }
+}
