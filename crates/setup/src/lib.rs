@@ -244,7 +244,10 @@ mod launch_tests {
         fs::create_dir_all(&root).unwrap();
         let pack = carbon_profiles::ImportedPack {
             name: "Synthetic pack".into(),
-            loader: Some("fabric-loader 0.16.10".into()),
+            loader: Some(
+                carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10")
+                    .unwrap(),
+            ),
             pending_files: 2,
         };
         let profile = carbon_profiles::import_instance(
