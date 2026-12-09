@@ -4,6 +4,7 @@ use carbon_profiles::{
     InstanceTargets, TargetAction, TargetKey, change_instance_targets, instance_targets,
 };
 use gpui::{Div, ElementId, SharedString};
+use std::collections::HashMap;
 
 pub(super) struct TargetDialog {
     instance: Uuid,
@@ -414,6 +415,12 @@ impl Popup {
                     ))
             }))
         });
+        let mut matching_destinations = HashMap::new();
+        for server in &dialog.snapshot.destinations {
+            *matching_destinations
+                .entry((server.name.as_str(), &server.address))
+                .or_insert(0usize) += 1;
+        }
         let server_list = list()
             .children(
                 dialog
@@ -424,11 +431,8 @@ impl Popup {
                     .map(|(index, server)| {
                         let id = server.id;
                         let expected = server.address.clone();
-                        let duplicate = dialog.snapshot.destinations.iter().any(|other| {
-                            other.id != id
-                                && other.name == server.name
-                                && other.address == server.address
-                        });
+                        let duplicate =
+                            matching_destinations[&(server.name.as_str(), &server.address)] > 1;
                         let detail = if duplicate {
                             format!("Entry {} · Address: {}", index + 1, server.address)
                         } else {
