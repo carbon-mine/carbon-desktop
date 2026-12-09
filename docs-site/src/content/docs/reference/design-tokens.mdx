@@ -1,0 +1,108 @@
+---
+title: Design tokens
+description: The colour, font, control, and motion roles published from the seeded Carbon Panel stylesheet.
+lifecycle: shipped
+---
+
+import SourceNote from '../../../components/SourceNote.astro';
+import tokens from '../../../generated/design-tokens.json';
+
+export const normalize = (value) => String(value).replace(/\s+/g, ' ').trim();
+export const themeRows = (theme) =>
+	Object.entries(tokens.themes[theme] ?? {}).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+export const metrics = tokens.tokens.filter((token) => token.selector === ':root');
+
+The launcher's published colour, font, and control roles come from the seeded Carbon Panel stylesheet, not from new artwork. This page renders `docs-site/src/generated/design-tokens.json`, which `scripts/build_site.py` generates from the pinned `design-system/inherited/tokens.css`. No value here is copied by hand, so a seed change moves the tables with the next build.
+
+The seed is a local copy of Carbon Panel revision <a href={`https://github.com/athNdev/carbon-panel/tree/${tokens.source.panel_commit}`}>{tokens.source.panel_commit}</a>, recorded in `design-system/source-lock.json`. The generated file records {tokens.count} unique roles from <code>{tokens.source.path}</code> with SHA-256 <code>{tokens.source.sha256}</code>.
+
+## Surfaces and text
+
+Each theme table below lists every role in that palette, including the paired `--tag-<name>-bg` and `--tag-<name>-text` roles. A state label must be explicit text, not colour alone.
+
+### Light theme
+
+<table>
+	<thead>
+		<tr>
+			<th>Role</th>
+			<th>Value</th>
+		</tr>
+	</thead>
+	<tbody>
+		{themeRows('light').map(([name, value]) => (
+			<tr key={name}>
+				<td><code>{name}</code></td>
+				<td><code>{normalize(value)}</code></td>
+			</tr>
+		))}
+	</tbody>
+</table>
+
+### Dark theme
+
+<table>
+	<thead>
+		<tr>
+			<th>Role</th>
+			<th>Value</th>
+		</tr>
+	</thead>
+	<tbody>
+		{themeRows('dark').map(([name, value]) => (
+			<tr key={name}>
+				<td><code>{name}</code></td>
+				<td><code>{normalize(value)}</code></td>
+			</tr>
+		))}
+	</tbody>
+</table>
+
+The root default is light. Apply `data-carbon-theme="dark"` for the dark palette or `data-carbon-theme="light"` for light. For System, resolve the operating-system preference and follow changes while System stays selected.
+
+## Fonts
+
+`--carbon-font-sans` is IBM Plex Sans Variable with system fallbacks, including Segoe UI. `--carbon-font-mono` is IBM Plex Mono with system monospace fallbacks. Their exact stacks are listed in the shared roles table below.
+
+The launcher itself uses Segoe UI on Windows and the platform UI font on Linux. The IBM Plex seed serves the standalone design examples and the local sketches, not the launcher's native UI font.
+
+## Shared roles
+
+These roles are declared once in the stylesheet's base `:root` block and do not change between palettes.
+
+<table>
+	<thead>
+		<tr>
+			<th>Role</th>
+			<th>Value</th>
+		</tr>
+	</thead>
+	<tbody>
+		{metrics.map((token) => (
+			<tr key={token.name}>
+				<td><code>{token.name}</code></td>
+				<td><code>{normalize(token.value)}</code></td>
+			</tr>
+		))}
+	</tbody>
+</table>
+
+`--radius` is square, and the control sizes step from small to extra large. Spacing steps run from `--carbon-space-1` through `--carbon-space-7`. Motion roles cover short interface transitions through surface and stagger timing, and the `--ease-*` roles carry the curves. Press motion uses `--carbon-motion-press-scale`.
+
+Keep motion proportional and respect reduced motion. A focus ring needs visible clearance around its control inside scroll regions.
+
+## Brand marks
+
+Use the light SVG against dark surfaces and the dark SVG against light ones. Keep the original proportions. Use empty alt text when the adjacent wordmark already identifies the app.
+
+Both surfaces run without a Panel checkout or a runtime fetch for design assets.
+
+## Provenance and limits
+
+The source lock maps 25 inherited files: 7 Panel files, 8 IBM Plex Sans files, and 10 IBM Plex Mono files. The verifier prints a line such as <code>Verified 25 inherited files from Panel {tokens.source.panel_commit}.</code> on success. That count is observed from the lock, not a build constant.
+
+The verifier checks file presence and SHA-256 inside the inherited directory only. It does not validate the Panel commit format, the repository URL, package versions, or integrity strings, and it does not cover the Desktop-authored font stylesheet outside that directory.
+
+The 16 instance illustrations shipped with the design system are original Carbon Desktop artwork under MPL-2.0.
+
+<SourceNote paths={['design-system/README.md', 'design-system/inherited/tokens.css', 'design-system/source-lock.json']} />

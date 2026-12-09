@@ -215,6 +215,308 @@ pub fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn release_text(version: &str, architecture: &str, os: &str) -> String {
+        format!("JAVA_VERSION=\"{version}\"\nOS_ARCH=\"{architecture}\"\nOS_NAME=\"{os}\"\n")
+    }
+
+    fn write_home(parent: &Path, name: &str, release: &str) -> PathBuf {
+        let home = parent.join(name);
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::write(
+            home.join("bin")
+                .join(if cfg!(windows) { "java.exe" } else { "java" }),
+            b"inert fixture",
+        )
+        .unwrap();
+        fs::write(home.join("release"), release).unwrap();
+        home
+    }
+
+    #[test]
+    fn release_version_boundaries_resolve_legacy_and_build_suffixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let arch = env::consts::ARCH;
+        let os = env::consts::OS;
+        for (index, (version, major)) in [
+            ("1.8.0_392", 8u16),
+            ("1.7.0_80", 7),
+            ("21.0.1+12", 21),
+            ("25-ea", 25),
+            ("21", 21),
+            ("17_35", 17),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let home = write_home(
+                temp.path(),
+                &format!("legacy-{index}"),
+                &release_text(version, arch, os),
+            );
+            let report = inspect_home(&home, major, "test").unwrap();
+            assert_eq!(report.major, Some(major), "{version}");
+            assert_eq!(report.state, "compatible", "{version}");
+            assert_eq!(report.version.as_deref(), Some(version));
+            assert_eq!(
+                inspect_home(&home, major + 1, "test").unwrap().state,
+                "incompatible",
+                "{version}"
+            );
+        }
+
+        for (index, version) in ["", "+21", ".21", "21 beta", "2!1"].into_iter().enumerate() {
+            let home = write_home(
+                temp.path(),
+                &format!("unsupported-{index}"),
+                &release_text(version, arch, os),
+            );
+            assert!(inspect_home(&home, 21, "test").is_none(), "{version:?}");
+        }
+
+        let longest = format!("21{}0", ".".repeat(61));
+        assert_eq!(longest.len(), 64);
+        let home = write_home(
+            temp.path(),
+            "longest-supported-version",
+            &release_text(&longest, arch, os),
+        );
+        assert_eq!(inspect_home(&home, 21, "test").unwrap().major, Some(21));
+
+        let mut padded = release_text("21.0.1", arch, os);
+        padded.push_str(&"#".repeat(65_536 - padded.len()));
+        assert_eq!(padded.len(), 65_536);
+        let home = write_home(temp.path(), "largest-release", &padded);
+        assert!(inspect_home(&home, 21, "test").is_some());
+
+        padded.push('#');
+        let home = write_home(temp.path(), "oversized-release", &padded);
+        assert!(inspect_home(&home, 21, "test").is_none());
+    }
+
+    #[test]
+    fn host_compatibility_requires_declared_os_and_matching_architecture_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let os = env::consts::OS;
+        let aliases: &[&str] = match env::consts::ARCH {
+            "x86_64" => &["amd64", "x86_64"],
+            "aarch64" => &["aarch64", "arm64"],
+            _ => &[env::consts::ARCH],
+        };
+        for arch in aliases {
+            let home = write_home(
+                temp.path(),
+                &format!("host-{arch}"),
+                &release_text("21.0.1", arch, os),
+            );
+            assert_eq!(
+                inspect_home(&home, 21, "test").unwrap().state,
+                "compatible",
+                "{arch}"
+            );
+        }
+
+        let upper_os = os.to_ascii_uppercase();
+        let home = write_home(
+            temp.path(),
+            "uppercase-os",
+            &release_text("21.0.1", aliases[0], &upper_os),
+        );
+        assert_eq!(inspect_home(&home, 21, "test").unwrap().state, "compatible");
+
+        let foreign_os = if os == "solaris" { "plan9" } else { "solaris" };
+        let home = write_home(
+            temp.path(),
+            "foreign-os",
+            &release_text("21.0.1", aliases[0], foreign_os),
+        );
+        assert_eq!(
+            inspect_home(&home, 21, "test").unwrap().state,
+            "incompatible"
+        );
+
+        let foreign_arch = if env::consts::ARCH == "mips64" {
+            "sparcv9"
+        } else {
+            "mips64"
+        };
+        let home = write_home(
+            temp.path(),
+            "foreign-arch",
+            &release_text("21.0.1", foreign_arch, os),
+        );
+        let report = inspect_home(&home, 21, "test").unwrap();
+        assert_eq!(report.state, "incompatible");
+        assert_eq!(report.architecture.as_deref(), Some(foreign_arch));
+
+        let home = write_home(
+            temp.path(),
+            "unfiltered-arch",
+            &release_text("21.0.1", "amd64 (x64)", os),
+        );
+        let report = inspect_home(&home, 21, "test").unwrap();
+        assert_eq!(report.state, "incompatible");
+        assert_eq!(report.architecture, None);
+
+        let home = write_home(
+            temp.path(),
+            "undeclared-arch",
+            &format!("JAVA_VERSION=\"21.0.1\"\nOS_NAME=\"{os}\"\n"),
+        );
+        let report = inspect_home(&home, 21, "test").unwrap();
+        assert_eq!(report.state, "incompatible");
+        assert_eq!(report.architecture, None);
+
+        let home = write_home(
+            temp.path(),
+            "undeclared-os",
+            &format!("JAVA_VERSION=\"21.0.1\"\nOS_ARCH=\"{}\"\n", aliases[0]),
+        );
+        assert_eq!(
+            inspect_home(&home, 21, "test").unwrap().state,
+            "incompatible"
+        );
+    }
+
+    #[test]
+    fn inspection_refuses_incomplete_homes_without_repeating_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let relative = inspect_selected(Path::new("relative-jdk"), 21).unwrap_err();
+        assert!(relative.contains("absolute"));
+
+        let missing = temp.path().join("absent-jdk");
+        let error = inspect_selected(&missing, 21).unwrap_err();
+        assert!(error.contains("missing, linked"));
+        assert!(!error.contains("absent-jdk"));
+
+        let no_bin = temp.path().join("no-bin");
+        fs::create_dir_all(&no_bin).unwrap();
+        assert_eq!(
+            inspect_selected(&no_bin, 21).unwrap_err(),
+            "The Java home has no ordinary bin directory."
+        );
+
+        let no_executable = temp.path().join("no-executable");
+        fs::create_dir_all(no_executable.join("bin")).unwrap();
+        assert_eq!(
+            inspect_selected(&no_executable, 21).unwrap_err(),
+            "The Java home has no ordinary java executable."
+        );
+
+        let directory_executable = temp.path().join("directory-executable");
+        fs::create_dir_all(directory_executable.join("bin").join(if cfg!(windows) {
+            "java.exe"
+        } else {
+            "java"
+        }))
+        .unwrap();
+        assert_eq!(
+            inspect_selected(&directory_executable, 21).unwrap_err(),
+            "The Java home has no ordinary java executable."
+        );
+
+        let no_release = write_home(
+            temp.path(),
+            "no-release",
+            &release_text("21.0.1", env::consts::ARCH, env::consts::OS),
+        );
+        fs::remove_file(no_release.join("release")).unwrap();
+        assert_eq!(
+            inspect_selected(&no_release, 21).unwrap_err(),
+            "The Java home has no ordinary release metadata."
+        );
+
+        let directory_release = write_home(
+            temp.path(),
+            "directory-release",
+            &release_text("21.0.1", env::consts::ARCH, env::consts::OS),
+        );
+        fs::remove_file(directory_release.join("release")).unwrap();
+        fs::create_dir(directory_release.join("release")).unwrap();
+        assert_eq!(
+            inspect_selected(&directory_release, 21).unwrap_err(),
+            "The Java home release metadata is linked or special."
+        );
+
+        let file_home = temp.path().join("file-home");
+        fs::write(&file_home, b"not a directory").unwrap();
+        assert_eq!(
+            inspect_selected(&file_home, 21).unwrap_err(),
+            "The Java home is missing, linked, special or unreadable."
+        );
+    }
+
+    #[test]
+    fn inspection_uses_the_selected_directory_without_falling_back_to_managed() {
+        let temp = tempfile::tempdir().unwrap();
+        let arch = env::consts::ARCH;
+        let os = env::consts::OS;
+        let selected = write_home(temp.path(), "selected", &release_text("21.0.1", arch, os));
+        let managed = write_home(temp.path(), "managed", &release_text("21.0.1", arch, os));
+        let choice = JavaChoice::Directory(selected);
+        let report = inspect(21, Some(&choice), Some(&managed));
+        assert_eq!(report.state, "compatible");
+        assert_eq!(report.source, Some("Selected Java folder"));
+
+        let broken = JavaChoice::Directory(temp.path().join("broken"));
+        let report = inspect(21, Some(&broken), Some(&managed));
+        assert_eq!(report.state, "missing");
+        assert_eq!(report.source, Some("Selected Java folder"));
+        assert_eq!(report.version, None);
+
+        let report = inspect(21, Some(&JavaChoice::Managed), Some(&managed));
+        assert_eq!(report.state, "compatible");
+        assert_eq!(report.source, Some("Carbon-managed Temurin"));
+
+        let report = inspect(21, Some(&JavaChoice::Managed), None);
+        assert_eq!(report.state, "missing");
+        assert_eq!(report.source, Some("Carbon-managed Temurin"));
+
+        let report = inspect(21, None, Some(&managed));
+        assert_eq!(report.state, "compatible");
+        assert_eq!(report.source, Some("Carbon-managed Temurin"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspection_refuses_linked_bin_and_release_entries() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let arch = env::consts::ARCH;
+        let os = env::consts::OS;
+
+        let linked_release = write_home(
+            temp.path(),
+            "linked-release",
+            &release_text("21.0.1", arch, os),
+        );
+        let real_release = temp.path().join("real-release");
+        fs::rename(linked_release.join("release"), &real_release).unwrap();
+        symlink(&real_release, linked_release.join("release")).unwrap();
+        assert_eq!(
+            inspect_selected(&linked_release, 21).unwrap_err(),
+            "The Java home release metadata is linked or special."
+        );
+
+        let linked_binary = write_home(
+            temp.path(),
+            "linked-binary",
+            &release_text("21.0.1", arch, os),
+        );
+        let executable =
+            linked_binary
+                .join("bin")
+                .join(if cfg!(windows) { "java.exe" } else { "java" });
+        let real_binary = temp.path().join("real-java");
+        fs::rename(&executable, &real_binary).unwrap();
+        symlink(&real_binary, &executable).unwrap();
+        assert_eq!(
+            inspect_selected(&linked_binary, 21).unwrap_err(),
+            "The Java home has no ordinary java executable."
+        );
+    }
+
     #[test]
     fn passive_check_requires_matching_declared_os_major_and_architecture() {
         let temp = tempfile::tempdir().unwrap();

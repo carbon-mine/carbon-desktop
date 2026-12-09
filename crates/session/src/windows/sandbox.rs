@@ -288,7 +288,7 @@ fn quoted_command(args: &[&OsStr]) -> io::Result<Vec<u16>> {
     Ok(value)
 }
 
-fn environment(own: &Path) -> io::Result<Vec<u16>> {
+fn environment(scratch: &Path) -> io::Result<Vec<u16>> {
     let mut directory = [0u16; 260];
     let len = unsafe {
         windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW(
@@ -306,8 +306,8 @@ fn environment(own: &Path) -> io::Result<Vec<u16>> {
     for (name, val) in [
         ("LOCALAPPDATA=", appdata.as_os_str()),
         ("SystemRoot=", system.as_os_str()),
-        ("TEMP=", own.as_os_str()),
-        ("TMP=", own.as_os_str()),
+        ("TEMP=", scratch.as_os_str()),
+        ("TMP=", scratch.as_os_str()),
     ] {
         result.extend(OsStr::new(name).encode_wide());
         result.extend(wide(val));
@@ -365,6 +365,7 @@ pub(super) fn launch(
     profile: &Profile,
     java: &Path,
     own: &Path,
+    scratch: &Path,
     classpath: &Path,
     foreign: &Path,
     read_only: &Path,
@@ -374,7 +375,7 @@ pub(super) fn launch(
     let java_path = wide(java);
     let working = wide(own);
     let mut tmp = OsString::from("-Djava.io.tmpdir=");
-    tmp.push(own);
+    tmp.push(scratch);
     let mut home = OsString::from("-Duser.home=");
     home.push(own);
     let mut native = OsString::from("-Djava.library.path=");
@@ -400,7 +401,7 @@ pub(super) fn launch(
             "interactive"
         }),
     ])?;
-    let env = environment(own)?;
+    let env = environment(scratch)?;
     let job = job::create(1, observation.run)?;
     let run = runs::register(observation.run, observation.instance, Arc::clone(&job));
     // The run is now visible to subscribe/stop/inspect, so a caller that followed

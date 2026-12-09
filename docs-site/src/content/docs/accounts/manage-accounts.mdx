@@ -1,0 +1,52 @@
+---
+title: Manage Microsoft accounts
+description: How saved Microsoft profiles are stored, switched, refreshed, and signed out across Windows, Linux, and macOS.
+lifecycle: limited
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="The account service supports up to 16 profiles. Only a profile whose refresh credential was successfully saved to the OS credential store can be verified automatically after a restart; a session-only sign-in ends when the app closes." />
+
+## Saved profiles
+
+Each saved profile has a refresh credential in a separate OS vault slot, scoped to the app root, the application ID, and the Minecraft profile. Carbon stores the profile IDs, their public names, and the selected profile outside the vault.
+
+- Windows uses Credential Manager.
+- Linux uses an encrypted desktop Secret Service connection through the session bus.
+- A macOS Keychain backend is available in the account crate.
+
+The service supports up to 16 profiles. At the limit, adding another is refused; remove a Microsoft account before adding another one.
+
+## Restart and verification
+
+The active profile is restored and checked online on startup. Other saved profiles are listed and become verified when you select or refresh them. Switching uses a still-current verification in the same process when one is available.
+
+Refresh checks that the requested profile matches the account returned by Minecraft before rotating the credential. A transient or entitlement error leaves other accounts and the targeted saved credential available for recovery.
+
+## When the vault is unavailable
+
+A Linux session without Secret Service, a denied or locked vault, or a credential beyond the native store's limit can still sign in interactively for the current session. Only profiles with a successfully saved credential verify automatically on restart.
+
+## Sign out
+
+Sign-out is scoped to the selected profile. It removes that profile's vault entry before confirming success and preserves instance data. The confirmation states that credentials are cleared from Carbon Desktop while your instances and saved games stay.
+
+A failed vault deletion can be retried explicitly for that account. Revocation removes that profile's matching credential.
+
+## Per-install registration
+
+A build can carry a compile-time public client ID. Without one, an operator can enter a public client ID for this install in the account window. Saving one requires a valid UUID, a non-zero value, and explicit confirmation that the operator controls the ID and that Minecraft approved it for sign-in from this deployment. Carbon cannot verify that attestation, and Mojang controls actual access.
+
+The running worker keeps its original registration until restart. While a stored change waits, account actions pause with a restart message:
+
+- "Account actions wait for a restart. Restart Carbon Desktop to apply the saved public client ID."
+- "Account actions wait for a restart. Restart Carbon Desktop to finish removing the per-install public client ID."
+
+Accounts saved under the previous registration stay on disk and in the OS credential store but are not listed until Carbon Desktop runs with that registration again. A different registration has a different vault namespace and cannot read credentials saved under the previous one. Clearing the setting deletes no profiles, saves, account metadata, or OS credential entries.
+
+Read <DocLink to="accounts/microsoft-sign-in/">Sign in with Microsoft</DocLink> for the sign-in flow itself.
+
+<SourceNote paths={['docs/account.md', 'crates/account/src/vault.rs', 'crates/gpui-launcher/src/account_panel.rs']} />

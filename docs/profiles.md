@@ -56,6 +56,30 @@ Those operations remain blocked until protected launch, confirmed world entry
 and a transactional world-operation service are independently qualified. No
 managed-world overlay is written by this slice.
 
+## Top-level content inventory
+
+`carbon_profiles::content_inventory(root, id)` reads one known personal
+profile's existing `instances-v1/<profile UUID>/game` directory and returns the
+top-level `resourcepacks` and `shaderpacks` folders. It requires an initialized
+profile library and never creates a root, profile, game folder or lock file.
+
+Each category reports one state: `listed` with bounded display entries, `empty`,
+`missing` or `unavailable`. An entry is an ordinary directory, a regular `.zip`
+file or another regular file. A missing game root is `missing`; a linked,
+reparse-point or unreadable path is refused or reported unavailable without
+being followed. The scan does not open archives, parse pack metadata, read file
+contents or write inventory state. It does not inspect worlds, datapacks,
+configuration, mods or any folder outside the two named categories.
+
+At most 256 displayable entries are returned per category. `omitted` reports
+that more displayable entries were observed than are returned.
+`scan_limited` separately reports that the folder scan stopped at its
+observation limit, so the folder may hold entries that were never observed.
+The flags stay separate because a stopped scan can return every entry it
+observed. Display labels are direct entry names bounded to 120 characters,
+with path separators, control characters and directional formatting marks
+omitted. Results contain no directory path.
+
 ## Validation
 
 `carbon_profiles::validation::validate(profile)` performs pure static checks over one saved profile snapshot: the version-4 identity and normalized name rules, the inclusive memory and window bounds, and imported-pack and server-binding constraints. `carbon_setup::validate_settings(root, id, required_java_major)` adds passive runtime observation: the selected Java source, resolved version, Java major and declared architecture, ordinary-file readability of the selected Java home, the Carbon-managed runtime state, and the version-to-Java requirement. `SetupReport.validation` carries the same result on every explicit `report`, `inspect` and `select_java_home` review.

@@ -1,0 +1,740 @@
+param(
+    [Parameter(Mandatory)][string]$Executable,
+    [string]$EvidenceDirectory = '.artifacts\gpui-responsiveness',
+    [int]$Rounds = 3,
+    [int]$SamplesPerRound = 6
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+$uia = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]
+$everything = [System.Windows.Automation.Condition]::TrueCondition
+$controlType = [System.Windows.Automation.ControlType]
+$listItemCondition = [System.Windows.Automation.PropertyCondition]::new(
+    $uia::ControlTypeProperty,
+    $controlType::ListItem
+)
+$invariant = [Globalization.CultureInfo]::InvariantCulture
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class GpuiResponsivenessWindows {
+    private delegate bool Visitor(IntPtr window, IntPtr unused);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Point { public int X; public int Y; }
+
+    [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr unused);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref Point point);
+
+    public static void Press(byte key) {
+        keybd_event(key, 0, 0, UIntPtr.Zero);
+        keybd_event(key, 0, 2, UIntPtr.Zero);
+    }
+
+    public static void Wheel(IntPtr window, int screenX, int screenY, int delta) {
+        Point client;
+        client.X = screenX;
+        client.Y = screenY;
+        ScreenToClient(window, ref client);
+        PostMessageW(window, 0x0200, IntPtr.Zero, Make(client.Y, client.X));
+        long wheel = ((long)(delta & 0xFFFF)) << 16;
+        PostMessageW(window, 0x020A, new IntPtr(wheel), Make(screenY, screenX));
+    }
+
+    private static IntPtr Make(int high, int low) {
+        return new IntPtr((high << 16) | (low & 0xFFFF));
+    }
+
+    public static IntPtr Find(uint process, string title) {
+        IntPtr result = IntPtr.Zero;
+        EnumWindows((window, unused) => {
+            uint pid;
+            GetWindowThreadProcessId(window, out pid);
+            if (pid != process) return true;
+            var text = new StringBuilder(512);
+            GetWindowText(window, text, text.Capacity);
+            if (text.ToString() != title) return true;
+            result = window;
+            return false;
+        }, IntPtr.Zero);
+        return result;
+    }
+}
+'@
+
+function Wait-Value([scriptblock]$Read, [string]$ErrorText, [int]$TimeoutMilliseconds = 12000) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $value = & $Read
+        if ($null -ne $value -and $value -ne $false) { return $value }
+        Start-Sleep -Milliseconds 40
+    } while ($watch.ElapsedMilliseconds -lt $TimeoutMilliseconds)
+    throw $ErrorText
+}
+
+function Named-Control($Root, [string]$Name) {
+    $condition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $Name)
+    $Root.FindFirst($scope::Descendants, $condition)
+}
+
+function Invoke-Control($Element) {
+    $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Set-Value($Element, [string]$Text) {
+    $Element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Text)
+}
+
+function Read-Value($Element) {
+    $Element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+}
+
+function Select-Control($Element) {
+    $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+}
+
+function Focus-Control($Element) {
+    $Element.SetFocus()
+    Wait-Value { $Element.Current.HasKeyboardFocus } 'UIA focus did not reach the requested control.' 4000 > $null
+}
+
+function Get-LibraryRows($Root) {
+    $nodes = $Root.FindAll($scope::Descendants, $listItemCondition)
+    $rows = @()
+    for ($i = 0; $i -lt $nodes.Count; $i++) {
+        $item = $nodes.Item($i)
+        $name = $item.Current.Name
+        if ($name -like 'Review instance *' -or $name -like 'Vanilla survival*') {
+            $rows += $item
+        }
+    }
+    if ($rows.Count -eq 0) { return }
+    return $rows
+}
+
+function Get-RowBaseName([string]$Name) {
+    return $Name.Split(',')[0].Trim()
+}
+
+function Get-RowViewport($Row, $WindowRectangle) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $node = $Row
+    try {
+        while ($node) {
+            $kind = $node.Current.ControlType.ProgrammaticName
+            if ($kind -eq 'ControlType.List' -or $kind -eq 'ControlType.Table' -or $kind -eq 'ControlType.DataGrid') {
+                $rectangle = $node.Current.BoundingRectangle
+                if (!$rectangle.IsEmpty -and $rectangle.Height -gt 0) { return $rectangle }
+            }
+            if ($node.Current.NativeWindowHandle -ne 0) { break }
+            $node = $walker.GetParent($node)
+        }
+    } catch {
+    }
+    return $WindowRectangle
+}
+
+function Test-RowVisible($Row, $ViewportRectangle) {
+    $rectangle = $Row.Current.BoundingRectangle
+    if ($rectangle.IsEmpty -or $rectangle.Width -le 0 -or $rectangle.Height -le 0) { return $false }
+    return ($rectangle.Top -ge $ViewportRectangle.Top -and $rectangle.Bottom -le $ViewportRectangle.Bottom)
+}
+
+function Find-VisibleRow($Root, $WindowRectangle, [string]$ExcludeName) {
+    $rows = @(Get-LibraryRows $Root)
+    $viewport = $WindowRectangle
+    if ($rows.Count -gt 0) { $viewport = Get-RowViewport $rows[0] $WindowRectangle }
+    foreach ($row in $rows) {
+        if ($ExcludeName -and (Get-RowBaseName $row.Current.Name) -eq $ExcludeName) { continue }
+        if (Test-RowVisible $row $viewport) { return $row }
+    }
+    return $null
+}
+
+function Find-FirstVisibleRow($Root, $WindowRectangle) {
+    $rows = @(Get-LibraryRows $Root)
+    $viewport = $WindowRectangle
+    if ($rows.Count -gt 0) { $viewport = Get-RowViewport $rows[0] $WindowRectangle }
+    foreach ($row in $rows) {
+        if (Test-RowVisible $row $viewport) { return $row }
+    }
+    return $null
+}
+
+function Find-Progress($Root) {
+    $nodes = $Root.FindAll($scope::Descendants, $everything)
+    for ($i = 0; $i -lt $nodes.Count; $i++) {
+        $item = $nodes.Item($i)
+        if ($item.Current.IsOffscreen) { continue }
+        if ($item.Current.ControlType.ProgrammaticName -eq 'ControlType.ProgressBar') { return $item }
+    }
+    return $null
+}
+
+function Get-ProgressValue($Root) {
+    $progress = Find-Progress $Root
+    if (!$progress) { return $null }
+    $range = $null
+    if ($progress.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$range)) {
+        return [pscustomobject]@{ Value = [double]$range.Current.Value }
+    }
+    $value = $null
+    if ($progress.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
+        return [pscustomobject]@{ Value = [string]$value.Current.Value }
+    }
+    return $null
+}
+
+function Save-Tree($Root, [string]$Path) {
+    $nodes = $Root.FindAll($scope::Descendants, $everything)
+    $lines = for ($i = 0; $i -lt $nodes.Count; $i++) {
+        $item = $nodes.Item($i)
+        $patterns = @($item.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
+        '{0} | {1} | enabled={2} | {3}' -f $item.Current.ControlType.ProgrammaticName, $item.Current.Name, $item.Current.IsEnabled, ($patterns -join ', ')
+    }
+    $lines | Set-Content -Encoding utf8 $Path
+    return $nodes.Count
+}
+
+function Add-Sample(
+    [string]$Phase,
+    [int]$Round,
+    [int]$Sample,
+    $AppMarker,
+    $UiaActionMilliseconds,
+    $UiaObservedMilliseconds,
+    [string]$Observation,
+    [string]$Note
+) {
+    $markerMilliseconds = ''
+    $markerElapsedMilliseconds = ''
+    if ($null -ne $AppMarker) {
+        $markerMilliseconds = [Convert]::ToString([double]$AppMarker.Milliseconds, $invariant)
+        $markerElapsedMilliseconds = [Convert]::ToString([double]$AppMarker.ElapsedMilliseconds, $invariant)
+    }
+    $action = ''
+    if ($null -ne $UiaActionMilliseconds) {
+        $action = [Convert]::ToString([double]$UiaActionMilliseconds, $invariant)
+    }
+    $observed = ''
+    if ($null -ne $UiaObservedMilliseconds) {
+        $observed = [Convert]::ToString([double]$UiaObservedMilliseconds, $invariant)
+    }
+    $script:rows.Add([pscustomobject][ordered]@{
+        phase = $Phase
+        round = $Round
+        sample = $Sample
+        app_marker_ms = $markerMilliseconds
+        uia_action_ms = $action
+        uia_observed_ms = $observed
+        uia_observation = $Observation
+        marker_elapsed_ms = $markerElapsedMilliseconds
+        note = $Note
+    }) > $null
+}
+
+function Read-Markers {
+    if (!(Test-Path -LiteralPath $script:stdoutPath)) { return }
+    try {
+        $text = [IO.File]::ReadAllText($script:stdoutPath)
+    } catch {
+        return
+    }
+    $matches = $script:markerRegex.Matches($text)
+    while ($script:parsedMarkers -lt $matches.Count) {
+        $match = $matches[$script:parsedMarkers]
+        $script:markers.Add([pscustomobject]@{
+            Phase = $match.Groups['phase'].Value
+            Milliseconds = [double]::Parse($match.Groups['milliseconds'].Value, $invariant)
+            ElapsedMilliseconds = $script:runWatch.Elapsed.TotalMilliseconds
+            Consumed = $false
+        }) > $null
+        $script:parsedMarkers++
+    }
+}
+
+function Wait-Marker([string]$Phase, [int]$TimeoutMilliseconds = 8000) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Read-Markers
+        $found = $script:markers | Where-Object { $_.Phase -eq $Phase -and !$_.Consumed } | Select-Object -First 1
+        if ($found) {
+            $found.Consumed = $true
+            return $found
+        }
+        if ($script:process.HasExited) {
+            $tail = ''
+            if (Test-Path -LiteralPath $script:stderrPath) {
+                $tail = (Get-Content -LiteralPath $script:stderrPath -Tail 20) -join ' '
+            }
+            throw "GPUI exited while waiting for the '$Phase' marker. stderr: $tail"
+        }
+        Start-Sleep -Milliseconds 20
+    } while ($watch.ElapsedMilliseconds -lt $TimeoutMilliseconds)
+    if ($script:markers.Count -eq 0) {
+        throw "No CARBON_INTERACTION marker was observed. The executable must include the CDESK-63 S1 marker instrumentation and CARBON_RESPONSIVENESS=1. stdout: $script:stdoutPath"
+    }
+    throw "Timed out after ${TimeoutMilliseconds} ms waiting for the '$Phase' marker. Captured phases: $((@($script:markers | ForEach-Object { $_.Phase }) | Sort-Object -Unique) -join ', ')"
+}
+
+function Clear-Markers([string]$Phase) {
+    Read-Markers
+    foreach ($marker in @($script:markers | Where-Object { $_.Phase -eq $Phase -and !$_.Consumed })) {
+        $marker.Consumed = $true
+    }
+}
+
+function Drain-ProgressMarkers {
+    Read-Markers
+    foreach ($marker in @($script:markers | Where-Object { $_.Phase -eq 'progress-repaint' -and !$_.Consumed })) {
+        $marker.Consumed = $true
+        Add-Sample 'progress-repaint' 0 0 $marker $null $null 'unpaired activity tick' 'every progress marker in the run is recorded'
+    }
+}
+
+function Type-Query([string]$Text, [IntPtr]$WindowHandle) {
+    foreach ($character in $Text.ToCharArray()) {
+        if ([GpuiResponsivenessWindows]::GetForegroundWindow() -ne $WindowHandle) {
+            [GpuiResponsivenessWindows]::ShowWindow($WindowHandle, 9) > $null
+            [GpuiResponsivenessWindows]::SetForegroundWindow($WindowHandle) > $null
+        }
+        if ([GpuiResponsivenessWindows]::GetForegroundWindow() -ne $WindowHandle) {
+            throw 'The disposable launcher lost the foreground while typing the search query.'
+        }
+        [GpuiResponsivenessWindows]::Press([byte][char]$character)
+        Start-Sleep -Milliseconds 50
+    }
+}
+
+function Reset-Search {
+    $search = Wait-Value { Named-Control $script:main 'Find an instance' } 'Search field is missing from UIA.'
+    Focus-Control $search
+    Set-Value $search ''
+    Wait-Value { (Read-Value $search) -eq '' } 'Search field did not clear.' 4000 > $null
+    Wait-Value { @(Get-LibraryRows $script:main).Count -gt 1 } 'The full library did not return after clearing the search.' 6000 > $null
+}
+
+function Invoke-SearchSample([string]$Phase, [int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
+    $search = Wait-Value { Named-Control $script:main 'Find an instance' } 'Search field is missing from UIA.'
+    $actionWatch = [Diagnostics.Stopwatch]::StartNew()
+    Focus-Control $search
+    Set-Value $search ''
+    Wait-Value { (Read-Value $search) -eq '' } 'Search field did not clear.' 4000 > $null
+    Clear-Markers $Phase
+    $actionWatch.Restart()
+    Type-Query '099' $WindowHandle
+    $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds
+    $uiaWatch = [Diagnostics.Stopwatch]::StartNew()
+    $result = Wait-Value {
+        if ((Read-Value $search) -eq '099' -and @(Get-LibraryRows $script:main).Count -eq 1) { $true }
+    } 'UIA did not expose the filtered search result after physical typing.' 6000
+    $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
+    $marker = Wait-Marker $Phase 8000
+    Add-Sample $Phase $Round $Sample $marker $actionMilliseconds $uiaMilliseconds 'search value 099; one provider row' 'typed 099 at 50 ms spacing'
+}
+
+function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
+    $windowRectangle = $script:main.Current.BoundingRectangle
+    $probe = Find-FirstVisibleRow $script:main $windowRectangle
+    if (!$probe) { throw 'No visible library row was exposed before the scroll sample.' }
+    $probeName = $probe.Current.Name
+    $before = $probe.Current.BoundingRectangle
+    $x = [int]($before.Left + ($before.Width / 2))
+    $y = [int]($before.Top + ($before.Height / 2))
+    Clear-Markers 'scroll'
+    $actionWatch = [Diagnostics.Stopwatch]::StartNew()
+    $input = 'wheel'
+    for ($event = 1; $event -le 6; $event++) {
+        [GpuiResponsivenessWindows]::Wheel($WindowHandle, $x, $y, -120)
+        Start-Sleep -Milliseconds 80
+        Read-Markers
+        if (@($script:markers | Where-Object { $_.Phase -eq 'scroll' -and !$_.Consumed }).Count -gt 0) { break }
+    }
+    $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds
+    $uiaWatch = [Diagnostics.Stopwatch]::StartNew()
+    $after = $null
+    try {
+        $after = Wait-Value {
+            $top = Find-FirstVisibleRow $script:main $windowRectangle
+            if ($top -and ($top.Current.Name -ne $probeName -or [Math]::Abs($top.Current.BoundingRectangle.Top - $before.Top) -gt 1)) { $top }
+        } 'A wheel event did not change the provider-owned row rectangle.' 1200
+    } catch {
+    }
+    $pending = @($script:markers | Where-Object { $_.Phase -eq 'scroll' -and !$_.Consumed })
+    $marker = $null
+    if ($pending.Count -gt 0) { $marker = $pending[0] }
+    if (!$marker -or !$after) {
+        Clear-Markers 'scroll'
+        $rows = Get-LibraryRows $script:main
+        $candidates = @($rows | Sort-Object { $_.Current.BoundingRectangle.Top } | Select-Object -Last 2)
+        if ($candidates.Count -eq 0) { throw 'Scroll failed: no row was available for ScrollIntoView fallback.' }
+        $actionWatch.Restart()
+        foreach ($candidate in $candidates) {
+            $candidate.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
+            Start-Sleep -Milliseconds 120
+        }
+        $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds
+        $uiaWatch.Restart()
+        $input = 'scroll-into-view'
+        $after = Wait-Value {
+            $top = Find-FirstVisibleRow $script:main $windowRectangle
+            if ($top -and ($top.Current.Name -ne $probeName -or [Math]::Abs($top.Current.BoundingRectangle.Top - $before.Top) -gt 1)) { $top }
+        } 'ScrollIntoView did not change the provider-owned row rectangle.' 3000
+        $marker = Wait-Marker 'scroll' 5000
+    } else {
+        $marker.Consumed = $true
+    }
+    Clear-Markers 'scroll'
+    $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
+    $afterRectangle = $after.Current.BoundingRectangle
+    $delta = $afterRectangle.Top - $before.Top
+    $observation = '{0}; top row before "{1}" at y={2:F1}; after "{3}" at y={4:F1}; delta={5:F1}' -f $input, $probeName, $before.Top, $after.Current.Name, $afterRectangle.Top, $delta
+    Add-Sample 'scroll' $Round $Sample $marker $actionMilliseconds $uiaMilliseconds $observation $input
+}
+
+function Invoke-SelectionSample([int]$Round, [int]$Sample) {
+    $windowRectangle = $script:main.Current.BoundingRectangle
+    $row = Find-VisibleRow $script:main $windowRectangle $script:lastSelected
+    if (!$row) { $row = Find-VisibleRow $script:main $windowRectangle $null }
+    if (!$row) { throw 'No visible library row was available for the selection sample.' }
+    $name = $row.Current.Name
+    $baseName = Get-RowBaseName $name
+    Clear-Markers 'selection'
+    $actionWatch = [Diagnostics.Stopwatch]::StartNew()
+    Select-Control $row
+    $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds
+    $uiaWatch = [Diagnostics.Stopwatch]::StartNew()
+    Wait-Value {
+        $selected = $row.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+        if ($selected -and (Named-Control $script:main $baseName)) { $true }
+    } 'UIA did not expose the selected row in the instance detail.' 6000 > $null
+    $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
+    $marker = Wait-Marker 'selection' 8000
+    $script:lastSelected = $baseName
+    Add-Sample 'selection' $Round $Sample $marker $actionMilliseconds $uiaMilliseconds "selected $name" 'provider ListItem selection and detail heading'
+}
+
+function Start-Activity([IntPtr]$WindowHandle) {
+    $start = Wait-Value {
+        $button = Named-Control $script:main 'Start synthetic activity'
+        if ($button -and $button.Current.IsEnabled) { $button }
+    } 'Start synthetic activity is unavailable.' 8000
+    $actionWatch = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-Control $start
+    return $actionWatch.Elapsed.TotalMilliseconds
+}
+
+function Invoke-ProgressSample([int]$Round, [int]$Sample, [double]$StartActionMilliseconds) {
+    $uiaWatch = [Diagnostics.Stopwatch]::StartNew()
+    $baseline = Wait-Value { Get-ProgressValue $script:main } 'Activity did not expose a progress indicator.' 5000
+    $baselineText = [string]$baseline.Value
+    $changed = Wait-Value {
+        $current = Get-ProgressValue $script:main
+        if ($current -and [string]$current.Value -ne $baselineText) { $current }
+    } 'Activity progress did not change after it appeared.' 5000
+    $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
+    $marker = Wait-Marker 'progress-repaint' 8000
+    Add-Sample 'progress-repaint' $Round $Sample $marker $StartActionMilliseconds $uiaMilliseconds ("progress {0} -> {1}" -f $baselineText, [string]$changed.Value) 'UIA poll of provider RangeValue'
+}
+
+function Invoke-CancelSample([int]$Round, [int]$Sample) {
+    $cancel = Wait-Value {
+        $button = Named-Control $script:main 'Cancel'
+        if ($button -and $button.Current.IsEnabled -and !$button.Current.IsOffscreen) { $button }
+    } 'Cancel is unavailable while the synthetic activity is running.' 5000
+    Clear-Markers 'cancel-ack'
+    $actionWatch = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-Control $cancel
+    $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds
+    $uiaWatch = [Diagnostics.Stopwatch]::StartNew()
+    Wait-Value {
+        $start = Named-Control $script:main 'Start synthetic activity'
+        $cancelControl = Named-Control $script:main 'Cancel'
+        $stillCancelling = $cancelControl -and $cancelControl.Current.IsEnabled -and !$cancelControl.Current.IsOffscreen
+        if ($start -and $start.Current.IsEnabled -and !$stillCancelling) { $true }
+    } 'Cancel did not restore the Start synthetic activity command.' 10000 > $null
+    $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
+    $marker = Wait-Marker 'cancel-ack' 10000
+    Add-Sample 'cancel-ack' $Round $Sample $marker $actionMilliseconds $uiaMilliseconds 'Cancel command returned and Start is available' 'acknowledged cancellation'
+}
+
+function Get-Percentile([double[]]$Values, [double]$Percentile) {
+    if ($Values.Count -eq 0) { return $null }
+    $sorted = @($Values | Sort-Object)
+    $rank = [Math]::Ceiling($Percentile * $sorted.Count)
+    $index = [Math]::Max(0, [int]$rank - 1)
+    return [double]$sorted[$index]
+}
+
+function Format-Milliseconds($Value) {
+    if ($null -eq $Value) { return 'n/a' }
+    return [Convert]::ToString([double]$Value, $invariant)
+}
+
+function Quote-Argument([string]$Value) {
+    return '"' + $Value.Replace('"', '\"') + '"'
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$executablePath = (Resolve-Path -LiteralPath $Executable).Path
+if (![IO.Path]::IsPathRooted($EvidenceDirectory)) {
+    $EvidenceDirectory = Join-Path $repoRoot $EvidenceDirectory
+}
+$runId = Get-Date -Format 'yyyyMMdd-HHmmss'
+$runDirectory = Join-Path ([IO.Path]::GetFullPath($EvidenceDirectory)) $runId
+[IO.Directory]::CreateDirectory($runDirectory) > $null
+$privateDirectory = Join-Path $runDirectory 'private'
+[IO.Directory]::CreateDirectory($privateDirectory) > $null
+$fixtureRoot = Join-Path $runDirectory 'fixture-large'
+$stdoutPath = Join-Path $runDirectory 'app-stdout.txt'
+$stderrPath = Join-Path $runDirectory 'app-stderr.txt'
+$seedOutPath = Join-Path $runDirectory 'seed-stdout.txt'
+$seedErrPath = Join-Path $runDirectory 'seed-stderr.txt'
+$readyPath = Join-Path $runDirectory 'first-frame.txt'
+$csvPath = Join-Path $runDirectory 'responsiveness.csv'
+$summaryPath = Join-Path $runDirectory 'summary.md'
+$treePath = Join-Path $runDirectory 'uia-main-tree.txt'
+$script:rows = [Collections.ArrayList]::new()
+$script:markers = [Collections.ArrayList]::new()
+$script:parsedMarkers = 0
+$script:markerRegex = [regex]'(?m)^CARBON_INTERACTION\s+(?<phase>[a-z-]+)\s+(?<milliseconds>[0-9]+(?:\.[0-9]+)?)\s*$'
+$script:lastSelected = ''
+$script:process = $null
+$script:stdoutJob = $null
+$script:stderrJob = $null
+$script:main = $null
+$script:stdoutPath = $stdoutPath
+$script:stderrPath = $stderrPath
+$script:runWatch = [Diagnostics.Stopwatch]::StartNew()
+
+$seedArguments = @(
+    '--seed-fixtures', 'large',
+    '--seed-only',
+    '--reset-fixtures',
+    '--fixture-root', $fixtureRoot
+) | ForEach-Object { Quote-Argument $_ }
+$seedLine = $seedArguments -join ' '
+$seed = Start-Process -FilePath $executablePath -ArgumentList $seedLine -PassThru -Wait `
+    -RedirectStandardOutput $seedOutPath -RedirectStandardError $seedErrPath
+if ($seed.ExitCode -ne 0) {
+    $seedError = ''
+    if (Test-Path -LiteralPath $seedErrPath) { $seedError = Get-Content -LiteralPath $seedErrPath -Raw }
+    throw "Seeding the large fixture failed with exit code $($seed.ExitCode). $seedError"
+}
+
+$launchArguments = @(
+    '--fixture-root', $fixtureRoot,
+    '--fixture-activity',
+    '--ready-file', $readyPath
+) | ForEach-Object { Quote-Argument $_ }
+$launchLine = $launchArguments -join ' '
+$startInfo = New-Object Diagnostics.ProcessStartInfo
+$startInfo.FileName = $executablePath
+$startInfo.Arguments = $launchLine
+$startInfo.UseShellExecute = $false
+$startInfo.RedirectStandardOutput = $true
+$startInfo.RedirectStandardError = $true
+$startInfo.EnvironmentVariables['TEMP'] = $privateDirectory
+$startInfo.EnvironmentVariables['TMP'] = $privateDirectory
+$startInfo.EnvironmentVariables['CARBON_RESPONSIVENESS'] = '1'
+$startInfo.EnvironmentVariables['GPUI_DISABLE_DIRECT_COMPOSITION'] = '1'
+$script:process = New-Object Diagnostics.Process
+$script:process.StartInfo = $startInfo
+$script:stdoutJob = Register-ObjectEvent -InputObject $script:process -EventName OutputDataReceived -Action {
+    $line = $EventArgs.Data
+    if ($null -ne $line) {
+        [IO.File]::AppendAllText($event.MessageData, $line + "`n", [Text.Encoding]::ASCII)
+    }
+} -MessageData $stdoutPath
+$script:stderrJob = Register-ObjectEvent -InputObject $script:process -EventName ErrorDataReceived -Action {
+    $line = $EventArgs.Data
+    if ($null -ne $line) {
+        [IO.File]::AppendAllText($event.MessageData, $line + "`n", [Text.Encoding]::ASCII)
+    }
+} -MessageData $stderrPath
+$script:process.Start() > $null
+$script:process.BeginOutputReadLine()
+$script:process.BeginErrorReadLine()
+
+$failure = $null
+try {
+    Wait-Value {
+        if ($script:process.HasExited) {
+            $tail = ''
+            if (Test-Path -LiteralPath $stderrPath) { $tail = (Get-Content -LiteralPath $stderrPath -Tail 20) -join ' ' }
+            throw "GPUI exited before UIA inspection with code $($script:process.ExitCode). $tail"
+        }
+        $script:process.Refresh()
+        if ($script:process.MainWindowHandle -ne [IntPtr]::Zero) {
+            $uia::FromHandle($script:process.MainWindowHandle)
+        }
+    } 'GPUI main window was unavailable.' 30000 > $null
+    $script:main = $uia::FromHandle($script:process.MainWindowHandle)
+    if (!$script:main) { throw 'GPUI main window was unavailable.' }
+    Wait-Value { Named-Control $script:main 'Find an instance' } 'GPUI library controls are missing from UIA.' 20000 > $null
+    Wait-Value { Named-Control $script:main 'Start synthetic activity' } 'The synthetic activity command is missing.' 12000 > $null
+    $treeCount = Save-Tree $script:main $treePath
+    $windowHandle = [IntPtr]::new($script:main.Current.NativeWindowHandle)
+    [GpuiResponsivenessWindows]::ShowWindow($windowHandle, 9) > $null
+    [GpuiResponsivenessWindows]::SetForegroundWindow($windowHandle) > $null
+    Wait-Value { [GpuiResponsivenessWindows]::GetForegroundWindow() -eq $windowHandle } 'The disposable launcher did not reach the foreground.' 8000 > $null
+    $windowRectangle = $script:main.Current.BoundingRectangle
+    if (Test-Path -LiteralPath $readyPath) {
+        $ready = Get-Content -LiteralPath $readyPath -Raw
+        if ($ready -notmatch '^CARBON_LIBRARY_READY [0-9]+') { throw "Unexpected ready marker: $ready" }
+    }
+
+    for ($round = 1; $round -le $Rounds; $round++) {
+        for ($sample = 1; $sample -le $SamplesPerRound; $sample++) {
+            Invoke-SearchSample 'search-idle' $round $sample $windowHandle
+        }
+    }
+
+    for ($round = 1; $round -le $Rounds; $round++) {
+        for ($sample = 1; $sample -le $SamplesPerRound; $sample++) {
+            Reset-Search
+            Drain-ProgressMarkers
+            $startActionMilliseconds = Start-Activity $windowHandle
+            Invoke-ProgressSample $round $sample $startActionMilliseconds
+            Invoke-SearchSample 'search-loaded' $round $sample $windowHandle
+            Reset-Search
+            Invoke-ScrollSample $round $sample $windowHandle
+            Invoke-SelectionSample $round $sample
+            Invoke-CancelSample $round $sample
+        }
+    }
+
+    Read-Markers
+    Drain-ProgressMarkers
+
+    $budgets = [ordered]@{
+        'search-idle' = 50
+        'search-loaded' = 100
+        'selection' = 100
+        'scroll' = 150
+        'progress-repaint' = 250
+        'cancel-ack' = 500
+    }
+    $budgetFailures = @()
+    $summaryLines = [Collections.ArrayList]::new()
+    $commit = (& git -C $repoRoot rev-parse HEAD).Trim()
+    $dirty = (& git -C $repoRoot status --porcelain) -join '; '
+    if (!$dirty) { $dirty = 'clean' }
+    $buildProfile = 'debug'
+    if ($executablePath -match '\\release\\') { $buildProfile = 'release' }
+    $cpu = 'unknown'
+    try { $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name } catch { }
+    $memory = 'unknown'
+    try {
+        $bytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+        $memory = '{0:F1} GiB' -f ($bytes / 1GB)
+    } catch { }
+    $gpu = 'unknown'
+    try { $gpu = (Get-CimInstance Win32_VideoController | Select-Object -First 1).Name } catch { }
+    $power = 'unknown'
+    try {
+        $scheme = (& powercfg /getactivescheme 2>$null) -join ' '
+        if ($scheme) { $power = $scheme.Trim() }
+    } catch { }
+    $scale = 'unknown'
+    try {
+        $dpi = [GpuiResponsivenessWindows]::GetDpiForWindow($windowHandle)
+        if ($dpi -gt 0) { $scale = '{0:F2}' -f ($dpi / 96.0) }
+    } catch { }
+    $summaryLines.Add('# GPUI responsiveness evidence') > $null
+    $summaryLines.Add('') > $null
+    $summaryLines.Add("- Tested commit: ``$commit`` (worktree: $dirty)") > $null
+    $summaryLines.Add("- Executable: ``$executablePath`` ($buildProfile)") > $null
+    $summaryLines.Add("- Dataset: synthetic ``large`` fixture, 100 review profiles, freshly created per run") > $null
+    $summaryLines.Add(("- Viewport: {0:F0}x{1:F0} at ({2:F0}, {3:F0}); DPI scale {4}" -f $windowRectangle.Width, $windowRectangle.Height, $windowRectangle.Left, $windowRectangle.Top, $scale)) > $null
+    $summaryLines.Add("- Host: $([Environment]::OSVersion.VersionString); $cpu; $memory; GPU: $gpu; power: $power") > $null
+    $summaryLines.Add("- Windows PowerShell: $($PSVersionTable.PSVersion)") > $null
+    $summaryLines.Add('- Active job: `--fixture-activity`, 24 s of synthetic progress, cancelled during every cycle') > $null
+    $summaryLines.Add('- Input: physical key injection for search; posted `WM_MOUSEWHEEL` with UIA `ScrollIntoView` fallback for scroll; UIA `SelectionItemPattern` for selection') > $null
+    $summaryLines.Add('- Network/provider state: not used; disposable synthetic fixture only') > $null
+    $summaryLines.Add("- Run: $Rounds rounds x $SamplesPerRound samples; no warm-up samples discarded") > $null
+    $summaryLines.Add('- Percentiles: nearest-rank over every recorded sample, including outliers') > $null
+    $summaryLines.Add('- UIA columns are observed separately from app markers; they are not substitutes for app timing') > $null
+    $summaryLines.Add('') > $null
+    $summaryLines.Add('| Phase | n | median ms | p95 ms | budget ms | result | UIA n | UIA median ms | UIA p95 ms |') > $null
+    $summaryLines.Add('| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |') > $null
+    foreach ($phase in $budgets.Keys) {
+        $phaseRows = @($script:rows | Where-Object { $_.phase -eq $phase -and $_.app_marker_ms -ne '' })
+        $values = @($phaseRows | ForEach-Object { [double]::Parse($_.app_marker_ms, $invariant) })
+        $uiaRows = @($phaseRows | Where-Object { $_.uia_observed_ms -ne '' })
+        $uiaValues = @($uiaRows | ForEach-Object { [double]::Parse($_.uia_observed_ms, $invariant) })
+        $median = Get-Percentile $values 0.5
+        $p95 = Get-Percentile $values 0.95
+        $uiaMedian = Get-Percentile $uiaValues 0.5
+        $uiaP95 = Get-Percentile $uiaValues 0.95
+        $budget = $budgets[$phase]
+        $result = 'PASS'
+        if ($values.Count -lt 18) { $result = 'FAIL (n < 18)' }
+        elseif ($p95 -gt $budget) { $result = 'FAIL (p95)' }
+        if ($result -ne 'PASS') { $budgetFailures += "$phase ($result; n=$($values.Count); p95=$p95 ms; budget=$budget ms)" }
+        $summaryLines.Add(('| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} |' -f `
+            $phase, $values.Count, (Format-Milliseconds $median), (Format-Milliseconds $p95), $budget, $result, `
+            $uiaValues.Count, (Format-Milliseconds $uiaMedian), (Format-Milliseconds $uiaP95))) > $null
+    }
+    $summaryLines.Add('') > $null
+    $summaryLines.Add('Scroll is an app-side scroll-spacing measurement emitted when a changed offset is presented. It is not input-to-frame latency. Wheel rows use a posted ``WM_MOUSEWHEEL`` over a provider-owned row rectangle; fallback rows say ``scroll-into-view``.') > $null
+    $summaryLines.Add('Progress rows include every ``progress-repaint`` marker in the run, not only the first marker of a cycle.') > $null
+    $summaryLines.Add('') > $null
+    if ($budgetFailures.Count -eq 0) {
+        $summaryLines.Add('**Overall: PASS.** Every phase reached n >= 18 and stayed within its p95 budget.') > $null
+    } else {
+        $summaryLines.Add("**Overall: FAIL.** $($budgetFailures -join '; ')") > $null
+    }
+    $summaryLines.Add('') > $null
+    $summaryLines.Add("Artifacts: ``$csvPath``, ``$stdoutPath``, ``$stderrPath``, ``$treePath``") > $null
+    $summaryLines | Set-Content -Encoding utf8 $summaryPath
+    $script:rows | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8
+
+    Write-Output "Wrote $csvPath"
+    Write-Output "Wrote $summaryPath"
+    if ($budgetFailures.Count -gt 0) {
+        Write-Output "Responsiveness budgets failed: $($budgetFailures -join '; ')"
+        exit 1
+    }
+    exit 0
+} catch {
+    $failure = $_
+} finally {
+    if ($script:process -and !$script:process.HasExited) {
+        try {
+            $script:process.Kill()
+            $script:process.WaitForExit()
+        } catch {
+        }
+    }
+    Start-Sleep -Milliseconds 100
+    foreach ($job in @($script:stdoutJob, $script:stderrJob)) {
+        if ($job) {
+            try { Unregister-Event -SubscriptionId $job.Id } catch { }
+        }
+    }
+    if ($script:process) { $script:process.Dispose() }
+}
+
+if ($failure) {
+    $errorText = "Responsiveness harness failed: $($failure.Exception.Message)"
+    if (Test-Path -LiteralPath $stderrPath) {
+        $tail = (Get-Content -LiteralPath $stderrPath -Tail 20) -join ' '
+        if ($tail) { $errorText = "$errorText`nstderr: $tail" }
+    }
+    Write-Error $errorText
+    exit 1
+}
