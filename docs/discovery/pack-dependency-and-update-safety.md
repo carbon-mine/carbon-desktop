@@ -6,7 +6,7 @@ Read this together with [Launcher discovery and first-build handoff](README.md),
 
 ## Status
 
-**Unshipped contract.** Carbon Desktop imports a bounded client-side `.mrpack` subset, does not export packs, does not resolve CurseForge identifiers, and does not migrate Prism/MultiMC instances. This document records the contract those slices must satisfy. It does not move their status and does not claim any run has occurred.
+**Contract, with the CDESK-42 writer shipped.** Carbon Desktop imports a bounded client-side `.mrpack` subset and exports an imported pack instance back to `.mrpack` through the preview and deterministic writer in `crates/pack/src/export.rs`; it does not resolve CurseForge identifiers and does not migrate Prism/MultiMC instances. The CDESK-43 and CDESK-44 slices remain contract-only. This document records the contract those slices must satisfy. It does not move their status and does not claim any run has occurred.
 
 ## Base and verification
 
@@ -227,14 +227,14 @@ All qualification cells are `Pending (Not Run)` for live catalog and gameplay. S
 | `crates/vanilla/src/catalog.rs:69-128` | Gap vocabulary and catalog gaps |
 | `crates/vanilla/src/catalog.rs:177-184` | `CatalogMeta` sidecar |
 | `crates/vanilla/src/catalog.rs:279-307` | Sidecar discipline |
-| `docs/discovery/README.md:33` | Dependency review and pins baseline |
-| `docs/discovery/README.md:66` | Review of update dependencies and pins |
-| `docs/discovery/README.md:96` | CurseForge provider gate |
-| `docs/discovery/README.md:97` | Per-source mapping and permissions |
+| `docs/discovery/README.md:36` | Dependency review and pins baseline |
+| `docs/discovery/README.md:69` | Review of update dependencies and pins |
+| `docs/discovery/README.md:99` | CurseForge provider gate |
+| `docs/discovery/README.md:100` | Per-source mapping and permissions |
 
 ## Follow-up slices this document does not perform
 
-- CDESK-42 writer, preview, self round-trip, independent consumer, and UI remain unimplemented.
+- CDESK-42 preview and the deterministic `.mrpack` writer are implemented in `crates/pack/src/export.rs`; the self round-trip and independent-consumer cells of the [Modrinth pack round-trip qualification contract](../roundtrip-mrpack.md) have not run, and the export UI remains unimplemented.
 - CDESK-43 provider resolution and restricted-download handling remain gated on CDESK-39.
 - CDESK-44 copy/publish, worlds, and UI remain unimplemented; loader mapping remains gated on CDESK-34/CDESK-35.
 - No unit, synthetic, or live test is run by this docs slice.
