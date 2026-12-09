@@ -910,3 +910,312 @@ fn has_sealed_literal(source: &str, needle: &str, in_definitions: bool) -> bool 
         }
     })
 }
+
+/// Folded from #184's unique surviving case: every blocker renders redacted and
+/// the issue/admission path writes no local artifact. The probe directory starts
+/// empty, so any write by `issue` or `admit` would make a later snapshot differ.
+#[test]
+fn blockers_are_redacted_and_admission_writes_no_local_artifact() {
+    let fixture = Fixture::new();
+    let mode = PlayMode::OfflineSinglePlayer;
+    let selected = fixture.selection();
+    let evidence = fixture.evidence(mode);
+    let install = installation(mode);
+
+    let root = tempfile::tempdir().expect("temporary admission directory");
+    let snapshot = |label: &str| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap_or_else(|error| panic!("{label}: probe directory must stay readable: {error}"))
+            .map(|entry| {
+                entry
+                    .unwrap_or_else(|error| panic!("{label}: entry must stay readable: {error}"))
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    let before_issue = snapshot("before issue");
+    assert!(
+        before_issue.is_empty(),
+        "the probe directory must start empty"
+    );
+    let decision = issue(selected, mode, Some(install), Some(&evidence), fixture.at)
+        .expect("the offline happy path must still issue");
+    let after_issue = snapshot("after issue");
+    assert_eq!(
+        admit(
+            decision,
+            selected,
+            Some(install),
+            &StaticPolicy(&evidence),
+            fixture.after(1),
+            || ()
+        ),
+        Ok(())
+    );
+    let after_admit = snapshot("after admit");
+    assert_eq!(
+        after_issue, before_issue,
+        "issue must not write a local artifact"
+    );
+    assert_eq!(
+        after_admit, before_issue,
+        "admission must not write a local artifact"
+    );
+
+    let identities = [
+        FOREST.to_string(),
+        API.to_string(),
+        INSTANCE.to_string(),
+        hex::encode(evidence.policy_digest),
+        hex::encode(ACTIVATION),
+        root.path().to_string_lossy().into_owned(),
+    ];
+    let markers = [
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "digest",
+        "uuid",
+        "guid",
+        "/",
+        "\\",
+    ];
+    let blockers = [
+        PlayBlocker::RegistrationRequired,
+        PlayBlocker::AccountChangePending,
+        PlayBlocker::AccountRemovalPending,
+        PlayBlocker::AccountSelectionRequired,
+        PlayBlocker::AccountVerificationRequired,
+        PlayBlocker::EntitlementDenied,
+        PlayBlocker::OfflinePolicyUnavailable,
+        PlayBlocker::OnlineSessionUnavailable,
+        PlayBlocker::MultiplayerPermissionRequired,
+        PlayBlocker::EvidenceExpired,
+        PlayBlocker::EvidenceMismatch,
+        PlayBlocker::ClockUntrusted,
+        PlayBlocker::InstallationRequired,
+        PlayBlocker::PrivateSavesRequired,
+        PlayBlocker::IsolationRequired,
+        PlayBlocker::LaunchStateChanged,
+        PlayBlocker::SimulationUnavailable,
+    ];
+    for blocker in blockers {
+        let message = blocker.to_string();
+        assert!(!message.trim().is_empty(), "{blocker:?} has no message");
+        let lowered = message.to_ascii_lowercase();
+        for marker in markers {
+            assert!(
+                !lowered.contains(marker),
+                "{blocker:?} leaks {marker}: {message}"
+            );
+        }
+        for identity in &identities {
+            assert!(
+                !message.contains(identity.as_str()),
+                "{blocker:?} leaks an identity: {message}"
+            );
+        }
+        // Serialization is the camelCase string form main's derive produces, and
+        // it is redacted by the same standard as the Display message.
+        let serialized = serde_json::to_string(&blocker).expect("blocker must serialize");
+        let mut camel = format!("{blocker:?}");
+        camel[..1].make_ascii_lowercase();
+        assert_eq!(
+            serialized,
+            format!("\"{camel}\""),
+            "{blocker:?} must serialize as its camelCase name"
+        );
+        let lowered_serialized = serialized.to_ascii_lowercase();
+        for marker in markers {
+            assert!(
+                !lowered_serialized.contains(marker),
+                "{blocker:?} serde output leaks {marker}: {serialized}"
+            );
+        }
+        for identity in &identities {
+            assert!(
+                !serialized.contains(identity.as_str()),
+                "{blocker:?} serde output leaks an identity: {serialized}"
+            );
+        }
+    }
+    assert_eq!(
+        serde_json::to_string(&PlayBlocker::AccountVerificationRequired)
+            .expect("blocker must serialize"),
+        "\"accountVerificationRequired\""
+    );
+    assert_eq!(
+        serde_json::to_string(&PlayBlocker::SimulationUnavailable).expect("blocker must serialize"),
+        "\"simulationUnavailable\""
+    );
+}
+
+/// Gap found by the #184 assessment: main covers the offline issue→admit happy
+/// path; the verified online path additionally binds the provider scope and the
+/// multiplayer recheck, and must admit through the same recheck.
+#[test]
+fn verified_online_account_issues_and_admits_end_to_end() {
+    let fixture = Fixture::new();
+    let mode = PlayMode::OnlineMultiplayer;
+    let selected = fixture.selection();
+    let evidence = fixture.evidence(mode);
+    let install = installation(mode);
+    let started = Cell::new(false);
+    let decision = issue(selected, mode, Some(install), Some(&evidence), fixture.at)
+        .expect("a verified online selection must issue");
+    assert_eq!(decision.mode(), mode);
+    assert_eq!(decision.profile_id(), FOREST);
+    assert_eq!(
+        admit(
+            decision,
+            selected,
+            Some(install),
+            &StaticPolicy(&evidence),
+            fixture.after(1),
+            || started.set(true)
+        ),
+        Ok(())
+    );
+    assert!(started.get());
+}
+
+/// Gap found by the #184 assessment: a decision issued for a verified account
+/// must stop admitting when the account stops being verified before the spawn.
+#[test]
+fn unverified_account_at_admission_denies_the_launch() {
+    let fixture = Fixture::new();
+    let mode = PlayMode::OnlineMultiplayer;
+    let verified = fixture.selection();
+    let evidence = fixture.evidence(mode);
+    let install = Some(installation(mode));
+    let decision = issue(verified, mode, install, Some(&evidence), fixture.at)
+        .expect("the verified selection must issue");
+    let started = Cell::new(false);
+    let unverified = Selection {
+        online_verified: false,
+        ..verified
+    };
+    assert_eq!(
+        admit(
+            decision,
+            unverified,
+            install,
+            &StaticPolicy(&evidence),
+            fixture.after(1),
+            || started.set(true)
+        ),
+        Err(PlayBlocker::AccountVerificationRequired)
+    );
+    assert!(!started.get());
+}
+
+/// Gap found by the #184 assessment: flipping only the reviewed network evidence
+/// between issue and admission changes the installation binding, so the launch
+/// must refuse to start — and the flipped boundary is never re-issued as a
+/// fallback for the original mode.
+#[test]
+fn boundary_only_change_between_issue_and_admission_refuses_to_start() {
+    let fixture = Fixture::new();
+    let offline = PlayMode::OfflineSinglePlayer;
+    let online = PlayMode::OnlineMultiplayer;
+    let selected = fixture.selection();
+    // The two grants share the instance, activation digest and saves evidence;
+    // only the reviewed network evidence differs.
+    let offline_install = installation(offline);
+    let online_install = installation(online);
+    let started = Cell::new(0);
+
+    let offline_evidence = fixture.evidence(offline);
+    let decision = issue(
+        selected,
+        offline,
+        Some(offline_install),
+        Some(&offline_evidence),
+        fixture.at,
+    )
+    .expect("offline issue under denied egress");
+    assert_eq!(
+        admit(
+            decision,
+            selected,
+            Some(online_install),
+            &StaticPolicy(&offline_evidence),
+            fixture.after(1),
+            || started.set(started.get() + 1)
+        ),
+        Err(PlayBlocker::LaunchStateChanged)
+    );
+    assert_eq!(
+        issue(
+            selected,
+            offline,
+            Some(online_install),
+            Some(&offline_evidence),
+            fixture.after(1)
+        )
+        .err(),
+        Some(PlayBlocker::IsolationRequired),
+        "the flipped boundary must not be re-issued as a fallback"
+    );
+
+    let online_evidence = fixture.evidence(online);
+    let decision = issue(
+        selected,
+        online,
+        Some(online_install),
+        Some(&online_evidence),
+        fixture.at,
+    )
+    .expect("online issue under the provider scope");
+    assert_eq!(
+        admit(
+            decision,
+            selected,
+            Some(offline_install),
+            &StaticPolicy(&online_evidence),
+            fixture.after(1),
+            || started.set(started.get() + 1)
+        ),
+        Err(PlayBlocker::LaunchStateChanged)
+    );
+    assert_eq!(
+        issue(
+            selected,
+            online,
+            Some(offline_install),
+            Some(&online_evidence),
+            fixture.after(1)
+        )
+        .err(),
+        Some(PlayBlocker::IsolationRequired),
+        "the flipped boundary must not be re-issued as a fallback"
+    );
+
+    // Control: with the boundary unchanged, the same grant still admits.
+    let decision = issue(
+        selected,
+        offline,
+        Some(offline_install),
+        Some(&offline_evidence),
+        fixture.at,
+    )
+    .expect("offline issue still works");
+    assert_eq!(
+        admit(
+            decision,
+            selected,
+            Some(offline_install),
+            &StaticPolicy(&offline_evidence),
+            fixture.after(1),
+            || started.set(started.get() + 1)
+        ),
+        Ok(())
+    );
+    assert_eq!(started.get(), 1);
+}
