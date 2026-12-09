@@ -1027,7 +1027,7 @@ pub(crate) fn synthetic_decision_for_test(profile: Uuid, registration: Uuid) -> 
 #[path = "play_tests.rs"]
 mod tests;
 
-/// Focused CDESK-1 / CDESK-14 invariants: exclusive network boundaries,
+/// Focused CDESK-1 / CDESK-14 invariants: exclusive network evidence,
 /// offline-egress refusal, unverified-account denial, activation binding and
 /// blocker redaction. Interaction cases live in the adjacent suite; these
 /// cases stay with the policy so the slice touches only this module.
@@ -1041,6 +1041,16 @@ mod invariants {
     const INSTANCE: Uuid = Uuid::from_u128(0x33);
     const POLICY: [u8; 32] = [0x5a; 32];
     const ACTIVATION: [u8; 32] = [0x7b; 32];
+
+    /// Binds the issue-time evidence to a policy source, mirroring the
+    /// evidence the session presents at admission.
+    struct StaticPolicy<'a>(&'a Evidence);
+
+    impl PolicySource for StaticPolicy<'_> {
+        fn attest(&self, _: &Selection<'_>, _: PlayMode) -> Result<Evidence, PlayBlocker> {
+            Ok(self.0.clone())
+        }
+    }
 
     struct Fixture {
         owner: Arc<()>,
@@ -1095,71 +1105,91 @@ mod invariants {
         }
     }
 
-    fn installation(network: NetworkBoundary) -> Installation {
-        Installation {
-            instance: INSTANCE,
-            activation_digest: ACTIVATION,
-            private_saves_verified: true,
-            network,
+    impl NetworkEvidence {
+        fn offline() -> Self {
+            NetworkEvidence::fixture_offline([2; 32], [3; 32])
+        }
+
+        fn online() -> Self {
+            NetworkEvidence::fixture_online(API, [4; 32])
         }
     }
 
-    fn boundary_name(network: NetworkBoundary) -> &'static str {
-        match network {
-            NetworkBoundary::OfflineEgressDenied => "denied egress",
-            NetworkBoundary::ProviderScopedOnline => "provider-scoped online",
-            NetworkBoundary::Unverified => "unverified",
+    impl Installation {
+        fn fixture(network: NetworkEvidence) -> Self {
+            Self::fixture_with_activation(INSTANCE, ACTIVATION, network)
+        }
+
+        fn fixture_with_activation(
+            instance: Uuid,
+            activation: [u8; 32],
+            network: NetworkEvidence,
+        ) -> Self {
+            Installation::reviewed(
+                &ActivationEvidence::fixture(instance, activation),
+                SavesEvidence::fixture(instance, true, true),
+                network,
+            )
+            .expect("positive activation, saves and network evidence must review")
+        }
+    }
+
+    fn evidence_name(network: &NetworkEvidence) -> &'static str {
+        if !network.is_positive() {
+            "inconclusive"
+        } else if network.is_egress_denied() {
+            "denied egress"
+        } else {
+            "provider-scoped online"
         }
     }
 
     #[test]
-    fn each_mode_accepts_only_its_exclusive_network_boundary() {
+    fn each_mode_accepts_only_its_exclusive_network_evidence() {
         let fixture = Fixture::new();
-        for (mode, network, expected) in [
+        for (mode, build, expected) in [
             (
                 PlayMode::OfflineSinglePlayer,
-                NetworkBoundary::Unverified,
+                NetworkEvidence::online as fn() -> NetworkEvidence,
                 Err(PlayBlocker::IsolationRequired),
             ),
             (
                 PlayMode::OfflineSinglePlayer,
-                NetworkBoundary::ProviderScopedOnline,
-                Err(PlayBlocker::IsolationRequired),
-            ),
-            (
-                PlayMode::OfflineSinglePlayer,
-                NetworkBoundary::OfflineEgressDenied,
+                NetworkEvidence::offline as fn() -> NetworkEvidence,
                 Ok(()),
             ),
             (
                 PlayMode::OnlineMultiplayer,
-                NetworkBoundary::Unverified,
+                NetworkEvidence::offline as fn() -> NetworkEvidence,
                 Err(PlayBlocker::IsolationRequired),
             ),
             (
                 PlayMode::OnlineMultiplayer,
-                NetworkBoundary::OfflineEgressDenied,
-                Err(PlayBlocker::IsolationRequired),
-            ),
-            (
-                PlayMode::OnlineMultiplayer,
-                NetworkBoundary::ProviderScopedOnline,
+                NetworkEvidence::online as fn() -> NetworkEvidence,
                 Ok(()),
             ),
         ] {
+            let network = build();
+            let name = evidence_name(&network);
             let actual = issue(
                 fixture.selection(),
                 mode,
-                Some(installation(network)),
+                Some(Installation::fixture(network)),
                 Some(&fixture.evidence(mode)),
                 fixture.at,
             )
             .map(|_| ());
+            assert_eq!(actual, expected, "{mode:?} under {name}");
+        }
+
+        // Inconclusive network evidence fails closed at the review seam the
+        // launch composers call, refusing both modes exactly as the old
+        // unverified boundary did at issue time.
+        for mode in [PlayMode::OfflineSinglePlayer, PlayMode::OnlineMultiplayer] {
             assert_eq!(
-                actual,
-                expected,
-                "{mode:?} under {}",
-                boundary_name(network)
+                NetworkEvidence::review_inconclusive().err(),
+                Some(PlayBlocker::IsolationRequired),
+                "{mode:?} under inconclusive evidence"
             );
         }
     }
@@ -1171,37 +1201,63 @@ mod invariants {
         let selection = fixture.selection();
         let evidence = fixture.evidence(offline);
         let started = Cell::new(0);
-        for rolled_back in [
-            NetworkBoundary::Unverified,
-            NetworkBoundary::ProviderScopedOnline,
-        ] {
+        // Inconclusive evidence fails closed: it can never be re-issued as a
+        // fallback for a grant issued under denied egress.
+        assert_eq!(
+            NetworkEvidence::review_inconclusive().err(),
+            Some(PlayBlocker::IsolationRequired)
+        );
+        // An offline grant whose network evidence became inconclusive before
+        // admission no longer carries the issued installation: the start
+        // closure must not run.
+        let issued = issue(
+            selection,
+            offline,
+            Some(Installation::fixture(NetworkEvidence::offline())),
+            Some(&evidence),
+            fixture.at,
+        )
+        .unwrap();
+        assert_eq!(
+            admit(
+                issued,
+                selection,
+                None,
+                &StaticPolicy(&evidence),
+                fixture.after(1),
+                || started.set(started.get() + 1)
+            ),
+            Err(PlayBlocker::LaunchStateChanged),
+            "offline decision admitted after the boundary became inconclusive"
+        );
+        for rolled_back in [NetworkEvidence::online] {
             let issued = issue(
                 selection,
                 offline,
-                Some(installation(NetworkBoundary::OfflineEgressDenied)),
+                Some(Installation::fixture(NetworkEvidence::offline())),
                 Some(&evidence),
                 fixture.at,
             )
             .unwrap();
-            let current = installation(rolled_back);
+            let current = Installation::fixture(rolled_back());
             assert_eq!(
                 admit(
                     issued,
                     selection,
                     Some(current),
-                    Some(&evidence),
+                    &StaticPolicy(&evidence),
                     fixture.after(1),
                     || started.set(started.get() + 1)
                 ),
                 Err(PlayBlocker::LaunchStateChanged),
                 "offline decision admitted after a boundary change to {}",
-                boundary_name(rolled_back)
+                evidence_name(&rolled_back())
             );
             assert_eq!(
                 issue(
                     selection,
                     offline,
-                    Some(current),
+                    Some(Installation::fixture(rolled_back())),
                     Some(&evidence),
                     fixture.after(1)
                 )
@@ -1217,7 +1273,7 @@ mod invariants {
         let issued = issue(
             selection,
             online,
-            Some(installation(NetworkBoundary::ProviderScopedOnline)),
+            Some(Installation::fixture(NetworkEvidence::online())),
             Some(&online_evidence),
             fixture.at,
         )
@@ -1226,8 +1282,8 @@ mod invariants {
             admit(
                 issued,
                 selection,
-                Some(installation(NetworkBoundary::OfflineEgressDenied)),
-                Some(&online_evidence),
+                Some(Installation::fixture(NetworkEvidence::offline())),
+                &StaticPolicy(&online_evidence),
                 fixture.after(1),
                 || unreachable!("online admission under denied egress")
             ),
@@ -1237,7 +1293,7 @@ mod invariants {
             issue(
                 selection,
                 online,
-                Some(installation(NetworkBoundary::OfflineEgressDenied)),
+                Some(Installation::fixture(NetworkEvidence::offline())),
                 Some(&online_evidence),
                 fixture.after(1)
             )
@@ -1248,7 +1304,7 @@ mod invariants {
         let issued = issue(
             selection,
             offline,
-            Some(installation(NetworkBoundary::OfflineEgressDenied)),
+            Some(Installation::fixture(NetworkEvidence::offline())),
             Some(&evidence),
             fixture.at,
         )
@@ -1258,8 +1314,8 @@ mod invariants {
             admit(
                 issued,
                 selection,
-                Some(installation(NetworkBoundary::OfflineEgressDenied)),
-                Some(&evidence),
+                Some(Installation::fixture(NetworkEvidence::offline())),
+                &StaticPolicy(&evidence),
                 fixture.after(1),
                 || started.set(started_after_refusals + 1)
             ),
@@ -1278,12 +1334,12 @@ mod invariants {
             ..verified
         };
         let evidence = fixture.evidence(online);
-        let install = installation(NetworkBoundary::ProviderScopedOnline);
+        let install = || Installation::fixture(NetworkEvidence::online());
         assert_eq!(
             issue(
                 unverified,
                 online,
-                Some(install),
+                Some(install()),
                 Some(&evidence),
                 fixture.at
             )
@@ -1297,14 +1353,21 @@ mod invariants {
             );
         }
 
-        let issued = issue(verified, online, Some(install), Some(&evidence), fixture.at).unwrap();
+        let issued = issue(
+            verified,
+            online,
+            Some(install()),
+            Some(&evidence),
+            fixture.at,
+        )
+        .unwrap();
         let started = Cell::new(false);
         assert_eq!(
             admit(
                 issued,
                 unverified,
-                Some(install),
-                Some(&evidence),
+                Some(install()),
+                &StaticPolicy(&evidence),
                 fixture.after(1),
                 || started.set(true)
             ),
@@ -1312,7 +1375,7 @@ mod invariants {
         );
         assert!(!started.get());
         assert_eq!(
-            issue(unverified, online, Some(install), None, fixture.at).err(),
+            issue(unverified, online, Some(install()), None, fixture.at).err(),
             Some(PlayBlocker::AccountVerificationRequired)
         );
     }
@@ -1323,39 +1386,28 @@ mod invariants {
         let offline = PlayMode::OfflineSinglePlayer;
         let selection = fixture.selection();
         let evidence = fixture.evidence(offline);
-        let original = installation(NetworkBoundary::OfflineEgressDenied);
-        for refused in [
-            Installation {
-                activation_digest: [0; 32],
-                ..original
-            },
-            Installation {
-                instance: Uuid::nil(),
-                ..original
-            },
+        // Zeroed activation digests and nil instances are refused when the
+        // installation evidence is reviewed, before any grant is issued.
+        for refused_activation in [
+            ActivationEvidence::fixture(INSTANCE, [0; 32]),
+            ActivationEvidence::fixture(Uuid::nil(), ACTIVATION),
         ] {
             assert_eq!(
-                issue(
-                    selection,
-                    offline,
-                    Some(refused),
-                    Some(&evidence),
-                    fixture.at
+                Installation::reviewed(
+                    &refused_activation,
+                    SavesEvidence::fixture(INSTANCE, true, true),
+                    NetworkEvidence::offline(),
                 )
                 .err(),
                 Some(PlayBlocker::InstallationRequired)
             );
         }
 
-        let revised = Installation {
-            activation_digest: [0x7c; 32],
-            ..original
-        };
         let started = Cell::new(false);
         let issued = issue(
             selection,
             offline,
-            Some(original),
+            Some(Installation::fixture(NetworkEvidence::offline())),
             Some(&evidence),
             fixture.at,
         )
@@ -1364,8 +1416,12 @@ mod invariants {
             admit(
                 issued,
                 selection,
-                Some(revised),
-                Some(&evidence),
+                Some(Installation::fixture_with_activation(
+                    INSTANCE,
+                    [0x7c; 32],
+                    NetworkEvidence::offline()
+                )),
+                &StaticPolicy(&evidence),
                 fixture.after(1),
                 || started.set(true)
             ),
@@ -1376,7 +1432,11 @@ mod invariants {
         let issued = issue(
             selection,
             offline,
-            Some(revised),
+            Some(Installation::fixture_with_activation(
+                INSTANCE,
+                [0x7c; 32],
+                NetworkEvidence::offline(),
+            )),
             Some(&evidence),
             fixture.at,
         )
@@ -1385,8 +1445,12 @@ mod invariants {
             admit(
                 issued,
                 selection,
-                Some(revised),
-                Some(&evidence),
+                Some(Installation::fixture_with_activation(
+                    INSTANCE,
+                    [0x7c; 32],
+                    NetworkEvidence::offline()
+                )),
+                &StaticPolicy(&evidence),
                 fixture.after(1),
                 || started.set(true)
             ),
@@ -1396,25 +1460,24 @@ mod invariants {
 
         let online = PlayMode::OnlineMultiplayer;
         let online_evidence = fixture.evidence(online);
-        let online_install = installation(NetworkBoundary::ProviderScopedOnline);
         let issued = issue(
             selection,
             online,
-            Some(online_install),
+            Some(Installation::fixture(NetworkEvidence::online())),
             Some(&online_evidence),
             fixture.at,
         )
         .unwrap();
-        let changed_digest = Installation {
-            activation_digest: [0x7d; 32],
-            ..online_install
-        };
         assert_eq!(
             admit(
                 issued,
                 selection,
-                Some(changed_digest),
-                Some(&online_evidence),
+                Some(Installation::fixture_with_activation(
+                    INSTANCE,
+                    [0x7d; 32],
+                    NetworkEvidence::online()
+                )),
+                &StaticPolicy(&online_evidence),
                 fixture.after(1),
                 || unreachable!("digest change must not admit")
             ),
@@ -1429,7 +1492,7 @@ mod invariants {
         let root = tempfile::tempdir().unwrap();
         let offline = PlayMode::OfflineSinglePlayer;
         let evidence = fixture.evidence(offline);
-        let install = installation(NetworkBoundary::OfflineEgressDenied);
+        let install = Installation::fixture(NetworkEvidence::offline());
         let issued = issue(
             fixture.selection(),
             offline,
@@ -1443,7 +1506,7 @@ mod invariants {
                 issued,
                 fixture.selection(),
                 Some(install),
-                Some(&evidence),
+                &StaticPolicy(&evidence),
                 fixture.after(1),
                 || ()
             ),
