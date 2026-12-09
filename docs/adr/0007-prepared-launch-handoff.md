@@ -2,20 +2,23 @@
 
 Status: **Proposed** — contract decision for CDESK-23 S23-2a, written against
 `origin/main` at `07345b6`; re-verified against `origin/main` at `9c42114`
-(2026-12-09). The merged composer (`PlaySession::begin`) exists, and since
-#277 (S23-2b) it constructs and consumes the handoff value defined here
-inside admission (`crates/play/src/lib.rs:293-306`,
-`crates/play/src/lib.rs:387-403`); nothing serializes it. No owner has
+(2026-12-09); several statements below were already stale at that commit and
+were corrected on 9 December 2026. The merged composer (`PlaySession::begin`)
+exists, and since #277 (S23-2b) it constructs and consumes the handoff value
+defined here inside admission (`crates/play/src/lib.rs:298-311`,
+`crates/play/src/lib.rs:384-419`); nothing serializes it. No owner has
 adopted the contract, and no execution path is authorized by it: the realized
-spec is dropped at the seam (`crates/play/src/lib.rs:300`), and the native
-runner still consumes only `java_major`
-(`crates/session/src/reservation.rs:631`). The composer's native host refuses
-with `PlayBlocker::InstallationRequired` at `grant_available`, before it
-prepares a reservation (`crates/play/src/lib.rs:659-661, 676-679`), and the
-fixture path remains the only path that launches anything
-(`crates/session/src/launch.rs:16-19`). S23-3 records ratification now that
-S22-1 (#273, #275) and S23-2b (#277) have landed; the decision is decided but
-not yet ratified, so this ADR stays Proposed until the owner ratifies it.
+spec is dropped at the seam (`crates/play/src/lib.rs:311`), and the native
+runner consumes `java_major` and the per-run scratch path
+(`crates/session/src/reservation.rs:686-690`); it still consumes no grant set.
+The composer's native host refuses with `PlayBlocker::IsolationRequired` at
+`grant_available`, before it prepares a reservation
+(`crates/play/src/lib.rs:681-701`, `crates/account/src/play.rs:256-258, 267-269`),
+and the fixture path remains the only path that launches anything
+(`crates/session/src/launch.rs:16-19`). S23-3 records ratification now that the S22 seam (#273, #275; the per-run
+scratch path in #280) and S23-2b (#277) have landed; the runner-side grant
+reader is still outstanding, so the decision is decided but not yet ratified,
+and this ADR stays Proposed until the owner ratifies it.
 ADR 0003 stays gated.
 
 ## Context
@@ -26,8 +29,9 @@ lease. Its documentation says the plan "has no execution or authorization API"
 (`crates/vanilla/src/game/launch.rs:121-132`), and its identity argument slots
 are unresolved until an account session exists. `carbon-session` owns a
 `Reservation` that claims protected state and a `LaunchRequest` that carries
-only `java_major`; its request deliberately carries no executable, path or
-command (`crates/session/src/reservation.rs:446-457`).
+`java_major`, the requested grant roots and the per-run scratch path; its
+request deliberately carries no executable or command
+(`crates/session/src/reservation.rs:498-501, 503-507`).
 
 The merged composer in `carbon-play` now joins those vocabularies without
 inventing a host-owned admission. It leases the verified view and runtime,
@@ -61,9 +65,10 @@ composer adapter; S23-3 ratifies.
 Adopt the merged composer seam, not a parallel one.
 
 1. **The host composer constructs `LaunchRequest`.** Today that is
-   `LaunchRequest::new(runtime_major)`. The contract extends it with the
-   requested-root set in S22-1; it never carries an executable, an argument or
-   a credential.
+   `LaunchRequest::new(runtime_major, requested_grants, scratch)`. The contract
+   extends it with the runner-side grant intersection — remaining S22-1 work,
+   since the seam itself has landed; it never carries an executable, an argument
+   or a credential.
 2. **`SessionBackend::prepare` claims the protected state.** The resulting
    reservation is inert and spawns nothing. It is moved into the admission
    closure and consumed only there.
@@ -75,14 +80,18 @@ Adopt the merged composer seam, not a parallel one.
    calls `reservation.start` inside that closure. The account state lock and the
    run serialization are both held there; blocking work stays outside.
 5. **`LaunchCommand` is realized and consumed inside admission.** It is the
-   single contract value, defined by this decision. It has no owned accessors,
-   no `Clone`, no serialization and no public constructor. Its only reader is
-   `into_parts`, called by the runner at the gate. `LaunchCommand` never escapes
-   the closure, so no caller can replay a decision with a copied command.
+   single contract value, defined by this decision. It has no `Clone`, no
+   serialization and no public constructor. Its merged readers are the
+   consuming `into_spec` (`crates/play/src/lib.rs:402`) and the crate-internal
+   `requested_grants()` reader (`crates/play/src/lib.rs:396-398`), which is also
+   the one owned return: it clones the merged `RequestedGrants` that #277
+   introduced. The borrowed grant accessor that I1 requires is remaining S22-1
+   work, not part of the landed seam. `LaunchCommand` never escapes the closure,
+   so no caller can replay a decision with a copied command.
 
 `PlannedLaunch<'a>` stays borrowed on purpose, like `LaunchPlan<'a>`, so the
 composer cannot recheck against released inputs
-(`crates/play/src/lib.rs:235-241`). This is not an implementation detail to be
+(`crates/play/src/lib.rs:255-266`). This is not an implementation detail to be
 optimized away: the borrow is what makes the in-admission recheck meaningful.
 If a future consumer needs a value outside the closure, it gets a consume API
 inside the closure, never an owned snapshot outside it.
@@ -110,6 +119,8 @@ without a boundary.
   `into_parts` (or an equivalent `start`-scoped seam) inside admission. No
   accessor returns the argv, the executable path, the environment values or the
   grants as owned copies. Test-only inspect hooks stay inside `carbon-play`.
+  The merged `requested_grants()` clone (`crates/play/src/lib.rs:396-398`) is the
+  one known deviation to close with that borrowed accessor.
 - **I2 — No re-parse.** Arguments are `Vec<LaunchToken>`, where a token is an
   already-split `OsString` or slot plus a delivery class. Execution calls
   `Command::new(executable).args(tokens)` and never joins, splits, quotes or
@@ -138,7 +149,8 @@ without a boundary.
   private-save ownership and network boundary immediately before spawn. A
   `LaunchCommand` built before those facts changed is refused, not repaired.
 - **I7 — Fail closed and typed.** Every refusal is a `PlayError::Denied(PlayBlocker)`,
-  `PlayError::Plan`, `PlayError::Runtime` or `PlayError::Session`. The
+  `PlayError::Plan`, `PlayError::Runtime`, `PlayError::Session` or
+  `PlayError::Spec(LaunchSpecError)`. The
   `PREPARED-*` names from the earlier draft are a documented mapping only; they
   are not a second taxonomy, a log key or a support-bundle code. Messages
   contain no path, token or account value, and every refusal happens before any
@@ -212,3 +224,35 @@ document, by WSL filesystem checks or by a GUI screenshot.
 - Merged seam: `crates/play/src/lib.rs`, `crates/account/src/play.rs`,
   `crates/session/src/reservation.rs`
 - CDESK-23 slice plan §3 S23-2 and §7 ordering
+
+## Resolution log
+
+### 2026-12-09 — retrospective audit of the merged text (PR #281)
+
+A separate-model docs-vs-code review of the merged documents found six material
+errors, corrected in PR #282: the requested-grant-roots contradiction, the
+`IsolationRequired` vs `InstallationRequired` fail-closed variant, runner
+`java_major` + scratch consumption, the three-argument constructor, the
+`PREPARED-*` mapping, and citation drift after #280. Several statements here were
+already stale when #277 and #280 rewrote the seam; the review checked the prose
+against the merged code.
+
+### 2026-12-09 — CodeRabbit review of PR #282
+
+- `requested_grants()` returns an owned clone
+  (`crates/play/src/lib.rs:396-398`). Decision item 5 no longer claims "no owned
+  accessors", and I1 names this clone as the one deviation to close with the
+  borrowed reader.
+- "S22-1 has landed" read against "the reader arrives with S22-1". The seam
+  landed in #273/#275/#280; the runner-side reader and grant intersection are
+  stated as remaining S22-1 work.
+
+### 2026-12-09 — NVIDIA GLM exact-head review of PR #282
+
+Verdict READY WITH NITS at `66e1a59`; all corrections verified against code.
+
+- The reservation move site was cited as `725-732, 739-747`; `739-747` is the
+  installation-grant region. Corrected to `725-732, 766-772`.
+- `LaunchRequest` prose omitted the scratch field; the handoff now names it.
+- I7 listed four `PlayError` variants; `PlayError::Spec(LaunchSpecError)` is now
+  included.
