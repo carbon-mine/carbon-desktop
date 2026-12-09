@@ -15,6 +15,10 @@ Release promotion is separate from PR CI. See [Release promotion gates](release-
 
 Each job verifies the runner and Rust host architecture, the design seed and Cargo.lock. It builds GPUI, runs the workspace tests and checks formatting and strict Clippy. The pinned toolchain install retries up to three times to absorb a transient `static.rust-lang.org` DNS or connect failure; a persistent failure still fails the job. Windows jobs install a matching fixture JDK. macOS uses Xcode with the Metal compiler. Linux installs the native window, font, Vulkan and desktop service libraries listed in the workflow.
 
+Each job also runs `python scripts/check-regression-matrix.py`, which fails when a test mapped by the [CDESK-74 regression matrix](regression-matrix.md) disappears.
+
+Run failures, cancellations, retries and dependency changes are recorded in the [CI reliability ledger](ci-reliability.md), which also defines the flake policy, the dependency-review checklist and the no-cache decision. A rerun, quarantine, timeout change or workflow change must be visible there; do not silently retry a whole gate or loosen a check to absorb a flake.
+
 ## Local checks
 
 ```sh

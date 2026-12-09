@@ -361,7 +361,7 @@ fn publishing_a_catalog_leaves_an_existing_version_pin_untouched() {
     .unwrap();
     let pinned = {
         let store = cache::Cache::open(root).unwrap();
-        store.pin("1.20.4", "release").unwrap().unwrap().sha1
+        store.pin_any("1.20.4").unwrap().unwrap().sha1
     };
     assert_eq!(pinned, sha1);
     let before = metadata_files(root);
@@ -378,10 +378,7 @@ fn publishing_a_catalog_leaves_an_existing_version_pin_untouched() {
 
     assert_eq!(metadata_files(root), before);
     let store = cache::Cache::open(root).unwrap();
-    assert_eq!(
-        store.pin("1.20.4", "release").unwrap().unwrap().sha1,
-        pinned
-    );
+    assert_eq!(store.pin_any("1.20.4").unwrap().unwrap().sha1, pinned);
     drop(store);
     assert!(root
         .join("vanilla-metadata-v1/catalog/version_manifest_v2.json")

@@ -1,13 +1,21 @@
 //! Personal vanilla launch preferences. Profile display names never become paths.
+mod content;
 mod folder;
 mod folders;
 pub mod icons;
 mod library;
+mod media;
 mod server;
 mod storage;
 mod targets;
 pub mod validation;
+pub mod world_backup;
 pub mod world_preview;
+pub use carbon_compat::{LoaderFamily, LoaderSpec};
+pub use content::{
+    content_inventory, ContentCategory, ContentEntry, ContentEntryKind, ContentFolder,
+    ContentFolderState, ContentInventory, ContentRootState,
+};
 pub use folder::open_game_folder;
 pub use folders::{
     change_folders, folders, FolderAction, FolderEntry, FolderMember, FolderScope, FolderSnapshot,
@@ -17,6 +25,7 @@ pub use library::{
     library_mode, set_library_mode, world_library, LibraryMode, LibraryWorld, WorldBacking,
     WorldId, WorldIssue, WorldLaunch, WorldLibrary,
 };
+pub use media::{screenshot_inventory, MediaEntry, MediaInventory, MediaKind};
 pub use server::{
     server_profile, set_server_address, ServerAddress, ServerBindingUpdate, ServerJoinReadiness,
 };
@@ -71,8 +80,69 @@ impl VanillaVersion {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedPack {
     pub name: String,
-    pub loader: Option<String>,
+    pub loader: Option<LoaderSpec>,
     pub pending_files: usize,
+}
+
+/// A complete instance record supplied by a non-pack source such as migration.
+///
+/// Every player-visible setting is explicit; the library allocates a fresh
+/// identity unless the caller provides the exact one it is importing. Publishing
+/// goes through the same journal as a pack import, so an interrupted creation is
+/// recovered or discarded without a second code path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewProfile {
+    /// A fresh v4 identity, or `None` to allocate one when the instance is created.
+    pub id: Option<Uuid>,
+    pub name: String,
+    pub version: VanillaVersion,
+    pub memory_mib: u32,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub server_address: Option<ServerAddress>,
+    pub imported_pack: Option<ImportedPack>,
+}
+
+impl NewProfile {
+    /// A record with the same defaults the pack importer applies.
+    pub fn new(name: impl Into<String>, version: VanillaVersion) -> Self {
+        Self {
+            id: None,
+            name: name.into(),
+            version,
+            memory_mib: 2048,
+            window_width: 1280,
+            window_height: 720,
+            server_address: None,
+            imported_pack: None,
+        }
+    }
+
+    pub fn with_id(mut self, id: Uuid) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    pub fn with_memory(mut self, memory_mib: u32) -> Self {
+        self.memory_mib = memory_mib;
+        self
+    }
+
+    pub fn with_window(mut self, window_width: u32, window_height: u32) -> Self {
+        self.window_width = window_width;
+        self.window_height = window_height;
+        self
+    }
+
+    pub fn with_server_address(mut self, server_address: Option<ServerAddress>) -> Self {
+        self.server_address = server_address;
+        self
+    }
+
+    pub fn with_imported_pack(mut self, imported_pack: ImportedPack) -> Self {
+        self.imported_pack = Some(imported_pack);
+        self
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -331,6 +401,48 @@ pub fn change_if_current(
     Ok(library.profiles)
 }
 
+/// Create one private instance from a complete record before publishing it in the library.
+///
+/// The name is trimmed and validated like any other profile edit. Content is
+/// staged under `instances-v1` and published by the shared import journal, so an
+/// interruption either finishes the original creation or discards the stage.
+pub fn create_instance(
+    root: &Path,
+    record: NewProfile,
+    populate: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<Profile, String> {
+    let (_lock, mut library) = storage::open(root)?;
+    let id = record.id.unwrap_or_else(Uuid::new_v4);
+    if library.profiles.iter().any(|profile| profile.id == id) {
+        return Err("Could not allocate a unique profile ID. Retry.".into());
+    }
+    let mut profile = Profile {
+        icon_id: None,
+        imported_pack: record.imported_pack,
+        server_address: record.server_address,
+        id,
+        name: record.name,
+        version: record.version,
+        memory_mib: record.memory_mib,
+        window_width: record.window_width,
+        window_height: record.window_height,
+    };
+    profile.normalize_input()?;
+    if let Err(error) = storage::import(root, &mut library, &profile, populate) {
+        // An index or directory sync can fail after the durable content has been renamed.
+        // Give the journal a chance to finish the original import under the same ID.
+        drop(_lock);
+        return match list(root) {
+            Ok(profiles) => profiles
+                .into_iter()
+                .find(|item| item == &profile)
+                .ok_or(error),
+            Err(_) => Err(error),
+        };
+    }
+    Ok(profile)
+}
+
 /// Create the private instance contents before publishing the profile in the library.
 pub fn import_instance(
     root: &Path,
@@ -339,38 +451,21 @@ pub fn import_instance(
     pack: ImportedPack,
     populate: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<Profile, String> {
-    let (_lock, mut library) = storage::open(root)?;
+    let (_lock, library) = storage::open(root)?;
     if let Some(existing) = library.profiles.iter().find(|profile| profile.id == id) {
         if existing.version == version && existing.imported_pack.as_ref() == Some(&pack) {
             return Ok(existing.clone());
         }
         return Err("This import identity already belongs to another instance.".into());
     }
-    let profile = Profile {
-        id,
-        name: pack.name.clone(),
-        icon_id: None,
-        imported_pack: Some(pack),
-        server_address: None,
-        version,
-        memory_mib: 2048,
-        window_width: 1280,
-        window_height: 720,
-    };
-    profile.validate()?;
-    if let Err(error) = storage::import(root, &mut library, &profile, populate) {
-        // An index or directory sync can fail after the durable content has been renamed.
-        // Give the journal a chance to finish the original import under the same ID.
-        drop(_lock);
-        return match list(root) {
-            Ok(profiles) => profiles
-                .into_iter()
-                .find(|item| item.id == profile.id && item.imported_pack == profile.imported_pack)
-                .ok_or(error),
-            Err(_) => Err(error),
-        };
-    }
-    Ok(profile)
+    drop(_lock);
+    create_instance(
+        root,
+        NewProfile::new(pack.name.clone(), version)
+            .with_id(id)
+            .with_imported_pack(pack),
+        populate,
+    )
 }
 
 /// Set only by the native folder picker or the managed runtime installer.

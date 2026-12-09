@@ -1,0 +1,46 @@
+---
+title: Build and run the launcher
+description: How to build and run Carbon Desktop from source today, and why no installer is published.
+lifecycle: shipped
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+
+No signed installer is published. The supported way to run Carbon Desktop today is to build it from source with a stable Rust toolchain.
+
+Distributing a build is a separate, owner-approved promotion decision. A green continuous-integration run is build, test, and lint evidence; it is not a release.
+
+## Prerequisites
+
+**Windows.** Install the MSVC C++ build tools and the Windows SDK. On Windows x64, a JDK that supplies `javac` also enables the optional protected Java sample.
+
+**Linux.** Use a graphical session with Vulkan support. Install the C toolchain, `pkg-config`, and the OpenSSL, fontconfig, FreeType, XCB, and XKB development libraries.
+
+**macOS.** Install Xcode with its Metal compiler and CMake.
+
+The CI guide lists the native prerequisites and toolchain versions for each target.
+
+## Run it
+
+From the repository root:
+
+```sh
+cargo run --locked -p carbon-desktop-gpui -- --comparison-review
+```
+
+The comparison flag opens a temporary review library with sample profiles. Run without the flag to use your normal Carbon Desktop library:
+
+```sh
+cargo run --locked -p carbon-desktop-gpui
+```
+
+The executable is unsigned, and clean-machine Windows launch remains open. See <DocLink to="troubleshooting/install-and-startup/">Install and startup problems</DocLink> if the build or first window fails.
+
+## What CI covers
+
+Six native targets are built and tested: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Intel, and macOS Apple Silicon. Each job verifies the runner and Rust host architecture, the design seed, and the lockfile, then builds GPUI, runs the workspace tests, and checks formatting and strict Clippy.
+
+Passing CI does not by itself qualify gameplay, OS credential stores, or interactive accessibility. Those require their own verification.
+
+<SourceNote paths={['README.md', 'docs/ci.md', 'docs/gpui.md']} />

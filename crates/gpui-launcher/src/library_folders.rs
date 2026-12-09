@@ -944,7 +944,7 @@ mod tests {
         let mut pack = profile(id, "Fabric Kit");
         pack.imported_pack = Some(ImportedPack {
             name: "Kit".to_owned(),
-            loader: Some("Fabric".to_owned()),
+            loader: Some(carbon_profiles::LoaderSpec::from_provider("fabric", "0.16.10").unwrap()),
             pending_files: 0,
         });
         let items = instance_items(&[pack]);
@@ -952,5 +952,358 @@ mod tests {
         assert!(items[0].matches("fabric"));
         assert!(items[0].matches("26.3"));
         assert!(!items[0].matches("vanilla"));
+    }
+
+    #[test]
+    fn vanilla_instance_detail_and_search_stay_on_the_rail_text() {
+        let items = instance_items(&[profile(Uuid::new_v4(), "Plain")]);
+        assert_eq!(items[0].detail, "Vanilla 26.3");
+        assert!(items[0].matches("plain"));
+        assert!(!items[0].matches("modpack"));
+    }
+
+    #[test]
+    fn world_detail_names_backing_loader_and_scan_issue() {
+        let instance = Uuid::new_v4();
+        let mut imported = world(instance, "Home", "Overworld");
+        imported.backing = WorldBacking::Imported;
+        imported.loader = Some("Fabric".to_owned());
+        imported.issue = Some("missing level.dat".to_owned());
+        let mut managed = world(instance, "Other", "Nether");
+        managed.backing = WorldBacking::Managed;
+        managed.loader = None;
+        let items = world_items(&[imported, managed]);
+        assert_eq!(
+            items[0].detail,
+            "Host · Imported · Minecraft 26.3 · Fabric · Save scan needs attention"
+        );
+        assert_eq!(items[1].detail, "Host · Managed · Minecraft 26.3");
+    }
+
+    #[test]
+    fn folder_keys_expose_only_real_folder_ids() {
+        let id = Uuid::new_v4();
+        assert_eq!(FolderKey::Folder(id).folder_id(), Some(id));
+        assert_eq!(FolderKey::Ungrouped.folder_id(), None);
+    }
+
+    #[test]
+    fn each_library_mode_maps_to_its_own_folder_scope() {
+        assert_eq!(scope_of(LibraryMode::Worlds), FolderScope::Worlds);
+        assert_eq!(scope_of(LibraryMode::Instances), FolderScope::Instances);
+        assert_eq!(scope_label(FolderScope::Worlds), "Worlds");
+        assert_eq!(scope_label(FolderScope::Instances), "Instances");
+    }
+
+    #[test]
+    fn a_query_is_trimmed_and_lowercased_before_matching() {
+        let items = instance_items(&[profile(Uuid::new_v4(), "Alpha")]);
+        let grouped = group(&items, &[], FolderScope::Instances, &none(), "  ALPHA \t");
+        assert_eq!(grouped.query, "alpha");
+        assert_eq!(grouped.scope, FolderScope::Instances);
+        assert_eq!(grouped.sections[0].items, vec![0]);
+        assert_eq!(grouped.matches(), 1);
+    }
+
+    #[test]
+    fn a_whitespace_query_is_not_a_search_and_leaves_collapse_alone() {
+        let id = Uuid::new_v4();
+        let items = instance_items(&[profile(id, "Alpha")]);
+        let folder_id = Uuid::new_v4();
+        let folders = [folder(
+            folder_id,
+            "Survival",
+            FolderScope::Instances,
+            vec![entry(
+                FolderMember::Instance { id },
+                MemberResolution::Resolved,
+            )],
+        )];
+        let mut collapsed = none();
+        set_collapsed(&mut collapsed, FolderKey::Folder(folder_id), true);
+        let grouped = group(&items, &folders, FolderScope::Instances, &collapsed, "   ");
+        assert_eq!(grouped.query, "");
+        assert!(grouped.sections[0].collapsed);
+        assert!(!grouped.sections[0].expanded);
+        assert_eq!(grouped.sections[0].items, vec![0]);
+        assert_eq!(grouped.matches(), 1);
+    }
+
+    #[test]
+    fn search_matches_a_single_field_and_never_joins_fields() {
+        let id = Uuid::new_v4();
+        let items = instance_items(&[profile(id, "Alpha")]);
+        assert!(items[0].matches(""));
+        assert!(items[0].matches("alpha"));
+        assert!(items[0].matches("26.3"));
+        assert!(!items[0].matches("alpha 26.3"));
+        assert!(!items[0].matches("alpha beta"));
+
+        let mut item = world(id, "Home", "Overworld");
+        item.instance_name = "Host Alpha".to_owned();
+        let worlds = world_items(&[item]);
+        assert!(worlds[0].matches("host"));
+        assert!(worlds[0].matches("overworld"));
+        // The directory and the detail line are presentation, not search keys.
+        assert!(!worlds[0].matches("home"));
+        assert!(!worlds[0].matches("local"));
+    }
+
+    #[test]
+    fn sections_follow_folder_order_and_ungrouped_is_always_last() {
+        let id = Uuid::new_v4();
+        let items = instance_items(&[profile(id, "One")]);
+        let beta = Uuid::new_v4();
+        let alpha = Uuid::new_v4();
+        let folders = [
+            folder(beta, "Beta", FolderScope::Instances, Vec::new()),
+            folder(alpha, "Alpha", FolderScope::Instances, Vec::new()),
+        ];
+        let grouped = group(&items, &folders, FolderScope::Instances, &none(), "");
+        assert_eq!(grouped.sections.len(), 3);
+        assert_eq!(grouped.sections[0].key, FolderKey::Folder(beta));
+        assert_eq!(grouped.sections[0].label, "Beta");
+        assert_eq!(grouped.sections[1].key, FolderKey::Folder(alpha));
+        assert_eq!(grouped.sections[1].label, "Alpha");
+        assert!(grouped.sections[2].is_ungrouped());
+        assert_eq!(grouped.sections[2].items, vec![0]);
+    }
+
+    #[test]
+    fn a_collapsed_ungrouped_section_opens_only_for_a_matching_search() {
+        let items = instance_items(&[profile(Uuid::new_v4(), "Alpha")]);
+        let mut collapsed = none();
+        set_collapsed(&mut collapsed, FolderKey::Ungrouped, true);
+
+        let hidden = group(&items, &[], FolderScope::Instances, &collapsed, "");
+        assert!(hidden.sections[0].collapsed);
+        assert!(!hidden.sections[0].expanded);
+        assert_eq!(hidden.sections[0].items, vec![0]);
+
+        let found = group(&items, &[], FolderScope::Instances, &collapsed, "ALPHA");
+        assert!(found.sections[0].collapsed);
+        assert!(found.sections[0].expanded);
+        assert_eq!(found.sections[0].items, vec![0]);
+
+        let missed = group(&items, &[], FolderScope::Instances, &collapsed, "beta");
+        assert!(!missed.sections[0].expanded);
+        assert!(missed.sections[0].items.is_empty());
+        assert_eq!(missed.matches(), 0);
+    }
+
+    #[test]
+    fn a_search_keeps_stored_member_counts_and_hides_recovery_rows() {
+        let instance = Uuid::new_v4();
+        let items = world_items(&[world(instance, "Home", "Overworld")]);
+        let folders = [folder(
+            Uuid::new_v4(),
+            "Care",
+            FolderScope::Worlds,
+            vec![
+                entry(world_member(instance, "Home"), MemberResolution::Resolved),
+                entry(world_member(instance, "Gone"), MemberResolution::Missing),
+            ],
+        )];
+        let browsing = group(&items, &folders, FolderScope::Worlds, &none(), "");
+        assert_eq!(browsing.sections[0].items.len(), 1);
+        assert_eq!(browsing.sections[0].references.len(), 1);
+        assert_eq!(browsing.sections[0].members, 2);
+        // A recovery row is not a search result.
+        assert_eq!(browsing.matches(), 1);
+
+        let searching = group(&items, &folders, FolderScope::Worlds, &none(), "over");
+        assert_eq!(searching.sections[0].items.len(), 1);
+        assert!(searching.sections[0].references.is_empty());
+        assert_eq!(searching.sections[0].members, 2);
+
+        let nothing = group(&items, &folders, FolderScope::Worlds, &none(), "zzz");
+        assert!(nothing.sections[0].items.is_empty());
+        assert!(nothing.sections[0].references.is_empty());
+        assert_eq!(nothing.sections[0].members, 2);
+        assert_eq!(nothing.matches(), 0);
+        // Every heading still renders; only the rows are filtered.
+        assert_eq!(nothing.sections.len(), 2);
+        assert!(nothing.sections[1].is_ungrouped());
+    }
+
+    #[test]
+    fn a_duplicate_member_inside_one_folder_paints_once_but_counts_each_entry() {
+        let id = Uuid::new_v4();
+        let items = instance_items(&[profile(id, "One")]);
+        let folders = [folder(
+            Uuid::new_v4(),
+            "Twice",
+            FolderScope::Instances,
+            vec![
+                entry(FolderMember::Instance { id }, MemberResolution::Resolved),
+                entry(FolderMember::Instance { id }, MemberResolution::Resolved),
+            ],
+        )];
+        let grouped = group(&items, &folders, FolderScope::Instances, &none(), "");
+        assert_eq!(grouped.sections[0].items, vec![0]);
+        assert_eq!(grouped.sections[0].members, 2);
+        assert_eq!(grouped.matches(), 1);
+    }
+
+    #[test]
+    fn a_missing_instance_reference_is_labelled_by_id() {
+        let id = Uuid::new_v4();
+        let folders = [folder(
+            Uuid::new_v4(),
+            "Lost",
+            FolderScope::Instances,
+            vec![entry(
+                FolderMember::Instance { id },
+                MemberResolution::Missing,
+            )],
+        )];
+        let grouped = group(&[], &folders, FolderScope::Instances, &none(), "");
+        let section = &grouped.sections[0];
+        assert!(section.items.is_empty());
+        assert_eq!(section.references.len(), 1);
+        assert_eq!(section.references[0].member, FolderMember::Instance { id });
+        assert_eq!(section.references[0].resolution, MemberResolution::Missing);
+        assert_eq!(section.references[0].label, format!("Instance {id}"));
+        assert_eq!(section.members, 1);
+        assert_eq!(grouped.matches(), 0);
+    }
+
+    #[test]
+    fn folders_from_the_other_scope_are_invisible_in_both_directions() {
+        let instance = Uuid::new_v4();
+        let items = instance_items(&[profile(instance, "One")]);
+        let folders = [folder(
+            Uuid::new_v4(),
+            "Worlds",
+            FolderScope::Worlds,
+            vec![entry(
+                world_member(instance, "Gone"),
+                MemberResolution::Missing,
+            )],
+        )];
+        let grouped = group(&items, &folders, FolderScope::Instances, &none(), "");
+        assert_eq!(grouped.sections.len(), 1);
+        assert!(grouped.sections[0].is_ungrouped());
+        assert_eq!(grouped.sections[0].items, vec![0]);
+
+        let worlds = world_items(&[world(instance, "Home", "Overworld")]);
+        let folders = [folder(
+            Uuid::new_v4(),
+            "Instances",
+            FolderScope::Instances,
+            vec![entry(
+                FolderMember::Instance { id: instance },
+                MemberResolution::Missing,
+            )],
+        )];
+        let grouped = group(&worlds, &folders, FolderScope::Worlds, &none(), "");
+        assert_eq!(grouped.sections.len(), 1);
+        assert!(grouped.sections[0].is_ungrouped());
+        assert_eq!(grouped.sections[0].items, vec![0]);
+        assert!(grouped.sections[0].references.is_empty());
+    }
+
+    #[test]
+    fn filed_folders_keeps_the_first_folder_and_includes_unresolved_members() {
+        let instance = Uuid::new_v4();
+        let first_folder = Uuid::new_v4();
+        let second_folder = Uuid::new_v4();
+        let missing = world_member(instance, "Gone");
+        let folders = [
+            folder(
+                first_folder,
+                "First",
+                FolderScope::Worlds,
+                vec![
+                    entry(
+                        FolderMember::Instance { id: instance },
+                        MemberResolution::Resolved,
+                    ),
+                    entry(missing.clone(), MemberResolution::Missing),
+                ],
+            ),
+            folder(
+                second_folder,
+                "Second",
+                FolderScope::Worlds,
+                vec![entry(
+                    FolderMember::Instance { id: instance },
+                    MemberResolution::Resolved,
+                )],
+            ),
+        ];
+        let filed = filed_folders(&folders, FolderScope::Worlds);
+        assert_eq!(filed.len(), 2);
+        assert_eq!(
+            filed
+                .get(&FolderMember::Instance { id: instance })
+                .map(|(id, label)| (*id, label.as_str())),
+            Some((first_folder, "First"))
+        );
+        assert_eq!(
+            filed.get(&missing).map(|(id, label)| (*id, label.as_str())),
+            Some((first_folder, "First"))
+        );
+        assert!(filed_folders(&folders, FolderScope::Instances).is_empty());
+        assert!(filed_folders(&[], FolderScope::Worlds).is_empty());
+    }
+
+    #[test]
+    fn reorder_target_handles_zero_steps_and_offsets_past_both_edges() {
+        assert_eq!(reorder_target(0, 3, 0), Some(0));
+        assert_eq!(reorder_target(2, 3, 0), Some(2));
+        assert_eq!(reorder_target(0, 3, 2), Some(2));
+        assert_eq!(reorder_target(1, 3, -2), None);
+        assert_eq!(reorder_target(1, 1, -1), None);
+        assert_eq!(reorder_target(1, 1, 1), None);
+        assert_eq!(reorder_target(0, 0, -1), None);
+        assert_eq!(reorder_target(4, 3, 0), None);
+    }
+
+    #[test]
+    fn clearing_an_unset_collapse_choice_reports_no_change() {
+        let mut collapsed = none();
+        assert!(!set_collapsed(&mut collapsed, FolderKey::Ungrouped, false));
+        assert!(collapsed.is_empty());
+        assert!(set_collapsed(&mut collapsed, FolderKey::Ungrouped, true));
+        assert!(!set_collapsed(&mut collapsed, FolderKey::Ungrouped, true));
+        assert!(set_collapsed(&mut collapsed, FolderKey::Ungrouped, false));
+        assert!(collapsed.is_empty());
+    }
+
+    #[test]
+    fn retain_collapsed_keeps_ungrouped_and_every_live_scope() {
+        let live_worlds = Uuid::new_v4();
+        let removed = Uuid::new_v4();
+        let mut collapsed = none();
+        set_collapsed(&mut collapsed, FolderKey::Ungrouped, true);
+        set_collapsed(&mut collapsed, FolderKey::Folder(live_worlds), true);
+        set_collapsed(&mut collapsed, FolderKey::Folder(removed), true);
+        retain_collapsed(
+            &mut collapsed,
+            &[folder(
+                live_worlds,
+                "Worlds",
+                FolderScope::Worlds,
+                Vec::new(),
+            )],
+        );
+        assert_eq!(collapsed.len(), 2);
+        assert!(collapsed.contains(&FolderKey::Ungrouped));
+        assert!(collapsed.contains(&FolderKey::Folder(live_worlds)));
+        retain_collapsed(&mut collapsed, &[]);
+        assert_eq!(collapsed.len(), 1);
+        assert!(collapsed.contains(&FolderKey::Ungrouped));
+    }
+
+    #[test]
+    fn only_the_service_stale_revision_prefix_requests_a_refresh() {
+        assert!(stale_revision("Folders changed in another window"));
+        assert!(stale_revision(
+            "Folders changed in another window; reloading"
+        ));
+        assert!(!stale_revision("folders changed in another window"));
+        assert!(!stale_revision("Folders changed"));
+        assert!(!stale_revision(""));
     }
 }

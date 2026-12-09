@@ -1,0 +1,54 @@
+---
+title: Setup and download problems
+description: Recovering a failed preparation, choosing a Java runtime, and repairing a cached download.
+lifecycle: limited
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="Managed runtime preparation covers Windows x64 and GNU/Linux x64 only. macOS and ARM64 are not supported for runtime preparation, and no setting makes an unsupported target work." />
+
+Preparation is designed to fail without destroying the last good installation. Retry after a failed or cancelled preparation, verify stored plans offline, or use **Prepare from cache** to migrate a verified cache receipt into an instance-private game folder.
+
+## Retry safely
+
+A failed or cancelled repair leaves the previous runtime install untouched until activation. A complete cache hit needs no network. Interrupted stage directories remain private and are eligible for scoped cleanup on the next retry.
+
+Later checks rehash the retained archive and compare the whole installed runtime against it, including file contents, exact names, file and link types, extra or missing nodes, and Unix execute mode. A failed check returns a repair state rather than a false success.
+
+## Verify offline
+
+**Verify game files** checks the stored plan offline. The offline path reads every required object and opens no network client. A failure identifies the object to repair online.
+
+A cached client file can be `missing`, `verified`, or `repairNeeded`. A damaged object reports that it is missing or damaged and asks you to prepare game files online, then repair it. Interrupted staged downloads are replaced on the next acquisition of that object.
+
+## Java selection
+
+Setup inspection checks candidates in this order:
+
+1. An explicitly selected Java folder.
+2. A supplied Carbon-managed Temurin home.
+3. `JAVA_HOME`.
+4. Absolute entries on `PATH`.
+
+Each candidate is reported with its source label, so a missing or incompatible choice names where it came from. Inspection reads the `release` metadata only and never executes Java. The JDK must include both the runtime and the compiler; an archive missing the platform's `java` or `javac` executable is rejected.
+
+The launcher reads `JAVA_HOME` and `PATH` as fallback candidates but never modifies them. Preparing a managed runtime does not change your system Java installation or your profile's saved choice.
+
+## Pinned downloads
+
+Every managed runtime major is pinned to an exact Eclipse Temurin release with a byte length and SHA-256. Carbon has no floating latest-release resolver. Downloads are HTTPS-only to GitHub and its approved release-asset hosts, with no URL credentials or nonstandard port. A redirect outside that allowlist is refused.
+
+The app distributes pin metadata and installer logic; the runtime bytes come from Adoptium's release host.
+
+## Unsupported targets
+
+Only Windows x64 and GNU/Linux x64 are enabled in the current managed runtime contract. ARM64 and macOS return an unsupported result. CI target coverage alone is not managed runtime support.
+
+## Still not a running game
+
+Resolving a download does not start Minecraft. A prepared runtime or verified client file does not replace the remaining account and installation gates; see <DocLink to="play/launch-status/">Play and Join status</DocLink>.
+
+<SourceNote paths={['docs/runtime.md', 'docs/vanilla.md', 'docs/gpui.md', 'crates/setup/src/java.rs']} />

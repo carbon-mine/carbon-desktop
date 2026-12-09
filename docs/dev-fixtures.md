@@ -21,6 +21,10 @@ add a row there and the matching table row below when a new UI state needs cover
 # 100-profile comparison library, opened in Library.
 .\target\debug\carbon-desktop-gpui.exe --seed-fixtures large
 
+# Opt-in 24-second synthetic activity for sustained-load checks in that library.
+# Start it from the Activity bar; Cancel there stops it.
+.\target\debug\carbon-desktop-gpui.exe --seed-fixtures large --fixture-activity
+
 # Review tools with a missing shared fixture object, opened in Library.
 .\target\debug\carbon-desktop-gpui.exe --seed-fixtures faults
 
@@ -65,6 +69,15 @@ to run. Repeating the same set is a no-op. A different set or a partial seed is 
 link or reparse point while links above the root are resolved before the
 ownership comparison. The large set reuses the established 100-profile comparison sample and its
 stable IDs.
+
+`--fixture-activity` adds a visible **Start synthetic activity** command to the
+Activity bar. The task publishes deterministic progress for 24 seconds through
+the existing launcher task path and uses the normal **Cancel** command. It reads
+and writes no profile, package, runtime, game process or network resource; its
+status and completion text say **Synthetic fixture activity** so it is never
+mistaken for a real install. The command is refused for ordinary launches and
+for the `default`, `empty` and `faults` sets; only the disposable `large` fixture
+is accepted.
 
 ## Set map
 
@@ -135,6 +148,8 @@ The fixture seeder is covered by unit tests in
 [`crates/gpui-launcher/src/dev_fixtures/mod.rs`](../crates/gpui-launcher/src/dev_fixtures/mod.rs):
 the ordinary stores validate every row, reseeding is a no-op, reset requires the marker, the empty
 and large sets are deterministic, and ordinary per-user roots and their ancestors are refused.
+The synthetic activity has its own tests for the 20–30 second duration, synthetic-only status
+text, one-tick cancellation and the large-fixture-only gate.
 Native checks for this change are recorded in the pull request and checkpoint. Run:
 
 ```sh

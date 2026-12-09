@@ -1,0 +1,32 @@
+---
+// SPDX-License-Identifier: MPL-2.0
+// Starlight already emits the title, the canonical link, og:title, og:type,
+// og:url, og:locale, og:description, og:site_name and twitter:card. This
+// component keeps that head and adds the remaining social fields.
+//
+// The card is the committed 1200x630 PNG at `public/social/og-docs.png`
+// (slice S4). `?v=` is a single fixed cache token: bump it when the artwork
+// changes, never on a timer or per build.
+import Default from '@astrojs/starlight/components/Head.astro';
+
+const SOCIAL_CARD_PATH = 'social/og-docs.png';
+const SOCIAL_CARD_VERSION = '1';
+const SOCIAL_CARD_ALT = 'Carbon Desktop user documentation card';
+
+const route = Astro.locals.starlightRoute;
+const description = route.entry.data.description;
+
+const base = import.meta.env.BASE_URL.replace(/\/+$/, '');
+const origin = Astro.site ?? new URL(Astro.url.origin);
+const cardUrl = new URL(`${base}/${SOCIAL_CARD_PATH}?v=${SOCIAL_CARD_VERSION}`, origin).href;
+---
+<Default />
+<meta name="twitter:title" content={route.entry.data.title} />
+{description && <meta name="twitter:description" content={description} />}
+<meta property="og:image" content={cardUrl} />
+<meta property="og:image:type" content="image/png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content={SOCIAL_CARD_ALT} />
+<meta name="twitter:image" content={cardUrl} />
+<meta name="twitter:image:alt" content={SOCIAL_CARD_ALT} />
