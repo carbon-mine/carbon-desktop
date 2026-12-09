@@ -1,0 +1,42 @@
+---
+title: Install and startup problems
+description: Platform prerequisites for building Carbon Desktop, the CI target matrix, and the window behaviour you can rely on at startup.
+lifecycle: shipped
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+
+Most startup failures come from a missing build prerequisite or a window policy that does not match the platform. This page restates the checks that apply to a source build.
+
+## Prerequisites by platform
+
+| Platform | Required |
+| --- | --- |
+| Windows | Stable Rust with the MSVC toolchain, MSVC C++ build tools, and the Windows SDK. On Windows x64, a JDK with `javac` enables the optional protected Java sample. |
+| Linux | A graphical session with Vulkan support, the C toolchain, `pkg-config`, and the OpenSSL, fontconfig, FreeType, XCB, and XKB development libraries. |
+| macOS | Xcode with its Metal compiler and CMake. |
+
+The app also uses system fontconfig and TLS libraries. A GPUI window needs a graphical session and a Vulkan-capable driver; a headless session does not provide them.
+
+## CI targets
+
+Six native targets are built and tested: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Intel, and macOS Apple Silicon. Managed runtime support is narrower and covers only Windows x64 and Linux x64.
+
+Windows x64 CI starts GPUI with a disposable library and waits for its first usable frame. Native play, OS credential stores, and interactive accessibility still require their own verification; a green CI run does not qualify gameplay.
+
+## Window behaviour
+
+The first window uses a preferred layout of 1368 × 808 logical pixels. On Windows the native menu occupies 20 pixels at 96 DPI, leaving a 1368 × 788 client area. The window shrinks to fit a smaller display.
+
+A valid saved position survives restart. Saved user dimensions and maximized state from older builds are ignored, so an old record cannot force an unusable size. On X11 the launcher writes fixed minimum and maximum window hints; Wayland compositors keep their own policy.
+
+## Known open areas
+
+- The executable is unsigned, and clean-machine Windows launch remains open.
+- Wayland was unavailable for verification, and native Linux and Wayland remain unverified.
+- On macOS, GPUI's File and View menus and the native accessibility adapter are still pending.
+
+If the window opens but preparation fails, continue with <DocLink to="troubleshooting/setup-and-downloads/">Setup and download problems</DocLink>. If you need to report a defect, <DocLink to="troubleshooting/report-a-problem/">Report a problem</DocLink> lists exactly what to collect.
+
+<SourceNote paths={['README.md', 'docs/ci.md', 'docs/gpui.md', 'docs/gpui-shell.md']} />

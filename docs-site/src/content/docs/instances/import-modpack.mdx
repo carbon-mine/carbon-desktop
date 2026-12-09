@@ -1,0 +1,42 @@
+---
+title: Import a local modpack
+description: How a local Modrinth .mrpack is reviewed and imported, and which loader and dependency work is still outstanding.
+lifecycle: limited
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="The review records required loaders and remote dependencies as pending. It does not fetch descriptors, install a loader, or resolve dependencies, so an imported pack is not ready to play." />
+
+**Import pack** reviews a local `.mrpack` in an owned native window. On explicit confirmation, Carbon creates a separate instance and materializes the pack's reviewed overrides. Ctrl+O opens the same native picker.
+
+Repeating the same confirmation retains the same import identity. Choosing the archive again deliberately creates an independent copy.
+
+## What the review shows
+
+The review reports the pack and game versions, the listed payload size, the file count, the number of client overrides to copy, and the number of listed client files still awaiting acquisition. When the pack declares a loader, the review states that loader installation is pending.
+
+Remote dependencies and required loaders are reported as pending. Carbon does not download descriptors, authenticate a publisher, or install a loader.
+
+## Accepted packs
+
+A pack must declare format version 1, the `minecraft` game, a Minecraft version inside the supported catalogue, and at most one loader dependency from `forge`, `neoforge`, `fabric-loader`, or `quilt-loader`. Descriptor URLs must use HTTPS without credentials, and each declared file needs a valid SHA-1 and SHA-512.
+
+Only game-owned content directories are written: `config`, `mods`, `resourcepacks`, `shaderpacks`, `defaultconfigs`, and `kubejs`. Personal worlds, launcher metadata, and launch configuration stay outside the archive's write scope.
+
+## Bounds
+
+| Limit | Value |
+| --- | --- |
+| Archive file | 16 MiB |
+| Pack index | 256 KiB |
+| Archive entries | 4,096 |
+| Unpacked client overrides | 64 MiB |
+
+The chosen path must be an ordinary `.mrpack` file; links and reparse points are refused. An invalid ZIP directory, duplicate or overlapping entry, encrypted or linked entry, unsupported archive path, or unreadable pack index is rejected with a stated reason, and you can return to the library.
+
+The imported instance records its loader and the number of files still pending. It is not a playable installation: see <DocLink to="play/launch-status/">Play and Join status</DocLink>.
+
+<SourceNote paths={['docs/gpui.md', 'crates/pack/src/lib.rs', 'README.md']} />

@@ -1,0 +1,51 @@
+---
+title: Prepare game files and Java
+description: Reviewing a download plan, preparing game files from Mojang and a managed Temurin JDK, and verifying the result offline.
+lifecycle: limited
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="Managed runtime preparation covers Java 17, 21, and 25 on Windows x64 and GNU/Linux x64 only. The result is reviewed game files plus a Java runtime, not a running game: Play, offline single-player, and online multiplayer remain unavailable." />
+
+Select an instance, then choose **Review install** to inspect its download plan. **Install instance** prepares the reviewed files and the required JDK. **Verify game files** checks the result offline.
+
+## Review before download
+
+The plan shows the host platform, applicable library file count, asset names and unique objects, logging configuration count, and total unique files and bytes. Totals include the client JAR and asset index. Two asset names or library paths may reference the same content, so the library count does not predict every player's file count.
+
+Preparation binds both stages to the reviewed metadata digest. It exposes byte and file progress, can be cancelled, and re-checks the stored plan when verifying offline.
+
+## Game files
+
+Game files come directly from Mojang:
+
+| Content | Source |
+| --- | --- |
+| Client JAR and client logging configuration | `piston-data.mojang.com` |
+| Libraries and native classifiers | `libraries.minecraft.net` |
+| Asset objects | `resources.download.minecraft.net` |
+
+A game plan is limited to 32,768 unique files, 256 MiB per file, and 16 GiB total. The asset index is limited to 8 MiB. Up to eight workers stream and verify content concurrently. The offline path reads every required object and opens no network client; a failure names the object to repair online.
+
+## Managed Java
+
+Carbon can prepare an Eclipse Temurin HotSpot JDK on demand for Java 17, 21, or 25. The pin table records the exact release URL, archive format, byte length, and SHA-256 for each supported major and OS; there is no floating latest-release resolver.
+
+Archives are verified by complete byte length and SHA-256 before parsing. The archive is capped at 256 MiB, with at most 4,096 materialized nodes and 768 MiB of expanded file data. Downloads are HTTPS-only to approved GitHub release hosts, with no URL credentials or nonstandard port. A failed or cancelled repair leaves the previous install untouched until activation.
+
+Preparing a managed runtime does not change `JAVA_HOME`, `PATH`, system Java installations, or your profile's Java selection.
+
+## Private instance content
+
+After the shared cache verifies, Carbon prepares a private version of the game files inside the instance. The private tree records its own binding, and player files stay in a persistent game directory beside the replaceable app-owned content.
+
+Private content is limited to 32,768 files and 16 GiB per profile. **Prepare from cache** migrates a verified cache receipt into an instance-private game folder before the app marks the game files prepared.
+
+## After preparation
+
+Prepared files and a ready runtime do not replace the remaining account and Play gates. See <DocLink to="play/launch-status/">Play and Join status</DocLink> and <DocLink to="troubleshooting/setup-and-downloads/">Setup and download problems</DocLink>.
+
+<SourceNote paths={['README.md', 'docs/runtime.md', 'docs/vanilla.md', 'docs/gpui.md']} />

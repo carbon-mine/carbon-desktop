@@ -1,9 +1,14 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 use super::*;
+use crate::layout::{CONTEXT_WIDTH, LayoutStage, layout_stage, main_column_width};
 use accesskit::Role;
-use carbon_profiles::{FolderMember, MemberResolution};
+use carbon_profiles::{
+    ContentCategory, ContentFolder, ContentFolderState, ContentRootState, FolderMember,
+    MemberResolution,
+};
 use carbon_runtime::RuntimeStatus;
 use carbon_store::{Generation, Phase};
+use carbon_vanilla::{GameFileStoreState, GameFileStoreSummary};
 use gpui::{AnyElement, SharedString, div};
 use gpui_component::{
     Sizable, StyledExt,
@@ -38,6 +43,28 @@ fn content_fade(body: AnyElement, opacity: f32) -> AnyElement {
         .child(body)
         .into_any_element()
 }
+/// Below this main-column width the instance task row stacks its action under
+/// the copy. It is independent of where the context column sits.
+const TASK_STACK_MIN_WIDTH: f32 = 620.;
+/// The resolved library stage and the width left for the main detail column.
+#[derive(Clone, Copy)]
+struct StagedDetail {
+    stage: LayoutStage,
+    main_width: f32,
+}
+
+impl StagedDetail {
+    /// Context is beside the main detail only in the wide split.
+    fn context_below(self) -> bool {
+        self.stage != LayoutStage::Wide
+    }
+
+    /// A single-pane detail keeps the original stacked task row even when its
+    /// width alone would fit the inline form.
+    fn stack_task(self) -> bool {
+        self.stage == LayoutStage::Single || self.main_width < TASK_STACK_MIN_WIDTH
+    }
+}
 /// Shown instead of the backing instance's Play control when an instance is
 /// embedded in a world detail. The staged foundation must never present the
 /// instance's launch action as a way to play the selected world.
@@ -52,6 +79,106 @@ fn command_row(p: Palette) -> gpui::Div {
         .py_3()
         .border_b_1()
         .border_color(p.stroke)
+}
+
+/// One command in a ranked detail surface. A primary command is always shown
+/// inline; a secondary may move into the `More actions` overflow.
+#[derive(Clone, Debug)]
+pub(crate) struct DetailAction {
+    pub(crate) id: &'static str,
+    pub(crate) label: SharedString,
+    pub(crate) primary: bool,
+    /// A command is disabled exactly when it carries a reason, so an overflow
+    /// row can never lose the explanation that makes it unavailable.
+    pub(crate) disabled_reason: Option<SharedString>,
+}
+
+impl DetailAction {
+    pub(crate) fn primary(id: &'static str, label: impl Into<SharedString>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            primary: true,
+            disabled_reason: None,
+        }
+    }
+
+    pub(crate) fn secondary(id: &'static str, label: impl Into<SharedString>) -> Self {
+        Self {
+            id,
+            label: label.into(),
+            primary: false,
+            disabled_reason: None,
+        }
+    }
+
+    pub(crate) fn disabled_if(mut self, disabled: bool, reason: impl Into<SharedString>) -> Self {
+        if disabled {
+            self.disabled_reason = Some(reason.into());
+        }
+        self
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled_reason.is_some()
+    }
+}
+
+/// How many secondary commands stay inline at this stage. The rest move into
+/// the overflow, so widening never squeezes or clips a label.
+fn inline_budget(stage: LayoutStage, width: f32) -> usize {
+    let cap = match stage {
+        LayoutStage::Wide => 3,
+        LayoutStage::Standard => 2,
+        LayoutStage::Compact | LayoutStage::Single => 1,
+    };
+    // One command needs about 150 px. Only shrink below the stage cap when the
+    // detail column cannot seat the whole inline set.
+    cap.min((width / 150.).floor().max(1.) as usize)
+}
+
+/// Split a ranked list into stable inline and overflow sets. Primaries never
+/// overflow; secondary order is preserved in both sets.
+pub(crate) fn inline_actions(
+    stage: LayoutStage,
+    width: f32,
+    actions: &[DetailAction],
+) -> (Vec<&DetailAction>, Vec<&DetailAction>) {
+    let budget = inline_budget(stage, width);
+    let mut inline = Vec::new();
+    let mut overflow = Vec::new();
+    let mut secondaries = 0;
+    for action in actions {
+        if action.primary || secondaries < budget {
+            inline.push(action);
+            if !action.primary {
+                secondaries += 1;
+            }
+        } else {
+            overflow.push(action);
+        }
+    }
+    (inline, overflow)
+}
+
+/// The header's secondary `Targets…` command. A direct-server instance has no
+/// targets to choose, and an open dialog or file picker owns the screen until
+/// it closes. The command stays available in a world detail, which embeds the
+/// backing instance without its Play control.
+fn launch_targets_actions(
+    server_address_present: bool,
+    dialog_open: bool,
+    profile_issue: Option<&str>,
+) -> Vec<DetailAction> {
+    if server_address_present {
+        return Vec::new();
+    }
+    let reason =
+        profile_issue.map_or_else(|| "Close the open dialog first.".to_owned(), str::to_owned);
+    vec![
+        DetailAction::secondary("launch-targets", "Targets…")
+            .disabled_if(dialog_open || profile_issue.is_some(), reason),
+    ]
 }
 
 impl Launcher {
@@ -96,6 +223,112 @@ impl Launcher {
             cx,
             action,
         )
+    }
+
+    /// Render a ranked command set: the inline prefix plus, when needed, one
+    /// `More actions` command that owns the overflow popup. The same ranked
+    /// list backs both places, so labels, order and disabled reasons agree.
+    fn ranked_actions(
+        &self,
+        p: Palette,
+        stage: LayoutStage,
+        width: f32,
+        actions: Vec<DetailAction>,
+        opener: &'static str,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let (inline, overflow) = inline_actions(stage, width, &actions);
+        let mut ranked = row().items_start().gap_2();
+        for action in inline {
+            ranked = ranked.child(self.detail_action_control(p, action, cx));
+        }
+        if !overflow.is_empty() {
+            let overflow_actions: Vec<DetailAction> = overflow.into_iter().cloned().collect();
+            ranked = ranked.child(self.command(
+                p,
+                opener,
+                "More actions",
+                false,
+                false,
+                cx,
+                move |this, window, cx| {
+                    this.open_more_actions(overflow_actions.clone(), opener, window, cx);
+                },
+            ));
+        }
+        ranked
+    }
+
+    fn detail_action_control(
+        &self,
+        p: Palette,
+        action: &DetailAction,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let id = action.id;
+        let disabled = action.is_disabled();
+        let mut control = col().gap_1().child(self.command(
+            p,
+            id,
+            action.label.clone(),
+            action.primary,
+            disabled,
+            cx,
+            move |this, window, cx| this.perform_detail_action(id, window, cx),
+        ));
+        if let Some(reason) = &action.disabled_reason {
+            control = control.child(self.accessibility.text(
+                div().text_xs().text_color(p.muted).child(reason.clone()),
+                format!("{id}-reason"),
+                reason.clone(),
+                Role::Label,
+            ));
+        }
+        control
+    }
+
+    pub(crate) fn open_more_actions(
+        &mut self,
+        actions: Vec<DetailAction>,
+        opener: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.popup.is_some() || self.picker_open {
+            return;
+        }
+        popup::open(
+            self,
+            popup::Kind::Actions(popup::ActionsDialog::new(opener, actions)),
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Run a detail command chosen inline or from the `More actions` popup.
+    pub(crate) fn perform_detail_action(
+        &mut self,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match id {
+            "play" => self.activate_primary(window, cx),
+            "launch-targets" => self.open_targets(window, cx),
+            "edit-profile" => self.editor(popup::Mode::Edit, window, cx),
+            "change-icon" => self.open_icon_picker(window, cx),
+            "clone-profile" => self.editor(popup::Mode::Clone, window, cx),
+            "open-game-folder" => self.open_game_folder(cx),
+            "reimport-pack" => self.pick(Picker::Pack, window, cx),
+            "world-open-instance" => {
+                if let Some(instance) = self.selected_world().map(|world| world.id.instance) {
+                    self.apply_library_mode(LibraryMode::Instances, cx);
+                    self.select_personal(instance, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     #[expect(
@@ -877,7 +1110,7 @@ impl Launcher {
         &self,
         p: Palette,
         narrow: bool,
-        stack_targets: bool,
+        staged_detail: StagedDetail,
         detail_opacity: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -1033,7 +1266,7 @@ impl Launcher {
                                 profile,
                                 p,
                                 narrow,
-                                stack_targets,
+                                staged_detail,
                                 detail_opacity,
                                 true,
                                 cx,
@@ -1053,7 +1286,7 @@ impl Launcher {
             }
         } else if let Some(profile) = self.selected_profile() {
             let detail = self.accessibility.group(
-                self.personal_detail(profile, p, narrow, stack_targets, detail_opacity, false, cx),
+                self.personal_detail(profile, p, narrow, staged_detail, detail_opacity, false, cx),
                 format!("profile-{}", profile.id),
                 &profile.name,
                 Role::Group,
@@ -1130,7 +1363,6 @@ impl Launcher {
         status.push_str(
             "Direct world launch is unavailable until protected launch and confirmed entry are qualified.",
         );
-        let id = world.id.clone();
         col()
             .px_5()
             .py_4()
@@ -1180,18 +1412,17 @@ impl Launcher {
                     Role::Status,
                 ),
             )
-            .child(row().flex_wrap().gap_2().child(self.command(
+            .child(self.ranked_actions(
                 p,
-                "world-open-instance",
-                "Open in Instances mode",
-                false,
-                self.busy(),
+                LayoutStage::Wide,
+                150.,
+                vec![
+                    DetailAction::secondary("world-open-instance", "Open in Instances mode")
+                        .disabled_if(self.busy(), "Wait for the current task to finish."),
+                ],
+                "world-actions-more",
                 cx,
-                move |this, _, cx| {
-                    this.apply_library_mode(LibraryMode::Instances, cx);
-                    this.select_personal(id.instance, cx);
-                },
-            )))
+            ))
             .into_any_element()
     }
 
@@ -1279,7 +1510,7 @@ impl Launcher {
         profile: &Profile,
         p: Palette,
         narrow: bool,
-        stack_targets: bool,
+        staged_detail: StagedDetail,
         detail_opacity: f32,
         world_backing: bool,
         cx: &Context<Self>,
@@ -1294,6 +1525,7 @@ impl Launcher {
                     data::client_verified(i) && i.metadata.metadata_sha1 == receipt.metadata_sha1
                 })
             });
+        let storage = setup.and_then(|state| state.storage.as_ref());
         let just_prepared_jdk = inspection.and_then(|report| {
             self.task
                 .as_ref()
@@ -1488,6 +1720,8 @@ impl Launcher {
             )
         });
         let show_world = self.tab == Tab::Overview && !world_backing;
+        let stack_task = staged_detail.stack_task();
+        let context_below = staged_detail.context_below();
         let main = {
             let task = row()
                 .id("profile-task")
@@ -1501,7 +1735,7 @@ impl Launcher {
                 .focus(|style| style.border_color(p.accent))
                 .px_4()
                 .py_4()
-                .when(stack_targets, |layout| layout.flex_col())
+                .when(stack_task, |layout| layout.flex_col())
                 .child(
                     col()
                         .min_w_0()
@@ -1631,7 +1865,10 @@ impl Launcher {
                             .child(detail_row("Pack", pack.name.clone(), p))
                             .child(detail_row(
                                 "Loader",
-                                pack.loader.clone().unwrap_or_else(|| "Vanilla".into()),
+                                pack.loader
+                                    .as_ref()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| "Vanilla".into()),
                                 p,
                             ))
                             .child(detail_row(
@@ -1695,78 +1932,116 @@ impl Launcher {
                                 |this, _, _| this.diagnostics_open = !this.diagnostics_open,
                             )))
                             .when(self.diagnostics_open, |panel| {
-                                panel.child(self.setup_diagnostics(p, inspection, receipt, cx))
+                                panel.child(
+                                    self.setup_diagnostics(p, inspection, receipt, storage, cx),
+                                )
                             }),
                     )
                 })
         };
         let body: AnyElement = match self.tab {
             Tab::Overview => {
-                let side = self.target_stack(profile, p, stack_targets, cx);
-                div()
-                    .flex()
-                    .items_start()
-                    .min_w_0()
-                    .when(stack_targets, |layout| layout.flex_col())
-                    .child(main.flex_1().min_w_0())
-                    .child(side)
-                    .into_any_element()
+                let side = self.target_stack(profile, p, context_below, cx);
+                if context_below {
+                    col().min_w_0().child(main).child(side).into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_start()
+                        .min_w_0()
+                        .child(main.flex_1().min_w_0())
+                        .child(side)
+                        .into_any_element()
+                }
             }
             Tab::Storage => main.into_any_element(),
-            Tab::Settings => col()
-                .child(
-                    div()
-                        .px_5()
-                        .py_4()
-                        .text_lg()
-                        .font_semibold()
-                        .child("Instance settings"),
-                )
-                .child(
-                    col().px_5()
-                        .child(detail_row("Minecraft version", profile.version.id().into(), p))
-                        .child(detail_row("Maximum memory", format!("{} MiB", profile.memory_mib), p))
-                        .child(detail_row("Starting window", format!("{} × {}", profile.window_width, profile.window_height), p)),
-                )
-                .child(
-                    command_row(p)
-                        .child(self.command(
-                            p,
-                            "edit-profile",
-                            "Edit instance",
-                            true,
-                            self.busy(),
-                            cx,
-                            |this, win, cx| this.editor(popup::Mode::Edit, win, cx),
-                        ))
-                        .child(self.command(
-                            p, "change-icon", "Change icon", false, self.busy() || self.popup.is_some(), cx,
-                            |this, win, cx| this.open_icon_picker(win, cx),
-                        ))
-                        .when(profile.imported_pack.is_none(), |row| row.child(self.command(
-                            p,
-                            "clone-profile",
-                            "Clone instance",
-                            false,
-                            self.busy(),
-                            cx,
-                            |this, win, cx| this.editor(popup::Mode::Clone, win, cx),
-                        ))),
-                )
-                .child(div().px_5().py_3().font_semibold().child("Files"))
-                .child(command_row(p).child(self.command(
-                    p,
-                    "open-game-folder",
-                    "Open game folder",
-                    false,
-                    self.busy(),
-                    cx,
-                    |this, _, cx| this.open_game_folder(cx),
-                ))).when(profile.imported_pack.is_some(), |settings| settings
-                    .child(div().px_5().py_3().text_sm().text_color(p.muted).child("The pack defines the Minecraft version. Import it again to create an independent copy."))
-                    .child(command_row(p).child(self.command(p, "reimport-pack", "Import pack", false, self.busy(), cx,
-                        |this, window, cx| this.pick(Picker::Pack, window, cx)))))
-                .into_any_element(),
+            Tab::Content => self.content_detail(p, cx).into_any_element(),
+            Tab::Settings => {
+                let busy_reason = "Wait for the current task to finish.";
+                let mut settings_actions = vec![
+                    DetailAction::primary("edit-profile", "Edit instance")
+                        .disabled_if(self.busy(), busy_reason),
+                    DetailAction::secondary("change-icon", "Change icon").disabled_if(
+                        self.busy() || self.popup.is_some(),
+                        if self.popup.is_some() {
+                            "Close the open dialog first."
+                        } else {
+                            busy_reason
+                        },
+                    ),
+                ];
+                if profile.imported_pack.is_none() {
+                    settings_actions.push(
+                        DetailAction::secondary("clone-profile", "Clone instance")
+                            .disabled_if(self.busy(), busy_reason),
+                    );
+                }
+                let mut file_actions = vec![
+                    DetailAction::secondary("open-game-folder", "Open game folder")
+                        .disabled_if(self.busy(), busy_reason),
+                ];
+                if profile.imported_pack.is_some() {
+                    file_actions.push(
+                        DetailAction::secondary("reimport-pack", "Import pack")
+                            .disabled_if(self.busy(), busy_reason),
+                    );
+                }
+                col()
+                    .child(
+                        div()
+                            .px_5()
+                            .py_4()
+                            .text_lg()
+                            .font_semibold()
+                            .child("Instance settings"),
+                    )
+                    .child(
+                        col().px_5()
+                            .child(detail_row(
+                                "Minecraft version",
+                                profile.version.id().into(),
+                                p,
+                            ))
+                            .child(detail_row(
+                                "Maximum memory",
+                                format!("{} MiB", profile.memory_mib),
+                                p,
+                            ))
+                            .child(detail_row(
+                                "Starting window",
+                                format!("{} × {}", profile.window_width, profile.window_height),
+                                p,
+                            )),
+                    )
+                    .child(command_row(p).child(self.ranked_actions(
+                        p,
+                        staged_detail.stage,
+                        staged_detail.main_width,
+                        settings_actions,
+                        "instance-settings-more",
+                        cx,
+                    )))
+                    .child(div().px_5().py_3().font_semibold().child("Files"))
+                    .when(profile.imported_pack.is_some(), |settings| {
+                        settings.child(
+                            div()
+                                .px_5()
+                                .py_3()
+                                .text_sm()
+                                .text_color(p.muted)
+                                .child("The pack defines the Minecraft version. Import it again to create an independent copy."),
+                        )
+                    })
+                    .child(command_row(p).child(self.ranked_actions(
+                        p,
+                        staged_detail.stage,
+                        staged_detail.main_width,
+                        file_actions,
+                        "instance-files-more",
+                        cx,
+                    )))
+                    .into_any_element()
+            }
         };
         let play_status = if profile.server_address.is_some() {
             "Join unavailable"
@@ -1803,6 +2078,11 @@ impl Launcher {
                 Self::activate_primary,
             )
             .with_focus_outline(p.ink());
+        let targets = launch_targets_actions(
+            profile.server_address.is_some(),
+            self.popup.is_some() || self.picker_open,
+            self.profile_issue.as_deref(),
+        );
         col()
             .child(
                 div()
@@ -1873,9 +2153,28 @@ impl Launcher {
                                     )),
                             ),
                     )
-                    .when(world_backing, |header| {
-                        header.child(
-                            col().items_end().gap_1().flex_none().child(
+                    .child(
+                        col()
+                            .items_end()
+                            .gap_1()
+                            .flex_none()
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!world_backing, |inline| inline.child(play))
+                                    .when(!targets.is_empty(), |inline| {
+                                        inline.child(self.ranked_actions(
+                                            p,
+                                            staged_detail.stage,
+                                            staged_detail.main_width,
+                                            targets,
+                                            "instance-header-more",
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .child(if world_backing {
                                 self.accessibility.text(
                                     div()
                                         .text_xs()
@@ -1884,42 +2183,18 @@ impl Launcher {
                                     "world-backing-actions",
                                     WORLD_BACKING_ACTIONS,
                                     Role::Label,
-                                ),
-                            ),
-                        )
-                    })
-                    .when(!world_backing, |header| {
-                        header.child(col().items_center().gap_1().flex_none().child(play).child(
-                            self.accessibility.text(
-                                div().text_xs().text_color(p.muted).child(play_status),
-                                "play-status",
-                                play_status,
-                                Role::Label,
-                            ),
-                        ))
-                    }),
+                                )
+                            } else {
+                                self.accessibility.text(
+                                    div().text_xs().text_color(p.muted).child(play_status),
+                                    "play-status",
+                                    play_status,
+                                    Role::Label,
+                                )
+                            }),
+                    ),
             )
-            .child(self.workspace_tabs(&[Tab::Overview, Tab::Settings], p, cx))
-            .when(profile.server_address.is_none(), |detail| {
-                detail.child(
-                    row()
-                        .px_5()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(p.stroke)
-                        .child(self.command(
-                            p,
-                            "launch-targets",
-                            "Targets…",
-                            false,
-                            self.popup.is_some()
-                                || self.picker_open
-                                || self.profile_issue.is_some(),
-                            cx,
-                            Self::open_targets,
-                        )),
-                )
-            })
+            .child(self.workspace_tabs(&[Tab::Overview, Tab::Content, Tab::Settings], p, cx))
             .when(
                 self.tab == Tab::Overview && profile.server_address.is_some(),
                 |detail| detail.child(self.server_details(profile, p, cx)),
@@ -2138,7 +2413,7 @@ impl Launcher {
         &self,
         profile: &Profile,
         p: Palette,
-        narrow: bool,
+        below: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         if profile.server_address.is_some() {
@@ -2146,10 +2421,10 @@ impl Launcher {
             return div().into_any_element();
         }
         let mut stack = col().flex_none().gap_3().px_3().py_4();
-        stack = if narrow {
+        stack = if below {
             stack.w_full()
         } else {
-            stack.w(px(264.))
+            stack.w(px(CONTEXT_WIDTH))
         };
         let panel = match self.targets.get(&profile.id) {
             Some(TargetsState::Ready(snapshot)) => {
@@ -2328,7 +2603,193 @@ impl Launcher {
                     ),
                 ),
         };
-        stack.child(panel).into_any_element()
+        let mut stack = stack.child(panel);
+        if let Some(screenshots) = self.screenshot_panel.as_ref()
+            && screenshots.read(cx).instance() == profile.id
+        {
+            stack = stack.child(screenshots.clone());
+        }
+        stack.into_any_element()
+    }
+
+    /// Deliberately small read-only content surface. `select_tab` requests the
+    /// inventory on the background executor; rendering never walks the filesystem.
+    fn content_detail(&self, p: Palette, cx: &Context<Self>) -> AnyElement {
+        let mut panel = col()
+            .px_5()
+            .py_4()
+            .gap_3()
+            .child(self.accessibility.text(
+                div().text_lg().font_semibold().child("Content"),
+                "content-heading",
+                "Content",
+                Role::Heading,
+            ))
+            .child(div().text_sm().text_color(p.muted).child(
+                "Read-only inventory of top-level resource packs and shader packs in this instance's game folder. Carbon does not open pack archives.",
+            ));
+        match self.content.as_ref() {
+            Some(ContentState::Ready { inventory, .. }) => {
+                if inventory.game_root == ContentRootState::Missing {
+                    panel = panel.child(
+                        self.content_status(
+                            "content-root",
+                            "This instance has no game folder yet, so there is no content to list."
+                                .to_owned(),
+                            p,
+                        ),
+                    );
+                }
+                for folder in &inventory.folders {
+                    panel = panel.child(self.content_folder(folder, p));
+                }
+            }
+            Some(ContentState::Error { .. }) => {
+                panel = panel.child(self.content_status(
+                    "content-error",
+                    "Content could not be read. Refresh content to try again.".to_owned(),
+                    p,
+                ));
+            }
+            Some(ContentState::Loading { .. }) | None => {
+                panel = panel.child(self.content_status(
+                    "content-loading",
+                    "Reading content folders…".to_owned(),
+                    p,
+                ));
+            }
+        }
+        panel
+            .child(command_row(p).child(self.command(
+                p,
+                "refresh-content",
+                "Refresh content",
+                false,
+                self.busy() || self.popup.is_some(),
+                cx,
+                |this, _, cx| this.refresh_content(cx),
+            )))
+            .into_any_element()
+    }
+
+    fn content_status(&self, id: impl Into<String>, text: String, p: Palette) -> AnyElement {
+        self.accessibility
+            .text(
+                div().text_sm().text_color(p.muted).child(text.clone()),
+                id,
+                text,
+                Role::Status,
+            )
+            .into_any_element()
+    }
+
+    fn content_folder(&self, folder: &ContentFolder, p: Palette) -> AnyElement {
+        let key = match folder.category {
+            ContentCategory::ResourcePacks => "resource-packs",
+            ContentCategory::ShaderPacks => "shader-packs",
+        };
+        let summary = match folder.state {
+            ContentFolderState::Missing => "Not present".to_owned(),
+            ContentFolderState::Empty => "Empty".to_owned(),
+            ContentFolderState::Unavailable => "Unavailable".to_owned(),
+            ContentFolderState::Listed if folder.scan_limited && folder.entries.is_empty() => {
+                "Incomplete listing".to_owned()
+            }
+            ContentFolderState::Listed if folder.omitted || folder.scan_limited => {
+                format!("{}+ listed", folder.entries.len())
+            }
+            ContentFolderState::Listed => format!("{} listed", folder.entries.len()),
+        };
+        let mut section = col().gap_1().py_2().child(
+            self.accessibility.text(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().font_semibold().child(folder.category.label()))
+                    .child(div().text_xs().text_color(p.muted).child(summary.clone())),
+                format!("content-{key}-heading"),
+                format!("{}, {summary}", folder.category.label()),
+                Role::Heading,
+            ),
+        );
+        match folder.state {
+            ContentFolderState::Missing => {
+                section = section.child(self.content_status(
+                    format!("content-{key}-missing"),
+                    "This folder is not in the instance's game folder. Carbon did not create it."
+                        .to_owned(),
+                    p,
+                ));
+            }
+            ContentFolderState::Unavailable => {
+                section = section.child(self.content_status(
+                    format!("content-{key}-unavailable"),
+                    "This folder could not be read safely. Carbon does not follow linked folders."
+                        .to_owned(),
+                    p,
+                ));
+            }
+            _ => {}
+        }
+        if folder.state == ContentFolderState::Listed {
+            if folder.entries.is_empty() {
+                section = section.child(self.content_status(
+                    format!("content-{key}-unsupported"),
+                    if folder.scan_limited {
+                        "No supported items were found before the scan stopped.".to_owned()
+                    } else {
+                        "No supported items.".to_owned()
+                    },
+                    p,
+                ));
+            }
+            for (index, entry) in folder.entries.iter().enumerate() {
+                let kind = match entry.kind {
+                    carbon_profiles::ContentEntryKind::Directory => "Folder",
+                    carbon_profiles::ContentEntryKind::Zip => "ZIP archive",
+                    carbon_profiles::ContentEntryKind::File => "File",
+                };
+                section = section.child(
+                    self.accessibility.text(
+                        row()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(p.stroke)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(entry.name.clone()),
+                            )
+                            .child(div().flex_none().text_xs().text_color(p.muted).child(kind)),
+                        format!("content-{key}-{index}"),
+                        format!("{}, {kind}", entry.name),
+                        Role::Label,
+                    ),
+                );
+            }
+            if folder.omitted {
+                section = section.child(self.content_status(
+                    format!("content-{key}-omitted"),
+                    format!("Only the first {} entries are shown.", folder.entries.len()),
+                    p,
+                ));
+            }
+            if folder.scan_limited {
+                section = section.child(self.content_status(
+                    format!("content-{key}-scan-limited"),
+                    "The scan stopped at its entry limit; more entries may exist.".to_owned(),
+                    p,
+                ));
+            }
+        }
+        section.into_any_element()
     }
 
     fn setup_diagnostics(
@@ -2336,25 +2797,140 @@ impl Launcher {
         p: Palette,
         inspection: Option<&Inspection>,
         receipt: Option<&GameFilesPrepared>,
+        storage: Option<&GameFileStoreSummary>,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let enabled = !self.busy() && self.profile_issue.is_none();
-        let controls = row().flex_wrap().gap_2().py_3().child(self.command(
-            p,
-            "check-setup",
-            if inspection.is_some() {
-                "Recheck setup"
-            } else {
-                "Check setup"
-            },
-            false,
-            !enabled,
-            cx,
-            |this, _, cx| this.check_setup(cx),
-        ));
-        let panel = col().pt_3();
+        let controls = row()
+            .flex_wrap()
+            .gap_2()
+            .py_3()
+            .child(self.command(
+                p,
+                "check-setup",
+                if inspection.is_some() {
+                    "Recheck setup"
+                } else {
+                    "Check setup"
+                },
+                false,
+                !enabled,
+                cx,
+                |this, _, cx| this.check_setup(cx),
+            ))
+            .child(self.command(
+                p,
+                "check-storage",
+                "Check game-file storage",
+                false,
+                !enabled,
+                cx,
+                |this, _, cx| this.check_storage(cx),
+            ));
+        let mut panel = col().pt_3();
         let Some(report) = inspection else {
+            if let Some(summary) = storage {
+                panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
+            }
             return panel.child(controls);
+        };
+        let validation = crate::setup_validation::section(&report.validation);
+        let validation_block = {
+            let mut block = col()
+                .min_w_0()
+                .w_full()
+                .gap_1()
+                .child(self.accessibility.text(
+                    detail_row("Validation", validation.state_label.to_owned(), p),
+                    "setup-validation-state",
+                    validation.state_text(),
+                    Role::Label,
+                ))
+                .child(
+                    self.accessibility.text(
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(p.muted)
+                            .child(validation.state_note.clone()),
+                        "setup-validation-note",
+                        validation.state_note.clone(),
+                        Role::Label,
+                    ),
+                );
+            if let (Some(effective_java), Some(effective_text)) = (
+                validation.effective_java.clone(),
+                validation.effective_java_text(),
+            ) {
+                block = block.child(self.accessibility.text(
+                    detail_row("Effective Java", effective_java, p),
+                    "setup-validation-effective-java",
+                    effective_text,
+                    Role::Label,
+                ));
+            }
+            if !validation.issues.is_empty() {
+                let mut issues = col().min_w_0().w_full().gap_1();
+                for (index, issue) in validation.issues.iter().enumerate() {
+                    let action = issue.action_text();
+                    let item = col()
+                        .min_w_0()
+                        .w_full()
+                        .gap_0p5()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(p.stroke)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_sm()
+                                .font_semibold()
+                                .child(issue.heading_text()),
+                        )
+                        .child(
+                            self.accessibility.text(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(p.muted)
+                                    .child(issue.detail.clone()),
+                                format!("setup-validation-issue-{index}-detail"),
+                                issue.detail.clone(),
+                                Role::Label,
+                            ),
+                        )
+                        .child(
+                            self.accessibility.text(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(p.muted)
+                                    .child(action.clone()),
+                                format!("setup-validation-issue-{index}-action"),
+                                action,
+                                Role::Label,
+                            ),
+                        );
+                    issues = issues.child(self.accessibility.group(
+                        item,
+                        format!("setup-validation-issue-{index}"),
+                        issue.heading_text(),
+                        Role::ListItem,
+                    ));
+                }
+                block = block.child(self.accessibility.group(
+                    issues,
+                    "setup-validation-issues",
+                    "Validation issues",
+                    Role::List,
+                ));
+            }
+            self.accessibility.group(
+                block,
+                "setup-validation",
+                "Java settings validation",
+                Role::Group,
+            )
         };
         let runtime = &report.runtime;
         let mut java = match runtime.state {
@@ -2407,19 +2983,55 @@ impl Launcher {
             carbon_vanilla::Origin::Network => "Mojang",
             carbon_vanilla::Origin::Cache => "Local cache",
         };
-        panel
-            .child(detail_row("Version source", format!("{} · {provenance}", metadata.release_type), p))
-            .child(detail_row("Metadata SHA‑1", metadata.metadata_sha1.clone(), p))
-            .child(detail_row("Client size", size_label(metadata.client_bytes), p))
-            .child(detail_row("Asset index size", size_label(metadata.asset_index_bytes), p))
-            .child(detail_row("Library entries", metadata.library_count.to_string(), p))
-            .when_some(receipt, |panel, receipt| panel.child(detail_row("Files reused", size_label(receipt.reused_bytes), p)))
+        panel = panel
+            .child(detail_row(
+                "Version source",
+                format!("{} · {provenance}", metadata.release_type),
+                p,
+            ))
+            .child(detail_row(
+                "Metadata SHA‑1",
+                metadata.metadata_sha1.clone(),
+                p,
+            ))
+            .child(detail_row(
+                "Client size",
+                size_label(metadata.client_bytes),
+                p,
+            ))
+            .child(detail_row(
+                "Asset index size",
+                size_label(metadata.asset_index_bytes),
+                p,
+            ))
+            .child(detail_row(
+                "Library entries",
+                metadata.library_count.to_string(),
+                p,
+            ))
+            .when_some(receipt, |panel, receipt| {
+                panel.child(detail_row(
+                    "Files reused",
+                    size_label(receipt.reused_bytes),
+                    p,
+                ))
+            })
             .child(detail_row("Detected Java", java, p))
             .child(detail_row("Client JAR", client.to_owned(), p))
             .when_some(managed, |panel, (_, state, release, bytes)| {
-                panel.child(detail_row("Managed JDK", format!("Java {} · {state} · {release}", metadata.java_major), p))
+                panel
+                    .child(detail_row(
+                        "Managed JDK",
+                        format!("Java {} · {state} · {release}", metadata.java_major),
+                        p,
+                    ))
                     .child(detail_row("JDK download", size_label(bytes), p))
-            })
+            });
+        if let Some(summary) = storage {
+            panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
+        }
+        panel
+            .child(validation_block)
             .child(controls
                 .child(self.command(p, "choose-java", "Choose Java folder", false, !enabled, cx,
                     |this, window, cx| this.select_java(window, cx)))
@@ -2466,6 +3078,7 @@ impl Launcher {
                     (_, Tab::Overview) => "Overview",
                     (_, Tab::Settings) => "Settings",
                     (_, Tab::Storage) => "Storage",
+                    (_, Tab::Content) => "Content",
                 }
                 .to_owned();
                 let item = row()
@@ -2653,6 +3266,9 @@ impl Launcher {
                     .child(self.command(p, "install-coast", "Install Coast sample", false,
                         disabled || store.instances.iter().any(|i| i.id == InstanceId::Overlap), cx,
                         |this, _, cx| this.fixture_action(Action::CreateOverlap, cx)))),
+            Tab::Content => col().px_5().py_4().gap_3()
+                .child(div().font_semibold().text_lg().child("Content"))
+                .child(div().text_sm().text_color(p.muted).child("Synthetic fixtures keep their existing storage model. A personal profile content inventory is not read here.")),
             Tab::Settings => col().px_5().py_4().gap_3()
                 .child(div().font_semibold().text_lg().child("Private fixture data"))
                 .child(col()
@@ -2728,6 +3344,21 @@ impl Render for Launcher {
         }
         self.frame_ready(window);
         let narrow = is_narrow(window);
+        let content_width = f32::from(window.viewport_size().width);
+        let stage = layout_stage(content_width, self.rail_width);
+        let staged_detail = StagedDetail {
+            stage,
+            main_width: main_column_width(content_width, self.rail_width, stage),
+        };
+        let screenshot_visible = self.surface == Surface::Library
+            && self.tab == Tab::Overview
+            && (!narrow || self.show_detail)
+            && self.screenshot_subject().is_some();
+        if self.screenshot_sync_needed(screenshot_visible) {
+            cx.defer_in(window, move |this, _, cx| {
+                this.sync_screenshot_inventory(screenshot_visible, cx)
+            });
+        }
         let account = self.account.read(cx);
         let account_name = account.active_account().map(|active| active.name.clone());
         let have_detail = if self.review {
@@ -2778,6 +3409,10 @@ impl Render for Launcher {
             .as_ref()
             .or(self.fixture_task.as_ref())
             .filter(|task| !inline_activity && !task.activity.cancel.load(Ordering::Acquire));
+        let can_cancel_activity = self.active_cancellable_task().is_some();
+        let cancelling_activity = self
+            .active_cancellable_task()
+            .is_some_and(|task| task.activity.cancel.load(Ordering::Acquire));
         let stack_activity = narrow && footer_meter.is_some();
         let body: AnyElement = if self.surface == Surface::Home {
             self.home_view(p, window, cx)
@@ -2790,13 +3425,7 @@ impl Render for Launcher {
                     body.child(self.sidebar(p, narrow, cx))
                 })
                 .when(!narrow || self.show_detail, |body| {
-                    body.child(self.workspace(
-                        p,
-                        narrow,
-                        narrow || f32::from(window.viewport_size().width) - self.rail_width < 620.,
-                        detail_opacity,
-                        cx,
-                    ))
+                    body.child(self.workspace(p, narrow, staged_detail, detail_opacity, cx))
                 })
                 .into_any_element()
         };
@@ -2892,15 +3521,18 @@ impl Render for Launcher {
                         is_narrow(win),
                     )
                 {
-                    this.search_back_to_detail = false;
+                    if let Some(query) = this.take_temporary_find_restore_query() {
+                        this.search
+                            .update(cx, |input, cx| input.set_value(&query, win, cx));
+                    }
                     this.show_detail = true;
                     this.detail_focus.focus(win);
                     cx.notify();
                 } else if this.surface == Surface::Library && this.show_detail {
-                    this.search_back_to_detail = false;
+                    this.clear_temporary_find();
                     this.find(win, cx);
                 } else {
-                    this.search_back_to_detail = false;
+                    this.clear_temporary_find();
                     if !this.history_back(win, cx) {
                         this.root_focus.focus(win);
                     }
@@ -3068,8 +3700,9 @@ impl Render for Launcher {
                                     )))
                                 })
                                 .when(
-                                    !inline_activity
-                                        && self.task.as_ref().is_some_and(|task| task.can_cancel),
+                                    self.fixture_activity
+                                        && self.task.is_none()
+                                        && self.fixture_task.is_none(),
                                     |bar| {
                                         bar.child(
                                             div()
@@ -3082,18 +3715,37 @@ impl Render for Launcher {
                                                 })
                                                 .child(self.command(
                                                     p,
-                                                    "cancel-job",
-                                                    "Cancel",
+                                                    "start-fixture-activity",
+                                                    "Start synthetic activity",
                                                     false,
-                                                    self.task.as_ref().is_some_and(|task| {
-                                                        task.activity.cancel.load(Ordering::Acquire)
-                                                    }),
+                                                    self.popup.is_some() || self.picker_open,
                                                     cx,
-                                                    |this, _, _| this.cancel_task(),
+                                                    |this, _, cx| this.start_fixture_activity(cx),
                                                 )),
                                         )
                                     },
-                                ),
+                                )
+                                .when(!inline_activity && can_cancel_activity, |bar| {
+                                    bar.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .px_2()
+                                            .py_1()
+                                            .when(!narrow, |group| {
+                                                group.border_l_1().border_color(p.stroke)
+                                            })
+                                            .child(self.command(
+                                                p,
+                                                "cancel-job",
+                                                "Cancel",
+                                                false,
+                                                cancelling_activity,
+                                                cx,
+                                                |this, _, _| this.cancel_task(),
+                                            )),
+                                    )
+                                }),
                         ),
                     "activity",
                     "Activity",
@@ -3140,6 +3792,180 @@ fn mark(p: Palette, icon: Icon, large: bool) -> gpui::Div {
             }),
             p.ink,
         ))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct StorageSnapshotText {
+    coverage: &'static str,
+    generations: String,
+    receipts: String,
+    objects: String,
+    scan_limited: bool,
+}
+
+fn storage_snapshot_text(summary: &GameFileStoreSummary) -> StorageSnapshotText {
+    let coverage = match summary.state {
+        GameFileStoreState::NotPrepared => "Not prepared",
+        GameFileStoreState::Readable => "Readable",
+        GameFileStoreState::Partial => "Partial · incomplete coverage",
+        GameFileStoreState::Unavailable => "Unavailable",
+    };
+    let generations = format!(
+        "{} scanned · {} readable · {} malformed · {} unavailable{}{}",
+        summary.generations.scanned,
+        summary.generations.present_unverified,
+        summary.generations.malformed,
+        summary.generations.unavailable,
+        if summary.generations.limit_reached > 0 {
+            format!(" · {} limit reached", summary.generations.limit_reached)
+        } else {
+            String::new()
+        },
+        if summary.generations.truncated {
+            " · scan limited"
+        } else {
+            ""
+        },
+    );
+    let receipts = format!(
+        "{} scanned · {} readable · {} malformed · {} unavailable · {} missing generation · {} malformed generation · {} unavailable generation{}{}",
+        summary.receipts.scanned,
+        summary.receipts.present_unverified,
+        summary.receipts.malformed,
+        summary.receipts.unavailable,
+        summary.receipts.missing_generation,
+        summary.receipts.malformed_generation,
+        summary.receipts.unavailable_generation,
+        if summary.receipts.limit_reached > 0 {
+            format!(" · {} limit reached", summary.receipts.limit_reached)
+        } else {
+            String::new()
+        },
+        if summary.receipts.truncated {
+            " · scan limited"
+        } else {
+            ""
+        },
+    );
+    let objects = format!(
+        "{} referenced · {} unique · {} present (unverified) · {} missing · {} unavailable · {} deferred client JAR entries{}",
+        summary.objects.referenced,
+        summary.objects.unique,
+        summary.objects.present_unverified,
+        summary.objects.missing,
+        summary.objects.unavailable,
+        summary.objects.deferred,
+        if summary.objects.truncated {
+            " · scan limited"
+        } else {
+            ""
+        },
+    );
+    let scan_limited = summary.generations.truncated
+        || summary.receipts.truncated
+        || summary.objects.truncated
+        || summary.generations.limit_reached > 0
+        || summary.receipts.limit_reached > 0;
+    StorageSnapshotText {
+        coverage,
+        generations,
+        receipts,
+        objects,
+        scan_limited,
+    }
+}
+
+fn storage_snapshot(
+    a11y: &accessibility::Accessibility,
+    summary: &GameFileStoreSummary,
+    p: Palette,
+) -> accessibility::Semantic {
+    let StorageSnapshotText {
+        coverage,
+        generations,
+        receipts,
+        objects,
+        scan_limited,
+    } = storage_snapshot_text(summary);
+    let title = "Local game-file storage snapshot · unverified";
+    let description = "Read-only snapshot from Check game-file storage. Presence is not a live or verified cache; payload bytes were not hashed.";
+    let generations_name = format!("Generations: {generations}");
+    let receipts_name = format!("Receipts: {receipts}");
+    let objects_name = format!("Payload objects: {objects}");
+    let mut panel = col()
+        .w_full()
+        .min_w_0()
+        .pt_3()
+        .gap_1()
+        .child(a11y.text(
+            div().text_sm().font_semibold().child(title),
+            "storage-title",
+            title,
+            Role::Heading,
+        ))
+        .child(
+            a11y.text(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .whitespace_normal()
+                    .text_color(p.muted)
+                    .child(description),
+                "storage-description",
+                description,
+                Role::Label,
+            ),
+        )
+        .child(a11y.group(
+            detail_row("Coverage", coverage.to_owned(), p),
+            "storage-coverage",
+            format!("Coverage: {coverage}"),
+            Role::Group,
+        ));
+    if summary.state == GameFileStoreState::NotPrepared {
+        let message = "No app-owned game-file store was found for this library.";
+        panel = panel.child(a11y.text(
+            div().text_sm().text_color(p.muted).child(message),
+            "storage-empty",
+            message,
+            Role::Status,
+        ));
+    }
+    panel = panel
+        .child(a11y.group(
+            detail_row("Generations", generations, p),
+            "storage-generations",
+            generations_name,
+            Role::Group,
+        ))
+        .child(a11y.group(
+            detail_row("Receipts", receipts, p),
+            "storage-receipts",
+            receipts_name,
+            Role::Group,
+        ))
+        .child(a11y.group(
+            detail_row("Payload objects", objects, p),
+            "storage-objects",
+            objects_name,
+            Role::Group,
+        ));
+    if scan_limited {
+        let bounds = "A scan limit was reached; counts are lower bounds.";
+        panel = panel.child(a11y.group(
+            detail_row("Bounds", bounds.to_owned(), p),
+            "storage-bounds",
+            format!("Bounds: {bounds}"),
+            Role::Group,
+        ));
+    }
+    a11y.group(
+        panel,
+        "storage-summary",
+        "Local game-file storage summary",
+        Role::Group,
+    )
 }
 
 fn detail_row(label: &'static str, status: String, p: Palette) -> gpui::Div {
@@ -3202,4 +4028,209 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
             .zip(n)
             .all(|(&a, &b)| a.to_ascii_lowercase() == b)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(state: GameFileStoreState) -> GameFileStoreSummary {
+        GameFileStoreSummary {
+            state,
+            generations: carbon_vanilla::StoreGenerationCounts::default(),
+            receipts: carbon_vanilla::StoreReceiptCounts::default(),
+            objects: carbon_vanilla::StoreObjectCounts::default(),
+        }
+    }
+
+    #[test]
+    fn storage_snapshot_wording_reports_scan_limits_not_listing_truncation() {
+        let mut report = summary(GameFileStoreState::Readable);
+        let text = storage_snapshot_text(&report);
+        assert!(!text.scan_limited);
+        assert!(!text.generations.contains("scan limited"));
+        assert!(!text.generations.contains("listing truncated"));
+
+        report.generations.truncated = true;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.generations.ends_with("scan limited"));
+        assert!(!text.generations.contains("listing truncated"));
+
+        report.generations.truncated = false;
+        report.receipts.limit_reached = 1;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.receipts.contains("1 limit reached"));
+        assert!(!text.receipts.contains("listing truncated"));
+
+        report.receipts.limit_reached = 0;
+        report.objects.truncated = true;
+        let text = storage_snapshot_text(&report);
+        assert!(text.scan_limited);
+        assert!(text.objects.ends_with("scan limited"));
+        assert!(!text.objects.contains("listing truncated"));
+    }
+
+    #[test]
+    fn storage_snapshot_keeps_unavailable_coverage_distinct() {
+        let text = storage_snapshot_text(&summary(GameFileStoreState::Unavailable));
+        assert_eq!(text.coverage, "Unavailable");
+        assert!(!text.scan_limited);
+    }
+
+    fn ranked() -> Vec<DetailAction> {
+        vec![
+            DetailAction::primary("play", "Play"),
+            DetailAction::secondary("edit-profile", "Edit instance"),
+            DetailAction::secondary("change-icon", "Change icon"),
+            DetailAction::secondary("clone-profile", "Clone instance"),
+            DetailAction::secondary("open-game-folder", "Open game folder"),
+        ]
+    }
+
+    fn ids(actions: &[&DetailAction]) -> Vec<&'static str> {
+        actions.iter().map(|action| action.id).collect()
+    }
+
+    #[test]
+    fn inline_budget_follows_the_stage() {
+        let actions = ranked();
+        assert_eq!(
+            ids(&inline_actions(LayoutStage::Wide, 1200., &actions).0),
+            ["play", "edit-profile", "change-icon", "clone-profile"]
+        );
+        assert_eq!(
+            ids(&inline_actions(LayoutStage::Standard, 772., &actions).0),
+            ["play", "edit-profile", "change-icon"]
+        );
+        assert_eq!(
+            ids(&inline_actions(LayoutStage::Compact, 506., &actions).0),
+            ["play", "edit-profile"]
+        );
+        assert_eq!(
+            ids(&inline_actions(LayoutStage::Single, 300., &actions).0),
+            ["play", "edit-profile"]
+        );
+    }
+
+    #[test]
+    fn plan_stage_boundaries_keep_the_ranked_prefix() {
+        let actions = ranked();
+        for (width, expected) in [
+            (506., vec!["play", "edit-profile"]),
+            (736., vec!["play", "edit-profile"]),
+            (846., vec!["play", "edit-profile"]),
+            (1008., vec!["play", "edit-profile", "change-icon"]),
+            (1086., vec!["play", "edit-profile", "change-icon"]),
+            (
+                1200.,
+                vec!["play", "edit-profile", "change-icon", "clone-profile"],
+            ),
+            (
+                1266.,
+                vec!["play", "edit-profile", "change-icon", "clone-profile"],
+            ),
+        ] {
+            let stage = layout_stage(width, 236.);
+            assert_eq!(
+                ids(&inline_actions(stage, width, &actions).0),
+                expected,
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn overflow_preserves_rank_order_and_labels() {
+        let actions = ranked();
+        let (inline, overflow) = inline_actions(LayoutStage::Compact, 506., &actions);
+        assert_eq!(ids(&inline), ["play", "edit-profile"]);
+        assert_eq!(
+            ids(&overflow),
+            ["change-icon", "clone-profile", "open-game-folder"]
+        );
+        assert_eq!(
+            overflow
+                .iter()
+                .map(|action| action.label.as_ref())
+                .collect::<Vec<_>>(),
+            ["Change icon", "Clone instance", "Open game folder"]
+        );
+        // The popup keeps the whole label; nothing is shortened for the row.
+        assert_eq!(overflow[2].label.as_ref(), "Open game folder");
+    }
+
+    #[test]
+    fn disabled_reason_stays_with_its_command_in_overflow() {
+        let actions = vec![
+            DetailAction::primary("edit-profile", "Edit instance"),
+            DetailAction::secondary("change-icon", "Change icon"),
+            DetailAction::secondary("clone-profile", "Clone instance")
+                .disabled_if(true, "Wait for the current task to finish."),
+        ];
+        let (inline, overflow) = inline_actions(LayoutStage::Single, 300., &actions);
+        assert_eq!(ids(&inline), ["edit-profile", "change-icon"]);
+        assert_eq!(ids(&overflow), ["clone-profile"]);
+        assert!(overflow[0].is_disabled());
+        assert_eq!(
+            overflow[0].disabled_reason.as_ref().map(AsRef::as_ref),
+            Some("Wait for the current task to finish.")
+        );
+        assert_eq!(overflow[0].label.as_ref(), "Clone instance");
+    }
+
+    #[test]
+    fn primary_commands_never_move_into_overflow() {
+        let actions = vec![
+            DetailAction::secondary("change-icon", "Change icon"),
+            DetailAction::primary("edit-profile", "Edit instance"),
+            DetailAction::secondary("clone-profile", "Clone instance"),
+        ];
+        let (inline, overflow) = inline_actions(LayoutStage::Single, 120., &actions);
+        assert!(
+            inline
+                .iter()
+                .any(|action| action.id == "edit-profile" && action.primary)
+        );
+        assert_eq!(ids(&overflow), ["clone-profile"]);
+    }
+
+    #[test]
+    fn launch_targets_stay_out_of_direct_server_details() {
+        assert!(launch_targets_actions(true, false, None).is_empty());
+    }
+
+    #[test]
+    fn launch_targets_remain_available_without_a_play_guard() {
+        let targets = launch_targets_actions(false, false, None);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "launch-targets");
+        assert_eq!(targets[0].label.as_ref(), "Targets…");
+        assert!(!targets[0].primary);
+        assert!(!targets[0].is_disabled());
+    }
+
+    #[test]
+    fn launch_targets_explain_when_a_dialog_owns_the_screen() {
+        let targets = launch_targets_actions(false, true, None);
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].is_disabled());
+        assert_eq!(
+            targets[0].disabled_reason.as_ref().map(AsRef::as_ref),
+            Some("Close the open dialog first.")
+        );
+    }
+
+    #[test]
+    fn launch_targets_carry_the_profile_issue_reason() {
+        let targets =
+            launch_targets_actions(false, false, Some("The backing instance needs review."));
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].is_disabled());
+        assert_eq!(
+            targets[0].disabled_reason.as_ref().map(AsRef::as_ref),
+            Some("The backing instance needs review.")
+        );
+    }
 }

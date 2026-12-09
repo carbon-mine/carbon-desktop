@@ -1,0 +1,44 @@
+---
+title: Create and edit an instance
+description: The instance fields Carbon Desktop accepts, their limits, and exactly what editing and cloning change.
+lifecycle: shipped
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+
+Create a named profile, choose a pinned Minecraft version, set the maximum Java memory and the intended game window size, and reopen the library to edit those preferences.
+
+These operations author launch preferences. Installation, game execution, the live account, and real worlds have separate requirements. Choosing a version does not download or install anything.
+
+## Fields
+
+| Field | Accepted input |
+| --- | --- |
+| `name` | 1–80 Unicode scalar values after trimming whitespace at the ends. Control characters, explicit bidirectional marks, overrides and isolates, and Unicode line separators are refused. Names are display text. |
+| `id` | An app-generated version-4 UUID. Editing and cloning identify the existing profile by ID; creating one omits the ID. |
+| `version` | One of the five exact version strings `26.3`, `1.21.1`, `1.20.4`, `1.20.1`, or the snapshot `24w14a`. |
+| `memoryMiB` | An integer from 512 to 16,384 inclusive. |
+| `windowWidth`, `windowHeight` | Width from 320 to 7,680 and height from 240 to 4,320 inclusive. |
+
+The native API rejects unknown fields. It accepts no filesystem paths, JVM arguments, or command strings. Version and preferences are retained across restarts.
+
+## Edit and clone
+
+Editing preserves the selected profile's ID and position. Cloning appends an independent copy with a new name and ID; the original stays untouched. Two profiles may share the same name, because identity is the generated ID, not the display text.
+
+Cloning copies the profile's settings and its Java choice. It does not copy saves, worlds, or game files. A clone starts without the original's saved launch targets.
+
+## Java choice
+
+The setup screen stores a chosen Java home or a managed-runtime preference separately from the profile. A clone copies its Java choice before the new profile ID becomes visible, and changing the clone's choice leaves the original independent.
+
+The library index is limited to 4 MiB. Invalid, missing, or unsupported metadata stops writes rather than replacing your data. If an action's result is lost, reload the list before retrying.
+
+## Where to go next
+
+- <DocLink to="instances/library/">The instance library</DocLink>
+- <DocLink to="play/prepare/">Prepare game files and Java</DocLink>
+- <DocLink to="instances/import-modpack/">Import a local modpack</DocLink>
+
+<SourceNote paths={['docs/profiles.md', 'README.md']} />

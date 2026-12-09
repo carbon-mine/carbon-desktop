@@ -436,3 +436,407 @@ fn matches_mode(_meta: &fs::Metadata, _executable: bool) -> bool {
         true
     }
 }
+
+// These tests are synthetic and offline. They exercise archive bounds, entry
+// refusal and staging isolation in disposable tempdir roots; they never
+// download a JDK, publish a runtime or launch a JVM.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashSet};
+    use std::io::{Cursor, Write};
+    use std::path::PathBuf;
+    use zip::write::SimpleFileOptions;
+
+    const RELEASE: &str = "17.0.test+1";
+
+    fn fixture_root() -> tempfile::TempDir {
+        // Match the crate fixtures: canonicalize the temp parent so a host
+        // alias cannot make the private-root checks fail for the wrong reason.
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        tempfile::tempdir_in(parent).unwrap()
+    }
+
+    fn required(exe: &'static str) -> [(&'static str, &'static [u8]); 6] {
+        [
+            (exe, b"inert java witness"),
+            (
+                if exe.ends_with(".exe") {
+                    "bin/javac.exe"
+                } else {
+                    "bin/javac"
+                },
+                b"inert compiler witness",
+            ),
+            ("release", b"inert release witness"),
+            ("lib/modules", b"inert modules witness"),
+            ("legal/java.base/LICENSE", b"license witness"),
+            ("legal/java.base/ASSEMBLY_EXCEPTION", b"notice witness"),
+        ]
+    }
+
+    fn archive_root() -> String {
+        format!("jdk-{RELEASE}")
+    }
+
+    fn zip_archive(entries: impl IntoIterator<Item = (String, Vec<u8>, u32)>) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content, mode) in entries {
+            writer
+                .start_file(name, SimpleFileOptions::default().unix_permissions(mode))
+                .unwrap();
+            writer.write_all(&content).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn complete_zip(extra: impl IntoIterator<Item = (String, Vec<u8>, u32)>) -> Vec<u8> {
+        let root = archive_root();
+        zip_archive(
+            required("bin/java.exe")
+                .into_iter()
+                .map(|(name, content)| (format!("{root}/{name}"), content.to_vec(), 0o644))
+                .chain(extra),
+        )
+    }
+
+    fn zip_with_symlink(name: &str, target: &str) -> Vec<u8> {
+        let root = archive_root();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (file, content) in required("bin/java.exe") {
+            writer
+                .start_file(
+                    format!("{root}/{file}"),
+                    SimpleFileOptions::default().unix_permissions(0o644),
+                )
+                .unwrap();
+            writer.write_all(content).unwrap();
+        }
+        writer
+            .add_symlink(
+                format!("{root}/{name}"),
+                target,
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn complete_tar(links: &[(&str, &str)]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        let root = archive_root();
+        for (name, content) in required("bin/java") {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(if name.starts_with("bin/") {
+                0o755
+            } else {
+                0o644
+            });
+            header.set_size(content.len() as u64);
+            tar.append_data(&mut header, format!("{root}/{name}"), content)
+                .unwrap();
+        }
+        for (name, target) in links {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_mode(0o777);
+            header.set_size(0);
+            tar.append_link(&mut header, format!("{root}/{name}"), target)
+                .unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn complete_tar_with(
+        kind: tar::EntryType,
+        name: &str,
+        mode: u32,
+        target: Option<&str>,
+    ) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        let root = archive_root();
+        for (file, content) in required("bin/java") {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(if file.starts_with("bin/") {
+                0o755
+            } else {
+                0o644
+            });
+            header.set_size(content.len() as u64);
+            tar.append_data(&mut header, format!("{root}/{file}"), content)
+                .unwrap();
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(mode);
+        header.set_size(0);
+        header.set_path(format!("{root}/{name}")).unwrap();
+        if let Some(target) = target {
+            header.set_link_name(target).unwrap();
+        }
+        header.set_cksum();
+        tar.append(&header, std::io::empty()).unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn fixture_spec(bytes: &[u8], format: Format) -> Artifact {
+        Artifact {
+            release: RELEASE,
+            format,
+            url: "https://github.com/adoptium",
+            archive_bytes: bytes.len() as u64,
+            sha256: Box::leak(hex::encode(Sha256::digest(bytes)).into_boxed_str()),
+        }
+    }
+
+    fn extract(spec: &Artifact, bytes: &[u8], home: &Path) -> Result<(), RuntimeError> {
+        check_or_extract(spec, bytes, home, true, &mut || Ok(()))
+    }
+
+    fn message<T: std::fmt::Debug>(result: Result<T, RuntimeError>) -> String {
+        result.unwrap_err().to_string()
+    }
+
+    fn fresh_home(tmp: &tempfile::TempDir, index: usize) -> PathBuf {
+        let home = tmp.path().join(format!("home-{index}"));
+        fs::create_dir(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn extracts_a_complete_zip_into_a_tempdir_home() {
+        let tmp = fixture_root();
+        let home = fresh_home(&tmp, 0);
+        let bytes = complete_zip(std::iter::empty());
+        let spec = fixture_spec(&bytes, Format::Zip);
+        extract(&spec, &bytes, &home).unwrap();
+        assert_eq!(
+            fs::read(home.join("bin/java.exe")).unwrap(),
+            b"inert java witness"
+        );
+        assert_eq!(
+            fs::read(home.join("legal/java.base/LICENSE")).unwrap(),
+            b"license witness"
+        );
+    }
+
+    #[test]
+    fn tree_budgets_reject_overlong_paths_extra_nodes_and_expansion() {
+        let tmp = fixture_root();
+        let root = archive_root();
+        let mut checkpoint = || Ok(());
+        let mut tree = Tree {
+            archive_root: root.clone(),
+            home: tmp.path(),
+            extract: false,
+            entries: BTreeMap::new(),
+            explicit: HashSet::new(),
+            links: Vec::new(),
+            expanded: 0,
+            check: &mut checkpoint,
+        };
+
+        let overlong = format!("{root}/{}", "a".repeat(240));
+        assert_eq!(message(tree.register(&overlong)), LIMIT.to_string());
+
+        for index in 0..MAX_ENTRIES {
+            tree.register(&format!("{root}/lib/node{index}")).unwrap();
+        }
+        assert_eq!(
+            message(tree.register(&format!("{root}/lib/overflow"))),
+            LIMIT.to_string()
+        );
+
+        tree.expanded = 0;
+        tree.account_bytes(MAX_EXPANDED).unwrap();
+        assert_eq!(message(tree.account_bytes(1)), LIMIT.to_string());
+        tree.expanded = 0;
+        tree.account_bytes(1).unwrap();
+        assert_eq!(message(tree.account_bytes(u64::MAX)), LIMIT.to_string());
+    }
+
+    #[test]
+    fn zip_refuses_traversal_absolute_and_outside_root_paths() {
+        let tmp = fixture_root();
+        let root = archive_root();
+        let cases = [
+            format!("{root}/../escape"),
+            format!("{root}/lib/../../escape"),
+            "/etc/passwd".to_owned(),
+            "jdk-other/release".to_owned(),
+            format!("{root}/bin/JAVA.EXE"),
+        ];
+        for (index, name) in cases.into_iter().enumerate() {
+            let home = fresh_home(&tmp, index);
+            let bytes = complete_zip([(name.clone(), b"bad".to_vec(), 0o644)]);
+            let spec = fixture_spec(&bytes, Format::Zip);
+            assert_eq!(
+                message(extract(&spec, &bytes, &home)),
+                UNSAFE_PATH.to_string(),
+                "accepted unsafe entry {name}"
+            );
+            assert!(!home.join("escape").exists());
+        }
+    }
+
+    #[test]
+    fn zip_refuses_symlink_entries() {
+        let tmp = fixture_root();
+        let home = fresh_home(&tmp, 0);
+        let bytes = zip_with_symlink("bin/evil", "../../etc/passwd");
+        let spec = fixture_spec(&bytes, Format::Zip);
+        assert_eq!(
+            message(extract(&spec, &bytes, &home)),
+            UNSUPPORTED_ENTRY.to_string()
+        );
+    }
+
+    #[test]
+    fn tar_refuses_symlink_escapes_hardlinks_and_special_files() {
+        let tmp = fixture_root();
+        for (index, target) in ["../../etc/passwd", "/etc/passwd"].into_iter().enumerate() {
+            let home = fresh_home(&tmp, index);
+            let bytes = complete_tar(&[("bin/alternate", target)]);
+            let spec = fixture_spec(&bytes, Format::TarGz);
+            assert_eq!(
+                message(extract(&spec, &bytes, &home)),
+                UNSUPPORTED_ENTRY.to_string(),
+                "accepted symlink target {target}"
+            );
+        }
+
+        let home = fresh_home(&tmp, 2);
+        let bytes = complete_tar(&[("legal/java.sql/LICENSE", "../java.base/ASSEMBLY_EXCEPTION")]);
+        let spec = fixture_spec(&bytes, Format::TarGz);
+        assert_eq!(
+            message(extract(&spec, &bytes, &home)),
+            UNSUPPORTED_ENTRY.to_string()
+        );
+
+        let home = fresh_home(&tmp, 3);
+        let target = format!("{}/release", archive_root());
+        let bytes = complete_tar_with(tar::EntryType::Link, "lib/hardlink", 0o644, Some(&target));
+        let spec = fixture_spec(&bytes, Format::TarGz);
+        assert_eq!(
+            message(extract(&spec, &bytes, &home)),
+            UNSUPPORTED_ENTRY.to_string()
+        );
+
+        let home = fresh_home(&tmp, 4);
+        let bytes = complete_tar_with(tar::EntryType::Char, "lib/device", 0o644, None);
+        let spec = fixture_spec(&bytes, Format::TarGz);
+        assert_eq!(
+            message(extract(&spec, &bytes, &home)),
+            UNSUPPORTED_ENTRY.to_string()
+        );
+
+        let home = fresh_home(&tmp, 5);
+        let bytes = complete_tar_with(tar::EntryType::Regular, "lib/setuid", 0o4755, None);
+        let spec = fixture_spec(&bytes, Format::TarGz);
+        assert_eq!(
+            message(extract(&spec, &bytes, &home)),
+            UNSUPPORTED_ENTRY.to_string()
+        );
+    }
+
+    #[test]
+    fn tar_recreates_allowlisted_legal_links_as_regular_files() {
+        let tmp = fixture_root();
+        let home = fresh_home(&tmp, 0);
+        let bytes = complete_tar(&[("legal/java.sql/LICENSE", "../java.base/LICENSE")]);
+        let spec = fixture_spec(&bytes, Format::TarGz);
+        extract(&spec, &bytes, &home).unwrap();
+        let copy = home.join("legal/java.sql/LICENSE");
+        assert_eq!(fs::read(&copy).unwrap(), b"license witness");
+        assert!(!storage::is_link(&fs::symlink_metadata(&copy).unwrap()));
+    }
+
+    #[test]
+    fn refuses_archives_with_missing_required_files_or_conflicting_layout() {
+        let tmp = fixture_root();
+        let root = archive_root();
+
+        let home = fresh_home(&tmp, 0);
+        let bytes = zip_archive([(format!("{root}/release"), b"release only".to_vec(), 0o644)]);
+        let spec = fixture_spec(&bytes, Format::Zip);
+        assert_eq!(message(extract(&spec, &bytes, &home)), INVALID.to_string());
+
+        let home = fresh_home(&tmp, 1);
+        let bytes = complete_zip([(
+            format!("{root}/lib/modules/child"),
+            b"child".to_vec(),
+            0o644,
+        )]);
+        let spec = fixture_spec(&bytes, Format::Zip);
+        assert_eq!(
+            message(extract(&spec, &bytes, &home)),
+            UNSAFE_PATH.to_string()
+        );
+    }
+
+    #[test]
+    fn failed_extraction_is_confined_to_a_disposable_stage_and_cleaned_up() {
+        let tmp = fixture_root();
+        let stage = tempfile::Builder::new()
+            .prefix(".stage-java-17-")
+            .rand_bytes(12)
+            .tempdir_in(tmp.path())
+            .unwrap();
+        let stage_path = stage.path().to_path_buf();
+        let home = stage_path.join("candidate").join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let bytes = complete_zip([(
+            format!("{}/../escape", archive_root()),
+            b"bad".to_vec(),
+            0o644,
+        )]);
+        let spec = fixture_spec(&bytes, Format::Zip);
+        assert_eq!(
+            message(extract(&spec, &bytes, &home)),
+            UNSAFE_PATH.to_string()
+        );
+
+        // Files written before the refusal stay inside the disposable stage.
+        assert_eq!(
+            fs::read(home.join("bin/java.exe")).unwrap(),
+            b"inert java witness"
+        );
+        assert!(!tmp.path().join("escape").exists());
+        assert!(!tmp.path().join("candidate").exists());
+
+        drop(stage);
+        assert!(!stage_path.exists());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cancellation_during_extraction_stays_inside_the_disposable_stage() {
+        let tmp = fixture_root();
+        let stage = tempfile::Builder::new()
+            .prefix(".stage-java-17-")
+            .rand_bytes(12)
+            .tempdir_in(tmp.path())
+            .unwrap();
+        let stage_path = stage.path().to_path_buf();
+        let home = stage_path.join("candidate").join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        let bytes = complete_zip(std::iter::empty());
+        let spec = fixture_spec(&bytes, Format::Zip);
+        let mut checks = 0;
+        let result = check_or_extract(&spec, &bytes, &home, true, &mut || {
+            checks += 1;
+            if checks < 3 {
+                Ok(())
+            } else {
+                Err(RuntimeError::Cancelled)
+            }
+        });
+        assert!(matches!(result, Err(RuntimeError::Cancelled)));
+        drop(stage);
+        assert!(!stage_path.exists());
+    }
+}
