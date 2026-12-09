@@ -1,14 +1,22 @@
 # 0007 · Hand the prepared launch through the merged composer
 
 Status: **Proposed** — contract decision for CDESK-23 S23-2a, written against
-`origin/main` at `07345b6`. The merged composer (`PlaySession::begin`) exists,
-but nothing constructs, serializes or consumes the handoff value defined here.
-No owner has adopted the contract, and no execution path is authorized by it.
-S23-3 records ratification after S22-1 and S23-2b. Today the composer's native
-host refuses with `PlayBlocker::IsolationRequired` at `grant_available`, before
-it prepares a reservation (`crates/play/src/lib.rs:324-326, 341-342, 369-375`),
-and the demo runner remains a labelled fixture. Until S23-3 ratifies, the S23-2b
-adapter stays gated. ADR 0003 stays gated.
+`origin/main` at `07345b6`; re-verified against `origin/main` at `9c42114`
+(2026-12-09). The merged composer (`PlaySession::begin`) exists, and since
+#277 (S23-2b) it constructs and consumes the handoff value defined here
+inside admission (`crates/play/src/lib.rs:293-306`,
+`crates/play/src/lib.rs:387-403`); nothing serializes it. No owner has
+adopted the contract, and no execution path is authorized by it: the realized
+spec is dropped at the seam (`crates/play/src/lib.rs:300`), and the native
+runner still consumes only `java_major`
+(`crates/session/src/reservation.rs:631`). The composer's native host refuses
+with `PlayBlocker::InstallationRequired` at `grant_available`, before it
+prepares a reservation (`crates/play/src/lib.rs:659-661, 676-679`), and the
+fixture path remains the only path that launches anything
+(`crates/session/src/launch.rs:16-19`). S23-3 records ratification now that
+S22-1 (#273, #275) and S23-2b (#277) have landed; the decision is decided but
+not yet ratified, so this ADR stays Proposed until the owner ratifies it.
+ADR 0003 stays gated.
 
 ## Context
 

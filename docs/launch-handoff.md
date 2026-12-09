@@ -1,14 +1,20 @@
 # Prepared launch handoff
 
-Contract for CDESK-23 S23-2a, written against `origin/main` at `07345b6`.
-Status: **Proposed, not implemented**. This document defines the value that
-will cross from planning to execution through the merged launch composer. It
-does not add that value, and no current code path constructs, serializes or
-consumes it. The earlier draft's owned `PreparedLaunch` is retired; the
-contract value is `LaunchCommand`, realized and consumed inside admission. The
-decision and its rationale are in
-[ADR 0007](adr/0007-prepared-launch-handoff.md). S23-3 records ratification
-after S22-1 and S23-2b land; it is not a precondition for them.
+Contract for CDESK-23 S23-2a, written against `origin/main` at `07345b6`; the
+current text was re-verified against `origin/main` at `9c42114` (2026-12-09).
+Status: **Proposed; implementation landed ahead of ratification**. This
+document defines the value that will cross from planning to execution through
+the merged launch composer. S23-2b landed that value in #277: the composer now
+constructs the handoff inside admission and consumes it there
+(`crates/play/src/lib.rs:293-306`), and `LaunchCommand::into_spec` is the
+consume API (`crates/play/src/lib.rs:387-403`). The realized spec is dropped
+at the seam (`crates/play/src/lib.rs:300`), so the native runner still
+consumes only `java_major` (`crates/session/src/reservation.rs:631`). The
+earlier draft's owned `PreparedLaunch` is retired; the contract value is
+`LaunchCommand`, realized and consumed inside admission. The decision and its
+rationale are in [ADR 0007](adr/0007-prepared-launch-handoff.md). Final
+ratification is the S23-3 record at the end of this document; owner
+ratification of ADR 0007 is still pending.
 
 ## Scope
 
@@ -67,23 +73,27 @@ Who produces what:
 
 The reservation is prepared by `SessionBackend::prepare` and belongs to the
 admission scope. Merged code claims it immediately before the closure and moves
-it in (`crates/play/src/lib.rs:372-375,407-412`); `start` is legal only inside
+it in (`crates/play/src/lib.rs:707-710,741-747`); `start` is legal only inside
 that closure, releases the prepared claim and re-acquires it through the
-existing admission path (`crates/session/src/reservation.rs:566-575`), and no
+existing admission path (`crates/session/src/reservation.rs:623-644`), and no
 claim outlives the admission that authorizes it. Moving
 `prepare` itself inside the closure also satisfies the contract but is not
 required, because it would hold the account lock across filesystem work. No
 host-owned value carries the claim.
 
-`LaunchRequest` is the admissible shape, not the realized command: today it is
-`{ java_major: u16 }`. `LaunchCommand` is the contract value defined below. It
-is realized inside admission from the rechecked plan and consumed there; it is
-never carried out of the composer. Until S23-2b wires the adapter,
-`PlaySession::begin` refuses before it can compose a `LaunchCommand`: the native
-environment returns `PlayBlocker::IsolationRequired` from
-`Environment::grant_available` because no reviewed activation, private-save or
-egress producer exists in this slice
-(`crates/play/src/lib.rs:324-326, 341-342, 369-375`). The fixed fixture run
+`LaunchRequest` is the admissible shape, not the realized command: it carries
+`java_major` and the requested grant roots
+(`crates/session/src/reservation.rs:503-506`). `LaunchCommand` is the contract
+value defined below. It is realized inside admission from the rechecked plan
+and consumed there; it is never carried out of the composer. S23-2b wired the
+adapter in #277: admission realizes the `LaunchCommand`, consumes it through
+`into_spec`, and hands only the `LaunchRequest` across the seam
+(`crates/play/src/lib.rs:293-306, 387-403`). The native host still refuses
+before preparation, because no reviewed activation, private-save or egress
+producer exists in this slice: `Environment::grant_available` runs before
+`SessionBackend::prepare` (`crates/play/src/lib.rs:704-710`), and both it and
+`Environment::installation` fail closed with `PlayBlocker::InstallationRequired`
+(`crates/play/src/lib.rs:659-671, 676-679`). The fixed fixture run
 reached through `carbon-session` remains the only process-starting path.
 
 ## Lifetime and consumption
@@ -443,6 +453,51 @@ consumer-side tests that make ratification meaningful.
   and therefore whether `ProviderScoped` is ever grantable.
 - Whether a contended or already-claimed instance gets a dedicated
   `PlayBlocker` instead of a generic `Session` error.
+
+## S23-3 ratification record
+
+Recorded 2026-12-09 against `origin/main` at `9c42114`. This record ratifies
+the merged slices that implement this contract. It does not change the
+decision, and it does not mark ADR 0007 Accepted: owner ratification of
+[ADR 0007](adr/0007-prepared-launch-handoff.md) is still pending.
+
+Merged slices ratified:
+
+- #273 (S22-1) added the typed `LaunchSpec` runner seam in `carbon-session`
+  (`crates/session/src/launch.rs:414-420`).
+- #275 (S22-2) sealed the deferred launch-spec refusals listed below.
+- #277 (S23-2b) landed the handoff adapter: the composer realizes
+  `LaunchCommand` inside admission, consumes it through `into_spec`, and hands
+  only the `LaunchRequest` across the seam
+  (`crates/play/src/lib.rs:293-306`, `crates/play/src/lib.rs:387-403`).
+
+Deferred refusals verified present in `crates/session/src/launch.rs`:
+
+- empty `--clientId`/`--xuid` token values are refused
+  (`crates/session/src/launch.rs:257-282`, enforced in `LaunchSpec::new` at
+  `crates/session/src/launch.rs:438-440`);
+- the executable must be an absolute, canonical, single-hard-link regular file
+  and not a shell launcher (`crates/session/src/launch.rs:606-646`);
+- a grant equal to the working directory's parent (the instance root) is
+  refused structurally (`crates/session/src/launch.rs:452-460`);
+- home-shaped and protected grant roots are refused, including the
+  unresolved-home case (`crates/session/src/launch.rs:839-852`).
+
+The native host's fail-closed refusal is present as well: while no reviewed
+activation, private-save or egress producer exists, `grant_available` and
+`installation` return `PlayBlocker::InstallationRequired`
+(`crates/play/src/lib.rs:659-671, 676-679`).
+
+Explicitly open, and not ratified by this record:
+
+- native runner grant consumption: the runner consumes only `java_major`
+  (`crates/session/src/reservation.rs:631`) and the validated `LaunchSpec` is
+  dropped at the seam (`crates/play/src/lib.rs:300`);
+- the `into_command` call site: `LaunchSpec::into_command` is still
+  test-only (`crates/session/src/launch.rs:513-514`, only call in the test
+  module at `crates/session/src/launch.rs:1007`);
+- native grant producers: no reviewed activation, private-save or egress
+  producer exists (`crates/play/src/lib.rs:673-679`).
 
 ## References
 
