@@ -922,4 +922,25 @@ mod tests {
             &TargetKey::Server(Uuid::new_v4())
         ));
     }
+
+    #[test]
+    fn large_destination_lists_are_kept_whole_and_remain_selectable() {
+        let mut targets = snapshot(Uuid::new_v4());
+        targets.destinations = (0..300)
+            .map(|index| SavedDestination {
+                id: Uuid::new_v4(),
+                name: format!("Destination {index}"),
+                address: ServerAddress::parse(&format!("server-{index}.example.net")).unwrap(),
+            })
+            .collect();
+        let last = targets.destinations.last().unwrap().clone();
+        targets.selected = Some(TargetKey::Server(last.id));
+
+        let displayed = TargetList::from(&targets);
+        assert_eq!(displayed.servers.len(), 300);
+        assert_eq!(displayed.servers[0].1, "Destination 0");
+        assert_eq!(displayed.servers[299].1, "Destination 299");
+        assert_eq!(displayed.selected, Some(TargetKey::Server(last.id)));
+        assert!(target_present(&targets, &TargetKey::Server(last.id)));
+    }
 }
