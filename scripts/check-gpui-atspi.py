@@ -214,22 +214,31 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                     control = named(main, name)
                     return control is not None and has_state(control, Atspi.StateType.FOCUSED) == expected
 
-                def focused_name():
+                def focused_control():
                     try:
                         for node in descendants(main):
                             if has_state(node, Atspi.StateType.FOCUSED):
-                                return node.get_name()
+                                return node
                     except GLib.Error:
                         return None
                     return None
 
+                def focused_name():
+                    node = focused_control()
+                    return None if node is None else node.get_name()
+
                 foreground("Carbon Desktop")
-                wait(lambda: focus_is(option_name, False),
-                     lambda: f"Filtered entry already focused before any keypress; "
-                             f"focus sits on {focused_names(main)}.", seconds=3)
+                assert named(main, option_name) is not None, "Filtered entry disappeared after filtering."
+                assert not focus_is(option_name, True), (
+                    f"Filtered entry already focused before any keypress; "
+                    f"focus sits on {focused_names(main)}.")
                 wait(lambda: focus_is("Find an instance"),
                      lambda: f"Search lost focus before the keyboard leg; "
                              f"focus sits on {focused_names(main)}.", seconds=3)
+                wait(lambda: (node := named(main, "New folder")) is not None
+                     and has_state(node, Atspi.StateType.ENABLED),
+                     lambda: "Folder command never became an enabled tab stop; "
+                             f"focus sits on {focused_names(main)}.", seconds=10)
                 key("Tab")
                 wait(lambda: focus_is("New folder"),
                      lambda: "Tab from the search did not stop on the painted folder "
@@ -256,9 +265,10 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                     walked.append(stop)
                     if stop == option_name:
                         break
-                    assert stop.endswith(", Instances"), (
+                    role = focused_control().get_role_name() if focused_control() is not None else None
+                    assert role == "list item" and stop.endswith(", Instances"), (
                         "Unexpected stop between the folder commands and the filtered "
-                        f"row: {stop!r}; focus sits on {focused_names(main)}.")
+                        f"row: {role} {stop!r}; focus sits on {focused_names(main)}.")
                 else:
                     raise RuntimeError("Tab never reached the filtered entry past the "
                                        f"folder headings; focus sits on {focused_names(main)}.")
