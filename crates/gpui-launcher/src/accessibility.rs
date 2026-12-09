@@ -200,20 +200,7 @@ impl Accessibility {
         selected: Option<bool>,
         action: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Semantic {
-        let mut node = Node::new(role);
-        node.set_label(label.into());
-        if let Some(selected) = selected {
-            node.set_selected(selected);
-            if matches!(role, Role::RadioButton | Role::CheckBox) {
-                node.set_toggled(Toggled::from(selected));
-            }
-        }
-        if disabled {
-            node.set_disabled();
-        } else {
-            node.add_action(Action::Focus);
-            node.add_action(Action::Click);
-        }
+        let node = button_node(role, label.into(), disabled, selected);
         let kind = if disabled {
             Binding::None
         } else {
@@ -450,7 +437,7 @@ impl Semantic {
     /// The action also gives assistive technology a way to scroll an off-screen row
     /// into view (UI Automation ScrollItemPattern, AT-SPI ScrollTo).
     pub fn within_scroller(mut self, scroll: &gpui::ScrollHandle) -> Self {
-        self.node.add_action(Action::ScrollIntoView);
+        self.node = scrollable_node(self.node);
         self.scroll_on_focus = Some(scroll.clone());
         self
     }
@@ -690,43 +677,11 @@ impl State {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        let mut frame = self.frame.take();
+        let frame = self.frame.take();
         self.previous_focus.set(frame.focus);
         self.focus_after_paint.take();
-        for (id, node) in &mut frame.nodes {
-            if let Some(children) = frame.children.remove(id) {
-                node.set_children(children);
-            }
-            if blocked && frame.routes.contains_key(id) {
-                node.set_disabled();
-                node.remove_action(Action::Focus);
-                node.remove_action(Action::Click);
-                node.remove_action(Action::SetValue);
-                node.remove_action(Action::ScrollIntoView);
-            }
-        }
-        let mut root = Node::new(Role::Window);
-        root.set_label(self.title.clone());
-        root.set_bounds(rect(bounds, scale(window)));
-        root.set_children(frame.children.remove(&ROOT).unwrap_or_default());
-        frame.nodes.push((ROOT, root));
-        let mut tree = TreeInfo::new(ROOT);
-        tree.toolkit_name = Some("GPUI".into());
-        let update = TreeUpdate {
-            nodes: frame.nodes,
-            tree: Some(tree),
-            tree_id: TreeId::ROOT,
-            focus: if blocked {
-                ROOT
-            } else {
-                frame.focus.unwrap_or(ROOT)
-            },
-        };
-        self.routes.replace(if blocked {
-            HashMap::new()
-        } else {
-            frame.routes
-        });
+        let (update, routes) = build_tree(frame, blocked, &self.title, rect(bounds, scale(window)));
+        self.routes.replace(routes);
 
         let unchanged = self
             .pinned_snapshot
@@ -770,6 +725,77 @@ impl State {
             }
         });
     }
+}
+
+/// A button exposes activation only while the visual control accepts it.
+fn button_node(role: Role, label: String, disabled: bool, selected: Option<bool>) -> Node {
+    let mut node = Node::new(role);
+    node.set_label(label);
+    if let Some(selected) = selected {
+        node.set_selected(selected);
+        if matches!(role, Role::RadioButton | Role::CheckBox) {
+            node.set_toggled(Toggled::from(selected));
+        }
+    }
+    if disabled {
+        node.set_disabled();
+    } else {
+        node.add_action(Action::Focus);
+        node.add_action(Action::Click);
+    }
+    node
+}
+
+/// A row inside a scroller answers ScrollIntoView as well as focus and activation.
+fn scrollable_node(mut node: Node) -> Node {
+    node.add_action(Action::ScrollIntoView);
+    node
+}
+
+/// Compose the painted frame into the immutable tree the platform thread reads.
+/// A blocked frame belongs to an open dialog: its nodes stay readable, but every
+/// control the dialog owns loses its actions and route, and focus reports the root.
+fn build_tree(
+    mut frame: Frame,
+    blocked: bool,
+    title: &str,
+    bounds: Rect,
+) -> (TreeUpdate, HashMap<NodeId, Invoke>) {
+    for (id, node) in &mut frame.nodes {
+        if let Some(children) = frame.children.remove(id) {
+            node.set_children(children);
+        }
+        if blocked && frame.routes.contains_key(id) {
+            node.set_disabled();
+            node.remove_action(Action::Focus);
+            node.remove_action(Action::Click);
+            node.remove_action(Action::SetValue);
+            node.remove_action(Action::ScrollIntoView);
+        }
+    }
+    let mut root = Node::new(Role::Window);
+    root.set_label(title.to_owned());
+    root.set_bounds(bounds);
+    root.set_children(frame.children.remove(&ROOT).unwrap_or_default());
+    frame.nodes.push((ROOT, root));
+    let mut tree = TreeInfo::new(ROOT);
+    tree.toolkit_name = Some("GPUI".into());
+    let update = TreeUpdate {
+        nodes: frame.nodes,
+        tree: Some(tree),
+        tree_id: TreeId::ROOT,
+        focus: if blocked {
+            ROOT
+        } else {
+            frame.focus.unwrap_or(ROOT)
+        },
+    };
+    let routes = if blocked {
+        HashMap::new()
+    } else {
+        frame.routes
+    };
+    (update, routes)
 }
 
 fn node_id(parent: NodeId, id: &str) -> NodeId {
@@ -830,6 +856,147 @@ mod tests {
 
     fn band(top: f32, height: f32) -> Bounds<Pixels> {
         Bounds::new(Point::new(px(0.), px(top)), Size::new(px(200.), px(height)))
+    }
+
+    const ROW: NodeId = NodeId(11);
+    const LABEL: NodeId = NodeId(12);
+
+    fn window_rect() -> Rect {
+        Rect::new(0., 0., 800., 600.)
+    }
+
+    fn published(update: &TreeUpdate, id: NodeId) -> &Node {
+        &update
+            .nodes
+            .iter()
+            .find(|(candidate, _)| *candidate == id)
+            .expect("node is published")
+            .1
+    }
+
+    /// One painted pass: a scrollable, editable row and a read-only label under the root.
+    fn painted_frame(focus: Option<NodeId>) -> Frame {
+        let mut row = scrollable_node(button_node(Role::Button, "Play".into(), false, None));
+        row.add_action(Action::SetValue);
+        let mut label = Node::new(Role::Label);
+        label.set_value("1.20.1");
+        Frame {
+            nodes: vec![(ROW, row), (LABEL, label)],
+            parents: Vec::new(),
+            children: HashMap::from([(ROOT, vec![ROW, LABEL])]),
+            focus,
+            routes: HashMap::from([(
+                ROW,
+                Rc::new(|_: ActionRequest, _: &mut Window, _: &mut App| {}) as Invoke,
+            )]),
+        }
+    }
+
+    #[test]
+    fn an_unblocked_frame_reports_the_focused_row_and_keeps_its_route() {
+        let (update, routes) = build_tree(painted_frame(Some(ROW)), false, "Carbon", window_rect());
+
+        assert_eq!(update.focus, ROW);
+        assert!(routes.contains_key(&ROW));
+        assert_eq!(update.tree_id, TreeId::ROOT);
+        assert_eq!(
+            update.nodes.iter().filter(|(id, _)| *id == ROOT).count(),
+            1,
+            "a frame publishes exactly one window root"
+        );
+        let row = published(&update, ROW);
+        assert!(!row.is_disabled());
+        assert!(row.supports_action(Action::Focus));
+        assert!(row.supports_action(Action::Click));
+        assert!(row.supports_action(Action::ScrollIntoView));
+        let root = published(&update, ROOT);
+        assert_eq!(root.role(), Role::Window);
+        assert_eq!(root.label(), Some("Carbon"));
+        assert_eq!(root.children(), [ROW, LABEL].as_slice());
+    }
+
+    #[test]
+    fn a_blocked_frame_filters_actions_and_moves_focus_to_the_root() {
+        let (update, routes) = build_tree(painted_frame(Some(ROW)), true, "Carbon", window_rect());
+
+        assert!(
+            routes.is_empty(),
+            "a blocked frame leaves no route to invoke"
+        );
+        assert_eq!(update.focus, ROOT);
+        let row = published(&update, ROW);
+        assert!(row.is_disabled());
+        for action in [
+            Action::Focus,
+            Action::Click,
+            Action::SetValue,
+            Action::ScrollIntoView,
+        ] {
+            assert!(
+                !row.supports_action(action),
+                "blocked row still exposes {action:?}"
+            );
+        }
+        // The owning dialog's own content stays readable.
+        let label = published(&update, LABEL);
+        assert_eq!(label.value(), Some("1.20.1"));
+        assert!(!label.is_disabled());
+        assert_eq!(published(&update, ROOT).children(), [ROW, LABEL].as_slice());
+    }
+
+    #[test]
+    fn a_blocked_frame_suppresses_only_nodes_it_routed() {
+        let mut frame = painted_frame(Some(ROW));
+        frame.routes.clear();
+        let (update, routes) = build_tree(frame, true, "Carbon", window_rect());
+
+        assert!(routes.is_empty());
+        assert_eq!(update.focus, ROOT);
+        let row = published(&update, ROW);
+        assert!(!row.is_disabled());
+        assert!(row.supports_action(Action::Focus));
+    }
+
+    #[test]
+    fn an_empty_frame_has_only_the_root_and_root_focus() {
+        let (update, routes) = build_tree(Frame::default(), false, "Carbon", window_rect());
+
+        assert_eq!(update.focus, ROOT);
+        assert!(routes.is_empty());
+        assert_eq!(update.nodes.len(), 1);
+        assert!(published(&update, ROOT).children().is_empty());
+    }
+
+    #[test]
+    fn a_scrolled_row_accepts_scroll_into_view() {
+        let plain = button_node(Role::Button, "Play".into(), false, None);
+        assert!(!plain.supports_action(Action::ScrollIntoView));
+
+        let row = scrollable_node(plain);
+        assert!(row.supports_action(Action::ScrollIntoView));
+        // Scrolling is additive: focus and activation survive.
+        assert!(row.supports_action(Action::Focus));
+        assert!(row.supports_action(Action::Click));
+    }
+
+    #[test]
+    fn a_disabled_button_exposes_neither_focus_nor_activation() {
+        let node = button_node(Role::Button, "Save".into(), true, None);
+
+        assert!(node.is_disabled());
+        assert_eq!(node.label(), Some("Save"));
+        assert!(!node.supports_action(Action::Focus));
+        assert!(!node.supports_action(Action::Click));
+    }
+
+    #[test]
+    fn a_selected_row_reports_selection_while_a_checkbox_toggles() {
+        let row = button_node(Role::ListItem, "Instance 099".into(), false, Some(true));
+        assert_eq!(row.is_selected(), Some(true));
+        assert_eq!(row.toggled(), None, "a list row is selected, not toggled");
+
+        let checkbox = button_node(Role::CheckBox, "Remember me".into(), false, Some(false));
+        assert_eq!(checkbox.toggled(), Some(Toggled::False));
     }
 
     #[test]

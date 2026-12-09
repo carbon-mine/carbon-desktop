@@ -17,7 +17,7 @@ use windows_sys::{
     Win32::{
         Foundation::{
             CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA,
-            HWND, INVALID_HANDLE_VALUE, LPARAM,
+            HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
         },
         Security::{
             AddAccessAllowedAce, GetLengthSid, InitializeAcl, InitializeSecurityDescriptor,
@@ -27,11 +27,15 @@ use windows_sys::{
         System::{
             JobObjects::*,
             SystemServices::JOB_OBJECT_QUERY,
-            Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+            Threading::{
+                OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE,
+            },
             IO::{CreateIoCompletionPort, GetQueuedCompletionStatus},
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+            EnumWindows, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+            WM_CLOSE,
         },
     },
 };
@@ -250,37 +254,140 @@ fn member_pids(job: &Handle) -> io::Result<Vec<u32>> {
     }
 }
 
+/// What the OS could establish about a window owner's membership in this run's
+/// exact job. Only `Member` authorizes a close request; `Unknown` fails closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Membership {
+    Member,
+    NotMember,
+    Unknown,
+}
+
+impl Membership {
+    /// The answer a successful direct query gives. It is definitive, so it is
+    /// never overridden by the job's PID list.
+    fn direct(member: bool) -> Self {
+        if member {
+            Self::Member
+        } else {
+            Self::NotMember
+        }
+    }
+}
+
+/// One member PID authorized for an enumeration pass. An open process handle
+/// pins the PID, so the kernel cannot recycle it before the last post.
+struct Authorized {
+    pid: u32,
+    pin: Option<Handle>,
+}
+
+/// Opens the target process with the first access combination the sandbox
+/// permits. `PROCESS_SYNCHRONIZE` alone still pins the process object and
+/// permits the signaled check; the query right is only needed for the direct
+/// membership answer.
+fn pin_process(pid: u32) -> Option<Handle> {
+    for access in [
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+        PROCESS_SYNCHRONIZE,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    ] {
+        let process = unsafe { OpenProcess(access, 0, pid) };
+        if !process.is_null() {
+            return Some(Handle(process, None));
+        }
+    }
+    None
+}
+
+/// The direct process-handle answer. `None` means the query itself failed, not
+/// that the process is a non-member.
+fn direct_membership(job: &Handle, process: &Handle, pid: u32) -> Option<bool> {
+    #[cfg(test)]
+    if let Some(injected) = injection(pid) {
+        return injected.answer();
+    }
+    #[cfg(not(test))]
+    let _ = pid;
+    let mut member = 0;
+    (unsafe { IsProcessInJob(process.0, job.0, &mut member) } != 0).then_some(member != 0)
+}
+
+/// Classifies a window owner against this run's exact job. A definitive
+/// `member == 0` is never overridden; only an unavailable answer falls back to
+/// the job's own list, which is the documented AppContainer access path.
+fn classify(job: &Handle, process: &Handle, pid: u32) -> Membership {
+    if let Some(member) = direct_membership(job, process, pid) {
+        return Membership::direct(member);
+    }
+    // An exiting process needs no close request; asking a recycled PID instead
+    // would be worse than skipping this one.
+    if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0 {
+        return Membership::NotMember;
+    }
+    // A transient query failure gets one retry before the list is trusted.
+    if let Some(member) = direct_membership(job, process, pid) {
+        return Membership::direct(member);
+    }
+    classify_by_list(job, pid)
+}
+
+/// The job's own PID list, read fresh. Absence is not proof of non-membership,
+/// so a missing entry stays `Unknown` and never authorizes a post.
+fn classify_by_list(job: &Handle, pid: u32) -> Membership {
+    match member_pids(job) {
+        Ok(pids) if pids.contains(&pid) => Membership::Member,
+        _ => Membership::Unknown,
+    }
+}
+
 struct CloseTargets<'a> {
-    job: &'a Handle,
-    pids: &'a [u32],
+    authorized: &'a [Authorized],
     posted: usize,
 }
 
-/// Confirms that the process that owns a matched window is still the member the
-/// job reported, so a recycled PID cannot redirect the close request. A
-/// sandboxed member may refuse a query handle from this desktop; that is not
-/// evidence of a different process, so the request falls back to a fresh job
-/// membership query taken immediately before the post.
-fn still_member(job: &Handle, pid: u32) -> bool {
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return member_pids(job).is_ok_and(|pids| pids.contains(&pid));
+impl CloseTargets<'_> {
+    /// The pin state recorded for an authorized PID. A PID outside the map is
+    /// never posted to, even if its window is visible.
+    fn authorization(&self, pid: u32) -> Option<bool> {
+        self.authorized
+            .iter()
+            .find(|target| target.pid == pid)
+            .map(|target| target.pin.is_some())
     }
-    let process = Handle(process, None);
-    let mut member = 0;
-    unsafe { IsProcessInJob(process.0, job.0, &mut member) != 0 && member != 0 }
+}
+
+/// The final owner recheck and the post it authorizes. The window must still be
+/// owned by the authorized PID, and the post happens immediately when it is.
+fn post_close(window: HWND, pid: u32, _pinned: bool) -> bool {
+    let mut owner = 0u32;
+    unsafe { GetWindowThreadProcessId(window, &mut owner) };
+    if owner != pid {
+        return false;
+    }
+    #[cfg(test)]
+    record_post(pid, window as usize, _pinned);
+    (unsafe { PostMessageW(window, WM_CLOSE, 0, 0) }) != 0
 }
 
 unsafe extern "system" fn close_owned_window(window: HWND, parameter: LPARAM) -> BOOL {
     let targets = &mut *(parameter as *mut CloseTargets<'_>);
     let mut pid = 0u32;
     GetWindowThreadProcessId(window, &mut pid);
-    if pid != 0
-        && targets.pids.contains(&pid)
-        && IsWindowVisible(window) != 0
-        && still_member(targets.job, pid)
-        && PostMessageW(window, WM_CLOSE, 0, 0) != 0
-    {
+    if pid == 0 {
+        return 1;
+    }
+    let Some(pinned) = targets.authorization(pid) else {
+        return 1;
+    };
+    if IsWindowVisible(window) == 0 || IsWindow(window) == 0 {
+        return 1;
+    }
+    #[cfg(test)]
+    if let Some((root, round)) = take_churn(pid) {
+        churn_before_post(&root, round);
+    }
+    if post_close(window, pid, pinned) {
         targets.posted += 1;
     }
     1
@@ -295,9 +402,25 @@ pub(super) fn request_close(job: &Handle) -> io::Result<usize> {
     if pids.is_empty() {
         return Ok(0);
     }
+    // Authorize and pin every member before enumeration. The open handles keep
+    // each PID from being recycled until the last post, and this map is the
+    // only set the callback may post to.
+    let authorized: Vec<Authorized> = pids
+        .into_iter()
+        .filter_map(|pid| {
+            let pin = pin_process(pid);
+            let membership = match &pin {
+                Some(process) => classify(job, process, pid),
+                None => classify_by_list(job, pid),
+            };
+            (membership == Membership::Member).then_some(Authorized { pid, pin })
+        })
+        .collect();
+    if authorized.is_empty() {
+        return Ok(0);
+    }
     let mut targets = CloseTargets {
-        job,
-        pids: &pids,
+        authorized: &authorized,
         posted: 0,
     };
     let parameter = (&mut targets as *mut CloseTargets<'_>) as LPARAM;
@@ -311,8 +434,6 @@ pub(super) fn request_close(job: &Handle) -> io::Result<usize> {
     Ok(targets.posted)
 }
 
-/// True when no process from this run can still be running: either the named
-/// job no longer exists or it exists with no active members.
 /// Whether this run's own job currently reports no active members. Called only
 /// while the owning guard still holds the boundary handle.
 pub(super) fn is_empty(job: &Handle) -> io::Result<bool> {
@@ -357,6 +478,112 @@ pub(super) fn terminate(job: &Handle) -> io::Result<()> {
 pub(super) fn stop_and_drain(job: &Handle) -> io::Result<()> {
     terminate(job)?;
     wait_empty(job, DRAIN_TIMEOUT)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Injected {
+    /// The direct query fails, as it does when the sandbox refuses access.
+    Fail,
+    /// The direct query succeeds with this definitive answer.
+    Answer(bool),
+}
+
+#[cfg(test)]
+impl Injected {
+    fn answer(self) -> Option<bool> {
+        match self {
+            Self::Fail => None,
+            Self::Answer(member) => Some(member),
+        }
+    }
+}
+
+#[cfg(test)]
+static INJECTIONS: std::sync::Mutex<Vec<(u32, Injected)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn injection(pid: u32) -> Option<Injected> {
+    INJECTIONS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| *id == pid)
+        .map(|(_, injected)| *injected)
+}
+
+/// Removes an injected direct-query answer when the test ends.
+#[cfg(test)]
+struct Injection(u32);
+
+#[cfg(test)]
+impl Drop for Injection {
+    fn drop(&mut self) {
+        INJECTIONS.lock().unwrap().retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(test)]
+fn inject(pid: u32, injected: Injected) -> Injection {
+    INJECTIONS.lock().unwrap().push((pid, injected));
+    Injection(pid)
+}
+
+/// The test-only destroy hook: the fixture owning the PID is asked to destroy
+/// its current window before the post path continues.
+#[cfg(test)]
+static CHURN: std::sync::Mutex<Option<(u32, std::path::PathBuf, u32)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct Churn;
+
+#[cfg(test)]
+impl Drop for Churn {
+    fn drop(&mut self) {
+        *CHURN.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+fn arm_churn(pid: u32, root: &Path, round: u32) -> Churn {
+    *CHURN.lock().unwrap() = Some((pid, root.to_path_buf(), round));
+    Churn
+}
+
+#[cfg(test)]
+fn take_churn(pid: u32) -> Option<(std::path::PathBuf, u32)> {
+    let mut churn = CHURN.lock().unwrap();
+    if !churn.as_ref().is_some_and(|(target, _, _)| *target == pid) {
+        return None;
+    }
+    churn.take().map(|(_, root, round)| (root, round))
+}
+
+#[cfg(test)]
+fn churn_before_post(root: &Path, round: u32) {
+    std::fs::write(root.join(format!("churn-{round}")), []).unwrap();
+    wait_for(&root.join(format!("destroyed-{round}")));
+}
+
+/// Records each authorized post so a test can assert the pin and the owner.
+#[cfg(test)]
+static POSTS: std::sync::Mutex<Vec<(u32, usize, bool)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_post(pid: u32, window: usize, pinned: bool) {
+    POSTS.lock().unwrap().push((pid, window, pinned));
+}
+
+#[cfg(test)]
+fn observed_posts(pid: u32) -> Vec<(usize, bool)> {
+    POSTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(posted, _, _)| *posted == pid)
+        .map(|(_, window, pinned)| (*window, *pinned))
+        .collect()
 }
 
 #[cfg(test)]
@@ -419,18 +646,21 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// The class and title shared by the fixture windows in this process.
 #[cfg(test)]
-fn window_fixture(root: &Path, stubborn: bool) -> io::Result<()> {
+struct WindowClass {
+    class: Vec<u16>,
+    title: Vec<u16>,
+    instance: windows_sys::Win32::Foundation::HINSTANCE,
+}
+
+#[cfg(test)]
+fn window_class() -> io::Result<WindowClass> {
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::Ordering;
     use windows_sys::Win32::{
         System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage, MSG,
-            WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
-        },
+        UI::WindowsAndMessaging::{RegisterClassW, WNDCLASSW},
     };
-    IGNORE_CLOSE.store(stubborn, Ordering::Relaxed);
     let class: Vec<u16> = std::ffi::OsStr::new("CarbonJobClosableFixture")
         .encode_wide()
         .chain([0])
@@ -449,11 +679,23 @@ fn window_fixture(root: &Path, stubborn: bool) -> io::Result<()> {
     if unsafe { RegisterClassW(&registration) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(WindowClass {
+        class,
+        title,
+        instance,
+    })
+}
+
+#[cfg(test)]
+fn create_window(class: &WindowClass) -> io::Result<HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
     let window = unsafe {
         CreateWindowExW(
             0,
-            class.as_ptr(),
-            title.as_ptr(),
+            class.class.as_ptr(),
+            class.title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             0,
             0,
@@ -461,13 +703,25 @@ fn window_fixture(root: &Path, stubborn: bool) -> io::Result<()> {
             200,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            instance,
+            class.instance,
             std::ptr::null(),
         )
     };
     if window.is_null() {
         return Err(io::Error::last_os_error());
     }
+    Ok(window)
+}
+
+#[cfg(test)]
+fn window_fixture(root: &Path, stubborn: bool) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    };
+    IGNORE_CLOSE.store(stubborn, Ordering::Relaxed);
+    let class = window_class()?;
+    create_window(&class)?;
     std::fs::write(root.join("ready"), [])?;
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
@@ -477,6 +731,48 @@ fn window_fixture(root: &Path, stubborn: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A window fixture that can be asked to destroy its current window between the
+/// authorization and the post, then create a fresh one for the next pass.
+#[cfg(test)]
+fn churn_fixture(root: &Path) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, DispatchMessageW, IsWindow, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        WM_QUIT,
+    };
+    IGNORE_CLOSE.store(false, Ordering::Relaxed);
+    let class = window_class()?;
+    let mut round = 0u32;
+    'rounds: loop {
+        let window = create_window(&class)?;
+        std::fs::write(root.join(format!("ready-{round}")), [])?;
+        loop {
+            if root.join(format!("churn-{round}")).is_file() {
+                unsafe { DestroyWindow(window) };
+                std::fs::write(root.join(format!("destroyed-{round}")), [])?;
+                wait_for(&root.join(format!("resume-{round}")));
+                round += 1;
+                continue 'rounds;
+            }
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0
+            {
+                if message.message != WM_QUIT {
+                    unsafe {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
+            if unsafe { IsWindow(window) } == 0 {
+                // The close request destroyed the window, so the run is over.
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// Creates a named job that owns one live benign child for reservation tests.
@@ -498,7 +794,6 @@ pub(super) fn test_boundary(run: Uuid, root: &Path) -> io::Result<Arc<Handle>> {
 mod tests {
     use super::*;
     use std::{env, fs, os::windows::io::AsRawHandle};
-    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
 
     #[test]
     fn process_tree_fixture() {
@@ -518,6 +813,12 @@ mod tests {
             }
             role @ ("windowed" | "windowed-stubborn") => {
                 if let Err(error) = window_fixture(root, role == "windowed-stubborn") {
+                    fs::write(root.join("no-window"), format!("{:?}", error.kind())).unwrap();
+                    std::process::exit(NO_WINDOW);
+                }
+            }
+            "windowed-churn" => {
+                if let Err(error) = churn_fixture(root) {
                     fs::write(root.join("no-window"), format!("{:?}", error.kind())).unwrap();
                     std::process::exit(NO_WINDOW);
                 }
@@ -556,12 +857,23 @@ mod tests {
         root: &Path,
         stubborn: bool,
     ) -> Option<(Arc<Handle>, std::process::Child)> {
-        let job = create(2, run).unwrap();
         let role = if stubborn {
             "windowed-stubborn"
         } else {
             "windowed"
         };
+        window_boundary_role(run, root, role, "ready")
+    }
+
+    /// Admits one fixture process that reports readiness through `ready` to a
+    /// fresh job.
+    fn window_boundary_role(
+        run: Uuid,
+        root: &Path,
+        role: &str,
+        ready: &str,
+    ) -> Option<(Arc<Handle>, std::process::Child)> {
+        let job = create(2, run).unwrap();
         let mut child = fixture(root, role).spawn().unwrap();
         if let Err(error) = unsafe { win(AssignProcessToJobObject(job.0, child.as_raw_handle())) } {
             child.kill().ok();
@@ -570,7 +882,7 @@ mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if root.join("ready").is_file() {
+            if root.join(ready).is_file() {
                 return Some((job, child));
             }
             if root.join("no-window").is_file() {
@@ -700,6 +1012,134 @@ mod tests {
         let run = Uuid::new_v4();
         let job = create(1, run).unwrap();
         assert_eq!(request_close(&job).unwrap(), 0);
+    }
+
+    /// Q2: the finding itself. A live member whose direct membership query is
+    /// unavailable must still be closed through the job's own PID list.
+    #[test]
+    fn an_unavailable_membership_query_falls_back_to_the_job_list() {
+        let root = tempfile::tempdir().unwrap();
+        let run = Uuid::new_v4();
+        let Some((job, mut child)) = window_boundary(run, root.path(), false) else {
+            return;
+        };
+        let pid = child.id();
+        let _injection = inject(pid, Injected::Fail);
+        let process = pin_process(pid).expect("a same-user fixture must be pinnable");
+        assert_eq!(classify(&job, &process, pid), Membership::Member);
+        drop(process);
+        // The direct query is unavailable, so the fresh job list authorizes the
+        // one post that the finding used to skip.
+        assert_eq!(request_close(&job).unwrap(), 1);
+        wait_empty(&job, DRAIN_TIMEOUT).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        let posts = observed_posts(pid);
+        assert_eq!(posts.len(), 1);
+        assert!(
+            posts.iter().all(|(_, pinned)| *pinned),
+            "the post must happen while the PID is pinned"
+        );
+    }
+
+    /// Q3: a definitive `member == 0` must win over the job list, otherwise a
+    /// recycled PID could be re-authorized.
+    #[test]
+    fn a_definitive_non_member_is_not_reauthorized_by_the_job_list() {
+        let root = tempfile::tempdir().unwrap();
+        let run = Uuid::new_v4();
+        let Some((job, mut child)) = window_boundary(run, root.path(), false) else {
+            return;
+        };
+        let pid = child.id();
+        // The fixture is a job member, so a list fallback would say `Member`.
+        let _injection = inject(pid, Injected::Answer(false));
+        let process = pin_process(pid).expect("a same-user fixture must be pinnable");
+        assert_eq!(classify(&job, &process, pid), Membership::NotMember);
+        drop(process);
+        assert_eq!(request_close(&job).unwrap(), 0);
+        assert!(observed_posts(pid).is_empty());
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "an unrelated window must stay open"
+        );
+        terminate(&job).unwrap();
+        wait_empty(&job, DRAIN_TIMEOUT).unwrap();
+        child.wait().ok();
+    }
+
+    /// Q5: the open pin keeps the kernel from recycling the PID until the post.
+    #[test]
+    fn a_pinned_pid_cannot_be_recycled_before_the_post() {
+        let root = tempfile::tempdir().unwrap();
+        let job = create(2, Uuid::new_v4()).unwrap();
+        let mut member = fixture(root.path(), "child").spawn().unwrap();
+        if let Err(error) = unsafe { win(AssignProcessToJobObject(job.0, member.as_raw_handle())) }
+        {
+            member.kill().ok();
+            member.wait().ok();
+            panic!("Could not admit the fixture: {error}");
+        }
+        wait_for(&root.path().join("ready"));
+        let pid = member.id();
+        let pin = pin_process(pid).expect("a same-user fixture must be pinnable");
+        member.kill().unwrap();
+        member.wait().unwrap();
+        for _ in 0..24 {
+            let mut other = fixture(root.path(), "child").spawn().unwrap();
+            let other_pid = other.id();
+            other.kill().ok();
+            other.wait().ok();
+            assert_ne!(other_pid, pid, "a pinned PID was recycled");
+        }
+        drop(pin);
+        wait_empty(&job, DRAIN_TIMEOUT).unwrap();
+        // The released PID is not authorized by the now-empty job, so a
+        // recycled process cannot receive a close request.
+        assert_eq!(request_close(&job).unwrap(), 0);
+    }
+
+    /// Q6: a window destroyed between the checks produces a clean skip, and an
+    /// unrelated window never receives the close request across the churn.
+    #[test]
+    fn a_window_destroyed_before_the_post_is_not_misdirected() {
+        let sentinel_root = tempfile::tempdir().unwrap();
+        let mut sentinel = fixture(sentinel_root.path(), "windowed").spawn().unwrap();
+        wait_for(&sentinel_root.path().join("ready"));
+        let root = tempfile::tempdir().unwrap();
+        let run = Uuid::new_v4();
+        let Some((job, mut child)) =
+            window_boundary_role(run, root.path(), "windowed-churn", "ready-0")
+        else {
+            sentinel.kill().ok();
+            sentinel.wait().ok();
+            return;
+        };
+        let pid = child.id();
+        // Round 0: the authorized window disappears before the post.
+        {
+            let _hook = arm_churn(pid, root.path(), 0);
+            assert_eq!(request_close(&job).unwrap(), 0);
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the fixture should wait for the next window"
+        );
+        assert!(observed_posts(pid).is_empty());
+        fs::write(root.path().join("resume-0"), []).unwrap();
+        wait_for(&root.path().join("ready-1"));
+        // Round 1: a fresh window, possibly with the reused HWND value, is the
+        // only one that receives the request.
+        assert_eq!(request_close(&job).unwrap(), 1);
+        wait_empty(&job, DRAIN_TIMEOUT).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        assert_eq!(observed_posts(pid).len(), 1);
+        assert!(observed_posts(sentinel.id()).is_empty());
+        assert!(
+            sentinel.try_wait().unwrap().is_none(),
+            "an unrelated window must stay open"
+        );
+        sentinel.kill().ok();
+        sentinel.wait().ok();
     }
 
     #[test]

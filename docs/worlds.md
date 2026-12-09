@@ -9,7 +9,7 @@ service exists.
 Two layers are deliberately separate:
 
 - a **read-only projection** of worlds that already ships in the profiles crate,
-  plus the media inventory specified here but not yet implemented;
+  plus the implemented metadata-only media inventory;
 - a **transactional world-operation service** that does not exist yet and is
   specified here for Slices 1–3, with the browser UI queued behind `CDESK-60`
   and `CDESK-114`/`115` as Slice 5.
@@ -22,6 +22,10 @@ profile, target, storage and pack anchors cited there still resolve at
 UI line is cited here. Every code anchor in this document is the re-verified
 one. `crates/profiles/src/world_ops.rs` is absent at `16d802c0`; the name is
 used here as the planned owner of the mutation service, not as existing code.
+`CDESK-47` is specified by [World backup and restore](world-backups.md) and
+[Per-instance run lease and backup publication](world-backup-lease.md). Those
+documents use their own `0ad4b79` code-anchor baseline; this document keeps
+`16d802c0` and links to them by section, not line.
 
 ## Scope
 
@@ -61,7 +65,7 @@ used here as the planned owner of the mutation service, not as existing code.
 | --- | --- | --- | --- |
 | World projection | `carbon_profiles::world_library` (`crates/profiles/src/library.rs:196`) over `crate::targets::world_snapshot` (`crates/profiles/src/targets.rs:464`) | None. Reads only. | `docs/profiles.md` "Library mode and world projection" (`docs/profiles.md:54`) |
 | Instance target inventory | `crate::targets::inventory` (`crates/profiles/src/targets.rs:99`) and `inspect` (`crates/profiles/src/targets.rs:163`) | None. Bounded scan. | Existing target chooser, `docs/instance-launch-targets.md` |
-| Media inventory | None at `16d802c0` | None | Absent: no `screenshots` reference exists in `crates/` |
+| Media inventory | `carbon_profiles::screenshot_inventory` (`crates/profiles/src/media.rs`) | None. Reads entry metadata only. | Implemented passive listing; see [Screenshot entries](#screenshot-entries) |
 | World operations | None at `16d802c0`; planned `world_ops` module | Stage and publish under a journal | This document |
 | Reveal in file manager | `carbon_profiles::open_game_folder` (`crates/profiles/src/folder.rs:18`) | Spawns the OS file manager; creates the game directory if absent | Existing **Open folder** action |
 | Labels, folders, selections | `targets-<id>.json`, `personal/folders.json` | App-owned metadata only | `docs/instance-launch-targets.md`, `docs/library-folders.md` |
@@ -121,13 +125,14 @@ join behaviour.
 
 ### Screenshot entries
 
-Media is new in this slice and has no code at `16d802c0`. The contract is
-metadata-only and deliberately narrow:
+Media is implemented by `screenshot_inventory` (`crates/profiles/src/media.rs`).
+The contract is metadata-only and deliberately narrow:
 
 | Field | Meaning |
 | --- | --- |
 | `instance` | The backing profile UUID |
 | `file` | The exact direct child file name under `game/screenshots` |
+| `display` | The presentation label: `file` with control, bidirectional and separator characters removed; a stable `Screenshot` label when nothing else remains |
 | `bytes` | File length from `symlink_metadata` |
 | `modified_ms` | Last modification time when the filesystem supplies it |
 | `kind` | `MediaKind::Screenshot` |
@@ -135,17 +140,35 @@ metadata-only and deliberately narrow:
 - Only direct ordinary files with a case-insensitive `png` extension are listed,
   because that is what the game writes. Other ordinary entries are ignored
   without an error. Links, reparse points and special files produce a reported
-  scan issue and are skipped, never followed.
+  scan issue and are skipped, never followed. Child lookup or stat failures and
+  enumeration denial also make the scan incomplete rather than complete or a hard
+  error.
+- An otherwise eligible direct ordinary PNG whose name cannot be represented as
+  Unicode cannot be addressed by the DTO. The scan reports an incomplete issue
+  instead of silently omitting it; the file is neither renamed nor read.
 - The filename is not validated as a display label. It reaches the UI as data,
   never as a path, and any control or bidirectional formatting characters are
-  stripped for display only; the underlying name is preserved so the entry stays
-  addressable.
+  stripped for display only; the underlying `file` is preserved so the entry
+  stays addressable. The UI renders `display`, not the raw name.
 - No image is decoded and no thumbnail cache is written in this slice. Pixel
   dimensions, capture date and in-game coordinates are not claimed because
   reading them would require decoding or parsing the PNG.
 - The media DTO carries no absolute path, no instance root and no account or
   server identifier. A reveal or copy-out request names the instance and file,
   and the service resolves the path itself.
+
+Path resolution is deliberately stricter than the leaf scan. `instances-v1`, the
+instance directory and `game` must each be an ordinary directory. A missing
+component is an empty complete list, the same as an absent `screenshots` folder.
+An existing parent component whose stat/type check fails or shows it is linked,
+a reparse point or otherwise not an ordinary directory is refused as an error,
+because the result cannot be attributed to the requested instance. By contrast,
+when game metadata is accessible but checking the `screenshots` child or its
+entries fails with a stat/type failure, ambiguous permission or child
+lookup/enumeration denial, the scan reports an incomplete list: entries that did
+pass are reported and nothing is followed. The implementation uses the existing
+`storage::ordinary_directory` distinction between absent and not-ordinary; it
+does not introduce a second parent-chain resolver.
 
 ### Bounds
 
@@ -156,12 +179,12 @@ complete.
 | Limit | Value | Status |
 | --- | --- | --- |
 | Save directory entries per instance | 4,096 (`MAX_WORLD_ENTRIES`, `crates/profiles/src/targets.rs:15`) | Existing |
-| Screenshot entries per instance | 4,096 | Proposed |
+| Screenshot entries per instance | 4,096 (`MAX_SCREENSHOT_ENTRIES`, `crates/profiles/src/media.rs`) | Implemented |
 | Entries in one world transfer or archive | 4,096 | Proposed; matches the save-entry bound |
 | Bytes in one world file | 1 GiB | Proposed |
 | Total bytes in one world transfer | 8 GiB | Proposed |
-| Total bytes of one screenshot | 64 MiB | Proposed |
-| Total screenshot bytes per instance | 2 GiB | Proposed |
+| Total bytes of one screenshot | 64 MiB (`MAX_SCREENSHOT_BYTES`, `crates/profiles/src/media.rs`) | Implemented |
+| Total screenshot bytes per instance | 2 GiB (`MAX_SCREENSHOT_TOTAL_BYTES`, `crates/profiles/src/media.rs`) | Implemented |
 | Archive bytes on disk | 8 GiB | Proposed |
 | Expanded archive bytes | 16 GiB | Proposed |
 
@@ -173,9 +196,10 @@ Changing one is a contract change and needs its own review.
 ### Ordering and presentation
 
 Worlds sort by case-insensitive display name, then instance name, then `WorldId`
-(`crates/profiles/src/library.rs:247-253`). Media sorts by file name. Both lists
-are stable across refresh. A scan issue is shown once per instance and does not
-hide the entries that did pass the checks.
+(`crates/profiles/src/library.rs:247-253`). Media sorts by the raw `file` name;
+the UI renders `display` while `file` remains the addressable identity. Both
+lists are stable across refresh. A scan issue is shown once per instance and
+does not hide the entries that did pass the checks.
 
 ## Operations
 
@@ -409,20 +433,24 @@ actually enters it.
 | No write into a live save | All staging is under the destination instance root outside `game/saves`; publish is a rename |
 | Path containment | Every archive entry is rejected before writing if it is absolute, drive-qualified, UNC, contains `..`, is a device name, or collides case-insensitively |
 | Bounds are refusals | Entry, per-file, total and expansion limits are checked before and during the write; over-limit never truncates |
-| Running or leased instance | Transfer refuses when the source or destination instance is running or holds a lease; reuse the lease concept in `crates/vanilla/src/game/view.rs:213-236` and the exclusive preparation lock at `:387-399`, plus the per-instance run reservation in [Protected sample run reservation](session-reservation.md) |
+| Running or leased instance | Transfer refuses when the source or destination instance is running or holds the per-instance lease. Use the exclusive `instance.lock` in [Per-instance run lease and backup publication](world-backup-lease.md); `view.lock` (`crates/vanilla/src/game/view.rs:213-236`, `:387-399`) only protects content. A busy lock is `lease-blocked`; a `run.json` record whose membership and drain cannot be proven is `recovery-required`, not `lease-blocked`. The sample reservation is a pattern, not a production lease. |
 | Shared content untouched | `game-files-v1` is never written, deduped or deleted by a world operation; see the shared-object row in [Data retention contract](retention.md) |
 | Folder and label integrity | No transfer writes `folders.json` or `targets-<id>.json`; folder membership and preferences survive copy, rename and replace |
 | Redaction | Receipts, errors, progress and accessibility text name instances, directories and counts only |
 | Conservative recovery | Only journal-recorded stage and quarantine names are removable; unrecognized data is preserved and reported |
 
-Concurrency: a transfer holds the shared profile lock while planning, journaling
-and publishing, and is serialized against profile and target writes
-(`crates/profiles/src/storage.rs:121`, `:350`). The same lock discipline already
-covers a multi-megabyte pack import, so a large copy blocking a library write is
-a known cost, not a new class of stall. If measurement shows the copy itself must
-run outside the lock, the publish step must revalidate the plan immediately
-before the rename; that change needs its own review because it widens the window
-between plan and publish.
+Concurrency: a transfer that touches one instance takes that `instance.lock`
+first, then the shared profile lock while planning, journaling and publishing,
+and is serialized against profile and target writes
+(`crates/profiles/src/storage.rs:121`, `:350`). A transfer between two instances
+takes both instance locks in ascending instance-UUID order before the profile
+lock and releases them in reverse; it never holds the higher UUID while waiting
+for the lower one. No path holds the profile lock while waiting for an instance
+lock. The same lock discipline already covers a multi-megabyte pack import, so a
+large copy blocking a library write is a known cost, not a new class of stall.
+If measurement shows the copy itself must run outside the lock, the publish step
+must revalidate the plan immediately before the rename; that change needs its own
+review because it widens the window between plan and publish.
 
 ## Separation from adjacent work
 

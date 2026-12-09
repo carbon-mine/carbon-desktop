@@ -33,6 +33,7 @@ pub(super) fn run(
     root: &Path,
     id: Uuid,
     major: u16,
+    scratch: Option<&Path>,
     smoke: bool,
     admitted: &mut dyn FnMut(Uuid),
 ) -> Result<SessionReport, SessionError> {
@@ -100,7 +101,7 @@ pub(super) fn run(
     }
     let witness = staged.join("readonly-witness");
     write_new(&witness, b"protected fixture").map_err(SessionError::Isolation)?;
-    reservation.record_admission().map_err(SessionError::Data)?;
+    admit_run(scratch, &reservation)?;
     let mut observation = sandbox::LaunchObservation {
         smoke,
         run: reservation.id(),
@@ -112,6 +113,7 @@ pub(super) fn run(
         &profile,
         &java.join("bin/java.exe"),
         &own,
+        scratch.unwrap_or(&own),
         &payload,
         &foreign,
         &witness,
@@ -180,6 +182,16 @@ pub(super) fn run(
         }
         (None, result) => result,
     }
+}
+
+/// Create this run's scratch before publishing its pending record. A scratch
+/// that cannot be created aborts with no record and no process.
+fn admit_run(scratch: Option<&Path>, reservation: &RunReservation) -> Result<(), SessionError> {
+    if let Some(scratch) = scratch {
+        fs::create_dir_all(scratch).map_err(SessionError::Isolation)?;
+        check_dir(scratch).map_err(SessionError::Isolation)?;
+    }
+    reservation.record_admission().map_err(SessionError::Data)
 }
 
 /// A lost owner's process boundary is identified by the job name derived from
@@ -335,13 +347,34 @@ mod tests {
     #[test]
     fn missing_runtime_refuses_before_creating_sample_state() {
         let root = tempfile::tempdir().unwrap();
+        // The run path initializes the cooperative lock for a library created
+        // before it existed, then refuses before any sample state is created.
         let error = crate::run(root.path(), Uuid::new_v4(), 25).unwrap_err();
         if crate::supported() {
             assert!(matches!(error, SessionError::RuntimeNotReady));
+            assert!(root
+                .path()
+                .join("personal")
+                .join("lifecycle.lock")
+                .is_file());
         } else {
             assert!(matches!(error, SessionError::Unsupported));
         }
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        assert!(!root.path().join("sample-sessions").exists());
+    }
+
+    #[test]
+    fn a_lifecycle_writer_refuses_a_run_before_creating_sample_state() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = carbon_lifecycle::try_exclusive(root.path()).unwrap();
+        let error = crate::run(root.path(), Uuid::new_v4(), 25).unwrap_err();
+        if crate::supported() {
+            assert!(matches!(error, SessionError::Busy));
+        } else {
+            assert!(matches!(error, SessionError::Unsupported));
+        }
+        assert!(!root.path().join("sample-sessions").exists());
+        drop(writer);
     }
 
     #[test]
@@ -365,6 +398,41 @@ mod tests {
     }
 
     #[test]
+    fn the_run_scratch_exists_before_the_pending_record_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let run_dir = root.path().join("run");
+        fs::create_dir(&run_dir).unwrap();
+        let reservation = RunReservation::acquire(
+            &run_dir,
+            open_regular(&run_dir.join("sample.lock"), true).unwrap(),
+        )
+        .unwrap();
+        let scratch = root.path().join("instance").join("scratch").join("first");
+
+        admit_run(Some(&scratch), &reservation).unwrap();
+
+        assert!(scratch.is_dir(), "the scratch exists at admission time");
+        assert!(run_dir.join("pending-run-v2").is_file());
+
+        // A scratch that cannot be created aborts before the record is written.
+        let refused_root = tempfile::tempdir().unwrap();
+        let refused_run = refused_root.path().join("run");
+        fs::create_dir(&refused_run).unwrap();
+        let refused = RunReservation::acquire(
+            &refused_run,
+            open_regular(&refused_run.join("sample.lock"), true).unwrap(),
+        )
+        .unwrap();
+        let blocker = refused_root.path().join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+
+        let error = admit_run(Some(&blocker.join("scratch")), &refused).unwrap_err();
+
+        assert!(matches!(error, SessionError::Isolation(_)));
+        assert!(!refused_run.join("pending-run-v2").exists());
+    }
+
+    #[test]
     #[ignore = "downloads a pinned JVM and briefly opens three isolated native windows"]
     fn native_windows_save_reopen_and_profile_separation() {
         let root = tempfile::tempdir().unwrap();
@@ -373,7 +441,10 @@ mod tests {
         let b = Uuid::new_v4();
         for (id, expected) in [(a, 1), (a, 2), (b, 1)] {
             let mut admitted = None;
-            let result = run(root.path(), id, 25, true, &mut |run| admitted = Some(run)).unwrap();
+            let result = run(root.path(), id, 25, None, true, &mut |run| {
+                admitted = Some(run)
+            })
+            .unwrap();
             assert_eq!(
                 admitted.and_then(|run| run.get_version()),
                 Some(uuid::Version::Random)
