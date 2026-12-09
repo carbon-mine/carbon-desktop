@@ -41,6 +41,11 @@ pub(crate) fn check_root(root: &Path) -> Result<bool, RuntimeError> {
         match fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.is_dir() && !is_link(&meta) => (),
             Ok(_) => return Err(RuntimeError::UnsafeStorage),
+            // Unix reports ENOTDIR where Windows reports a missing path when a
+            // regular file occupies an ancestor; neither can host a private root.
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+                return Err(RuntimeError::UnsafeStorage)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => root_exists = false,
             Err(e) => return Err(e.into()),
         }

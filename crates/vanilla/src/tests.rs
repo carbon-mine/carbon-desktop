@@ -193,6 +193,97 @@ fn missing_content_is_repaired_and_unexpected_files_are_preserved() {
 }
 
 #[test]
+fn preparation_kind_comes_from_the_pin_not_the_selected_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let profile = create(root, VanillaVersion::Release1_20_4);
+    let raw = document("1.20.4", "snapshot");
+    let pins = [entry("1.20.4", "snapshot", &raw)];
+    let online = prepare_with(root, profile, false, |_, p, _| response(&raw, &pins, p)).unwrap();
+    assert_eq!(online.release_type, "snapshot");
+    let cached = prepare_with(root, profile, true, |_, _, _| panic!("offline reopen")).unwrap();
+    assert_eq!(
+        (cached.release_type.as_str(), cached.origin),
+        ("snapshot", Origin::Cache)
+    );
+}
+
+#[test]
+fn all_five_versions_take_their_kind_from_metadata_online_and_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for version in VanillaVersion::ALL {
+        let profile = create(root, version);
+        let kind = if version == VanillaVersion::Snapshot24w14a {
+            "snapshot"
+        } else {
+            "release"
+        };
+        let raw = document(version.id(), kind);
+        let pins = [entry(version.id(), kind, &raw)];
+        let online =
+            prepare_with(root, profile, false, |_, p, _| response(&raw, &pins, p)).unwrap();
+        assert_eq!(
+            (online.version.as_str(), online.release_type.as_str()),
+            (version.id(), kind)
+        );
+        let cached = prepare_with(root, profile, true, |_, _, _| panic!("offline reopen")).unwrap();
+        assert_eq!(cached.release_type, kind, "{}", version.id());
+    }
+}
+
+#[test]
+fn cache_pin_kind_supports_snapshot_ids_outside_the_whitelist() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let profile = create(root, VanillaVersion::Release1_20_4);
+    let raw = document("26w99a", "snapshot");
+    let pin: Pin = serde_json::from_value(entry("26w99a", "snapshot", &raw)).unwrap();
+    let store = cache::Cache::open(root).unwrap();
+    store.publish(&pin, &raw).unwrap();
+    let pinned = store.pin_any("26w99a").unwrap().unwrap();
+    assert_eq!(
+        (pinned.id.as_str(), pinned.kind.as_str()),
+        ("26w99a", "snapshot")
+    );
+    let cached = store.read_any("26w99a", profile).unwrap().unwrap();
+    assert_eq!(
+        (cached.version.as_str(), cached.release_type.as_str()),
+        ("26w99a", "snapshot")
+    );
+}
+
+#[test]
+fn unsupported_pin_kind_is_refused_before_metadata_is_downloaded() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let profile = create(root, VanillaVersion::Release1_20_4);
+    let raw = document("1.20.4", "old_beta");
+    let pins = [entry("1.20.4", "old_beta", &raw)];
+    let mut paths = vec![];
+    let err = prepare_with(root, profile, false, |_, p, _| {
+        paths.push(p.to_owned());
+        response(&raw, &pins, p)
+    })
+    .unwrap_err();
+    assert_eq!(err, game::UnsupportedReason::KindNotPreparable.message());
+    assert_eq!(paths, [LIST_PATH]);
+    assert!(!root
+        .join("vanilla-metadata-v1/versions/1.20.4.json")
+        .exists());
+
+    let pin: Pin = serde_json::from_value(entry("1.20.4", "old_beta", &raw)).unwrap();
+    cache::Cache::open(root)
+        .unwrap()
+        .publish(&pin, &raw)
+        .unwrap();
+    assert_eq!(
+        prepare_with(root, profile, true, |_, _, _| panic!("offline reopen")).unwrap_err(),
+        game::UnsupportedReason::KindNotPreparable.message()
+    );
+}
+
+#[test]
 #[ignore = "live Mojang HTTPS; downloads public version JSON only"]
 fn live_mojang_metadata_and_offline_reopen() {
     let temp = tempfile::tempdir().unwrap();
@@ -331,7 +422,10 @@ fn picker_refuses_a_symlink_leaf() {
 fn imported_packs_cannot_bypass_loader_and_file_requirements_via_vanilla_commands() {
     let temp = tempfile::tempdir().unwrap();
     for (loader, pending) in [
-        (Some("fabric-loader 1".to_owned()), 0),
+        (
+            Some(carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "1").unwrap()),
+            0,
+        ),
         (None, 1),
         (None, 0),
     ] {

@@ -38,7 +38,7 @@ comment `13201` (reconciled plan). Companion docs:
 | Window class | Creation and owner | Modality and owner disable/restore | Frame, border and theme | Focus and accessibility | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | Main window | GPUI HWND with `is_resizable: false`; `configure_fixed_window` installs a Win32 subclass that rejects `SC_SIZE` and `SC_MAXIMIZE`; DWM caption/text color and immersive dark mode via `apply_frame`; per-monitor work area from `MONITORINFO.rcWork`. | Not applicable (owner). Move, minimize and restore remain normal. Placement persists only for windowed bounds. | Caption color follows System/Light/Dark; High Contrast uses system colors; redraw after attribute change. | Exposed through AccessKit UI Automation; controls report label, enabled, selected, focus and bounds. | Verified: fixed frame rejected `SC_SIZE`/`SC_MAXIMIZE`, caption double-click and F11; move/minimize/restore worked (`12669`). |
-| Owned child popup | GPUI window created with `show: false` and `focus: false`; `attach` sets `GWLP_HWNDPARENT` to the main HWND, verifies `GetWindow(..., GW_OWNER)`, then `EnableWindow(parent, 0)`. `set_app_icon` applies the embedded icon. | Owner is disabled until popup release; `enable(parent)` re-enables it; parent is activated and previous focus is restored. Failure to attach removes the popup and reports an error. | `apply_frame` applies the same DWM caption/text and dark-mode attributes to the popup HWND. | Popup exposes its own semantic tree; owner accessibility actions are disabled while the modal popup is active and restored on close. | Verified for chooser/picker focus return on Escape, Close and title-bar close (`12669`, `13201`). Extend to every popup kind. |
+| Owned child popup | GPUI window created with `show: false` and `focus: false`; `attach` sets `GWLP_HWNDPARENT` to the main HWND, verifies `GetWindow(..., GW_OWNER)`, then `EnableWindow(parent, 0)`. `set_app_icon` applies the embedded icon. | Owner is disabled until popup release; `enable(parent)` re-enables it; parent is activated and previous focus is restored. Failure to attach removes the popup and reports an error. | `apply_frame` applies the same DWM caption/text and dark-mode attributes to the popup HWND. | Popup exposes its own semantic tree; owner accessibility actions are disabled while the modal popup is active and restored on close. | Verified for every reachable popup kind by `-AssertOwnerModality` (`CDESK-61` S4 fix): Escape, documented dismiss and title-bar close, with focus returning to the opener. |
 | Modal/alert (CloseGuard) | Same owned-popup path; `allow_close` opens `Kind::CloseGuard` when a protected sample is running. | Main window stays disabled while the alert is open; Enter/OK path and stop action are explicit. | Same Carbon-styled frame and alert role. | Notice uses `Role::Alert`; focus stays in the dialog. | Verified on Windows: alert opened during protected sample; Enter dismissed; Add one + Save and close persisted count 2; Ctrl+W then closed (`gpui-shell.md`). |
 | Native file portal | `rfd::AsyncFileDialog` parented through `parent_file_dialog`, which supplies an `Owner` implementing `HasWindowHandle` and an empty Windows display handle. | `picker_open` blocks `allow_close`, shell commands and menu commands until the chooser returns. | Native Win32 chooser; not Carbon-themed. | Platform-owned control; outside the app semantic tree. | Verified: GTK portal chooser on X11; Windows chooser path is code-inspected only. |
 
@@ -92,6 +92,67 @@ owner window while a child popup is open.
 This satisfies the close-guard and modality expectations on Windows, but the same
 explicit disable/restore is not implemented on Linux, Wayland, or macOS.
 
+## Owner modality checklist (Windows)
+
+`scripts/check-gpui-uia.ps1 -AssertOwnerModality` turns the Windows conventions
+above into a repeatable check. It reads the `popup::Kind` declaration from
+`crates/gpui-launcher/src/popup.rs`, maps every variant onto a table row, and
+walks the disposable review library through each reachable popup:
+
+- **Static coverage:** every declared `Kind` variant needs a row and every row
+  needs a still-declared variant, so adding or renaming a kind without updating
+  the checklist fails. Two rows are documented as unreachable from the
+  disposable flow (ImportPack, CloseGuard) and are reported as skips;
+  `-RequireEveryKind` turns a skip into a failure. `Server` is reached on the
+  instance Settings tab through the `Set server address` action that every
+  unbound profile renders.
+- **Structure while open:** the popup has its own HWND, distinct from the
+  launcher HWND; `GW_OWNER` is the launcher HWND; the popup HWND is enabled; the
+  launcher HWND fails `IsWindowEnabled`; the routed owner UIA control that opened
+  the popup reports `IsEnabled=false`; and exactly one visible window other than
+  the launcher exists, titled as the row documents.
+- **Routes:** each row is opened three times, once per route. Before invoking,
+  the opener control is focused and must report `HasKeyboardFocus`. `escape`
+  focuses a labelled popup control and posts `VK_ESCAPE` into the popup HWND,
+  `dismiss` invokes the documented footer control, and `wm-close` posts
+  `WM_CLOSE`. Every route must close the popup on its own: there is no silent
+  fallback to a different mechanism.
+- **Release:** after every route the popup HWND must be destroyed, no window may
+  keep carrying its title, the launcher HWND must be enabled again, the launcher
+  UIA root must report enabled, the routed owner control must report
+  `IsEnabled=true`, and keyboard focus must be back on that opener.
+- **Staged dismissal:** dialogs that stage their cancel (Folders opened from
+  "New folder" first leaves the create stage and only then closes) are retried up
+  to three times on the requested route; a row fails if its route never closes
+  the popup.
+- **Parent close:** with App settings open, `WM_CLOSE` is posted to the launcher;
+  the launcher must keep running and keep the popup; the popup is then dismissed
+  and the launcher must be enabled again with focus on the opener.
+- **Evidence:** the run writes `owner-modality.json` and `owner-modality.md`
+  beside the other UIA trees in the evidence directory.
+
+Two behaviours need care when reading the report:
+
+- **AccessKit mirrors the projection, not `EnableWindow`.** `accesskit_windows`
+  derives `UIA_IsEnabled` from the AccessKit node's `is_disabled` flag
+  (`accesskit_windows-0.35.2/src/node.rs:534`). While a popup is open the
+  launcher projection marks every routed control disabled
+  (`crates/gpui-launcher/src/accessibility.rs`), so the opener reports
+  `IsEnabled=false` even though the `Role::Window` root never sets that flag and
+  still reports `IsEnabled=true`. The checklist asserts the routed control both
+  while open and after close, and also asserts the root stays enabled.
+- **Keyboard focus is asserted by default; foreground needs a desktop.** The
+  opener is focused before invocation, and every route must restore keyboard
+  focus to it. A session without an interactive desktop keeps
+  `GetForegroundWindow()` empty, so foreground is recorded per route but only
+  asserted with `-RequireInteractiveDismiss`.
+
+On the `CDESK-61` S4 fix run under Windows PowerShell 5.1, all eleven reachable
+kinds (including `Server`) closed through every requested route with no fallback,
+every routed owner control was disabled while open and re-enabled with focus
+restored after close. Foreground stayed `False` because the session had no
+interactive desktop.
+
 ## Linux conventions
 
 - **Floating windows:** command menus and popups use `WindowKind::Floating` with
@@ -139,8 +200,8 @@ explicit disable/restore is not implemented on Linux, Wayland, or macOS.
 
 | Area | Windows | Linux X11 | Linux Wayland | macOS |
 | --- | --- | --- | --- | --- |
-| Owner disable and restore | Recorded for pickers; extend to all popup kinds | To run | Explicit gap | To run |
-| Focus restore on close | Recorded for chooser and picker | To run | Explicit | To run |
+| Owner disable and restore | Checked for every reachable popup kind by `-AssertOwnerModality`, including routed control disable/restore | To run | Explicit gap | To run |
+| Focus restore on close | Asserted to the opener on every route by `-AssertOwnerModality` | To run | Explicit | To run |
 | Caption, border and theme | Merged; re-verify under High Contrast | Compositor dependent | Explicit | To run |
 | Close guard during protected task | Merged; keep covered | To run | Explicit | To run |
 | Screen-reader focus announcement | Open | Open | Open | Open |
