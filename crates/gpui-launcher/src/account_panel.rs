@@ -99,17 +99,14 @@ impl AccountPanel {
     }
 
     pub fn switch(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.can_check()
-            && self.snapshot.active_account != Some(id)
-            && self.account(id).is_some()
-        {
+        if self.can_switch(id) {
             self.service.switch(id);
             self.refresh(cx);
         }
     }
 
     pub fn refresh_selected(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.can_check() && self.snapshot.active_account == Some(id) {
+        if self.can_refresh(id) {
             self.service.refresh_selected();
             self.refresh(cx);
         }
@@ -214,12 +211,9 @@ impl AccountPanel {
         if let Some(simulation) = self.service.simulation() {
             simulation.set_entitlement(persona, entitlement);
         }
-        if self
-            .snapshot
-            .active_account
-            .and_then(Persona::from_profile_id)
-            == Some(persona)
-            && self.can_check()
+        if let Some(active) = self.snapshot.active_account
+            && Persona::from_profile_id(active) == Some(persona)
+            && self.can_refresh(active)
         {
             self.service.refresh_selected();
         }
@@ -270,8 +264,27 @@ impl AccountPanel {
             )
     }
 
+    /// Global exclusion while a job is in flight or the build is unconfigured.
     pub fn can_check(&self) -> bool {
-        !self.pending() && !self.unavailable() && self.snapshot.removal_retry.is_none()
+        !self.pending() && !self.unavailable()
+    }
+
+    /// Switching is scoped to a known, inactive account. A failed removal only
+    /// blocks further work for that account; other saved accounts stay usable.
+    pub fn can_switch(&self, id: Uuid) -> bool {
+        self.can_check()
+            && self.snapshot.active_account != Some(id)
+            && self.account(id).is_some()
+            && self.snapshot.removal_retry != Some(id)
+    }
+
+    /// Refreshing is scoped to the active account. The account whose credential
+    /// deletion failed must be retried or signed out rather than re-verified.
+    pub fn can_refresh(&self, id: Uuid) -> bool {
+        self.can_check()
+            && self.snapshot.active_account == Some(id)
+            && self.account(id).is_some()
+            && self.snapshot.removal_retry != Some(id)
     }
 
     pub fn can_sign_out(&self, id: Uuid) -> bool {
@@ -394,7 +407,26 @@ mod tests {
             !panel.can_add(),
             "an Add command must never stand in for a removal retry"
         );
-        assert!(!panel.can_check());
+        assert!(
+            panel.can_check(),
+            "one failed removal must not disable unrelated account checks"
+        );
+        assert!(
+            !panel.can_switch(active),
+            "the retry target is blocked from switching"
+        );
+        assert!(
+            !panel.can_refresh(active),
+            "the retry target is blocked from refreshing"
+        );
+        assert!(
+            panel.can_refresh(other),
+            "the active unaffected account can still refresh"
+        );
+        assert!(
+            !panel.can_switch(other),
+            "the active account is refreshed rather than switched"
+        );
         assert!(panel.can_sign_out(active));
         assert!(!panel.can_sign_out(other));
 
@@ -409,6 +441,76 @@ mod tests {
         panel.snapshot.active_account = Some(Uuid::new_v4());
         assert!(panel.active_account().is_none());
         assert!(!panel.signed_in());
+    }
+
+    #[test]
+    fn a_removal_retry_only_blocks_that_account_until_work_is_in_flight() {
+        let root = tempfile::tempdir().unwrap();
+        let mut panel = AccountPanel::new(root.path());
+        let retry = Uuid::new_v4();
+        let active = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        panel.snapshot.accounts = vec![
+            AccountSummary {
+                id: retry,
+                name: "Forest".into(),
+                verified: true,
+            },
+            AccountSummary {
+                id: active,
+                name: "Coast".into(),
+                verified: true,
+            },
+            AccountSummary {
+                id: other,
+                name: "Valley".into(),
+                verified: false,
+            },
+        ];
+        panel.snapshot.active_account = Some(active);
+        panel.snapshot.state = AccountState::Error;
+        panel.snapshot.removal_retry = Some(retry);
+
+        assert!(!panel.can_add(), "Add must not obscure the pending retry");
+        assert!(panel.can_check());
+        assert!(!panel.can_switch(retry), "the retry target cannot switch");
+        assert!(!panel.can_refresh(retry), "the retry target cannot refresh");
+        assert!(panel.can_refresh(active), "the active account can refresh");
+        assert!(
+            !panel.can_switch(active),
+            "the active account is not a switch target"
+        );
+        assert!(
+            panel.can_switch(other),
+            "an unaffected saved account can switch"
+        );
+        assert!(
+            !panel.can_refresh(other),
+            "only the active account refreshes"
+        );
+        assert!(panel.can_sign_out(retry));
+        assert!(
+            !panel.can_sign_out(active),
+            "another removal must wait for the retry"
+        );
+        assert!(
+            !panel.can_sign_out(other),
+            "another removal must wait for the retry"
+        );
+
+        let unknown = Uuid::new_v4();
+        assert!(!panel.can_switch(unknown));
+        assert!(!panel.can_refresh(unknown));
+        assert!(!panel.can_sign_out(unknown));
+
+        panel.snapshot.state = AccountState::Starting;
+        assert!(
+            !panel.can_check(),
+            "an in-flight job excludes every account action"
+        );
+        assert!(!panel.can_switch(other));
+        assert!(!panel.can_refresh(active));
+        assert!(!panel.can_sign_out(retry));
     }
 
     #[test]
@@ -465,5 +567,86 @@ mod tests {
             panel.unavailable_message(),
             "The sign-in worker could not start."
         );
+    }
+
+    /// Every serialized field name must stay free of credential vocabulary.
+    fn assert_no_credential_field_names(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, nested) in map {
+                    let key = key.to_ascii_lowercase();
+                    assert!(
+                        !key.contains("token")
+                            && !key.contains("secret")
+                            && !key.contains("credential")
+                            && !key.contains("password"),
+                        "the account projection must not gain a credential field: {key}"
+                    );
+                    assert_no_credential_field_names(nested);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_no_credential_field_names(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The account projection is the only state the panel renders or
+    /// serializes. This is a structural, tempdir-only check: it does not
+    /// exercise the OS keychain or a live provider, and no credential is ever
+    /// asserted absent from storage that the panel does not own.
+    #[test]
+    fn account_projections_never_expose_synthetic_credentials_from_a_fixture_root() {
+        let root = tempfile::tempdir().unwrap();
+        let token = "synthetic-refresh-token-4f8c2d9b";
+        std::fs::write(
+            root.path().join("synthetic-credentials.json"),
+            format!(r#"{{"kind":"synthetic","refresh_token":"{token}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("credentials.json"),
+            format!(r#"{{"access_token":"{token}"}}"#),
+        )
+        .unwrap();
+
+        let id = Uuid::new_v4();
+        let projected = AccountView {
+            state: AccountState::SignedIn,
+            message: "Minecraft: Java Edition account verified.".into(),
+            name: Some("Forest".into()),
+            user_code: Some("ABCD-1234".into()),
+            accounts: vec![AccountSummary {
+                id,
+                name: "Forest".into(),
+                verified: true,
+            }],
+            active_account: Some(id),
+            cancellable: false,
+            removal_retry: None,
+        };
+
+        let panel = AccountPanel::new(root.path());
+        for rendered in [
+            serde_json::to_string(&projected).unwrap(),
+            serde_json::to_string(&panel.snapshot).unwrap(),
+            panel.snapshot.message.clone(),
+            panel.toolbar_label().to_owned(),
+            panel.play_hint().to_owned(),
+            panel.sign_in_label().unwrap_or_default().to_owned(),
+            panel.unavailable_message().to_owned(),
+            panel.browser_error.clone().unwrap_or_default(),
+        ] {
+            assert!(
+                !rendered.contains(token),
+                "panel state must never echo credential material: {rendered}"
+            );
+        }
+
+        assert_no_credential_field_names(&serde_json::to_value(&projected).unwrap());
+        assert_no_credential_field_names(&serde_json::to_value(&panel.snapshot).unwrap());
     }
 }

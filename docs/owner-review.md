@@ -13,7 +13,10 @@
 4. Review Forest's A → B changes. Simulate interruption, navigate to another profile, then return through Activity. Resume and activate. Verify the independent save and settings.
 5. Under **Sample settings, save and fault controls**, simulate a missing file, repair it, and inspect the result. Use the keyboard to return to the selected item in the narrow library.
 
-Automated walkthrough results are in the [build handoff](handoff.md).
+Automated walkthrough results are in the [build handoff](handoff.md). The
+repeatable five-scenario script for the first-play journey is in the
+[usability review](usability-review.md); no native result has been recorded
+against this branch yet, so every result row there is pending.
 
 On 26 November the Windows x64 debug candidate at local commit `693fc74` was opened with the disposable Forest sample. Native UI Automation observed the expected Library controls. The owner received the live walkthrough and a request for observations.
 

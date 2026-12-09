@@ -174,6 +174,80 @@ fn missing_and_same_length_corruption_are_detected_and_repaired() {
     a(root, Activate { instance: Sample });
 }
 
+fn object_path(root: &Path, blob: &Blob) -> PathBuf {
+    root.join("objects").join(blob.digest)
+}
+
+// Damage without changing the length, so only the digest check can detect it.
+fn substitute_same_length(root: &Path, blob: &Blob) {
+    let mut damaged = blob.source();
+    damaged[0] ^= 0xff;
+    fs::write(object_path(root, blob), damaged).unwrap();
+}
+
+#[test]
+fn shared_object_corruption_is_scoped_to_referencing_instances() {
+    let work = root();
+    let root = work.path();
+    a(root, CreateSample);
+    a(root, CreateRepeat);
+    a(root, CreateOverlap);
+    let expected = ALL[2].source();
+    let before = snapshot(root).unwrap().metrics.source_bytes;
+    substitute_same_length(root, &ALL[2]);
+    let damaged = snapshot(root).unwrap();
+    assert!(!view(&damaged, Sample).healthy);
+    assert!(!view(&damaged, Repeat).healthy);
+    // Overlap selects Coast instead of Forest, so shared damage must not spread.
+    assert!(view(&damaged, Overlap).healthy);
+    assert_eq!(damaged.metrics.source_bytes, before);
+    assert_eq!(
+        fs::read(object_path(root, &ALL[2])).unwrap()[0],
+        expected[0] ^ 0xff
+    );
+
+    a(root, Repair { instance: Overlap });
+    assert_eq!(snapshot(root).unwrap().metrics.source_bytes, before);
+    assert!(!view(&snapshot(root).unwrap(), Sample).healthy);
+
+    let repaired = a(root, Repair { instance: Sample });
+    assert!(repaired.instances.iter().all(|p| p.healthy));
+    assert_eq!(repaired.metrics.source_bytes, before + ALL[2].len());
+    assert_eq!(fs::read(object_path(root, &ALL[2])).unwrap(), expected);
+
+    // A verified immutable object is never rewritten by a repeated repair.
+    let again = a(root, Repair { instance: Sample });
+    assert_eq!(again.metrics.source_bytes, repaired.metrics.source_bytes);
+    assert_eq!(fs::read(object_path(root, &ALL[2])).unwrap(), expected);
+}
+
+#[test]
+fn size_and_digest_damage_of_an_immutable_object_is_detected_and_repaired() {
+    let work = root();
+    let root = work.path();
+    a(root, CreateSample);
+    a(root, EditSetting { instance: Sample });
+    let expected = ALL[1].source();
+    let path = object_path(root, &ALL[1]);
+    let mut flipped = expected.clone();
+    flipped[expected.len() / 2] ^= 0x80;
+    let damages = [
+        ("truncated", expected[..expected.len() - 1].to_vec()),
+        ("extended", [expected.clone(), vec![0]].concat()),
+        ("empty", Vec::new()),
+        ("same length, wrong digest", flipped),
+    ];
+    for (kind, damaged) in damages {
+        fs::write(&path, damaged).unwrap();
+        assert!(!view(&snapshot(root).unwrap(), Sample).healthy, "{kind}");
+        let repaired = a(root, Repair { instance: Sample });
+        assert!(view(&repaired, Sample).healthy, "{kind}");
+        assert_eq!(fs::read(&path).unwrap(), expected, "{kind}");
+        assert_eq!(view(&repaired, Sample).save_revision, 0, "{kind}");
+        assert_eq!(view(&repaired, Sample).setting, 1, "{kind}");
+    }
+}
+
 #[test]
 fn content_reader_defers_activation_and_shared_damage() {
     let work = root();
@@ -188,6 +262,116 @@ fn content_reader_defers_activation_and_shared_damage() {
     assert!(apply(root, SimulateMissing { instance: Repeat }).is_err());
     drop(lease);
     a(root, Activate { instance: Sample });
+}
+
+#[test]
+fn reader_lease_refuses_repair_and_reclamation_of_a_damaged_object() {
+    let work = root();
+    let root = work.path();
+    a(root, CreateSample);
+    a(root, CreateRepeat);
+    a(root, EditSave { instance: Repeat });
+    let lease = acquire_content_lease(root, Sample).unwrap();
+    substitute_same_length(root, &ALL[4]);
+    let damaged_bytes = fs::read(object_path(root, &ALL[4])).unwrap();
+    assert!(snapshot(root).unwrap().instances.iter().all(|p| !p.healthy));
+
+    let refusal = apply(root, Repair { instance: Repeat }).unwrap_err();
+    assert!(refusal.contains("using this content"), "{refusal}");
+    // The reclaim-shaped mutation must fail closed before rewriting or removing leased bytes.
+    let refusal = apply(root, SimulateMissing { instance: Repeat }).unwrap_err();
+    assert!(refusal.contains("using this content"), "{refusal}");
+    assert_eq!(fs::read(object_path(root, &ALL[4])).unwrap(), damaged_bytes);
+    assert_eq!(view(&snapshot(root).unwrap(), Repeat).save_revision, 1);
+
+    drop(lease);
+    let repaired = a(root, Repair { instance: Repeat });
+    assert!(repaired.instances.iter().all(|p| p.healthy));
+    assert_eq!(
+        fs::read(object_path(root, &ALL[4])).unwrap(),
+        ALL[4].source()
+    );
+    assert_eq!(view(&repaired, Repeat).save_revision, 1);
+}
+
+#[test]
+fn reader_lease_blocks_activation_and_rollback_without_partial_publication() {
+    let work = root();
+    let root = work.path();
+    staged(root);
+    a(root, EditSave { instance: Sample });
+    let before = fs::read(root.join("library.json")).unwrap();
+    let lease = acquire_content_lease(root, Sample).unwrap();
+    let refusal = apply(root, Activate { instance: Sample }).unwrap_err();
+    assert!(refusal.contains("reader"), "{refusal}");
+    assert!(!root.join("backups/sample-before-b.json").exists());
+    assert_eq!(fs::read(root.join("library.json")).unwrap(), before);
+    let held = snapshot(root).unwrap();
+    assert_eq!(
+        (view(&held, Sample).generation, view(&held, Sample).phase),
+        (Generation::A, Phase::Staged)
+    );
+    drop(lease);
+    let active = a(root, Activate { instance: Sample });
+    assert_eq!(view(&active, Sample).generation, Generation::B);
+
+    let backup = fs::read(root.join("backups/sample-before-b.json")).unwrap();
+    let lease = acquire_content_lease(root, Sample).unwrap();
+    let refusal = apply(root, Rollback { instance: Sample }).unwrap_err();
+    assert!(refusal.contains("reader"), "{refusal}");
+    assert_eq!(
+        fs::read(root.join("backups/sample-before-b.json")).unwrap(),
+        backup
+    );
+    let held = snapshot(root).unwrap();
+    assert_eq!(view(&held, Sample).generation, Generation::B);
+    assert_eq!(view(&held, Sample).save_revision, 1);
+    drop(lease);
+    let rolled = a(root, Rollback { instance: Sample });
+    assert_eq!(view(&rolled, Sample).generation, Generation::A);
+}
+
+#[test]
+fn activation_refuses_a_damaged_target_generation_and_publishes_no_backup() {
+    let work = root();
+    let root = work.path();
+    staged(root);
+    substitute_same_length(root, &ALL[5]);
+    let refusal = apply(root, Activate { instance: Sample }).unwrap_err();
+    assert!(refusal.contains("failed verification"), "{refusal}");
+    assert!(!root.join("backups/sample-before-b.json").exists());
+    let held = snapshot(root).unwrap();
+    assert_eq!(view(&held, Sample).generation, Generation::A);
+    assert_eq!(view(&held, Sample).phase, Phase::Staged);
+    a(root, Repair { instance: Sample });
+    let active = a(root, Activate { instance: Sample });
+    assert_eq!(view(&active, Sample).generation, Generation::B);
+    assert!(root.join("backups/sample-before-b.json").exists());
+}
+
+#[test]
+fn rollback_refuses_a_damaged_rollback_generation_and_keeps_the_active_one() {
+    let work = root();
+    let root = work.path();
+    staged(root);
+    a(root, Activate { instance: Sample });
+    substitute_same_length(root, &ALL[4]);
+    // The active generation B is intact, so the snapshot alone cannot reveal the damaged target.
+    assert!(view(&snapshot(root).unwrap(), Sample).healthy);
+    let refusal = apply(root, Rollback { instance: Sample }).unwrap_err();
+    assert!(refusal.contains("failed verification"), "{refusal}");
+    let held = snapshot(root).unwrap();
+    assert_eq!(view(&held, Sample).generation, Generation::B);
+    assert!(view(&held, Sample).healthy);
+    a(root, Repair { instance: Sample });
+    let rolled = a(root, Rollback { instance: Sample });
+    assert_eq!(view(&rolled, Sample).generation, Generation::A);
+    // Rollback keeps the staged generation's objects available for a later activation.
+    assert!(object_path(root, &ALL[5]).exists());
+    a(root, Action::Review { instance: Sample });
+    a(root, Stage { instance: Sample });
+    let restored = a(root, Activate { instance: Sample });
+    assert_eq!(view(&restored, Sample).generation, Generation::B);
 }
 
 #[test]

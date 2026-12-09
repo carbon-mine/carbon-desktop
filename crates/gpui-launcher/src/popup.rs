@@ -10,6 +10,7 @@ mod icon;
 use super::theme::{Partition, compact_action, label};
 use super::{Launcher, account_panel::AccountPanel};
 use crate::library_folders::FolderRequest;
+use crate::view::DetailAction;
 use accesskit::Role;
 use account::AccountDialog;
 use carbon_pack::PackReview;
@@ -43,6 +44,20 @@ pub(super) fn home_picker(launcher: &Launcher) -> Kind {
     Kind::HomeTargets(home_targets::HomeSnapshot::read(launcher))
 }
 
+/// The ranked commands that did not fit inline. The same list is shown in the
+/// parent's inline row; opening this window reveals the overflow.
+pub(crate) struct ActionsDialog {
+    /// The inline command that opened this popup; it regains focus on close.
+    pub(super) opener: &'static str,
+    pub(super) actions: Vec<DetailAction>,
+}
+
+impl ActionsDialog {
+    pub(super) fn new(opener: &'static str, actions: Vec<DetailAction>) -> Self {
+        Self { opener, actions }
+    }
+}
+
 pub(crate) enum Kind {
     Profile(Mode, Option<Profile>),
     Icon(Profile),
@@ -54,6 +69,7 @@ pub(crate) enum Kind {
     Account(Entity<AccountPanel>),
     Settings(LibraryMode),
     Folders(FoldersSnapshot, FolderRequest),
+    Actions(ActionsDialog),
     CloseGuard,
 }
 
@@ -88,6 +104,7 @@ struct Popup {
     pack: Option<(PathBuf, PackReview)>,
     settings: Option<LibraryMode>,
     folders: Option<FolderDialog>,
+    actions: Option<ActionsDialog>,
     notice: Option<&'static str>,
     close_guard: bool,
     stop_requested: bool,
@@ -111,7 +128,78 @@ fn title(kind: &Kind) -> &'static str {
         Kind::Account(_) => "Minecraft account",
         Kind::Settings(_) => "App settings",
         Kind::Folders(..) => "Library folders",
+        Kind::Actions(_) => "More actions",
         Kind::CloseGuard => "Protected sample is running",
+    }
+}
+
+/// A clone draft starts one profile-name limit away from the source name.
+fn clone_draft_name(name: &str) -> String {
+    format!(
+        "{} copy",
+        name.chars().take(75).collect::<String>().trim_end()
+    )
+}
+
+fn parse_whole_number(input: &str, field: &str) -> Result<u32, String> {
+    input
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("{field} needs a whole number."))
+}
+
+/// Build the library action for a profile draft. Clone uses only the name and
+/// source identity; the hidden numeric fields stay out of that action.
+fn draft_action(
+    mode: Mode,
+    original: Option<&Profile>,
+    name: String,
+    memory: &str,
+    width: &str,
+    height: &str,
+    version: VanillaVersion,
+) -> Result<ProfileAction, String> {
+    if mode == Mode::Clone {
+        return Ok(ProfileAction::Clone {
+            id: original.expect("clone source").id,
+            name,
+        });
+    }
+    let memory_mib = parse_whole_number(memory, "Maximum memory")?;
+    let window_width = parse_whole_number(width, "Window width")?;
+    let window_height = parse_whole_number(height, "Window height")?;
+    Ok(match mode {
+        Mode::Edit => ProfileAction::Edit(Profile {
+            id: original.expect("edit source").id,
+            icon_id: original.and_then(|profile| profile.icon_id.clone()),
+            imported_pack: original.and_then(|profile| profile.imported_pack.clone()),
+            server_address: original.and_then(|profile| profile.server_address.clone()),
+            name,
+            version,
+            memory_mib,
+            window_width,
+            window_height,
+        }),
+        _ => ProfileAction::Create {
+            name,
+            version,
+            memory_mib,
+            window_width,
+            window_height,
+        },
+    })
+}
+
+/// Name the operation that failed while keeping the underlying reason intact.
+fn validation_reason(error: &str, pack: bool, settings: bool, server_or_targets: bool) -> String {
+    if pack {
+        format!("Could not import this pack. {error}")
+    } else if settings {
+        format!("Could not save the library mode. {error}")
+    } else if server_or_targets {
+        error.to_owned()
+    } else {
+        format!("Could not save this instance. {error}")
     }
 }
 
@@ -142,6 +230,7 @@ pub(crate) fn open(
         Kind::Account(_) => (470., 360.),
         Kind::Settings(_) => (470., 330.),
         Kind::Folders(..) => (520., 430.),
+        Kind::Actions(_) => (420., 260.),
         Kind::CloseGuard => (360., 186.),
     };
     let bounds = Bounds::centered_at(window.bounds().center(), size(width, px(height)));
@@ -230,6 +319,7 @@ impl Popup {
         let mut scene = None;
         let mut settings = None;
         let mut folders = None;
+        let mut actions = None;
         let mut close_guard = false;
         let (form, pack, notice, account) = match kind {
             Kind::Icon(profile) => {
@@ -241,10 +331,7 @@ impl Popup {
                     .as_ref()
                     .map(|profile| {
                         if mode == Mode::Clone {
-                            format!(
-                                "{} copy",
-                                profile.name.chars().take(75).collect::<String>().trim_end()
-                            )
+                            clone_draft_name(&profile.name)
                         } else {
                             profile.name.clone()
                         }
@@ -352,6 +439,11 @@ impl Popup {
                 }
                 (None, None, None, None)
             }
+            Kind::Actions(dialog) => {
+                focus.focus(window);
+                actions = Some(dialog);
+                (None, None, None, None)
+            }
             Kind::CloseGuard => {
                 focus.focus(window);
                 close_guard = true;
@@ -410,6 +502,7 @@ impl Popup {
             pack,
             settings,
             folders,
+            actions,
             notice,
             close_guard,
             stop_requested: false,
@@ -451,6 +544,67 @@ impl Popup {
                 let _ = weak.update(cx, |this, cx| f(this, window, cx));
             },
         )
+    }
+
+    /// Commands that did not fit inline. Rows stay full width so a label is
+    /// never truncated, and a disabled row keeps its reason.
+    fn actions_content(
+        &self,
+        dialog: &ActionsDialog,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette;
+        let mut content = div().id(dialog.opener).flex().flex_col().gap_3().w_full();
+        for action in &dialog.actions {
+            let treatment = if action.primary {
+                Partition::Primary
+            } else {
+                Partition::Neutral
+            };
+            let disabled = action.is_disabled();
+            let id = action.id;
+            let owner = self.owner.clone();
+            let parent = self.parent;
+            let mut entry = div().flex().flex_col().gap_1().w_full().child(self.control(
+                label(
+                    compact_action(id, p, treatment, disabled, cx).w_full(),
+                    action.label.clone(),
+                    p,
+                    treatment,
+                    disabled,
+                ),
+                id,
+                action.label.as_ref(),
+                Role::Button,
+                disabled,
+                None,
+                cx,
+                move |_, window, cx| {
+                    // Close the overflow first: its release clears the parent's
+                    // popup and restores focus to the opener before the command
+                    // runs, so a command that opens another popup is not erased.
+                    window.remove_window();
+                    let owner = owner.clone();
+                    let _ = parent.update(cx, |_, window, _cx| {
+                        window.on_next_frame(move |window, cx| {
+                            let _ = owner.update(cx, |launcher, cx| {
+                                launcher.perform_detail_action(id, window, cx);
+                            });
+                        });
+                    });
+                },
+            ));
+            if let Some(reason) = &action.disabled_reason {
+                entry = entry.child(self.accessibility.text(
+                    div().text_sm().text_color(p.muted).child(reason.clone()),
+                    format!("{id}-reason"),
+                    reason.clone(),
+                    Role::Label,
+                ));
+            }
+            content = content.child(entry);
+        }
+        content
     }
 
     fn save_settings_mode(&mut self, mode: LibraryMode, cx: &mut Context<Self>) {
@@ -521,56 +675,18 @@ impl Popup {
             return;
         };
         let name = form.name.read(cx).value().to_string();
-        let read = |input: &Entity<InputState>, field: &str| {
-            input
-                .read(cx)
-                .value()
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| format!("{field} needs a whole number."))
-        };
-        let action = if form.mode == Mode::Clone {
-            Ok(ProfileAction::Clone {
-                id: form.original.as_ref().expect("clone source").id,
-                name,
-            })
-        } else {
-            let preferences = || {
-                Ok((
-                    read(&form.memory, "Maximum memory")?,
-                    read(&form.width, "Window width")?,
-                    read(&form.height, "Window height")?,
-                ))
-            };
-            preferences().map(
-                |(memory_mib, window_width, window_height)| match form.mode {
-                    Mode::Edit => ProfileAction::Edit(Profile {
-                        id: form.original.as_ref().expect("edit source").id,
-                        icon_id: form.original.as_ref().and_then(|p| p.icon_id.clone()),
-                        imported_pack: form
-                            .original
-                            .as_ref()
-                            .and_then(|profile| profile.imported_pack.clone()),
-                        server_address: form
-                            .original
-                            .as_ref()
-                            .and_then(|profile| profile.server_address.clone()),
-                        name,
-                        version: form.version,
-                        memory_mib,
-                        window_width,
-                        window_height,
-                    }),
-                    _ => ProfileAction::Create {
-                        name,
-                        version: form.version,
-                        memory_mib,
-                        window_width,
-                        window_height,
-                    },
-                },
-            )
-        };
+        let memory = form.memory.read(cx).value().to_string();
+        let width = form.width.read(cx).value().to_string();
+        let height = form.height.read(cx).value().to_string();
+        let action = draft_action(
+            form.mode,
+            form.original.as_ref(),
+            name,
+            &memory,
+            &width,
+            &height,
+            form.version,
+        );
         let result = action.and_then(|action| {
             carbon_profiles::change_if_current(&self.root_path, action, form.original.as_ref())
         });
@@ -907,16 +1023,16 @@ impl Render for Popup {
         if let Some(dialog) = &self.folders {
             content = content.child(self.folder_content(dialog, cx));
         }
+        if let Some(dialog) = &self.actions {
+            content = content.child(self.actions_content(dialog, cx));
+        }
         if let Some(error) = &self.error {
-            let reason = if self.pack.is_some() {
-                format!("Could not import this pack. {error}")
-            } else if self.settings.is_some() {
-                format!("Could not save the library mode. {error}")
-            } else if self.server.is_some() || self.targets.is_some() {
-                error.clone()
-            } else {
-                format!("Could not save this instance. {error}")
-            };
+            let reason = validation_reason(
+                error,
+                self.pack.is_some(),
+                self.settings.is_some(),
+                self.server.is_some() || self.targets.is_some(),
+            );
             content = content.child(
                 self.accessibility.text(
                     div()
@@ -945,6 +1061,7 @@ impl Render for Popup {
             || self.home.is_some()
             || self.settings.is_some()
             || self.folders.is_some()
+            || self.actions.is_some()
             || self
                 .targets
                 .as_ref()
@@ -1197,4 +1314,488 @@ pub fn set_app_icon(_: &Window) {}
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const VERSION: VanillaVersion = VanillaVersion::Release26_3;
+
+    fn profile(name: &str) -> Profile {
+        Profile {
+            icon_id: None,
+            imported_pack: None,
+            server_address: None,
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            version: VERSION,
+            memory_mib: 2048,
+            window_width: 1280,
+            window_height: 720,
+        }
+    }
+
+    fn create(root: &Path, name: &str) -> Profile {
+        carbon_profiles::change_if_current(
+            root,
+            ProfileAction::Create {
+                name: name.to_owned(),
+                version: VERSION,
+                memory_mib: 2048,
+                window_width: 1280,
+                window_height: 720,
+            },
+            None,
+        )
+        .expect("create a synthetic profile")
+        .pop()
+        .expect("created profile")
+    }
+
+    fn create_draft(
+        memory: &str,
+        width: &str,
+        height: &str,
+        name: &str,
+    ) -> Result<ProfileAction, String> {
+        draft_action(
+            Mode::Create,
+            None,
+            name.to_owned(),
+            memory,
+            width,
+            height,
+            VERSION,
+        )
+    }
+
+    #[test]
+    fn malformed_setting_drafts_name_the_field_that_needs_a_whole_number() {
+        assert_eq!(
+            create_draft("", "1280", "720", "Draft").unwrap_err(),
+            "Maximum memory needs a whole number."
+        );
+        assert_eq!(
+            create_draft("2048.0", "1280", "720", "Draft").unwrap_err(),
+            "Maximum memory needs a whole number."
+        );
+        assert_eq!(
+            create_draft("4294967296", "1280", "720", "Draft").unwrap_err(),
+            "Maximum memory needs a whole number."
+        );
+        assert_eq!(
+            create_draft("2048", "12 80", "720", "Draft").unwrap_err(),
+            "Window width needs a whole number."
+        );
+        assert_eq!(
+            create_draft("2048", "1280", "-720", "Draft").unwrap_err(),
+            "Window height needs a whole number."
+        );
+        // All three invalid fields report the first field in form order.
+        assert_eq!(
+            create_draft("", "nope", "nope", "Draft").unwrap_err(),
+            "Maximum memory needs a whole number."
+        );
+        match create_draft(" 2048 ", " 1280 ", " 720 ", "Draft").expect("valid draft") {
+            ProfileAction::Create {
+                name,
+                memory_mib,
+                window_width,
+                window_height,
+                ..
+            } => {
+                assert_eq!(name, "Draft");
+                assert_eq!(memory_mib, 2048);
+                assert_eq!(window_width, 1280);
+                assert_eq!(window_height, 720);
+            }
+            other => panic!("unexpected create action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_draft_bounds_match_the_library_contract() {
+        let dir = tempfile::tempdir().expect("temp root");
+        let long_name = "n".repeat(81);
+        let longest_name = "n".repeat(80);
+        let cases: [(&str, &str, &str, &str, bool, &str); 16] = [
+            (
+                "511",
+                "1280",
+                "720",
+                "Too little memory",
+                false,
+                "512 to 16384 MiB",
+            ),
+            ("512", "1280", "720", "Minimum memory", true, ""),
+            ("16384", "1280", "720", "Maximum memory", true, ""),
+            (
+                "16385",
+                "1280",
+                "720",
+                "Too much memory",
+                false,
+                "512 to 16384 MiB",
+            ),
+            ("2048", "319", "720", "Narrow window", false, "320 to 7680"),
+            ("2048", "320", "240", "Minimum window", true, ""),
+            ("2048", "7681", "720", "Wide window", false, "320 to 7680"),
+            ("2048", "7680", "720", "Maximum width", true, ""),
+            (
+                "2048",
+                "1280",
+                "239",
+                "Short window",
+                false,
+                "height of 240 to 4320",
+            ),
+            ("2048", "1280", "4320", "Maximum height", true, ""),
+            (
+                "2048",
+                "1280",
+                "4321",
+                "Tall window",
+                false,
+                "height of 240 to 4320",
+            ),
+            ("2048", "1280", "720", "", false, "1 to 80 characters"),
+            ("2048", "1280", "720", "   ", false, "1 to 80 characters"),
+            (
+                "2048",
+                "1280",
+                "720",
+                &long_name,
+                false,
+                "1 to 80 characters",
+            ),
+            ("2048", "1280", "720", &longest_name, true, ""),
+            (
+                "2048",
+                "1280",
+                "720",
+                "bad\u{202e}name",
+                false,
+                "control or directional",
+            ),
+        ];
+        let mut accepted = 0;
+        for (memory, width, height, name, saved, reason) in cases {
+            let draft = create_draft(memory, width, height, name);
+            let result = draft
+                .and_then(|action| carbon_profiles::change_if_current(dir.path(), action, None));
+            if saved {
+                assert!(
+                    result.is_ok(),
+                    "expected {memory}/{width}/{height}/{name:?} to save, got {result:?}"
+                );
+                accepted += 1;
+            } else {
+                let error = result.expect_err("an out-of-range draft must not save");
+                assert!(error.contains(reason), "expected {reason:?} in {error:?}");
+                assert_eq!(
+                    carbon_profiles::list(dir.path()).expect("list").len(),
+                    accepted,
+                    "a rejected draft must not publish a profile"
+                );
+            }
+        }
+        assert_eq!(accepted, 6);
+        let saved = carbon_profiles::list(dir.path()).expect("list");
+        let tallest = saved
+            .iter()
+            .find(|profile| profile.name == "Maximum height")
+            .expect("maximum height profile");
+        assert_eq!(tallest.memory_mib, 2048);
+        assert_eq!(tallest.window_width, 1280);
+        assert_eq!(tallest.window_height, 4320);
+    }
+
+    #[test]
+    fn clone_draft_name_stays_inside_the_profile_name_limit() {
+        assert_eq!(
+            clone_draft_name("Vanilla survival"),
+            "Vanilla survival copy"
+        );
+        let name = clone_draft_name(&"n".repeat(200));
+        assert_eq!(name.chars().count(), 80);
+        assert!(name.ends_with("n copy"));
+        assert_eq!(name.trim(), name);
+        let padded = format!("{}   extra", "x".repeat(74));
+        assert_eq!(
+            clone_draft_name(&padded),
+            format!("{} copy", "x".repeat(74))
+        );
+    }
+
+    #[test]
+    fn clone_draft_copies_preferences_but_not_the_destination() {
+        let dir = tempfile::tempdir().expect("temp root");
+        let source = create(dir.path(), "Vanilla survival");
+        let address = ServerAddress::parse("play.example.org:25565").expect("server address");
+        let source =
+            carbon_profiles::set_server_address(dir.path(), source.id, None, Some(address.clone()))
+                .expect("bind server")
+                .profile;
+        // Clone mode hides the numeric fields; their contents must not block it.
+        let draft = draft_action(
+            Mode::Clone,
+            Some(&source),
+            clone_draft_name(&source.name),
+            "",
+            "not a number",
+            "",
+            source.version,
+        )
+        .expect("clone draft ignores hidden settings");
+        let profiles =
+            carbon_profiles::change_if_current(dir.path(), draft, Some(&source)).expect("clone");
+        assert_eq!(profiles.len(), 2);
+        let copy = profiles.last().expect("clone");
+        assert_eq!(copy.name, "Vanilla survival copy");
+        assert_ne!(copy.id, source.id);
+        assert_eq!(copy.version, source.version);
+        assert_eq!(copy.memory_mib, 2048);
+        assert_eq!(copy.window_width, 1280);
+        assert_eq!(copy.window_height, 720);
+        assert!(
+            copy.server_address.is_none(),
+            "a clone starts without the source destination"
+        );
+        let unchanged = carbon_profiles::list(dir.path()).expect("list");
+        assert_eq!(unchanged[0].server_address, Some(address));
+    }
+
+    #[test]
+    fn clone_draft_name_from_a_maximum_source_is_accepted_by_the_library() {
+        let dir = tempfile::tempdir().expect("temp root");
+        let source = create(dir.path(), &"n".repeat(80));
+        let draft = draft_action(
+            Mode::Clone,
+            Some(&source),
+            clone_draft_name(&source.name),
+            "",
+            "",
+            "",
+            source.version,
+        )
+        .expect("clone draft");
+        let profiles =
+            carbon_profiles::change_if_current(dir.path(), draft, Some(&source)).expect("clone");
+        let copy = profiles.last().expect("clone");
+        assert_eq!(copy.name.chars().count(), 80);
+        assert!(copy.name.ends_with(" copy"));
+    }
+
+    #[test]
+    fn stale_edit_and_destination_drafts_are_rejected_without_mutation() {
+        let dir = tempfile::tempdir().expect("temp root");
+        let opened = create(dir.path(), "Vanilla survival");
+        let stale = opened.clone();
+        let competing = draft_action(
+            Mode::Edit,
+            Some(&stale),
+            "Renamed elsewhere".into(),
+            "4096",
+            "1600",
+            "900",
+            stale.version,
+        )
+        .expect("competing draft");
+        carbon_profiles::change_if_current(dir.path(), competing, Some(&stale))
+            .expect("first edit wins");
+
+        let draft = draft_action(
+            Mode::Edit,
+            Some(&stale),
+            "Stale rename".into(),
+            "8192",
+            "1920",
+            "1080",
+            stale.version,
+        )
+        .expect("stale draft");
+        let error = carbon_profiles::change_if_current(dir.path(), draft, Some(&stale))
+            .expect_err("a stale editor must not overwrite the newer profile");
+        assert!(
+            error.contains("changed in another window"),
+            "unexpected error: {error}"
+        );
+        let reason = validation_reason(&error, false, false, false);
+        assert!(reason.starts_with("Could not save this instance."));
+        assert!(reason.ends_with(&error));
+        let profiles = carbon_profiles::list(dir.path()).expect("list");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Renamed elsewhere");
+        assert_eq!(profiles[0].memory_mib, 4096);
+
+        let address = ServerAddress::parse("play.example.org").expect("server address");
+        carbon_profiles::set_server_address(dir.path(), opened.id, None, Some(address.clone()))
+            .expect("bind server");
+        let newer = ServerAddress::parse("other.example.org").expect("server address");
+        let error =
+            match carbon_profiles::set_server_address(dir.path(), opened.id, None, Some(newer)) {
+                Ok(_) => panic!("a stale destination draft must be rejected"),
+                Err(error) => error,
+            };
+        assert!(
+            error.contains("changed in another window"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(validation_reason(&error, false, false, true), error);
+        let saved = carbon_profiles::list(dir.path()).expect("list");
+        assert_eq!(saved[0].server_address, Some(address));
+    }
+
+    #[test]
+    fn destination_draft_accepts_one_host_with_an_optional_port() {
+        assert_eq!(ServerAddress::parse_optional("   ").expect("clear"), None);
+        assert_eq!(ServerAddress::parse_optional("").expect("clear"), None);
+        let normalized = ServerAddress::parse_optional("  PLAY.Example.ORG  ")
+            .expect("host")
+            .expect("address");
+        assert_eq!(normalized.as_str(), "play.example.org");
+        let bracketed = ServerAddress::parse_optional("[::1]:25565")
+            .expect("ipv6")
+            .expect("address");
+        assert_eq!(bracketed.as_str(), "[::1]:25565");
+        assert_eq!(
+            ServerAddress::parse_optional("play.example.org:1")
+                .expect("port")
+                .expect("address")
+                .as_str(),
+            "play.example.org:1"
+        );
+        assert_eq!(
+            ServerAddress::parse_optional("play.example.org:65535")
+                .expect("port")
+                .expect("address")
+                .as_str(),
+            "play.example.org:65535"
+        );
+        let long_host = "a".repeat(261);
+        for invalid in [
+            "play.example.org:0",
+            "play.example.org:65536",
+            "play.example.org:http",
+            "out of range host",
+            long_host.as_str(),
+        ] {
+            let error = ServerAddress::parse_optional(invalid)
+                .expect_err("an out-of-range destination must be rejected");
+            assert!(
+                error.contains("Enter a DNS name") && error.contains("1 to 65535"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_reason_names_the_operation_and_keeps_the_cause() {
+        assert_eq!(
+            validation_reason("boom", true, true, true),
+            "Could not import this pack. boom"
+        );
+        assert_eq!(
+            validation_reason("boom", false, true, true),
+            "Could not save the library mode. boom"
+        );
+        assert_eq!(validation_reason("boom", false, false, true), "boom");
+        assert_eq!(
+            validation_reason("boom", false, false, false),
+            "Could not save this instance. boom"
+        );
+        for reason in [
+            validation_reason("boom", true, false, false),
+            validation_reason("boom", false, true, false),
+            validation_reason("boom", false, false, true),
+            validation_reason("boom", false, false, false),
+        ] {
+            assert!(reason.contains("boom"), "the cause must survive: {reason}");
+        }
+    }
+
+    #[test]
+    fn profile_modes_route_to_distinct_titles_and_actions() {
+        assert_eq!(
+            title(&Kind::Profile(Mode::Create, None)),
+            "New vanilla instance"
+        );
+        assert_eq!(title(&Kind::Profile(Mode::Edit, None)), "Edit instance");
+        assert_eq!(title(&Kind::Profile(Mode::Clone, None)), "Clone instance");
+
+        let original = profile("Source");
+        let created = draft_action(
+            Mode::Create,
+            None,
+            "New".into(),
+            "2048",
+            "1280",
+            "720",
+            original.version,
+        )
+        .expect("create draft");
+        assert!(matches!(created, ProfileAction::Create { name, .. } if name == "New"));
+        let edited = draft_action(
+            Mode::Edit,
+            Some(&original),
+            "Edited".into(),
+            "4096",
+            "1600",
+            "900",
+            original.version,
+        )
+        .expect("edit draft");
+        match edited {
+            ProfileAction::Edit(profile) => {
+                assert_eq!(profile.id, original.id);
+                assert_eq!(profile.memory_mib, 4096);
+                assert_eq!(profile.window_width, 1600);
+                assert_eq!(profile.window_height, 900);
+            }
+            other => panic!("unexpected edit action: {other:?}"),
+        }
+        let cloned = draft_action(
+            Mode::Clone,
+            Some(&original),
+            "Source copy".into(),
+            "",
+            "",
+            "",
+            original.version,
+        )
+        .expect("clone draft");
+        assert!(
+            matches!(cloned, ProfileAction::Clone { id, name } if id == original.id && name == "Source copy")
+        );
+    }
+
+    #[test]
+    fn settings_mode_choice_persists_both_modes_and_is_idempotent() {
+        let dir = tempfile::tempdir().expect("temp root");
+        assert_eq!(
+            carbon_profiles::set_library_mode(dir.path(), LibraryMode::Instances)
+                .expect("save mode"),
+            LibraryMode::Instances
+        );
+        assert_eq!(
+            carbon_profiles::library_mode(dir.path()).expect("read mode"),
+            LibraryMode::Instances
+        );
+        // Re-selecting the active mode is the documented repair action.
+        assert_eq!(
+            carbon_profiles::set_library_mode(dir.path(), LibraryMode::Instances)
+                .expect("resave mode"),
+            LibraryMode::Instances
+        );
+        assert_eq!(
+            carbon_profiles::set_library_mode(dir.path(), LibraryMode::Worlds).expect("save mode"),
+            LibraryMode::Worlds
+        );
+        assert_eq!(
+            carbon_profiles::library_mode(dir.path()).expect("read mode"),
+            LibraryMode::Worlds
+        );
+    }
 }

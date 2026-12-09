@@ -65,6 +65,8 @@ Select an instance, then choose **Review install** to inspect its download plan.
 
 Carbon Desktop is a development preview. Vanilla setup and offline verification are available. The Play action leads to setup and account requirements. Protected Minecraft launch, authenticated multiplayer, and full mod-loader installation are still in development. Microsoft sign-in requires an approved application registration.
 
+The [standalone acceptance matrix](docs/acceptance-matrix.md) defines the operating-system journeys, evidence rules and gate blockers. It records fixture and negative coverage where it exists and marks unimplemented or host-dependent rows as blocked rather than inferred as passing.
+
 The project targets x64 and ARM64 on all three operating systems. The current managed JDKs and private game installations support Windows x64 and Linux x64. macOS and ARM64 are build targets while their runtime setup and gameplay are in development. See the [CI matrix](docs/ci.md) and [runtime qualification](docs/runtime.md).
 
 On macOS, GPUI's File and View menus and native accessibility adapter are still pending. Interactive macOS qualification remains open.

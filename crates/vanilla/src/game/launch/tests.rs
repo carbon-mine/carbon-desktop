@@ -162,6 +162,9 @@ fn argument_and_manifest_failures_preserve_their_typed_denials() {
     raw["mainClass"] = json!("some.unreviewed.Main");
     assert_eq!(run(raw), PlanError::UnexpectedMainClass);
     let mut raw = manifest();
+    raw["type"] = json!("old_beta");
+    assert_eq!(run(raw), PlanError::InvalidProfile);
+    let mut raw = manifest();
     raw["arguments"]["jvm"][1] = json!("-Djna.tmpdir=${natives_directory}");
     assert_eq!(run(raw), PlanError::MissingMaterial);
     assert_eq!(
@@ -240,6 +243,97 @@ fn changed_account_generation_or_profile_fails_the_final_binding_check() {
 }
 
 #[test]
+fn account_reference_refuses_nil_identity_and_zero_revision() {
+    assert_eq!(
+        AccountReference::new(Uuid::nil(), 1).err(),
+        Some(PlanError::AccountChanged)
+    );
+    assert_eq!(
+        AccountReference::new(Uuid::from_u128(1), 0).err(),
+        Some(PlanError::AccountChanged)
+    );
+    let first = AccountReference::new(Uuid::from_u128(1), 7).unwrap();
+    assert!(first == AccountReference::new(Uuid::from_u128(1), 7).unwrap());
+    assert!(first != AccountReference::new(Uuid::from_u128(1), 8).unwrap());
+    assert!(first != AccountReference::new(Uuid::from_u128(2), 7).unwrap());
+}
+
+#[test]
+fn admission_recheck_denials_follow_account_then_generation_then_profile_order() {
+    use carbon_profiles::ImportedPack;
+
+    let expected = profile(VanillaVersion::Release26_3);
+    let selected = AccountReference::new(Uuid::from_u128(1), 5).unwrap();
+    let newer_revision = AccountReference::new(Uuid::from_u128(1), 6).unwrap();
+    let other_account = AccountReference::new(Uuid::from_u128(2), 5).unwrap();
+
+    // Every instance field at once must still report the account change first.
+    let mut changed = expected.clone();
+    changed.memory_mib += 512;
+    assert_eq!(
+        matches_binding(
+            &expected,
+            &changed,
+            [1; 32],
+            [1; 32],
+            selected,
+            newer_revision
+        ),
+        Err(PlanError::AccountChanged)
+    );
+    assert_eq!(
+        matches_binding(
+            &expected,
+            &changed,
+            [1; 32],
+            [1; 32],
+            selected,
+            other_account
+        ),
+        Err(PlanError::AccountChanged)
+    );
+
+    // A stale activation generation outranks profile drift, then each field is denied.
+    assert_eq!(
+        matches_binding(&expected, &changed, [1; 32], [2; 32], selected, selected),
+        Err(PlanError::GenerationChanged)
+    );
+
+    let mut wrong_id = expected.clone();
+    wrong_id.id = Uuid::from_u128(9);
+    let mut wrong_version = expected.clone();
+    wrong_version.version = VanillaVersion::Snapshot24w14a;
+    let mut imported = expected.clone();
+    imported.imported_pack = Some(ImportedPack {
+        name: "imported".into(),
+        loader: None,
+        pending_files: 0,
+    });
+    let mut wrong_width = expected.clone();
+    wrong_width.window_width += 1;
+    let mut wrong_height = expected.clone();
+    wrong_height.window_height += 1;
+    for denied in [
+        wrong_id,
+        wrong_version,
+        imported,
+        changed,
+        wrong_width,
+        wrong_height,
+    ] {
+        assert_eq!(
+            matches_binding(&expected, &denied, [1; 32], [1; 32], selected, selected),
+            Err(PlanError::InvalidProfile)
+        );
+    }
+
+    // Display-only metadata and the launch mode are not part of the admission identity.
+    let mut renamed = expected.clone();
+    renamed.name = "Display rename".into();
+    assert!(matches_binding(&expected, &renamed, [1; 32], [1; 32], selected, selected).is_ok());
+}
+
+#[test]
 fn summary_is_redacted() {
     let summary = LaunchSummary {
         version: "26.3",
@@ -287,9 +381,13 @@ fn pinned_official_corpus_is_offline_deterministic() {
             corpus::reviewed(entry.version, &revised).err(),
             Some(PlanError::UnreviewedManifest)
         );
+        let kind = serde_json::from_slice::<Value>(&raw).unwrap()["type"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let pin = Pin {
             id: entry.version.id().into(),
-            kind: crate::release_type(entry.version).into(),
+            kind,
             sha1: entry.sha1.clone(),
             url: entry.url.clone(),
         };
@@ -354,4 +452,29 @@ fn pinned_official_corpus_is_offline_deterministic() {
             );
         }
     }
+}
+
+#[test]
+fn account_reference_exposes_only_profile_and_revision() {
+    let reference = AccountReference::new(Uuid::from_u128(4), 9).unwrap();
+    assert_eq!(reference.profile(), Uuid::from_u128(4));
+    assert_eq!(reference.revision(), 9);
+}
+
+#[test]
+fn instance_binding_carries_no_account_identity() {
+    let instance = Uuid::from_u128(5);
+    let binding = InstanceBinding {
+        instance,
+        activation_digest: [3; 32],
+    };
+    assert_eq!(binding.instance, instance);
+    assert_eq!(binding.activation_digest, [3; 32]);
+    assert_ne!(
+        binding,
+        InstanceBinding {
+            activation_digest: [4; 32],
+            ..binding
+        }
+    );
 }

@@ -15,7 +15,8 @@ responsiveness measurements under active work.
 The procedure covers the GPUI library/search surface in
 [`crates/gpui-launcher/src/main.rs`](../crates/gpui-launcher/src/main.rs) and
 [`crates/gpui-launcher/src/view.rs`](../crates/gpui-launcher/src/view.rs), with
-the Windows UIA smoke script
+[`scripts/check-gpui-responsiveness.ps1`](../scripts/check-gpui-responsiveness.ps1)
+as the Windows harness for repeated app-marker measurements and
 [`scripts/check-gpui-uia.ps1`](../scripts/check-gpui-uia.ps1) as a read-only
 reference for the existing disposable-library UIA harness shape. It does not
 qualify production gameplay, provider flows, release readiness, or native
@@ -65,7 +66,32 @@ and keep evidence outside Git:
 
 # Capture a disposable-library UIA tree/value smoke shape for reference.
 pwsh -File scripts/check-gpui-uia.ps1 -Executable <carbon-desktop-gpui.exe> -EvidenceDirectory <evidence-dir>
+
+# Seed, run idle and active interaction samples, and write
+# responsiveness.csv plus summary.md under the ignored evidence directory.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check-gpui-responsiveness.ps1 `
+  -Executable <carbon-desktop-gpui.exe> -EvidenceDirectory <evidence-dir>
 ```
+
+The responsiveness harness seeds its own disposable `large` fixture, launches
+with `--fixture-activity`, sets `CARBON_RESPONSIVENESS=1`, and writes one CSV
+row per sample. It requires an executable built with the CDESK-63 S1
+`CARBON_INTERACTION <phase> <milliseconds>` markers; the harness fails with an
+explicit message when the markers are absent. Run it from an interactive
+desktop session: the search path uses physical key injection and refuses to
+continue when the disposable window cannot reach the foreground. Keep its
+output directory outside Git. The app-marker column and the UIA observation
+columns are separate boundaries: the marker is app-side elapsed time, while
+`uia_action_ms` and `uia_observed_ms` include injected input and UIA provider
+discovery.
+
+The default run is 3 rounds x 6 samples, so every phase needs at least 18
+app-side samples. Its pass criteria are p95 <= 50 ms for `search-idle`, <= 100
+ms for `search-loaded` and `selection`, <= 150 ms for `scroll`, <= 250 ms for
+`progress-repaint`, and <= 500 ms for `cancel-ack`. The harness records every
+observed sample, including outliers, and exits non-zero when a phase has too
+few samples or exceeds its budget; the summary keeps observed numbers separate
+from those criteria.
 
 The `CARBON_LIBRARY_READY <milliseconds>` marker is an application-side timing
 signal, not a frame-present or UIA round-trip measurement. The UIA smoke script
@@ -86,9 +112,11 @@ sustained-load search/scroll responsiveness.
    historical renderer numbers.
 4. **Start long-running work.** Use a deterministic, cancellable launcher task
    that exercises real progress updates, such as managed JDK/game-file
-   preparation or another reviewed synthetic long-running task. Record the task
-   kind, whether it emits transfer updates, and whether cancellation was
-   requested.
+   preparation or another reviewed synthetic long-running task. The opt-in
+   `--fixture-activity` task in [`dev-fixtures.md`](dev-fixtures.md) is one
+   synthetic option: it publishes fixed progress for 24 seconds and uses the
+   normal **Cancel** command. Record the task kind, whether it emits transfer
+   updates, and whether cancellation was requested.
 5. **Measure first-key search responsiveness.** With work active, focus search
    (`Find an instance` / `Find a world`) and inject or type a query that changes
    the filtered library. Measure from first key/input dispatch to visible search
@@ -158,4 +186,8 @@ A qualification report should include:
 - Measurement boundary for every number: app/input, frame/present, or UIA
   round-trip.
 - Search first-key path, scroll path, and any discarded samples.
+- For `responsiveness.csv`, the phase (`search-idle`, `search-loaded`,
+  `selection`, `scroll`, `progress-repaint`, `cancel-ack`), sample count,
+  median/p95, and whether the figure came from `app_marker_ms` or the UIA
+  observation columns.
 - Explicit statement when a claim is not qualified.

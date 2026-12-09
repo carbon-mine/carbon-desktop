@@ -1,4 +1,5 @@
 //! Personal vanilla launch preferences. Profile display names never become paths.
+mod content;
 mod folder;
 mod folders;
 pub mod icons;
@@ -8,7 +9,13 @@ mod server;
 mod storage;
 mod targets;
 pub mod validation;
+pub mod world_backup;
 pub mod world_preview;
+pub use carbon_compat::{LoaderFamily, LoaderSpec};
+pub use content::{
+    content_inventory, ContentCategory, ContentEntry, ContentEntryKind, ContentFolder,
+    ContentFolderState, ContentInventory, ContentRootState,
+};
 pub use folder::open_game_folder;
 pub use folders::{
     change_folders, folders, FolderAction, FolderEntry, FolderMember, FolderScope, FolderSnapshot,
@@ -73,8 +80,69 @@ impl VanillaVersion {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedPack {
     pub name: String,
-    pub loader: Option<String>,
+    pub loader: Option<LoaderSpec>,
     pub pending_files: usize,
+}
+
+/// A complete instance record supplied by a non-pack source such as migration.
+///
+/// Every player-visible setting is explicit; the library allocates a fresh
+/// identity unless the caller provides the exact one it is importing. Publishing
+/// goes through the same journal as a pack import, so an interrupted creation is
+/// recovered or discarded without a second code path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewProfile {
+    /// A fresh v4 identity, or `None` to allocate one when the instance is created.
+    pub id: Option<Uuid>,
+    pub name: String,
+    pub version: VanillaVersion,
+    pub memory_mib: u32,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub server_address: Option<ServerAddress>,
+    pub imported_pack: Option<ImportedPack>,
+}
+
+impl NewProfile {
+    /// A record with the same defaults the pack importer applies.
+    pub fn new(name: impl Into<String>, version: VanillaVersion) -> Self {
+        Self {
+            id: None,
+            name: name.into(),
+            version,
+            memory_mib: 2048,
+            window_width: 1280,
+            window_height: 720,
+            server_address: None,
+            imported_pack: None,
+        }
+    }
+
+    pub fn with_id(mut self, id: Uuid) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    pub fn with_memory(mut self, memory_mib: u32) -> Self {
+        self.memory_mib = memory_mib;
+        self
+    }
+
+    pub fn with_window(mut self, window_width: u32, window_height: u32) -> Self {
+        self.window_width = window_width;
+        self.window_height = window_height;
+        self
+    }
+
+    pub fn with_server_address(mut self, server_address: Option<ServerAddress>) -> Self {
+        self.server_address = server_address;
+        self
+    }
+
+    pub fn with_imported_pack(mut self, imported_pack: ImportedPack) -> Self {
+        self.imported_pack = Some(imported_pack);
+        self
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -333,6 +401,48 @@ pub fn change_if_current(
     Ok(library.profiles)
 }
 
+/// Create one private instance from a complete record before publishing it in the library.
+///
+/// The name is trimmed and validated like any other profile edit. Content is
+/// staged under `instances-v1` and published by the shared import journal, so an
+/// interruption either finishes the original creation or discards the stage.
+pub fn create_instance(
+    root: &Path,
+    record: NewProfile,
+    populate: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<Profile, String> {
+    let (_lock, mut library) = storage::open(root)?;
+    let id = record.id.unwrap_or_else(Uuid::new_v4);
+    if library.profiles.iter().any(|profile| profile.id == id) {
+        return Err("Could not allocate a unique profile ID. Retry.".into());
+    }
+    let mut profile = Profile {
+        icon_id: None,
+        imported_pack: record.imported_pack,
+        server_address: record.server_address,
+        id,
+        name: record.name,
+        version: record.version,
+        memory_mib: record.memory_mib,
+        window_width: record.window_width,
+        window_height: record.window_height,
+    };
+    profile.normalize_input()?;
+    if let Err(error) = storage::import(root, &mut library, &profile, populate) {
+        // An index or directory sync can fail after the durable content has been renamed.
+        // Give the journal a chance to finish the original import under the same ID.
+        drop(_lock);
+        return match list(root) {
+            Ok(profiles) => profiles
+                .into_iter()
+                .find(|item| item == &profile)
+                .ok_or(error),
+            Err(_) => Err(error),
+        };
+    }
+    Ok(profile)
+}
+
 /// Create the private instance contents before publishing the profile in the library.
 pub fn import_instance(
     root: &Path,
@@ -341,38 +451,21 @@ pub fn import_instance(
     pack: ImportedPack,
     populate: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<Profile, String> {
-    let (_lock, mut library) = storage::open(root)?;
+    let (_lock, library) = storage::open(root)?;
     if let Some(existing) = library.profiles.iter().find(|profile| profile.id == id) {
         if existing.version == version && existing.imported_pack.as_ref() == Some(&pack) {
             return Ok(existing.clone());
         }
         return Err("This import identity already belongs to another instance.".into());
     }
-    let profile = Profile {
-        id,
-        name: pack.name.clone(),
-        icon_id: None,
-        imported_pack: Some(pack),
-        server_address: None,
-        version,
-        memory_mib: 2048,
-        window_width: 1280,
-        window_height: 720,
-    };
-    profile.validate()?;
-    if let Err(error) = storage::import(root, &mut library, &profile, populate) {
-        // An index or directory sync can fail after the durable content has been renamed.
-        // Give the journal a chance to finish the original import under the same ID.
-        drop(_lock);
-        return match list(root) {
-            Ok(profiles) => profiles
-                .into_iter()
-                .find(|item| item.id == profile.id && item.imported_pack == profile.imported_pack)
-                .ok_or(error),
-            Err(_) => Err(error),
-        };
-    }
-    Ok(profile)
+    drop(_lock);
+    create_instance(
+        root,
+        NewProfile::new(pack.name.clone(), version)
+            .with_id(id)
+            .with_imported_pack(pack),
+        populate,
+    )
 }
 
 /// Set only by the native folder picker or the managed runtime installer.
@@ -408,4 +501,212 @@ pub fn select_java(
     choices.retain(|id, _| ids.contains(id));
     choices.insert(id, choice);
     storage::save_java_choices(&dir, &choices)
+}
+
+/// Lifecycle invariants for the ordered profile index: identity, bounds, labels and refusal.
+#[cfg(test)]
+mod profile_lifecycle {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::fs;
+
+    fn action(value: Value) -> ProfileAction {
+        serde_json::from_value(value).expect("a well-formed profile action")
+    }
+
+    fn create(name: &str) -> ProfileAction {
+        action(json!({
+            "kind": "create",
+            "name": name,
+            "version": "26.3",
+            "memoryMiB": 2048,
+            "windowWidth": 1280,
+            "windowHeight": 720,
+        }))
+    }
+
+    fn clone_of(id: Uuid, name: &str) -> ProfileAction {
+        action(json!({"kind": "clone", "id": id, "name": name}))
+    }
+
+    fn rename(profile: &Profile, name: &str) -> ProfileAction {
+        let mut wire = serde_json::to_value(profile).expect("a serializable profile");
+        wire["kind"] = json!("edit");
+        wire["name"] = json!(name);
+        action(wire)
+    }
+
+    fn index(root: &Path) -> PathBuf {
+        root.join("personal/profiles.json")
+    }
+
+    #[test]
+    fn names_accept_exactly_one_to_eighty_trimmed_scalar_values() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+
+        let single = change(root, create("Q")).unwrap();
+        assert_eq!(single[0].name, "Q");
+
+        let eighty = "日".repeat(80);
+        let rows = change(root, create(&format!("  {eighty}  "))).unwrap();
+        assert_eq!(rows[1].name, eighty);
+        assert_eq!(rows[1].name.chars().count(), 80);
+
+        // Only the edges are trimmed; a name is a label, not a path.
+        let rows = change(root, create("  My   survival  ")).unwrap();
+        assert_eq!(rows[2].name, "My   survival");
+
+        let before = fs::read(index(root)).unwrap();
+        let too_long = "日".repeat(81);
+        let error = change(root, create(&too_long)).unwrap_err();
+        assert!(error.contains("1 to 80"), "{error}");
+        assert_eq!(fs::read(index(root)).unwrap(), before);
+        assert_eq!(list(root).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn control_bidi_and_line_separators_are_refused_by_create_clone_and_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let rows = change(root, create("Base")).unwrap();
+        let before = fs::read(index(root)).unwrap();
+
+        let mut marks = vec![
+            '\u{0}', '\u{7}', '\u{1b}', '\u{7f}', '\u{85}', '\u{61c}', '\u{200e}', '\u{200f}',
+            '\u{2028}', '\u{2029}',
+        ];
+        marks.extend((0x202a..=0x202e).filter_map(char::from_u32));
+        marks.extend((0x2066..=0x2069).filter_map(char::from_u32));
+        for mark in marks {
+            let name = format!("safe{mark}name");
+            assert!(change(root, create(&name)).is_err(), "create {mark:?}");
+            assert!(
+                change(root, clone_of(rows[0].id, &name)).is_err(),
+                "clone {mark:?}"
+            );
+            assert!(
+                change(root, rename(&rows[0], &name)).is_err(),
+                "edit {mark:?}"
+            );
+        }
+
+        // Whitespace-only labels collapse to an empty name and are refused.
+        assert!(change(root, create(" \t ")).is_err());
+        assert!(change(root, rename(&rows[0], "   ")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), before);
+        assert_eq!(list(root).unwrap(), rows);
+    }
+
+    #[test]
+    fn two_profiles_may_share_a_name_but_never_an_identity_or_position() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let first = change(root, create("Same")).unwrap().remove(0);
+
+        let rows = change(root, create("Same")).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], first);
+        assert_eq!(rows[1].name, "Same");
+        assert_ne!(rows[1].id, first.id);
+
+        let rows = change(root, clone_of(first.id, "Same")).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].name, "Same");
+        assert_ne!(rows[2].id, first.id);
+        assert_eq!(
+            rows[0], first,
+            "a clone never reorders or rewrites the source"
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|profile| profile.id)
+                .collect::<HashSet<_>>()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_refused_or_blocked_rename_preserves_the_saved_index_and_position() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let rows = change(root, create("Before")).unwrap();
+        let original = fs::read(index(root)).unwrap();
+
+        let too_long = "n".repeat(81);
+        assert!(change(root, rename(&rows[0], &too_long)).is_err());
+        assert!(change(root, rename(&rows[0], "\u{202e}spoof")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), original);
+
+        // A blocked scratch path fails the whole edit instead of publishing a partial rename.
+        let scratch = root.join("personal/profiles.next");
+        fs::create_dir(&scratch).unwrap();
+        assert!(change(root, rename(&rows[0], "After")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), original);
+        assert_eq!(list(root).unwrap(), rows);
+        assert!(scratch.is_dir());
+
+        fs::remove_dir(&scratch).unwrap();
+        let renamed = change(root, rename(&rows[0], "  After  ")).unwrap();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].id, rows[0].id);
+        assert_eq!(renamed[0].name, "After");
+    }
+
+    #[test]
+    fn a_blocked_clone_publishes_no_profile_and_no_java_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = change(root, create("Source")).unwrap().remove(0);
+        let choice = JavaChoice::Directory(root.join("jdk"));
+        select_java(root, source.id, source.version, choice.clone()).unwrap();
+        let profiles = fs::read(index(root)).unwrap();
+        let java = fs::read(root.join("personal/java.json")).unwrap();
+
+        let scratch = root.join("personal/java.next");
+        fs::create_dir(&scratch).unwrap();
+        assert!(change(root, clone_of(source.id, "Copy")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), profiles);
+        assert_eq!(fs::read(root.join("personal/java.json")).unwrap(), java);
+        assert_eq!(list(root).unwrap(), vec![source.clone()]);
+        assert!(scratch.is_dir());
+
+        fs::remove_dir(&scratch).unwrap();
+        let rows = change(root, clone_of(source.id, "Copy")).unwrap();
+        let cloned = rows.last().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(cloned.id, source.id);
+        assert_eq!(java_choice(root, cloned.id).unwrap().1, Some(choice));
+    }
+
+    #[test]
+    fn profile_actions_carry_no_delete_or_path_channel_and_refuse_unknown_kinds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let rows = change(root, create("Keep me")).unwrap();
+        let before = fs::read(index(root)).unwrap();
+
+        for payload in [
+            json!({"kind": "delete", "id": rows[0].id}),
+            json!({"kind": "remove", "id": rows[0].id}),
+            json!({
+                "kind": "edit",
+                "id": rows[0].id,
+                "name": "Keep me",
+                "version": "26.3",
+                "memoryMiB": 2048,
+                "windowWidth": 1280,
+                "windowHeight": 720,
+                "path": "C:/elsewhere",
+            }),
+            json!({"kind": "clone", "id": rows[0].id, "name": "Copy", "jvmArgs": "-Xmx1G"}),
+        ] {
+            assert!(serde_json::from_value::<ProfileAction>(payload).is_err());
+        }
+
+        assert!(change(root, rename(&rows[0], " ")).is_err());
+        assert_eq!(fs::read(index(root)).unwrap(), before);
+        assert_eq!(list(root).unwrap(), rows);
+    }
 }

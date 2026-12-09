@@ -1,8 +1,9 @@
 use super::*;
-use crate::prepare_with;
+use crate::{prepare_with, verified, Origin, VERSION_LIMIT};
 use carbon_profiles::{ProfileAction, VanillaVersion};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
+use uuid::Uuid;
 
 const MALFORMED: &str =
     include_str!("../../tests/resources/version_manifest_v2.malformed.fixture.json");
@@ -57,6 +58,58 @@ fn version_document(id: &str, kind: &str) -> Vec<u8> {
         "libraries": [{"name": "example:library:1"}]
     }))
     .unwrap()
+}
+
+/// A named in-place edit of a synthetic version document.
+type DocumentEdit = fn(&mut Value);
+
+fn document_with(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut document: Value =
+        serde_json::from_slice(&version_document("1.20.4", "release")).unwrap();
+    edit(&mut document);
+    serde_json::to_vec(&document).unwrap()
+}
+
+/// A pin that matches `raw` byte for byte, so only the intended field can fail verification.
+fn pin_for(id: &str, kind: &str, raw: &[u8]) -> Pin {
+    let sha1 = sha1_hex(raw);
+    Pin {
+        id: id.to_owned(),
+        kind: kind.to_owned(),
+        url: format!("https://{LIST_HOST}/v1/packages/{sha1}/{id}.json"),
+        sha1,
+    }
+}
+
+fn pin_with_digest(id: &str, sha1: &str) -> Pin {
+    let path = format!("/v1/packages/{sha1}/{id}.json");
+    Pin {
+        id: id.to_owned(),
+        kind: "release".into(),
+        url: format!("https://{LIST_HOST}{path}"),
+        sha1: sha1.to_owned(),
+    }
+}
+
+fn traversal_digest() -> String {
+    format!("{}0123456789", "../".repeat(10))
+}
+
+fn create_profile(root: &Path) -> Uuid {
+    carbon_profiles::change(
+        root,
+        ProfileAction::Create {
+            name: "Catalog cache invariants".into(),
+            version: VanillaVersion::Release1_20_4,
+            memory_mib: 2048,
+            window_width: 1280,
+            window_height: 720,
+        },
+    )
+    .unwrap()
+    .last()
+    .unwrap()
+    .id
 }
 
 fn metadata_files(root: &Path) -> Vec<(String, Vec<u8>)> {
@@ -361,7 +414,7 @@ fn publishing_a_catalog_leaves_an_existing_version_pin_untouched() {
     .unwrap();
     let pinned = {
         let store = cache::Cache::open(root).unwrap();
-        store.pin("1.20.4", "release").unwrap().unwrap().sha1
+        store.pin_any("1.20.4").unwrap().unwrap().sha1
     };
     assert_eq!(pinned, sha1);
     let before = metadata_files(root);
@@ -378,10 +431,7 @@ fn publishing_a_catalog_leaves_an_existing_version_pin_untouched() {
 
     assert_eq!(metadata_files(root), before);
     let store = cache::Cache::open(root).unwrap();
-    assert_eq!(
-        store.pin("1.20.4", "release").unwrap().unwrap().sha1,
-        pinned
-    );
+    assert_eq!(store.pin_any("1.20.4").unwrap().unwrap().sha1, pinned);
     drop(store);
     assert!(root
         .join("vanilla-metadata-v1/catalog/version_manifest_v2.json")
@@ -440,6 +490,248 @@ fn the_catalog_timestamp_is_rfc3339_utc() {
     assert_eq!(rfc3339(1_704_067_200), "2024-01-01T00:00:00Z");
     assert_eq!(rfc3339(1_704_067_201), "2024-01-01T00:00:01Z");
     assert!(timestamp().ends_with('Z'));
+}
+
+#[test]
+fn manifest_entries_outside_the_digest_bounds_are_typed_gaps() {
+    let cases = [
+        ("fixture-upper", "A".repeat(40)),
+        ("fixture-short", "a".repeat(39)),
+        ("fixture-long", "a".repeat(41)),
+        ("fixture-traversal", traversal_digest()),
+        ("fixture-dots", ".".repeat(40)),
+    ];
+    let entries: Vec<Value> = cases
+        .iter()
+        .map(|(id, sha1)| {
+            json!({
+                "id": id,
+                "type": "release",
+                "sha1": sha1,
+                "url": format!("https://{LIST_HOST}/v1/packages/{sha1}/{id}.json"),
+            })
+        })
+        .collect();
+    let catalog = parse(&listing(&entries), CatalogSource::Network, None).unwrap();
+    assert!(catalog.versions.is_empty());
+    assert_eq!(catalog.known_gaps.len(), cases.len());
+    for (id, _) in &cases {
+        assert!(catalog.find(id).is_none(), "{id} became selectable");
+        let gap = catalog.known_gaps.iter().find(|gap| gap.id == *id).unwrap();
+        assert_eq!(gap.reason, GapReason::InvalidDigest, "{id}");
+        assert!(gap.official_metadata_available, "{id}");
+        assert_eq!(gap.kind, Some(VersionKind::Release), "{id}");
+    }
+}
+
+#[test]
+fn a_pin_digest_must_be_canonical_and_stay_inside_its_metadata_path() {
+    let id = "1.20.4";
+    let sha1 = "a".repeat(40);
+    let path = format!("/v1/packages/{sha1}/{id}.json");
+    let pin = pin_with_digest(id, &sha1);
+    assert!(pin.valid());
+    assert_eq!(pin.path(), path);
+    assert!(valid_digest(&sha1));
+    for digest in [
+        "A".repeat(40),
+        "a".repeat(39),
+        "a".repeat(41),
+        "g".repeat(40),
+        String::new(),
+        traversal_digest(),
+    ] {
+        assert!(!valid_digest(&digest), "{digest}");
+        // Even a manifest URL that copies the traversing path verbatim is refused.
+        let candidate = pin_with_digest(id, &digest);
+        assert!(!candidate.valid(), "{}", candidate.sha1);
+    }
+
+    let escaping = pin_with_digest(id, &traversal_digest());
+    assert!(escaping.path().contains(".."));
+    assert!(!escaping.valid());
+
+    for url in [
+        format!("https://{LIST_HOST}{path}?query=1"),
+        format!("https://{LIST_HOST}{path}#fragment"),
+        format!("http://{LIST_HOST}{path}"),
+        format!("https://example.org{path}"),
+        format!("https://{LIST_HOST}/v1/packages/{sha1}/1.21.1.json"),
+    ] {
+        let mut candidate = pin_with_digest(id, &sha1);
+        candidate.url = url.clone();
+        assert!(!candidate.valid(), "{url}");
+    }
+    assert!(!pin_with_digest("", &sha1).valid());
+}
+
+#[test]
+fn asset_index_and_client_descriptors_refuse_bad_digests_and_zero_sizes() {
+    let profile = Uuid::new_v4();
+    let cases: [(&str, DocumentEdit); 8] = [
+        ("uppercase asset digest", |document| {
+            document["assetIndex"]["sha1"] = json!(format!("A2{}", "0".repeat(38)));
+        }),
+        ("short asset digest", |document| {
+            document["assetIndex"]["sha1"] = json!(format!("a2{}", "0".repeat(37)));
+        }),
+        ("long asset digest", |document| {
+            document["assetIndex"]["sha1"] = json!(format!("a2{}", "0".repeat(39)));
+        }),
+        ("traversing asset digest", |document| {
+            document["assetIndex"]["sha1"] = json!(format!("{}0123456789", "../".repeat(10)));
+        }),
+        ("zero asset bytes", |document| {
+            document["assetIndex"]["size"] = json!(0);
+        }),
+        ("uppercase client digest", |document| {
+            document["downloads"]["client"]["sha1"] = json!(format!("C1{}", "0".repeat(38)));
+        }),
+        ("zero client bytes", |document| {
+            document["downloads"]["client"]["size"] = json!(0);
+        }),
+        ("zero java major", |document| {
+            document["javaVersion"]["majorVersion"] = json!(0);
+        }),
+    ];
+    for (label, edit) in cases {
+        let raw = document_with(edit);
+        let pin = pin_for("1.20.4", "release", &raw);
+        let error = verified(&raw, &pin, profile, Origin::Network).unwrap_err();
+        assert_eq!(
+            error,
+            "The verified version metadata contains inconsistent version or download information.",
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_version_document_outside_its_digest_and_size_bounds_is_refused() {
+    let profile = Uuid::new_v4();
+    let raw = version_document("1.20.4", "release");
+    let pin = pin_for("1.20.4", "release", &raw);
+    let prepared = verified(&raw, &pin, profile, Origin::Network).unwrap();
+    assert_eq!(
+        (
+            prepared.version.as_str(),
+            prepared.asset_index_bytes,
+            prepared.client_bytes,
+            prepared.library_count,
+            prepared.origin,
+        ),
+        ("1.20.4", 512, 1024, 1, Origin::Network)
+    );
+
+    // A body that is one byte longer no longer matches the advertised SHA-1 and length.
+    let mut appended = raw.clone();
+    appended.push(b' ');
+    assert!(verified(&appended, &pin, profile, Origin::Network).is_err());
+
+    // A body over the bound is refused even when its digest matches the pin exactly.
+    let oversized = vec![b' '; VERSION_LIMIT as usize + 1];
+    let oversized_pin = pin_for("1.20.4", "release", &oversized);
+    let error = verified(&oversized, &oversized_pin, profile, Origin::Network).unwrap_err();
+    assert!(error.contains("SHA-1 check"), "{error}");
+}
+
+#[test]
+fn oversized_cached_catalog_bodies_and_records_are_ignored_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let raw = listing(&[entry(
+        "1.20.4",
+        "release",
+        "a1",
+        Some("2023-12-07T12:00:00+00:00"),
+    )]);
+    version_catalog(root, false, |_, _, _| Ok(raw.clone())).unwrap();
+    let dir = root.join("vanilla-metadata-v1/catalog");
+    let body = dir.join("version_manifest_v2.json");
+    let sidecar = dir.join("version_manifest_v2.meta.json");
+    let offline = || version_catalog(root, true, |_, _, _| panic!("offline catalog request"));
+    assert_eq!(offline().unwrap().source, CatalogSource::Cache);
+
+    // A cached body past the manifest bound is not even read.
+    fs::write(&body, vec![b' '; LIST_LIMIT as usize + 1]).unwrap();
+    let fallback = offline().unwrap();
+    assert_eq!(fallback.source, CatalogSource::Fixture);
+    assert!(fallback.find("1.20.4").is_none());
+
+    // A record past its own bound is ignored without trusting the body beside it.
+    fs::write(&body, &raw).unwrap();
+    fs::write(&sidecar, vec![b' '; META_LIMIT as usize + 1]).unwrap();
+    assert_eq!(offline().unwrap().source, CatalogSource::Fixture);
+
+    // Restoring both rewinds to the verified cache.
+    let record = serde_json::to_vec(&json!({
+        "sha256": hex::encode(Sha256::digest(&raw)),
+        "fetchedAt": "2024-01-01T00:00:00Z",
+        "source": "network",
+        "bytes": raw.len(),
+    }))
+    .unwrap();
+    fs::write(&sidecar, record).unwrap();
+    assert_eq!(offline().unwrap().source, CatalogSource::Cache);
+}
+
+#[test]
+fn offline_cached_installs_refuse_traversing_pins_and_unbounded_objects() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let profile = create_profile(root);
+    let body = version_document("1.20.4", "release");
+    let sha1 = sha1_hex(&body);
+    let listing_raw = listing(&[json!({
+        "id": "1.20.4", "type": "release", "sha1": sha1,
+        "url": format!("https://{LIST_HOST}/v1/packages/{sha1}/1.20.4.json"),
+    })]);
+    prepare_with(root, profile, false, |_, path, _| {
+        Ok(if path == LIST_PATH {
+            listing_raw.clone()
+        } else {
+            body.clone()
+        })
+    })
+    .unwrap();
+    let offline = || {
+        prepare_with(root, profile, true, |_, _, _| {
+            panic!("offline install request")
+        })
+    };
+    assert_eq!(offline().unwrap().origin, Origin::Cache);
+
+    let object = root.join("vanilla-metadata-v1/objects").join(&sha1);
+    let pointer = root.join("vanilla-metadata-v1/versions/1.20.4.json");
+    let stored = fs::read(&object).unwrap();
+
+    // Past the version body bound the cached object is treated as missing.
+    fs::write(&object, vec![b' '; VERSION_LIMIT as usize + 1]).unwrap();
+    assert!(offline().is_err());
+
+    // Inside the bound, a body that no longer matches the pin is refused.
+    let mut damaged = stored.clone();
+    damaged[0] ^= 1;
+    fs::write(&object, damaged).unwrap();
+    assert!(offline().is_err());
+
+    fs::write(&object, &stored).unwrap();
+    assert_eq!(offline().unwrap().origin, Origin::Cache);
+
+    // A cached pin whose digest would traverse the object directory is never trusted.
+    let record: Value = serde_json::from_slice(&fs::read(&pointer).unwrap()).unwrap();
+    let mut escaping = record.clone();
+    escaping["sha1"] = json!(traversal_digest());
+    fs::write(&pointer, serde_json::to_vec(&escaping).unwrap()).unwrap();
+    assert!(cache::Cache::open(root)
+        .unwrap()
+        .pin_any("1.20.4")
+        .unwrap()
+        .is_none());
+    assert!(offline().is_err());
+
+    fs::write(&pointer, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(offline().unwrap().origin, Origin::Cache);
 }
 
 #[test]
