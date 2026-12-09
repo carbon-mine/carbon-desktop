@@ -73,7 +73,11 @@ fn dependency_resolution_names_exactly_one_supported_loader() {
         let mut index = manifest();
         index["dependencies"][kind] = version.into();
         let review = reviewed(temp.path(), &index).unwrap();
-        assert_eq!(review.loader.as_deref(), Some(expected), "{kind}");
+        assert_eq!(
+            review.loader.as_ref().map(ToString::to_string).as_deref(),
+            Some(expected),
+            "{kind}"
+        );
         assert_eq!(review.game_version, "1.21.1", "{kind}");
         assert_eq!(review.pending_files, 1, "{kind}");
         assert!(
@@ -276,7 +280,9 @@ fn cancelled_review_publishes_nothing_and_retry_keeps_identity() {
         published[0]
             .imported_pack
             .as_ref()
-            .and_then(|pack| pack.loader.as_deref()),
+            .and_then(|pack| pack.loader.as_ref())
+            .map(ToString::to_string)
+            .as_deref(),
         Some("fabric-loader 0.16.10")
     );
     let game = root
