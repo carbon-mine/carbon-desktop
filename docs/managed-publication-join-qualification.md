@@ -95,24 +95,27 @@ Every qualification run must produce a redacted artifact bundle. Fields below ar
 | `cycle_kind` | enum | `publish_a`, `publish_b`, `recovery_a`, `recovery_b`, or other explicitly named cycle. |
 | `publisher_identity` | string | Redacted maintainer/operator identity; no secrets. |
 | `source_input` | object | Local/fixture/contract-draft input reference. Must not be described as CDESK-53 signed-registry interop. |
-| `immutable_release_id` | string | Immutable release identity/digest for the published artifact. |
+| `immutable_release_id` | string/null | Immutable release identity/digest for the published artifact. Present and non-null when publication completed; null/absent when publication did not complete. |
 | `previous_release_id` | string/null | Prior release identity for mutation checks; null for first release. |
-| `publish_started_at` | RFC 3339 timestamp | Publication start. |
-| `publish_completed_at` | RFC 3339 timestamp | Publication completion, or null if not completed. |
+| `publish_started_at` | RFC 3339 timestamp/null | Publication start; present and non-null when publication started, null/absent when it did not. |
+| `publish_completed_at` | RFC 3339 timestamp/null | Publication completion, or null if not completed. |
 | `publish_duration_ms` | integer/null | Publication duration. |
 | `verification` | object | Hash/signature/manifest verification outcomes. Signature verification against CDESK-53 is `Pending (Not Run)` until CDESK-53 exists. |
-| `install_started_at` | RFC 3339 timestamp | Install start. |
-| `install_completed_at` | RFC 3339 timestamp | Install completion. |
+| `install_started_at` | RFC 3339 timestamp/null | Install start; present and non-null when the install step started, null/absent when it did not. |
+| `install_completed_at` | RFC 3339 timestamp/null | Install completion; present and non-null when the install step completed, null/absent when it did not. |
 | `install_duration_ms` | integer/null | Install duration. |
 | `outcome` | enum | `Pending (Not Run)`, `pass`, `fail`, `blocked`, or `incomplete`. |
 | `failure_class` | enum/null | Required when outcome is `fail` or `blocked`; see Failure classification. |
 | `notes` | string | Redacted operator notes. |
+
+Timestamps and the release identity in this record follow one rule: present and non-null when the corresponding publish or install step started or completed, absent/null when it did not. A `fail` or `blocked` cycle therefore carries partial timestamps and the required `failure_class`, with null/absent fields for the steps that never ran; a step that completed always records its completion timestamp.
 
 ### Join attempt record
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `attempt_id` | string | Unique attempt identifier. |
+| `cycle_id` | string | Publication cycle identifier for the release this attempt installs and tests; the same identifier the publication cycle record uses. This link is what proves which publication cycle and `immutable_release_id` each join attempt tested. |
 | `instance_id` | string | App-owned instance/profile identifier. |
 | `account_revision` | string/null | Redacted account revision/reference used for admission. |
 | `activation_digest` | string/null | Installed/activation digest for the qualified pack/content. |
@@ -169,13 +172,17 @@ Every unrun qualification cell is `Pending (Not Run)`. A cell may be updated onl
 | Failure class | Meaning | Typical last phase |
 | --- | --- | --- |
 | `blocked_prerequisite` | Required gate missing (CDESK-53, CDESK-55, approved registration, protected launch, authorized server, entitled account, native host). | null |
+| `publication_failed` | The publish step failed after it started (e.g., registry/upload/publish error); no immutable release was produced. | null (no join attempted) |
+| `installation_failed` | The install/activation step failed after it started (e.g., disk full, install error); the release was not activated. | null (no join attempted) |
 | `admission_denied` | Local/admission checks refused start (address mismatch, entitlement/permission, unqualified/mismatched pack, runner unavailable, boundary unavailable). | null |
 | `process_start_failed` | Protected runner could not start the intended client process. | null |
-| `connection_unreachable` | Destination stopped/unreachable/DNS/refused before confirmed join. Recorded with outcome `unavailable`, not `failed`, unless admission or connection was reached and then failed. | `ProcessStarted` or `ConnectionAttempted` |
+| `connection_unreachable` | Destination stopped/unreachable/DNS/refused before confirmed join. Recorded with outcome `unavailable`, not `failed`. | `ProcessStarted` or `ConnectionAttempted` |
 | `join_unconfirmed` | Connection attempted but independent in-game/server confirmation missing or ambiguous. | `ConnectionAttempted` |
 | `evidence_invalid` | Missing, corrupt, duplicate, out-of-order, or unreadable evidence; fail closed. | last valid phase or null |
 | `operator_cancelled` | User/operator cancelled before confirmation; record explicitly. | last observed phase or null |
 | `environment_invalid` | Host/run was not a qualifying native environment (e.g., WSL-only, virtualized claim, missing hardware/provider evidence). | any |
+
+Failed artifact verification (the publication cycle record's `verification` object) is classified `evidence_invalid`, not `publication_failed` or `installation_failed`: a failed hash/signature/manifest check is a digest/signature evidence failure about the published release, not a failure of the publish or install step itself.
 
 ## Redaction and safety
 
