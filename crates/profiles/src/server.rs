@@ -201,14 +201,14 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ImportedPack, VanillaVersion};
+    use crate::{ImportedPack, LoaderSpec, VanillaVersion};
 
     fn instance(server_address: Option<&str>, pack: Option<(Option<&str>, usize)>) -> Profile {
         Profile {
             icon_id: None,
-            imported_pack: pack.map(|(loader, pending_files)| ImportedPack {
+            imported_pack: pack.map(|(family, pending_files)| ImportedPack {
                 name: "Synthetic pack".into(),
-                loader: loader.map(str::to_owned),
+                loader: family.map(|key| LoaderSpec::from_pack_dependency(key, "0.16.10").unwrap()),
                 pending_files,
             }),
             server_address: server_address.map(|address| ServerAddress::parse(address).unwrap()),
@@ -346,7 +346,7 @@ mod tests {
 
         assert_eq!(instance(None, None).server_join_readiness(), NoServer);
         assert_eq!(
-            instance(None, Some((Some("fabric"), 3))).server_join_readiness(),
+            instance(None, Some((Some("fabric-loader"), 3))).server_join_readiness(),
             NoServer
         );
         assert_eq!(
@@ -357,7 +357,7 @@ mod tests {
             instance(Some("play.example.org"), Some((None, 0))).server_join_readiness(),
             ProtectedLaunchUnavailable
         );
-        for pack in [(Some("fabric"), 0), (None, 1), (Some("neoforge"), 2)] {
+        for pack in [(Some("fabric-loader"), 0), (None, 1), (Some("neoforge"), 2)] {
             assert_eq!(
                 instance(Some("play.example.org"), Some(pack)).server_join_readiness(),
                 UnqualifiedPack
