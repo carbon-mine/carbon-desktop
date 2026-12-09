@@ -162,6 +162,9 @@ fn argument_and_manifest_failures_preserve_their_typed_denials() {
     raw["mainClass"] = json!("some.unreviewed.Main");
     assert_eq!(run(raw), PlanError::UnexpectedMainClass);
     let mut raw = manifest();
+    raw["type"] = json!("old_beta");
+    assert_eq!(run(raw), PlanError::InvalidProfile);
+    let mut raw = manifest();
     raw["arguments"]["jvm"][1] = json!("-Djna.tmpdir=${natives_directory}");
     assert_eq!(run(raw), PlanError::MissingMaterial);
     assert_eq!(
@@ -287,9 +290,13 @@ fn pinned_official_corpus_is_offline_deterministic() {
             corpus::reviewed(entry.version, &revised).err(),
             Some(PlanError::UnreviewedManifest)
         );
+        let kind = serde_json::from_slice::<Value>(&raw).unwrap()["type"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let pin = Pin {
             id: entry.version.id().into(),
-            kind: crate::release_type(entry.version).into(),
+            kind,
             sha1: entry.sha1.clone(),
             url: entry.url.clone(),
         };
@@ -354,4 +361,29 @@ fn pinned_official_corpus_is_offline_deterministic() {
             );
         }
     }
+}
+
+#[test]
+fn account_reference_exposes_only_profile_and_revision() {
+    let reference = AccountReference::new(Uuid::from_u128(4), 9).unwrap();
+    assert_eq!(reference.profile(), Uuid::from_u128(4));
+    assert_eq!(reference.revision(), 9);
+}
+
+#[test]
+fn instance_binding_carries_no_account_identity() {
+    let instance = Uuid::from_u128(5);
+    let binding = InstanceBinding {
+        instance,
+        activation_digest: [3; 32],
+    };
+    assert_eq!(binding.instance, instance);
+    assert_eq!(binding.activation_digest, [3; 32]);
+    assert_ne!(
+        binding,
+        InstanceBinding {
+            activation_digest: [4; 32],
+            ..binding
+        }
+    );
 }

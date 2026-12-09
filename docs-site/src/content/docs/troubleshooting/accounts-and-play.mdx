@@ -1,0 +1,56 @@
+---
+title: Account and Play problems
+description: Why Play is denied in this build, and what to do when the credential store cannot keep a session.
+lifecycle: in-development
+pagefind: false
+head:
+  - tag: meta
+    attrs:
+      name: robots
+      content: noindex
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="There is no supported way to make Play work in this build. The production service issues no play decisions, and a prepared runtime, verified client file, or successful sign-in does not replace the missing play evidence." />
+
+## Play is denied, not misconfigured
+
+Play requires account and play evidence that the production service does not issue today. The service reports a redacted blocker to the shell; the shell cannot override it.
+
+Denial is deterministic for:
+
+- An unconfigured build.
+- A missing or unverified account selection.
+- A verified account without play evidence.
+- A stale account selection, revision, registration, mode, policy, or activation.
+
+App registration and online Java profile verification alone do not authorize an offline session. The core does not expose a game credential or issue offline play grants.
+
+A prepared runtime or verified client file does not replace the remaining gates. If setup succeeds and Play is still denied, that is the expected state; see <DocLink to="play/launch-status/">Play and Join status</DocLink>.
+
+## Unconfigured builds
+
+A build without an approved Microsoft registration shows the account feature as unavailable under the dialog title **Sign-in unavailable**. The explanation is neutral, and the dialog offers an **Open Minecraft Launcher** action for the installed Microsoft Store launcher on Windows when available, or the official download page otherwise.
+
+The unavailable state is not an error you can dismiss into a working sign-in. It means the build has no approved registration.
+
+## Credential-store problems
+
+A Linux session without Secret Service, a denied or locked vault, or a credential beyond the native store's limit can still sign in interactively for the current session. Only profiles with a successfully saved credential verify automatically on restart. A session-only sign-in ends when the app closes.
+
+A failed vault deletion can be retried explicitly for that account. Sign-out preserves instance data. A transient or entitlement error leaves other accounts and the targeted saved credential available for recovery.
+
+## Registration changes
+
+If a per-install public client ID is saved or cleared, account actions pause until restart and the window shows a restart message. The running worker keeps its original registration, so a live vault namespace never changes under it. Accounts saved under the previous registration are not listed until the app runs with that registration again; clearing the setting deletes nothing.
+
+See <DocLink to="accounts/manage-accounts/">Manage Microsoft accounts</DocLink> for storage and switching details.
+
+## What not to expect
+
+There is no provider timeline or application-review status to report. Do not change system Java settings, supply a JDK URL, or reinstall a pack in an attempt to make Play succeed. None of those supplies the missing play evidence.
+
+<SourceNote paths={['docs/play-authorization.md', 'docs/account.md', 'crates/account/src/desktop.rs']} />

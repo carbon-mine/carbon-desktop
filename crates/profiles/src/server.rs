@@ -197,3 +197,197 @@ impl Profile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ImportedPack, LoaderSpec, VanillaVersion};
+
+    fn instance(server_address: Option<&str>, pack: Option<(Option<&str>, usize)>) -> Profile {
+        Profile {
+            icon_id: None,
+            imported_pack: pack.map(|(family, pending_files)| ImportedPack {
+                name: "Synthetic pack".into(),
+                loader: family.map(|key| LoaderSpec::from_pack_dependency(key, "0.16.10").unwrap()),
+                pending_files,
+            }),
+            server_address: server_address.map(|address| ServerAddress::parse(address).unwrap()),
+            id: Uuid::from_u128(1),
+            name: "Synthetic instance".into(),
+            version: VanillaVersion::Release26_3,
+            memory_mib: 2048,
+            window_width: 1280,
+            window_height: 720,
+        }
+    }
+
+    #[test]
+    fn saved_destination_normalization_is_exact_at_each_boundary() {
+        for (input, expected) in [
+            ("  Play.Example.ORG  ", "play.example.org"),
+            ("play.example.org.", "play.example.org."),
+            ("LOCALHOST", "localhost"),
+            ("a-b.example", "a-b.example"),
+            ("192.0.2.40:25565", "192.0.2.40:25565"),
+            ("[2001:0DB8::0001]:1", "[2001:db8::1]:1"),
+            ("[::1]", "[::1]"),
+            (
+                "definitely-not-resolvable.invalid",
+                "definitely-not-resolvable.invalid",
+            ),
+        ] {
+            let address = ServerAddress::parse(input).unwrap();
+            assert_eq!(address.as_str(), expected);
+            assert_eq!(address.to_string(), expected);
+        }
+
+        // A 63-character label is the largest accepted label. The longest accepted
+        // DNS host keeps four labels and a port inside the 260-character input limit.
+        let longest_label = format!("{}.example", "a".repeat(63));
+        assert!(ServerAddress::parse(&longest_label).is_ok());
+        let longest_host = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(longest_host.len(), 253);
+        let host_with_port = format!("{longest_host}:25565");
+        assert_eq!(host_with_port.len(), 259);
+        assert!(ServerAddress::parse(&host_with_port).is_ok());
+
+        let label_64 = format!("{}.example", "a".repeat(64));
+        assert!(ServerAddress::parse(&label_64).is_err());
+        let host_254 = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(62)
+        );
+        assert_eq!(host_254.len(), 254);
+        assert!(ServerAddress::parse(&host_254).is_err());
+        assert!(ServerAddress::parse(&format!("{host_254}:1")).is_err());
+        assert!(ServerAddress::parse(&"a".repeat(261)).is_err());
+
+        for input in [
+            "",
+            " ",
+            "https://server.example",
+            "server.example/path",
+            "example.net?query",
+            "example.net#world",
+            "user@server.example",
+            "a..example",
+            ".example",
+            "a-.example",
+            "-a.example",
+            "server_example",
+            "1.2.3.999",
+            "12345",
+            "server.example:65536",
+            "server.example:0",
+            "server.example:",
+            "server.example:+80",
+            "server.example: 25565",
+            "2001:db8::1",
+            "[::1]junk",
+            "[::1]:",
+            "[fe80::1%eth0]",
+            "server\n.example",
+            "\tserver.example",
+            "s\u{e9}rver.example",
+        ] {
+            assert!(ServerAddress::parse(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn optional_saved_destination_treats_only_spaces_as_absent() {
+        assert_eq!(ServerAddress::parse_optional("").unwrap(), None);
+        assert_eq!(ServerAddress::parse_optional("   ").unwrap(), None);
+        assert_eq!(
+            ServerAddress::parse_optional(" play.example.org ").unwrap(),
+            Some(ServerAddress::parse("play.example.org").unwrap())
+        );
+        assert!(ServerAddress::parse_optional("\t").is_err());
+    }
+
+    #[test]
+    fn saved_destination_serialization_reuses_only_normalized_text() {
+        let address = ServerAddress::parse(" PLAY.Example.ORG:25565 ").unwrap();
+        let encoded = serde_json::to_value(&address).unwrap();
+        assert_eq!(encoded, serde_json::json!("play.example.org:25565"));
+        let decoded: ServerAddress = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, address);
+        assert_eq!(
+            serde_json::from_str::<ServerAddress>("\"LOCALHOST\"")
+                .unwrap()
+                .as_str(),
+            "localhost"
+        );
+        for invalid in [
+            "\"\"",
+            "\"https://server.example\"",
+            "\"a..b\"",
+            "\"server.example:0\"",
+        ] {
+            assert!(
+                serde_json::from_str::<ServerAddress>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_readiness_reports_only_the_local_blocker() {
+        use ServerJoinReadiness::{NoServer, ProtectedLaunchUnavailable, UnqualifiedPack};
+
+        assert_eq!(instance(None, None).server_join_readiness(), NoServer);
+        assert_eq!(
+            instance(None, Some((Some("fabric-loader"), 3))).server_join_readiness(),
+            NoServer
+        );
+        assert_eq!(
+            instance(Some("play.example.org"), None).server_join_readiness(),
+            ProtectedLaunchUnavailable
+        );
+        assert_eq!(
+            instance(Some("play.example.org"), Some((None, 0))).server_join_readiness(),
+            ProtectedLaunchUnavailable
+        );
+        for pack in [(Some("fabric-loader"), 0), (None, 1), (Some("neoforge"), 2)] {
+            assert_eq!(
+                instance(Some("play.example.org"), Some(pack)).server_join_readiness(),
+                UnqualifiedPack
+            );
+        }
+        // A missing bound address is reported first, even when the pack is pending.
+        assert_eq!(
+            instance(None, Some((None, 1))).server_join_readiness(),
+            NoServer
+        );
+
+        for (readiness, encoded) in [
+            (NoServer, "noServer"),
+            (UnqualifiedPack, "unqualifiedPack"),
+            (ProtectedLaunchUnavailable, "protectedLaunchUnavailable"),
+        ] {
+            assert_eq!(serde_json::to_value(readiness).unwrap(), encoded);
+            assert!(!readiness.message().is_empty());
+        }
+        assert!(NoServer.message().starts_with("Set a server address"));
+        assert!(UnqualifiedPack
+            .message()
+            .starts_with("Join server is unavailable."));
+        assert!(ProtectedLaunchUnavailable
+            .message()
+            .starts_with("Join server is unavailable"));
+        assert_ne!(NoServer.message(), UnqualifiedPack.message());
+        assert_ne!(
+            UnqualifiedPack.message(),
+            ProtectedLaunchUnavailable.message()
+        );
+    }
+}

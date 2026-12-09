@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 const MAX_OBJECT: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 16 * 1024 * 1024 * 1024;
 pub(super) const INDEX_LIMIT: u64 = 8 * 1024 * 1024;
+pub(super) const MAX_UNIQUE_OBJECTS: usize = 32_768;
+pub(super) const MAX_LIBRARIES: usize = 2_048;
 
 #[derive(Deserialize)]
 struct Asset {
@@ -28,7 +30,7 @@ fn unique_assets<'de, D: serde::Deserializer<'de>>(
         ) -> Result<Self::Value, A::Error> {
             let mut result = BTreeMap::new();
             while let Some((key, value)) = map.next_entry()? {
-                if result.len() >= 32768 || result.insert(key, value).is_some() {
+                if result.len() >= MAX_UNIQUE_OBJECTS || result.insert(key, value).is_some() {
                     return Err(serde::de::Error::custom(
                         "duplicate asset name or too many assets",
                     ));
@@ -102,6 +104,41 @@ struct Os {
     arch: Option<String>,
 }
 
+/// One reason vocabulary for a plan that private game preparation cannot serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsupportedReason {
+    KindNotPreparable,
+    LegacyAssetLayout,
+    MissingNativeClassifier,
+    LegacyNativeArchives,
+    Platform,
+}
+
+impl UnsupportedReason {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::KindNotPreparable => {
+                "This Minecraft version type cannot be prepared. Only releases and snapshots are supported."
+            }
+            Self::LegacyAssetLayout => "Unsupported legacy asset layout or asset count.",
+            Self::MissingNativeClassifier => "This Minecraft version declares its native libraries only as classifiers. Game file preparation is unavailable for this metadata.",
+            Self::LegacyNativeArchives => "This Minecraft version requires legacy native archive extraction. Private launch preparation is unavailable for this plan.",
+            Self::Platform => {
+                "Private vanilla game preparation supports Windows and Linux x86-64."
+            }
+        }
+    }
+}
+
+/// The metadata kind is the only source of this decision; no version id takes part.
+pub(crate) fn kind_support(kind: &str) -> Result<(), UnsupportedReason> {
+    if crate::VersionKind::parse(kind).preparation_supported() {
+        Ok(())
+    } else {
+        Err(UnsupportedReason::KindNotPreparable)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Platform {
     os: &'static str,
@@ -172,7 +209,55 @@ impl Platform {
     }
 }
 
-fn safe_path(s: &str) -> bool {
+/// A rules-allowed library whose host natives exist only as classifiers would be dropped
+/// silently. The `natives`-map arm keeps its own hard error for a declared-but-absent
+/// classifier, so broken metadata is never reported as classifier-only metadata.
+fn library_support(lib: &Library, platform: Platform) -> Result<(), UnsupportedReason> {
+    if lib.downloads.artifact.is_some() || lib.natives.contains_key(platform.os) {
+        return Ok(());
+    }
+    let prefix = format!("natives-{}", platform.os);
+    let host_keys = [
+        prefix.clone(),
+        format!("{prefix}-32"),
+        format!("{prefix}-64"),
+    ];
+    if lib
+        .downloads
+        .classifiers
+        .keys()
+        .any(|key| host_keys.contains(key))
+    {
+        Err(UnsupportedReason::MissingNativeClassifier)
+    } else {
+        Ok(())
+    }
+}
+
+/// Layout gate shared by private activation and, later, pre-fetch acquisition.
+pub(super) fn layout_support(plan: &Plan) -> Result<(), UnsupportedReason> {
+    if Platform::launch_platform(&plan.summary.platform).is_none() {
+        return Err(UnsupportedReason::Platform);
+    }
+    if !plan.native_archives.is_empty() {
+        return Err(UnsupportedReason::LegacyNativeArchives);
+    }
+    Ok(())
+}
+
+pub(super) fn supported_label(value: &str) -> bool {
+    matches!(
+        value,
+        "windows-x86_64"
+            | "linux-x86_64"
+            | "windows-aarch64"
+            | "linux-aarch64"
+            | "windows-x86"
+            | "linux-x86"
+    )
+}
+
+pub(super) fn safe_path(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 512
         && s.split('/').all(|p| {
@@ -249,7 +334,7 @@ impl Plan {
                 .total_bytes
                 .checked_add(object.size)
                 .ok_or("Game plan is too large.")?;
-            if self.summary.total_bytes > MAX_TOTAL || self.objects.len() >= 32768 {
+            if self.summary.total_bytes > MAX_TOTAL || self.objects.len() >= MAX_UNIQUE_OBJECTS {
                 return Err("Game plan exceeds supported storage or file-count limits.".into());
             }
             self.objects.insert(object.sha1.clone(), object);
@@ -297,7 +382,7 @@ impl Plan {
                 client.sha1
             ),
         )?;
-        if v.libraries.len() > 2048
+        if v.libraries.len() > MAX_LIBRARIES
             || !safe_path(&v.index.id)
             || v.index.id.contains('/')
             || v.index.object.size > INDEX_LIMIT
@@ -364,6 +449,7 @@ impl Plan {
             if !platform.allowed(lib.rules.as_deref())? {
                 continue;
             }
+            library_support(&lib, platform).map_err(|reason| reason.message().to_owned())?;
             if let Some(file) = lib.downloads.artifact {
                 plan.library(file, false)?;
             }
@@ -392,7 +478,10 @@ impl Plan {
         }
         let index: Index =
             serde_json::from_slice(raw).map_err(|_| "Invalid Mojang asset index.")?;
-        if index.objects.len() > 32768 || index.r#virtual || index.map_to_resources {
+        if index.r#virtual || index.map_to_resources {
+            return Err(UnsupportedReason::LegacyAssetLayout.message().into());
+        }
+        if index.objects.len() > MAX_UNIQUE_OBJECTS {
             return Err("Unsupported legacy asset layout or asset count.".into());
         }
         self.summary.asset_names = index.objects.len();
