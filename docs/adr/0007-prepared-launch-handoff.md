@@ -2,17 +2,19 @@
 
 Status: **Proposed** — contract decision for CDESK-23 S23-2a, written against
 `origin/main` at `07345b6`; re-verified against `origin/main` at `9c42114`
-(2026-12-09). The merged composer (`PlaySession::begin`) exists, and since
-#277 (S23-2b) it constructs and consumes the handoff value defined here
-inside admission (`crates/play/src/lib.rs:293-306`,
-`crates/play/src/lib.rs:387-403`); nothing serializes it. No owner has
+(2026-12-09); several statements below were already stale at that commit and
+were corrected on 9 December 2026. The merged composer (`PlaySession::begin`)
+exists, and since #277 (S23-2b) it constructs and consumes the handoff value
+defined here inside admission (`crates/play/src/lib.rs:298-311`,
+`crates/play/src/lib.rs:384-419`); nothing serializes it. No owner has
 adopted the contract, and no execution path is authorized by it: the realized
-spec is dropped at the seam (`crates/play/src/lib.rs:300`), and the native
-runner still consumes only `java_major`
-(`crates/session/src/reservation.rs:631`). The composer's native host refuses
-with `PlayBlocker::InstallationRequired` at `grant_available`, before it
-prepares a reservation (`crates/play/src/lib.rs:659-661, 676-679`), and the
-fixture path remains the only path that launches anything
+spec is dropped at the seam (`crates/play/src/lib.rs:311`), and the native
+runner consumes `java_major` and the per-run scratch path
+(`crates/session/src/reservation.rs:686-690`); it still consumes no grant set.
+The composer's native host refuses with `PlayBlocker::IsolationRequired` at
+`grant_available`, before it prepares a reservation
+(`crates/play/src/lib.rs:681-701`, `crates/account/src/play.rs:256-258, 267-269`),
+and the fixture path remains the only path that launches anything
 (`crates/session/src/launch.rs:16-19`). S23-3 records ratification now that
 S22-1 (#273, #275) and S23-2b (#277) have landed; the decision is decided but
 not yet ratified, so this ADR stays Proposed until the owner ratifies it.
@@ -26,8 +28,9 @@ lease. Its documentation says the plan "has no execution or authorization API"
 (`crates/vanilla/src/game/launch.rs:121-132`), and its identity argument slots
 are unresolved until an account session exists. `carbon-session` owns a
 `Reservation` that claims protected state and a `LaunchRequest` that carries
-only `java_major`; its request deliberately carries no executable, path or
-command (`crates/session/src/reservation.rs:446-457`).
+`java_major`, the requested grant roots and the per-run scratch path; its
+request deliberately carries no executable or command
+(`crates/session/src/reservation.rs:498-501, 503-507`).
 
 The merged composer in `carbon-play` now joins those vocabularies without
 inventing a host-owned admission. It leases the verified view and runtime,
@@ -61,9 +64,9 @@ composer adapter; S23-3 ratifies.
 Adopt the merged composer seam, not a parallel one.
 
 1. **The host composer constructs `LaunchRequest`.** Today that is
-   `LaunchRequest::new(runtime_major)`. The contract extends it with the
-   requested-root set in S22-1; it never carries an executable, an argument or
-   a credential.
+   `LaunchRequest::new(runtime_major, requested_grants, scratch)`. The contract
+   extends it with the runner-side grant intersection in S22-1; it never
+   carries an executable, an argument or a credential.
 2. **`SessionBackend::prepare` claims the protected state.** The resulting
    reservation is inert and spawns nothing. It is moved into the admission
    closure and consumed only there.
@@ -76,13 +79,16 @@ Adopt the merged composer seam, not a parallel one.
    run serialization are both held there; blocking work stays outside.
 5. **`LaunchCommand` is realized and consumed inside admission.** It is the
    single contract value, defined by this decision. It has no owned accessors,
-   no `Clone`, no serialization and no public constructor. Its only reader is
-   `into_parts`, called by the runner at the gate. `LaunchCommand` never escapes
+   no `Clone`, no serialization and no public constructor. Its merged readers
+   are the crate-internal `requested_grants()` reader
+   (`crates/play/src/lib.rs:396-398`) and the consuming `into_spec`
+   (`crates/play/src/lib.rs:402`); the runner-side reader arrives with S22-1.
+   `LaunchCommand` never escapes
    the closure, so no caller can replay a decision with a copied command.
 
 `PlannedLaunch<'a>` stays borrowed on purpose, like `LaunchPlan<'a>`, so the
 composer cannot recheck against released inputs
-(`crates/play/src/lib.rs:235-241`). This is not an implementation detail to be
+(`crates/play/src/lib.rs:255-266`). This is not an implementation detail to be
 optimized away: the borrow is what makes the in-admission recheck meaningful.
 If a future consumer needs a value outside the closure, it gets a consume API
 inside the closure, never an owned snapshot outside it.

@@ -1,18 +1,21 @@
 # Prepared launch handoff
 
 Contract for CDESK-23 S23-2a, written against `origin/main` at `07345b6`; the
-current text was re-verified against `origin/main` at `9c42114` (2026-12-09).
+current text was re-verified against `origin/main` at `9c42114` (2026-12-09);
+several statements below were already stale at that commit and were corrected
+on 9 December 2026.
 Status: **Proposed; implementation landed ahead of ratification**. This
 document defines the value that will cross from planning to execution through
 the merged launch composer. S23-2b landed that value in #277: the composer now
 constructs the handoff inside admission and consumes it there
-(`crates/play/src/lib.rs:293-306`), and `LaunchCommand::into_spec` is the
-consume API (`crates/play/src/lib.rs:387-403`). The realized spec is dropped
-at the seam (`crates/play/src/lib.rs:300`), so the native runner still
-consumes only `java_major` (`crates/session/src/reservation.rs:631`). The
-earlier draft's owned `PreparedLaunch` is retired; the contract value is
-`LaunchCommand`, realized and consumed inside admission. The decision and its
-rationale are in [ADR 0007](adr/0007-prepared-launch-handoff.md). Final
+(`crates/play/src/lib.rs:298-311`), and `LaunchCommand::into_spec` is the
+consume API (`crates/play/src/lib.rs:384-419`). The realized spec is dropped
+at the seam (`crates/play/src/lib.rs:311`), and the native runner consumes
+`java_major` and the per-run scratch path
+(`crates/session/src/reservation.rs:686-690`); it still consumes no grant
+set. The earlier draft's owned `PreparedLaunch` is retired; the contract value
+is `LaunchCommand`, realized and consumed inside admission. The decision and
+its rationale are in [ADR 0007](adr/0007-prepared-launch-handoff.md). Final
 ratification is the S23-3 record at the end of this document; owner
 ratification of ADR 0007 is still pending.
 
@@ -22,7 +25,8 @@ In scope: the composer seam, the ownership and lifetime of the handoff value,
 its field set, the requested/authorized grant split, the refusal mapping,
 redaction rules and verification gates.
 
-Out of scope: argument policy and JVM tuning, including native-loading flags;
+Out of scope: argument policy and JVM tuning beyond the token rules in the
+Arguments section, including the policy for native-loading flags;
 the Linux and macOS runners; egress enforcement (S23-4); per-version launch
 profiles; entitlement purchase; crash reporting; and the one recorded real
 launch, which stays a CDESK-22 acceptance item. A synthetic fixture and a fake
@@ -45,7 +49,7 @@ PlaySession::begin
        Accounts::prepare_launch       LaunchDecision for one Installation
        accounts.with_launch_authority(decision, Some(&installation), || {
            PlannedLaunch<'a>::recheck account reference, activation, view, runtime
-           reservation.start(LaunchRequest::new(runtime_major))
+           reservation.start(LaunchRequest::new(runtime_major, requested_grants, scratch))
        })
 ```
 
@@ -68,14 +72,16 @@ Who produces what:
   outside the callback (`crates/account/src/desktop.rs:600-622`).
 - **`carbon-session`** owns `Reservation::prepare` and
   `Reservation::start(self, request: LaunchRequest)`. Its request deliberately
-  carries no executable, path or command
-  (`crates/session/src/reservation.rs:446-457`).
+  carries no executable or command
+  (`crates/session/src/reservation.rs:498-501`), and its grant roots and
+  per-run scratch path are carried fields
+  (`crates/session/src/reservation.rs:503-507`).
 
 The reservation is prepared by `SessionBackend::prepare` and belongs to the
 admission scope. Merged code claims it immediately before the closure and moves
-it in (`crates/play/src/lib.rs:707-710,741-747`); `start` is legal only inside
+it in (`crates/play/src/lib.rs:725-732, 739-747`); `start` is legal only inside
 that closure, releases the prepared claim and re-acquires it through the
-existing admission path (`crates/session/src/reservation.rs:623-644`), and no
+existing admission path (`crates/session/src/reservation.rs:662-703`), and no
 claim outlives the admission that authorizes it. Moving
 `prepare` itself inside the closure also satisfies the contract but is not
 required, because it would hold the account lock across filesystem work. No
@@ -88,19 +94,20 @@ value defined below. It is realized inside admission from the rechecked plan
 and consumed there; it is never carried out of the composer. S23-2b wired the
 adapter in #277: admission realizes the `LaunchCommand`, consumes it through
 `into_spec`, and hands only the `LaunchRequest` across the seam
-(`crates/play/src/lib.rs:293-306, 387-403`). The native host still refuses
+(`crates/play/src/lib.rs:298-311, 384-419`). The native host still refuses
 before preparation, because no reviewed activation, private-save or egress
 producer exists in this slice: `Environment::grant_available` runs before
-`SessionBackend::prepare` (`crates/play/src/lib.rs:704-710`), and both it and
-`Environment::installation` fail closed with `PlayBlocker::InstallationRequired`
-(`crates/play/src/lib.rs:659-671, 676-679`). The fixed fixture run
+`SessionBackend::prepare` (`crates/play/src/lib.rs:725-732`), and both it and
+`Environment::installation` fail closed with `PlayBlocker::IsolationRequired`
+through `unreviewed_installation` (`crates/play/src/lib.rs:681-701`,
+`crates/account/src/play.rs:256-258, 267-269`). The fixed fixture run
 reached through `carbon-session` remains the only process-starting path.
 
 ## Lifetime and consumption
 
 `PlannedLaunch<'a>` borrows its leases on purpose, like `LaunchPlan<'a>`, so the
 composer cannot recheck against released inputs
-(`crates/play/src/lib.rs:235-241`). The recheck happens inside
+(`crates/play/src/lib.rs:255-266`). The recheck happens inside
 `with_launch_authority`, immediately before `reservation.start`, under the
 account lock and the per-instance run serialization. A stale plan is dropped
 there without spawning anything.
@@ -258,7 +265,7 @@ Two sets exist, and they are not the same value:
 
 - **Requested roots** are declared by the composer in `LaunchRequest` and
   carried in `LaunchCommand.requested_grants`; the plan does not construct the
-  request (`crates/play/src/lib.rs:406`). They say what the launch needs.
+  request (`crates/play/src/lib.rs:304-308`). They say what the launch needs.
 - **Authorized roots** are derived at admission from the `Installation` grant
   and the reservation's live private-save and network observations. They say
   what the account service and protected state actually allow.
@@ -267,8 +274,11 @@ Admission authorizes; the runner narrows. The runner intersects the requested
 set with the authorized set and refuses if the result does not cover the
 launch's minimum. Neither the planner nor the UI can widen the set after the
 decision, and the gate recomputes the minimum rather than trusting the value.
-Today `LaunchRequest` carries no roots, so this split is a contract requirement
-for S22-1, not existing behaviour.
+Today `LaunchRequest` carries the requested grant roots (since #277) and,
+since #280, the lease-derived per-run scratch path
+(`crates/session/src/reservation.rs:503-507`); what remains a contract
+requirement for S22-1 is the runner-side intersection with the authorized set,
+which no runner performs yet.
 
 | Category | Roots | Mode |
 | --- | --- | --- |
@@ -326,11 +336,13 @@ the grant list as a code-loading boundary.
 ## Refusal surface
 
 The merged composer reports failures through `PlayError`
-(`crates/play/src/lib.rs:21-45`). There is no parallel `PREPARED-*` code set:
+(`crates/play/src/lib.rs:21-45`). `PlayBlocker` carries no `PREPARED-*` codes;
+the seam's `LaunchSpecError::code` (`crates/session/src/launch.rs:148-165`)
+provides the earlier-draft labels for its eight refusals.
 
 | Merged surface | Raised when | Earlier draft label |
 | --- | --- | --- |
-| `PlayError::Denied(PlayBlocker::InstallationRequired)` | failed verified view lease (`crates/play/src/lib.rs:313-314`) | `PREPARED-AUTHORITY-ABSENT` |
+| `PlayError::Denied(PlayBlocker::InstallationRequired)` | failed verified view lease (`crates/play/src/lib.rs:670-671`) | `PREPARED-AUTHORITY-ABSENT` |
 | `PlayError::Denied(PlayBlocker::EvidenceExpired)` | decision expired | `PREPARED-DECISION-EXPIRED` |
 | `PlayError::Denied(PlayBlocker::EvidenceMismatch)` | grant or evidence bound to another account or instance | `PREPARED-BINDING-MISMATCH` |
 | `PlayError::Denied(PlayBlocker::LaunchStateChanged)` | account or installed view changed after the decision | `PREPARED-BINDING-STALE` |
@@ -342,6 +354,7 @@ The merged composer reports failures through `PlayError`
 | `PlayError::Plan(PlanError::RuntimeChanged)` | runtime lease changed or is unusable | `PREPARED-RUNTIME-STALE` |
 | `PlayError::Runtime(_)` | verified runtime lease could not be acquired | `PREPARED-EXECUTABLE-UNSAFE` |
 | `PlayError::Session(_)` | reservation prepare, cancellation or spawn failure | `PREPARED-*` has no equivalent |
+| `PlayError::Spec(LaunchSpecError)` | `into_spec` rejects the realized launch (`crates/play/src/lib.rs:311`); eight variants at `crates/session/src/launch.rs:128-146` | `LaunchSpecError::code` labels (`crates/session/src/launch.rs:148-165`) |
 | compile-time move | second `start` with the same command | `PREPARED-ALREADY-CONSUMED` |
 
 The `PREPARED-*` column is a mapping for readers of the earlier draft, not a
@@ -469,7 +482,7 @@ Merged slices ratified:
 - #277 (S23-2b) landed the handoff adapter: the composer realizes
   `LaunchCommand` inside admission, consumes it through `into_spec`, and hands
   only the `LaunchRequest` across the seam
-  (`crates/play/src/lib.rs:293-306`, `crates/play/src/lib.rs:387-403`).
+  (`crates/play/src/lib.rs:298-311`, `crates/play/src/lib.rs:384-419`).
 
 Deferred refusals verified present in `crates/session/src/launch.rs`:
 
@@ -485,19 +498,26 @@ Deferred refusals verified present in `crates/session/src/launch.rs`:
 
 The native host's fail-closed refusal is present as well: while no reviewed
 activation, private-save or egress producer exists, `grant_available` and
-`installation` return `PlayBlocker::InstallationRequired`
-(`crates/play/src/lib.rs:659-671, 676-679`).
+`installation` return `PlayBlocker::IsolationRequired` through
+`unreviewed_installation` (`crates/play/src/lib.rs:681-701`,
+`crates/account/src/play.rs:256-258, 267-269`).
 
 Explicitly open, and not ratified by this record:
 
-- native runner grant consumption: the runner consumes only `java_major`
-  (`crates/session/src/reservation.rs:631`) and the validated `LaunchSpec` is
-  dropped at the seam (`crates/play/src/lib.rs:300`);
+- native runner grant consumption: the runner consumes `java_major` and the
+  per-run scratch path (`crates/session/src/reservation.rs:686-690`) and still
+  consumes no grant set; the validated `LaunchSpec` is dropped at the seam
+  (`crates/play/src/lib.rs:311`);
 - the `into_command` call site: `LaunchSpec::into_command` is still
   test-only (`crates/session/src/launch.rs:513-514`, only call in the test
   module at `crates/session/src/launch.rs:1007`);
 - native grant producers: no reviewed activation, private-save or egress
-  producer exists (`crates/play/src/lib.rs:673-679`).
+  producer exists (`crates/play/src/lib.rs:695-698`).
+
+#280 (S22-3), merged after this record's verification commit, carries a
+per-run scratch path through the same seam
+(`crates/session/src/reservation.rs:686-690`); the runner consumes
+`java_major` and scratch, and grant intersection remains open as above.
 
 ## References
 
