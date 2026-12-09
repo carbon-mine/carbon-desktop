@@ -15,9 +15,10 @@ The composer's native host refuses with `PlayBlocker::IsolationRequired` at
 `grant_available`, before it prepares a reservation
 (`crates/play/src/lib.rs:681-701`, `crates/account/src/play.rs:256-258, 267-269`),
 and the fixture path remains the only path that launches anything
-(`crates/session/src/launch.rs:16-19`). S23-3 records ratification now that
-S22-1 (#273, #275) and S23-2b (#277) have landed; the decision is decided but
-not yet ratified, so this ADR stays Proposed until the owner ratifies it.
+(`crates/session/src/launch.rs:16-19`). S23-3 records ratification now that S22-1's seam (#273, #275; the per-run
+scratch path in #280) and S23-2b (#277) have landed; the runner-side grant
+reader is still outstanding, so the decision is decided but not yet ratified,
+and this ADR stays Proposed until the owner ratifies it.
 ADR 0003 stays gated.
 
 ## Context
@@ -65,8 +66,9 @@ Adopt the merged composer seam, not a parallel one.
 
 1. **The host composer constructs `LaunchRequest`.** Today that is
    `LaunchRequest::new(runtime_major, requested_grants, scratch)`. The contract
-   extends it with the runner-side grant intersection in S22-1; it never
-   carries an executable, an argument or a credential.
+   extends it with the runner-side grant intersection — remaining S22-1 work,
+   since the seam itself has landed; it never carries an executable, an argument
+   or a credential.
 2. **`SessionBackend::prepare` claims the protected state.** The resulting
    reservation is inert and spawns nothing. It is moved into the admission
    closure and consumed only there.
@@ -78,13 +80,14 @@ Adopt the merged composer seam, not a parallel one.
    calls `reservation.start` inside that closure. The account state lock and the
    run serialization are both held there; blocking work stays outside.
 5. **`LaunchCommand` is realized and consumed inside admission.** It is the
-   single contract value, defined by this decision. It has no owned accessors,
-   no `Clone`, no serialization and no public constructor. Its merged readers
-   are the crate-internal `requested_grants()` reader
-   (`crates/play/src/lib.rs:396-398`) and the consuming `into_spec`
-   (`crates/play/src/lib.rs:402`); the runner-side reader arrives with S22-1.
-   `LaunchCommand` never escapes
-   the closure, so no caller can replay a decision with a copied command.
+   single contract value, defined by this decision. It has no `Clone`, no
+   serialization and no public constructor. Its merged readers are the
+   consuming `into_spec` (`crates/play/src/lib.rs:402`) and the crate-internal
+   `requested_grants()` reader (`crates/play/src/lib.rs:396-398`), which is also
+   the one owned return: it clones the merged `RequestedGrants` that #277
+   introduced. The borrowed grant accessor that I1 requires is remaining S22-1
+   work, not part of the landed seam. `LaunchCommand` never escapes the closure,
+   so no caller can replay a decision with a copied command.
 
 `PlannedLaunch<'a>` stays borrowed on purpose, like `LaunchPlan<'a>`, so the
 composer cannot recheck against released inputs
@@ -116,6 +119,8 @@ without a boundary.
   `into_parts` (or an equivalent `start`-scoped seam) inside admission. No
   accessor returns the argv, the executable path, the environment values or the
   grants as owned copies. Test-only inspect hooks stay inside `carbon-play`.
+  The merged `requested_grants()` clone (`crates/play/src/lib.rs:396-398`) is the
+  one known deviation to close with that borrowed accessor.
 - **I2 — No re-parse.** Arguments are `Vec<LaunchToken>`, where a token is an
   already-split `OsString` or slot plus a delivery class. Execution calls
   `Command::new(executable).args(tokens)` and never joins, splits, quotes or
@@ -218,3 +223,25 @@ document, by WSL filesystem checks or by a GUI screenshot.
 - Merged seam: `crates/play/src/lib.rs`, `crates/account/src/play.rs`,
   `crates/session/src/reservation.rs`
 - CDESK-23 slice plan §3 S23-2 and §7 ordering
+
+## Resolution log
+
+### 2026-12-09 — retrospective audit of the merged text (PR #281)
+
+A separate-model docs-vs-code review of the merged documents found six material
+errors, corrected in PR #282: the requested-grant-roots contradiction, the
+`IsolationRequired` vs `InstallationRequired` fail-closed variant, runner
+`java_major` + scratch consumption, the three-argument constructor, the
+`PREPARED-*` mapping, and citation drift after #280. The S0.1 review below had
+checked the design, not the merged code, and several statements here were never
+true after the seam was rewritten.
+
+### 2026-12-09 — CodeRabbit review of PR #282
+
+- `requested_grants()` returns an owned clone
+  (`crates/play/src/lib.rs:396-398`). Decision item 5 no longer claims "no owned
+  accessors", and I1 names this clone as the one deviation to close with the
+  borrowed reader.
+- "S22-1 has landed" read against "the reader arrives with S22-1". The seam
+  landed in #273/#275/#280; the runner-side reader and grant intersection are
+  stated as remaining S22-1 work.
