@@ -149,6 +149,41 @@ pub fn prepare(
     metadata_sha1: &str,
     offline: bool,
     activity: &Activity,
+    diagnostics: &carbon_diagnostics::DiagnosticsBuffer,
+) -> Result<(GameFilesPrepared, Result<Inspection, String>), String> {
+    prepare_with(
+        path,
+        profile,
+        metadata_sha1,
+        offline,
+        activity,
+        diagnostics,
+        |path, profile, metadata_sha1, activity, diagnostics| {
+            carbon_setup::prepare_managed_java_observed(
+                path,
+                profile,
+                metadata_sha1,
+                |received, total| activity.java_progress(received, total),
+                diagnostics,
+            )
+        },
+    )
+}
+
+fn prepare_with(
+    path: &Path,
+    profile: uuid::Uuid,
+    metadata_sha1: &str,
+    offline: bool,
+    activity: &Activity,
+    diagnostics: &carbon_diagnostics::DiagnosticsBuffer,
+    prepare_managed_java: impl FnOnce(
+        &Path,
+        uuid::Uuid,
+        &str,
+        &Activity,
+        &carbon_diagnostics::DiagnosticsBuffer,
+    ) -> Result<Inspection, String>,
 ) -> Result<(GameFilesPrepared, Result<Inspection, String>), String> {
     if !offline {
         let inspection = inspect(path, profile, true)?;
@@ -159,12 +194,8 @@ pub fn prepare(
             inspection.managed_java,
             RuntimeStatus::Available { .. } | RuntimeStatus::RepairNeeded { .. }
         ) {
-            let verified = carbon_setup::prepare_managed_java(
-                path,
-                profile,
-                metadata_sha1,
-                |received, total| activity.java_progress(received, total),
-            )?;
+            let verified =
+                prepare_managed_java(path, profile, metadata_sha1, activity, diagnostics)?;
             let status = verified.managed_java;
             if status.java_home().is_some()
                 && let Ok(mut prepared) = activity.prepared_jdk.lock()
@@ -213,7 +244,71 @@ pub fn size_label(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    use carbon_diagnostics::DiagnosticCode;
     use std::fs;
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    const METADATA_VERSION: &str = "26.3";
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    const METADATA_SHA1: &str = "df3dbd323b97f1a3f66981145e00e4df55adad37";
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    const METADATA: &[u8] = br#"{"id":"26.3","type":"release","javaVersion":{"majorVersion":25},"downloads":{"client":{"size":7,"sha1":"0000000000000000000000000000000000000000"}},"assetIndex":{"id":"26","size":2,"sha1":"1111111111111111111111111111111111111111"},"libraries":[]}"#;
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    fn seed_cached_metadata(root: &Path) {
+        let cache = root.join("vanilla-metadata-v1");
+        fs::create_dir_all(cache.join("objects")).unwrap();
+        fs::create_dir_all(cache.join("versions")).unwrap();
+        fs::write(cache.join("objects").join(METADATA_SHA1), METADATA).unwrap();
+        let pin = format!(
+            r#"{{"id":"{METADATA_VERSION}","type":"release","sha1":"{METADATA_SHA1}","url":"https://piston-meta.mojang.com/v1/packages/{METADATA_SHA1}/{METADATA_VERSION}.json"}}"#
+        );
+        fs::write(
+            cache
+                .join("versions")
+                .join(format!("{METADATA_VERSION}.json")),
+            pin,
+        )
+        .unwrap();
+    }
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn primary_install_preparation_uses_the_session_diagnostics_seam() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        carbon_profiles::seed_review_library(&root, false).unwrap();
+        let id = carbon_profiles::list(&root).unwrap()[0].id;
+        seed_cached_metadata(&root);
+        let meta = carbon_vanilla::prepare(&root, id, true).unwrap();
+        let activity = Activity::default();
+        let diagnostics = carbon_diagnostics::DiagnosticsBuffer::default();
+        // The primary Install action must hand its failure to the same closed
+        // session buffer, while the caller still receives the unchanged text.
+        let canary = r"https://canary.invalid/C:\Users\canary\jdk.zip";
+
+        let error = prepare_with(
+            &root,
+            id,
+            &meta.metadata_sha1,
+            false,
+            &activity,
+            &diagnostics,
+            |_, _, _, _, diagnostics| {
+                diagnostics.record_code(0, DiagnosticCode::DownloadFailed);
+                Err(canary.to_owned())
+            },
+        )
+        .err()
+        .expect("a failed primary preparation must be reported");
+
+        assert_eq!(error, canary);
+        let snapshot = diagnostics.snapshot();
+        assert_eq!(snapshot.accepted(), 1);
+        assert_eq!(snapshot.events()[0].code(), DiagnosticCode::DownloadFailed);
+        assert!(!format!("{:?}", snapshot.events()).contains("canary"));
+    }
 
     fn seeded_review_root() -> DataRoot {
         DataRoot::open(true, true, false).unwrap()
@@ -332,7 +427,8 @@ mod tests {
         let activity = Activity::default();
         let digest = "0".repeat(40);
 
-        let error = match prepare(&root.path, profile, &digest, true, &activity) {
+        let diagnostics = carbon_diagnostics::DiagnosticsBuffer::default();
+        let error = match prepare(&root.path, profile, &digest, true, &activity, &diagnostics) {
             Ok(_) => panic!("offline preparation without cached metadata unexpectedly succeeded"),
             Err(error) => error,
         };
@@ -358,6 +454,7 @@ mod tests {
         let unknown = uuid::Uuid::nil();
         let activity = Activity::default();
         let digest = "0".repeat(40);
+        let diagnostics = carbon_diagnostics::DiagnosticsBuffer::default();
 
         let review_error = match review(&root.path, unknown) {
             Ok(_) => panic!("review of an unknown profile unexpectedly succeeded"),
@@ -367,10 +464,11 @@ mod tests {
             review_error.contains("Select an existing personal instance first."),
             "{review_error}"
         );
-        let prepare_error = match prepare(&root.path, unknown, &digest, true, &activity) {
-            Ok(_) => panic!("preparation of an unknown profile unexpectedly succeeded"),
-            Err(error) => error,
-        };
+        let prepare_error =
+            match prepare(&root.path, unknown, &digest, true, &activity, &diagnostics) {
+                Ok(_) => panic!("preparation of an unknown profile unexpectedly succeeded"),
+                Err(error) => error,
+            };
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert!(
             prepare_error.contains("Select an existing personal instance first."),

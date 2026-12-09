@@ -935,6 +935,7 @@ dependencies = [
  "carbon-account",
  "carbon-catalog",
  "carbon-compat",
+ "carbon-diagnostics",
  "carbon-pack",
  "carbon-profiles",
  "carbon-runtime",
@@ -1079,6 +1080,7 @@ name = "carbon-setup"
 version = "0.0.0"
 dependencies = [
  "carbon-compat",
+ "carbon-diagnostics",
  "carbon-profiles",
  "carbon-runtime",
  "carbon-session",

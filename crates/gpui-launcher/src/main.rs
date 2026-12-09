@@ -845,6 +845,7 @@ struct Launcher {
     last_activity: Option<ActivityTarget>,
     fixture_activity: bool,
     setup: HashMap<Uuid, Setup>,
+    diagnostics: carbon_diagnostics::DiagnosticsBuffer,
     /// Admission and invalidation state for the shared `game-files-v1` store.
     store: StoreCoordination,
     message: String,
@@ -1070,6 +1071,7 @@ impl Launcher {
             last_activity: None,
             fixture_activity,
             setup: HashMap::new(),
+            diagnostics: carbon_diagnostics::DiagnosticsBuffer::default(),
             store: StoreCoordination::default(),
             message: initial_message,
             readiness: Some(readiness),
@@ -2468,6 +2470,7 @@ impl Launcher {
         };
         let digest = report.metadata.metadata_sha1.clone();
         let id = profile.id;
+        let diagnostics = self.diagnostics.clone();
         self.work(
             Some(profile),
             "Preparing managed JDK",
@@ -2475,9 +2478,13 @@ impl Launcher {
             true,
             cx,
             move |path, activity| {
-                carbon_setup::prepare_managed_java(&path, id, &digest, |received, total| {
-                    activity.java_progress(received, total)
-                })
+                carbon_setup::prepare_managed_java_observed(
+                    &path,
+                    id,
+                    &digest,
+                    |received, total| activity.java_progress(received, total),
+                    &diagnostics,
+                )
                 .map(|report| Outcome::Inspected(report, "Managed JDK verified and selected."))
             },
         );
@@ -2503,6 +2510,7 @@ impl Launcher {
         };
         let Some(digest) = digest else { return };
         let id = profile.id;
+        let diagnostics = self.diagnostics.clone();
         let (label, policy) = if offline {
             ("Verifying files", TaskPolicy::PrepareFiles)
         } else {
@@ -2515,7 +2523,8 @@ impl Launcher {
             true,
             cx,
             move |path, activity| {
-                let (receipt, refresh) = data::prepare(&path, id, &digest, offline, &activity)?;
+                let (receipt, refresh) =
+                    data::prepare(&path, id, &digest, offline, &activity, &diagnostics)?;
                 Ok(Outcome::Files(receipt, refresh))
             },
         );

@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 carbon-compat = { path = "../compat" }
+carbon-diagnostics = { path = "../diagnostics" }
 carbon-profiles = { path = "../profiles" }
 carbon-runtime = { path = "../runtime" }
 carbon-session = { path = "../session" }
