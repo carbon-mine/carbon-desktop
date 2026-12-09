@@ -1,16 +1,26 @@
 name: Documentation site
 
-# Staged, preview-only validation for the user documentation site. `paths`
-# detects documentation inputs, `verify` builds and checks an unpublished
-# preview, and `gate` reports the aggregate result. There is deliberately no
-# publication or deployment job here: this candidate adds no Pages permission,
-# no deploy hook and no cutover. The publish/deploy chain is tracked separately
-# and requires its own review.
+# Pull requests validate an unpublished preview. After a successful protected
+# `main` capture, `publish` assembles one Pages artifact (README screenshots and
+# `/docs/`) and `deploy` performs the single non-cancelling Pages deployment.
+# The `README screenshots` workflow only captures and uploads its artifact.
+#
+# A manual dispatch with `screenshot_run_id` runs the same publish/deploy chain
+# for recovery. A dispatch without that input runs preview verification only.
 
 on:
   pull_request:
     branches: [main]
+  workflow_run:
+    workflows: [README screenshots]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      screenshot_run_id:
+        description: Existing successful README screenshots run to publish (blank runs preview verification)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -28,8 +38,10 @@ jobs:
       contents: read
     outputs:
       verify: ${{ steps.detect.outputs.verify }}
+      publish: ${{ steps.detect.outputs.publish }}
     steps:
       - name: Check out source
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -41,11 +53,25 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          SCREENSHOT_RUN_ID: ${{ github.event.inputs.screenshot_run_id || '' }}
+          TRIGGER_EVENT: ${{ github.event.workflow_run.event || '' }}
+          TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion || '' }}
         run: |
           set -euo pipefail
           verify=false
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            verify=true
+          publish=false
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            if [[ "$TRIGGER_EVENT" == "workflow_run" && "$TRIGGER_CONCLUSION" == "success" ]]; then
+              publish=true
+            else
+              echo "README screenshots run is '${TRIGGER_EVENT}'/'${TRIGGER_CONCLUSION}', not a successful protected-main Desktop CI capture; nothing to publish."
+            fi
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$SCREENSHOT_RUN_ID" ]]; then
+              publish=true
+            else
+              verify=true
+            fi
           elif [[ "$EVENT_NAME" == "pull_request" ]]; then
             git fetch --no-tags origin "$BASE_REF"
             changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
@@ -62,11 +88,13 @@ jobs:
             exit 1
           fi
           echo "verify=$verify" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
           {
             echo "### Documentation path condition"
             echo ""
             echo "- Event: \`$EVENT_NAME\`"
             echo "- Documentation inputs changed: \`$verify\`"
+            echo "- Publication requested: \`$publish\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   verify:
@@ -161,10 +189,312 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  publish:
+    name: Assemble the documentation Pages artifact
+    needs: paths
+    if: needs.paths.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      SCREENSHOT_RUN_ID: ${{ github.event.inputs.screenshot_run_id || github.event.workflow_run.id || '' }}
+      DOCS_SITE_MIGRATION_CUTOFF: ${{ vars.DOCS_SITE_MIGRATION_CUTOFF || '2026-12-10T00:00:00Z' }}
+    outputs:
+      capture: ${{ steps.resolve.outputs.capture_sha }}
+      run_id: ${{ steps.resolve.outputs.run_id }}
+      created_at: ${{ steps.resolve.outputs.created_at }}
+      pin: ${{ steps.build.outputs.pin }}
+    steps:
+      - name: Resolve and validate the README screenshots run
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            run_id="$TRIGGER_RUN_ID"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            run_id="$SCREENSHOT_RUN_ID"
+          else
+            echo "::error::Publication must come from a README screenshots workflow_run or a manual dispatch."
+            exit 1
+          fi
+          if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Screenshot run id '$run_id' is not numeric."
+            exit 1
+          fi
+          run="$(gh api "repos/${REPO}/actions/runs/${run_id}")"
+          state="$(jq -r '[.conclusion, .event, .head_branch, .head_sha, .status, .name, .path, .repository.full_name, .created_at] | @tsv' <<< "$run")"
+          IFS=$'\t' read -r conclusion event head_branch head_sha status name path repository created_at <<< "$state"
+          if [[ "$repository" != "$REPO" ]]; then
+            echo "::error::Run ${run_id} belongs to '${repository}', not '${REPO}'."
+            exit 1
+          fi
+          if [[ "$name" != "README screenshots" || "$path" != ".github/workflows/readme-screenshots.yml" ]]; then
+            echo "::error::Run ${run_id} is '${name}' at '${path}', not the README screenshots workflow."
+            exit 1
+          fi
+          if [[ "$status" != "completed" || "$conclusion" != "success" ]]; then
+            echo "::error::Run ${run_id} is ${status}/${conclusion}, not a completed successful capture."
+            exit 1
+          fi
+          if [[ "$event" != "workflow_run" || "$head_branch" != "main" ]]; then
+            echo "::error::Run ${run_id} is event '${event}' on '${head_branch}', not a protected-main Desktop CI capture."
+            exit 1
+          fi
+          if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Run ${run_id} head_sha '${head_sha}' is not a full 40-character lowercase hex SHA."
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "capture_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "created_at=$created_at" >> "$GITHUB_OUTPUT"
+          {
+            echo "### README screenshots run"
+            echo ""
+            echo "- Run: [${run_id}](https://github.com/${REPO}/actions/runs/${run_id})"
+            echo "- Capture commit: \`${head_sha}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify the captured commit's green protected-main CI
+        shell: bash
+        env:
+          CAPTURE_SHA: ${{ steps.resolve.outputs.capture_sha }}
+          CAPTURE_CREATED_AT: ${{ steps.resolve.outputs.created_at }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CAPTURE_CREATED_AT" ]]; then
+            echo "::error::The README screenshots run has no creation time to compare against Desktop CI."
+            exit 1
+          fi
+          runs="$(gh api --paginate \
+            "repos/${REPO}/actions/workflows/desktop-ci.yml/runs?head_sha=${CAPTURE_SHA}&per_page=100" \
+            --jq '.workflow_runs[] | [.event, .conclusion, .head_sha, .head_branch, .created_at] | @tsv')"
+          while IFS=$'\t' read -r event conclusion head_sha head_branch created_at; do
+            if [[ -z "$event" ]]; then
+              continue
+            fi
+            if [[ "$event" == "push" && "$conclusion" == "success" \
+              && "$head_sha" == "$CAPTURE_SHA" && "$head_branch" == "main" \
+              && ( "$created_at" < "$CAPTURE_CREATED_AT" || "$created_at" == "$CAPTURE_CREATED_AT" ) ]]; then
+              echo "Desktop CI push run for ${CAPTURE_SHA} succeeded before the capture."
+              exit 0
+            fi
+          done <<< "$runs"
+          echo "::error::No successful protected-main Desktop CI push run predates capture ${CAPTURE_SHA}."
+          exit 1
+
+      - name: Check out the captured tip
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ steps.resolve.outputs.capture_sha }}
+          fetch-depth: 0
+
+      - name: Require the captured tip to equal origin/main
+        shell: bash
+        env:
+          CAPTURE_SHA: ${{ steps.resolve.outputs.capture_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          head="$(git rev-parse HEAD)"
+          tip="$(git rev-parse origin/main)"
+          if [[ "$head" != "$CAPTURE_SHA" || "$tip" != "$CAPTURE_SHA" ]]; then
+            echo "::error::Captured commit ${CAPTURE_SHA} is not the checked-out origin/main tip (HEAD ${head}, origin/main ${tip}); refusing to publish."
+            exit 1
+          fi
+
+      - name: Drain pre-migration README screenshot deployments
+        shell: bash
+        env:
+          CUTOFF: ${{ env.DOCS_SITE_MIGRATION_CUTOFF }}
+        run: |
+          set -euo pipefail
+          echo "Draining README screenshots runs created before ${CUTOFF}."
+          runs="$(gh api --paginate \
+            "repos/${REPO}/actions/workflows/readme-screenshots.yml/runs?per_page=100" \
+            --jq '.workflow_runs[] | [.id, .status, .created_at] | @tsv')"
+          cancel=()
+          in_flight=()
+          while IFS=$'\t' read -r id status created_at; do
+            [[ -z "$id" ]] && continue
+            [[ "$created_at" < "$CUTOFF" ]] || continue
+            case "$status" in
+              queued|waiting|pending|requested)
+                cancel+=("$id")
+                ;;
+              in_progress)
+                in_flight+=("$id")
+                ;;
+            esac
+          done <<< "$runs"
+
+          for id in "${cancel[@]}"; do
+            echo "Canceling queued run ${id}."
+            if ! gh api -X POST "repos/${REPO}/actions/runs/${id}/cancel" >/dev/null; then
+              echo "Cancel failed for run ${id} (it may have just completed); waiting for it instead."
+            fi
+            in_flight+=("$id")
+          done
+
+          if (( ${#in_flight[@]} == 0 )); then
+            echo "No pre-migration README screenshots run is active."
+            exit 0
+          fi
+
+          deadline=$((SECONDS + 300))
+          while true; do
+            remaining=0
+            for id in "${in_flight[@]}"; do
+              status="$(gh api "repos/${REPO}/actions/runs/${id}" --jq '.status')"
+              if [[ "$status" != "completed" ]]; then
+                remaining=1
+                echo "Waiting for README screenshots run ${id} (${status})."
+              fi
+            done
+            if (( remaining == 0 )); then
+              echo "All pre-migration README screenshots runs are finished."
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::A pre-migration README screenshots run is still active; no Pages artifact was built."
+              exit 1
+            fi
+            sleep 10
+          done
+
+      - name: Download and validate the screenshot artifact
+        shell: bash
+        env:
+          RUN_ID: ${{ steps.resolve.outputs.run_id }}
+          CAPTURE_SHA: ${{ steps.resolve.outputs.capture_sha }}
+        run: |
+          set -euo pipefail
+          rm -rf .site-build/capture
+          mkdir -p .site-build/capture
+          gh run download "$RUN_ID" --repo "$REPO" \
+            --name "readme-screenshots-${CAPTURE_SHA}" \
+            --dir .site-build/capture
+          python3 scripts/assemble_pages.py --check-capture --capture .site-build/capture
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          manifest_path = Path(".site-build/capture/manifest.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          expected = os.environ["CAPTURE_SHA"]
+          if manifest.get("commit") != expected:
+              raise SystemExit(
+                  f"assemble_pages.py: CAPTURE_IDENTITY_MISMATCH: manifest.json commit "
+                  f"{manifest.get('commit')!r} is not the resolved run head {expected}"
+              )
+          print(f"Capture artifact identity OK for {expected}")
+          PY
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: docs-site/package-lock.json
+
+      - name: Build the publication from the contract pin
+        id: build
+        shell: bash
+        env:
+          CAPTURE_SHA: ${{ steps.resolve.outputs.capture_sha }}
+        run: |
+          set -euo pipefail
+          pin="$(python3 scripts/build_site.py --print-pin)"
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+          python3 scripts/check_site.py --check-source --require-on-main
+          python3 scripts/build_site.py --require-on-main --deployment-sha "$CAPTURE_SHA" --build-root .site-build
+
+      - name: Assemble the single Pages artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/assemble_pages.py \
+            --capture .site-build/capture \
+            --site .site-build/site/docs \
+            --output .site-build/pages
+
+      - name: Check the assembled root and documentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_site.py --dist .site-build/site/docs
+          python3 scripts/check_site.py --assemble-root .site-build/pages
+
+      - name: Upload the Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: .site-build/pages
+
+  deploy:
+    name: Deploy the documentation site to GitHub Pages
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: carbon-desktop-pages
+      cancel-in-progress: false
+    env:
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Check out the captured tip
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          ref: ${{ needs.publish.outputs.capture }}
+
+      - name: Re-check the tip of main immediately before publishing
+        shell: bash
+        env:
+          CAPTURE_SHA: ${{ needs.publish.outputs.capture }}
+        run: |
+          set -euo pipefail
+          tip="$(git ls-remote "https://github.com/${REPO}.git" refs/heads/main | cut -f1)"
+          if [[ "$CAPTURE_SHA" != "$tip" ]]; then
+            echo "::error::Capture SHA ${CAPTURE_SHA} is not tip of origin/main (${tip}); refusing deploy."
+            exit 1
+          fi
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+      - name: Verify the published site
+        shell: bash
+        env:
+          PIN: ${{ needs.publish.outputs.pin }}
+          CAPTURE: ${{ needs.publish.outputs.capture }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_published_site.py --pin "$PIN" --capture "$CAPTURE"
+
   gate:
     name: Documentation site gate
     needs: [paths, verify]
-    if: always()
+    if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
