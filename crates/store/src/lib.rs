@@ -2,6 +2,8 @@
 mod disk;
 mod fixtures;
 #[cfg(test)]
+mod invariants;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
@@ -658,3 +660,10 @@ pub fn acquire_content_lease(root: &Path, id: InstanceId) -> Result<ContentLease
         .map_err(|e| disk::error("Could not lock fixture generation", e))?;
     Ok(ContentLease { _lock: lock })
 }
+
+pub mod conflicts;
+
+pub use conflicts::{
+    plan_conflicts, ConflictKind, ConflictReport, ConflictRow, DefaultResolutionAction, FileMode,
+    FileState, CONFLICT_ROW_LIMIT,
+};

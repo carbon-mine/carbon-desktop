@@ -35,6 +35,8 @@ uv run --python 3.12 --no-project --with pywinauto==0.6.9 --with Pillow==13.0.0 
 
 The WSL command uses the default distribution and its configured user. Run the probe as an ordinary user. On another machine run `sh scripts/linux-fixture.sh` as an ordinary Linux user with bubblewrap. The probe uses a newly allocated temporary directory and removes only its own disposable input. The Windows probe creates fresh OS profiles, supplies a filtered environment, attaches the job at process creation and checks the token before resuming. It checks the fixed parent and child's private writes and cross-instance read denials. The developer script compiles a repository-owned Java helper with the installed JDK, then runs the processor class inside AppContainer. It checked scoped file reads and writes and an AWT native window peer on the review host. Source-file compilation inside this AppContainer failed to close compiler resources; execution of the precompiled fixture passed. Minecraft, real loader processors, GPU throughput, audio and input still require separate native tests.
 
+Packaging qualification for the shipping GPUI artifact, including which checks are owner-gated, is tracked in the [packaging qualification matrix](packaging.md).
+
 The UI Automation walkthrough creates a separate temporary library through the normal app entry point, drives the embedded WebView and native picker, and writes captures under `.artifacts/windows-review/`. It requires an unlocked Windows desktop. Keep the keyboard available to the walkthrough during its focus check. UI Automation exposes names, roles and focus. Narrator speech and user acceptance require a separate human walkthrough.
 
 ## Pack preview

@@ -6,7 +6,7 @@ use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, MenuTheme, PredefinedMenuIt
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::mem::size_of;
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     Graphics::{
         Dwm::{
             DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR,
@@ -16,7 +16,11 @@ use windows::Win32::{
     },
     UI::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-        WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            SC_MAXIMIZE, SC_SIZE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+            SPI_GETHIGHCONTRAST, SystemParametersInfoW, WM_SIZE, WM_SYSCOMMAND,
+        },
     },
 };
 
@@ -33,11 +37,6 @@ pub(super) fn configure_fixed_window(window: &Window, allow_resize: bool) {
     if allow_resize {
         return;
     }
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-    use windows::Win32::UI::{
-        Shell::{DefSubclassProc, SetWindowSubclass},
-        WindowsAndMessaging::{SC_MAXIMIZE, SC_SIZE, WM_SYSCOMMAND},
-    };
     unsafe extern "system" fn filter(
         hwnd: HWND,
         message: u32,
@@ -58,6 +57,74 @@ pub(super) fn configure_fixed_window(window: &Window, allow_resize: bool) {
             let _ = SetWindowSubclass(HWND(raw as *mut _), Some(filter), 0x4344_4658, 0);
         }
     }
+}
+
+const MINIMIZE_SUBCLASS_ID: usize = 0x4344_4d49;
+
+/// Receives `WM_SIZE` restore/minimize transitions that GPUI's resize callback
+/// suppresses. The sender is boxed for the subclass lifetime and released when
+/// the window is removed.
+pub(super) struct MinimizeWatch {
+    hwnd: HWND,
+    data: *mut async_channel::Sender<bool>,
+}
+
+impl Drop for MinimizeWatch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RemoveWindowSubclass(self.hwnd, Some(minimize_filter), MINIMIZE_SUBCLASS_ID);
+            drop(Box::from_raw(self.data));
+        }
+    }
+}
+
+fn minimize_change(wparam: usize) -> Option<bool> {
+    match wparam as u32 {
+        SIZE_MINIMIZED => Some(true),
+        SIZE_RESTORED | SIZE_MAXIMIZED => Some(false),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn minimize_filter(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    data: usize,
+) -> LRESULT {
+    if message == WM_SIZE
+        && let Some(minimized) = minimize_change(wparam.0)
+    {
+        // SAFETY: `data` is the boxed sender installed by `watch_minimize` and
+        // remains alive until the matching subclass is removed.
+        let sender = unsafe { &*(data as *const async_channel::Sender<bool>) };
+        let _ = sender.try_send(minimized);
+    }
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+pub(super) fn watch_minimize(
+    window: &Window,
+    send: async_channel::Sender<bool>,
+) -> Option<MinimizeWatch> {
+    let hwnd = HWND(handle(window)? as *mut _);
+    let data = Box::into_raw(Box::new(send));
+    let installed = unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(minimize_filter),
+            MINIMIZE_SUBCLASS_ID,
+            data as usize,
+        )
+    };
+    if !installed.as_bool() {
+        // SAFETY: installation failed, so no subclass owns the pointer.
+        unsafe { drop(Box::from_raw(data)) };
+        return None;
+    }
+    Some(MinimizeWatch { hwnd, data })
 }
 
 fn handle(window: &Window) -> Option<isize> {
@@ -222,5 +289,19 @@ fn menu_theme(dark: bool) -> MenuTheme {
         MenuTheme::Dark
     } else {
         MenuTheme::Light
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimize_watch_reacts_only_to_window_size_state_changes() {
+        assert_eq!(minimize_change(SIZE_MINIMIZED as usize), Some(true));
+        assert_eq!(minimize_change(SIZE_RESTORED as usize), Some(false));
+        assert_eq!(minimize_change(SIZE_MAXIMIZED as usize), Some(false));
+        assert_eq!(minimize_change(WM_SIZE as usize), None);
+        assert_eq!(minimize_change(WM_SYSCOMMAND as usize), None);
     }
 }

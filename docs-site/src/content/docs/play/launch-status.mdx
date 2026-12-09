@@ -1,0 +1,53 @@
+---
+title: Play and Join status
+description: Why Play, offline single-player, and online multiplayer are unavailable in this build of Carbon Desktop.
+lifecycle: in-development
+pagefind: false
+head:
+  - tag: meta
+    attrs:
+      name: robots
+      content: noindex
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="Live offline single-player and online multiplayer are unavailable. Play opens setup or account readiness and never starts the game; a prepared runtime or verified client file does not change that." />
+
+Carbon's libraries and saved instances remain available without Microsoft sign-in. What is missing is the authorization and evidence needed to start a game.
+
+## What Play does today
+
+The Play action leads to setup or account requirements. The GPUI edition exposes the action when the managed runtime is ready, but a ready runtime is only one prerequisite. It does not start Minecraft.
+
+The shared account service reports a redacted `PlayBlocker` to the shell. Two shipped blocker strings explain the two modes:
+
+- "Offline play is unavailable until Carbon can verify a provider-authorized offline entitlement."
+- "Online play is unavailable until Carbon can establish a safely scoped multiplayer session."
+
+## Why it is blocked
+
+The production service issues no play decisions today. There is no production evidence issuer, offline cache, reusable credential exposure, or provider session broker. The offline evaluator's successful path exists only in deterministic tests, with injected evidence and scripted outcomes.
+
+Denial is deterministic in these cases:
+
+| Situation | Result |
+| --- | --- |
+| Unconfigured build | Denied |
+| Missing or unverified account selection | Denied |
+| Verified account without play evidence | Denied |
+| Stale selection, revision, registration, mode, policy, or activation | Denied |
+
+A native launch decision would bind the player, registration, account revision, mode, policy revision, instance, and exact activation. None of that is issued for a real player today. Do not read this page as a recipe for making Play succeed: the remaining gates are provider policy and native qualification, not a setting you can change.
+
+## What is still required
+
+- A provider-authorized offline entitlement for offline play.
+- A verified multiplayer permission and a provider-supported session for online play.
+- Native qualification of protected execution, save ownership, and network isolation.
+
+These are tracked separately. See <DocLink to="troubleshooting/accounts-and-play/">Account and Play problems</DocLink> for the account side and <DocLink to="play/prepare/">Prepare game files and Java</DocLink> for what preparation does cover.
+
+<SourceNote paths={['docs/play-authorization.md', 'docs/account.md', 'crates/account/src/play.rs']} />

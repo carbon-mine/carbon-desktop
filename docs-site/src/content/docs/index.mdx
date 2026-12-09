@@ -1,0 +1,43 @@
+---
+title: Carbon Desktop
+description: A native Minecraft Java launcher in development for Windows, Linux, and macOS that organizes local instances and prepares game files and a managed Java runtime.
+lifecycle: shipped
+---
+
+import DocLink from '../../components/DocLink.astro';
+import SourceNote from '../../components/SourceNote.astro';
+
+Carbon Desktop is a native Minecraft Java launcher in development for Windows, Linux, and macOS. It organizes local instances, reviews what each version needs, and prepares its game files and a Java runtime from one desktop workspace.
+
+The application is built with GPUI and shared Rust services. The former Svelte/Tauri shell is kept as a historical design reference and is not a current frontend.
+
+## What this build can do
+
+- **Organize instances.** Create, edit, and clone vanilla profiles, search the local library, and group instances and worlds in app-owned folders.
+- **Review and prepare an installation.** Inspect the download plan first, then fetch the version's game files from Mojang and install a matching Eclipse Temurin JDK in Carbon's application storage. Follow progress, cancel, or verify prepared files offline.
+- **Import a local modpack.** Review a Modrinth `.mrpack` before Carbon creates a separate instance and copies its reviewed overrides.
+- **Use a desktop workspace.** The library and the selected instance sit side by side in wide windows; narrow windows switch to a single pane with Back to library and Escape.
+
+## What is not available yet
+
+Carbon Desktop is a development preview. These limitations are current, not temporary wording:
+
+- **Play is not available.** Offline single-player and online multiplayer are unavailable in this build. The Play action leads to setup and account requirements rather than a running game.
+- **Protected launch, authenticated multiplayer, and full mod-loader installation are still in development.** An imported pack records the loaders and dependencies it still needs; it does not fetch them.
+- **Microsoft sign-in requires an approved application registration.** A build without one shows the account feature as unavailable.
+- **World transfer is not implemented.** Browsing local saves is read-only; copy, import, and export are not available.
+- **No signed installer is published.** The supported way to run the launcher is to build it from source.
+
+## Platforms
+
+The project targets x64 and ARM64 on Windows, Linux, and macOS. The current managed JDKs and private game installations support Windows x64 and Linux x64. macOS and ARM64 are build targets while their runtime setup and gameplay remain in development. On macOS, GPUI's File and View menus and the native accessibility adapter are still pending.
+
+## Where to start
+
+1. <DocLink to="getting-started/install/">Build and run the launcher</DocLink> on your platform.
+2. <DocLink to="getting-started/first-launch/">Open the first window</DocLink> and choose an appearance.
+3. <DocLink to="instances/create-and-edit/">Create an instance</DocLink> with a version, memory limit, and window size.
+4. <DocLink to="play/prepare/">Prepare its game files and Java runtime</DocLink>, then check what the <DocLink to="play/launch-status/">Play status</DocLink> means today.
+5. Read <DocLink to="accounts/microsoft-sign-in/">Microsoft sign-in</DocLink> before expecting an account to appear.
+
+<SourceNote paths={['README.md']} />

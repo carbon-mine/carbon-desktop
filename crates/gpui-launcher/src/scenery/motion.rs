@@ -4,9 +4,97 @@
 //! Windows uses the operating system Media Foundation decoder, so an installer
 //! ships no codec library of its own. Platforms without a qualified native
 //! decoder keep the bundled frame packs until one is verified there.
+//!
+//! Reopening a movie at a nonzero step first seeks the source reader to the
+//! step's timestamp and decodes forward, instead of always walking from frame
+//! zero. The seek result is only used when it can be proven aligned: every
+//! sample from the landing point to the target must carry a timestamp that maps
+//! onto the package manifest's frame timeline (`step / fps`) within one
+//! millisecond, and consecutive samples must advance by exactly one frame. If
+//! the media source refuses the seek, omits sample times, reports an explicit
+//! non-clean landing point, lands after the target, or the timeline does not
+//! match, the reader is reopened and decoded sequentially from the first
+//! sample exactly as before. A walk that exceeds the packaged decode budget is
+//! reported as a transient timeout so the view can retry once instead of
+//! latching bundled fallback; after that second timeout the view keeps bundled
+//! playback until a deliberate visibility or scene transition. Seeks are
+//! attempted only from eight frames onward, where a sequential walk is already
+//! at least a typical GOP.
+//!
+//! The landing keyframe is chosen by the media source; this module assumes no
+//! GOP layout, keyframe spacing or codec profile. A local, untracked synthetic
+//! 60-frame probe (historical evidence only; it is not part of CI or the
+//! installer, and its sources, fixture and outputs must not be shipped) recorded
+//! 52/52 non-keyframe targets and loop wrap on a 320x180 software NV12 clip with
+//! GOP 8, at most eight samples to target. It cannot qualify owner media: real
+//! GOP/B-frame structure, hardware transforms, 1440p or 4K decode cost, audio,
+//! long loops, pixel upload and frame pacing, or the macOS/Linux paths. Those
+//! remain on the sequential fallback unless the same timestamp checks pass at
+//! runtime.
+//!
+//! Native workers are bounded process-wide. A worker owns its slot until the
+//! native call returns and the thread exits, so a blocked read cannot silently
+//! stack across timeouts, pause/resume, cancellation, scene switches or
+//! windows. A capacity refusal or a worker that cannot be spawned is reported
+//! separately from corrupt media; the view keeps bundled playback for that
+//! scene until an explicit scene change instead of reopening a blocked decoder
+//! on every pause and resume.
 use super::package::Movie;
 use gpui::RenderImage;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// A one-way signal shared by a scheduled movie decode and the view that owns
+/// it. A view transition cancels the old token, so an in-flight decode checks it
+/// before opening or reading another frame. A blocking platform call still has
+/// to return before that check can run.
+#[derive(Clone, Default)]
+pub(super) struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub(super) fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pub(super) const CANCELLED: &str = "Scenery decode was suspended";
+pub(super) const TIMED_OUT: &str = "Scenery decode timed out";
+
+/// A packaged decode failure that the view can classify. Cancellation and a
+/// timeout are transient. An unavailable native decoder is either the
+/// process-wide worker cap, a worker that could not start, or a platform
+/// without a qualified decoder; it is not evidence that the movie is corrupt,
+/// so the view keeps bundled playback for the scene until an explicit scene
+/// change. Only `Failed` means the media or decoder itself failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum FrameError {
+    Cancelled,
+    TimedOut,
+    Unavailable(String),
+    Failed(String),
+}
+
+impl From<String> for FrameError {
+    fn from(error: String) -> Self {
+        match error.as_str() {
+            CANCELLED => Self::Cancelled,
+            TIMED_OUT => Self::TimedOut,
+            _ => Self::Failed(error),
+        }
+    }
+}
+
+impl From<&str> for FrameError {
+    fn from(error: &str) -> Self {
+        Self::from(error.to_owned())
+    }
+}
 
 pub(super) struct Reader(mf::Reader);
 
@@ -21,22 +109,35 @@ pub(super) fn frame(
     movie: &Movie,
     step: usize,
     target: Option<(u32, u32)>,
-) -> Result<(Reader, Arc<RenderImage>), String> {
+    cancellation: &Cancellation,
+) -> Result<(Reader, Arc<RenderImage>), FrameError> {
+    if cancellation.is_cancelled() {
+        return Err(FrameError::Cancelled);
+    }
     let mut reader = match previous {
         Some(Reader(reader)) if reader.matches(movie) => reader,
-        _ => mf::Reader::open(movie, step, target)?,
+        _ => mf::Reader::open(movie, step, target, cancellation)?,
     };
     reader.set_target(target);
     // A stale in-flight decode can leave the reader up to three frames ahead of
     // the resumed step; present the next frame rather than rewinding.
-    if reader.next() > step + 3 {
-        reader = mf::Reader::open(movie, step, target)?;
+    if reader.next() > step.saturating_add(3) {
+        reader = mf::Reader::open(movie, step, target, cancellation)?;
     }
     let mut image = None;
     // Present the newest frame and skip at most two stale slots, matching the
     // bundled frame-pacing budget after a stall.
-    for _ in 0..(step + 1).saturating_sub(reader.next()).clamp(1, 3) {
+    for _ in 0..(step.saturating_add(1))
+        .saturating_sub(reader.next())
+        .clamp(1, 3)
+    {
+        if cancellation.is_cancelled() {
+            return Err(FrameError::Cancelled);
+        }
         image = Some(reader.read()?);
+    }
+    if cancellation.is_cancelled() {
+        return Err(FrameError::Cancelled);
     }
     Ok((
         Reader(reader),
@@ -47,6 +148,7 @@ pub(super) fn frame(
 #[cfg(windows)]
 mod mf {
     use super::super::package::Movie;
+    use super::{CANCELLED, Cancellation, FrameError, TIMED_OUT};
     use gpui::RenderImage;
     use std::{
         ffi::c_void,
@@ -57,7 +159,7 @@ mod mf {
             mpsc,
         },
         thread::JoinHandle,
-        time::Duration,
+        time::{Duration, Instant},
     };
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Media::MediaFoundation::{
@@ -66,7 +168,8 @@ mod mf {
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFMediaType_Video,
-        MFNominalRange_0_255, MFSTARTUP_LITE, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+        MFNominalRange_0_255, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFVideoFormat_NV12,
+        MFVideoFormat_RGB32,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, StructuredStorage::PROPVARIANT,
@@ -76,6 +179,122 @@ mod mf {
     use windows::core::{GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, w};
 
     const MAX_EDGE: u32 = 4096;
+    /// Media Foundation expresses time in 100 ns ticks.
+    const TICKS: i64 = 10_000_000;
+    /// A sequential walk shorter than a normal GOP is already cheap.
+    const SEEK_MIN_FRAMES: usize = 8;
+    /// Sample times must sit within this many ticks (1 ms) of the manifest
+    /// timeline. It is below half a 60 fps frame, so adjacent frames cannot be
+    /// confused, and above the rounding encoders apply to rational frame times.
+    const TIME_TOLERANCE: i64 = 10_000;
+    /// A seek that has not reached its target by then is abandoned as a
+    /// transient timeout. The outer packaged budget is three seconds, so this
+    /// leaves room for the reader to report the timeout itself.
+    const SEEK_BUDGET: Duration = Duration::from_millis(2_500);
+    /// The worker must report readiness inside the same packaged budget.
+    const READY_BUDGET: Duration = Duration::from_secs(3);
+    const READY_POLL: Duration = Duration::from_millis(25);
+    /// A native Media Foundation worker owns one source reader for its whole
+    /// life. Once a read blocks, cancellation cannot interrupt it, so the
+    /// process keeps a shared cap instead of allowing each timeout, transition
+    /// or window to detach another reader.
+    const MAX_LIVE_NATIVE_WORKERS: usize = 4;
+    const WORKER_CAPACITY: &str = "Scenery native decoder capacity is exhausted";
+
+    /// Process-wide accounting for live native decode workers. `Reader::open`
+    /// takes a lease before spawning and moves it into the worker thread, so an
+    /// abandoned or blocked worker keeps its slot until the native call returns
+    /// and the thread exits. A spawn failure drops the lease with the closure.
+    struct WorkerBudget {
+        cap: usize,
+        live: AtomicUsize,
+    }
+
+    impl WorkerBudget {
+        const fn new(cap: usize) -> Self {
+            Self {
+                cap,
+                live: AtomicUsize::new(0),
+            }
+        }
+
+        fn try_acquire(&self) -> Option<WorkerLease<'_>> {
+            let mut live = self.live.load(Ordering::Acquire);
+            loop {
+                if live >= self.cap {
+                    return None;
+                }
+                match self.live.compare_exchange_weak(
+                    live,
+                    live + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(WorkerLease { budget: self }),
+                    Err(current) => live = current,
+                }
+            }
+        }
+
+        #[cfg(test)]
+        fn live(&self) -> usize {
+            self.live.load(Ordering::Acquire)
+        }
+    }
+
+    static NATIVE_WORKERS: WorkerBudget = WorkerBudget::new(MAX_LIVE_NATIVE_WORKERS);
+
+    struct WorkerLease<'a> {
+        budget: &'a WorkerBudget,
+    }
+
+    impl Drop for WorkerLease<'_> {
+        fn drop(&mut self) {
+            self.budget.live.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// The manifest timeline position of `index`, in Media Foundation ticks.
+    fn frame_tick(index: usize, fps: u8) -> Option<i64> {
+        if fps == 0 {
+            return None;
+        }
+        i64::try_from(index)
+            .ok()?
+            .checked_mul(TICKS)
+            .map(|tick| tick / i64::from(fps))
+    }
+
+    /// Maps a decoded sample time back to a frame index only when it matches
+    /// the manifest timeline. Anything else is not proven and forces the
+    /// sequential fallback. `i128` keeps malformed pack timestamps from
+    /// overflowing the arithmetic.
+    fn tick_frame(tick: i64, fps: u8) -> Option<usize> {
+        if fps == 0 || tick < 0 {
+            return None;
+        }
+        let fps = i128::from(fps);
+        let tick = i128::from(tick);
+        let ticks = i128::from(TICKS);
+        let index = (tick * fps + ticks / 2) / ticks;
+        let expected = index * ticks / fps;
+        if (tick - expected).abs() > i128::from(TIME_TOLERANCE) {
+            return None;
+        }
+        usize::try_from(index).ok()
+    }
+
+    /// Wraps a 100 ns tick count as the `VT_I8` position Media Foundation seeks
+    /// expect.
+    fn position(tick: i64) -> PROPVARIANT {
+        let mut pos = PROPVARIANT::default();
+        unsafe {
+            let inner = &mut *pos.Anonymous.Anonymous;
+            inner.vt = VT_I8;
+            inner.Anonymous.hVal = tick;
+        }
+        pos
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PixelFormat {
@@ -179,6 +398,13 @@ mod mf {
         }
     }
 
+    /// Stops a decoder worker from either the owning reader or a view
+    /// transition. Keeping them together bounds the worker argument list.
+    struct WorkerControl {
+        stop: Arc<AtomicBool>,
+        cancel: Cancellation,
+    }
+
     /// Pipelined Media Foundation reader that decodes NV12 on a dedicated background
     /// thread ahead of presentation so UI cadence never stalls on YUV conversion or wraparound.
     pub(super) struct Reader {
@@ -186,6 +412,7 @@ mod mf {
         next: usize,
         target: Arc<AtomicU64>,
         stop: Arc<AtomicBool>,
+        cancel: Cancellation,
         rx: Option<mpsc::Receiver<Result<Arc<RenderImage>, String>>>,
         worker: Option<JoinHandle<()>>,
     }
@@ -195,7 +422,14 @@ mod mf {
             movie: &Movie,
             step: usize,
             target_size: Option<(u32, u32)>,
-        ) -> Result<Self, String> {
+            cancellation: &Cancellation,
+        ) -> Result<Self, FrameError> {
+            if cancellation.is_cancelled() {
+                return Err(FrameError::Cancelled);
+            }
+            let lease = NATIVE_WORKERS
+                .try_acquire()
+                .ok_or_else(|| FrameError::Unavailable(WORKER_CAPACITY.into()))?;
             let path = movie.motion().to_owned();
             let frames = (movie.frames as usize).max(1);
             let target = Arc::new(AtomicU64::new(pack_target(target_size)));
@@ -207,41 +441,74 @@ mod mf {
 
             let worker_path = path.clone();
             let worker_target = target.clone();
-            let worker_stop = stop.clone();
+            let control = WorkerControl {
+                stop: stop.clone(),
+                cancel: cancellation.clone(),
+            };
             let skip = step % frames;
+            let fps = movie.fps;
 
             let worker = std::thread::Builder::new()
                 .name("carbon-scenic-decode".into())
                 .spawn(move || {
+                    let _lease = lease;
                     decode_worker(
                         &worker_path,
                         skip,
+                        fps,
                         &worker_target,
-                        &worker_stop,
+                        &control,
                         ready_tx,
                         tx,
                     );
                 })
-                .map_err(|error| format!("Cannot start scenery decode worker: {error}"))?;
+                .map_err(|error| {
+                    FrameError::Unavailable(format!("Cannot start scenery decode worker: {error}"))
+                })?;
 
-            match ready_rx.recv_timeout(Duration::from_secs(15)) {
-                Ok(Ok(())) => Ok(Self {
-                    path,
-                    next: step,
-                    target,
-                    stop,
-                    rx: Some(rx),
-                    worker: Some(worker),
-                }),
-                Ok(Err(error)) => {
+            let started = Instant::now();
+            loop {
+                if cancellation.is_cancelled() {
                     stop.store(true, Ordering::Release);
                     drop(rx);
-                    Err(error)
+                    return Err(FrameError::Cancelled);
                 }
-                Err(_) => {
+                let left = READY_BUDGET.saturating_sub(started.elapsed());
+                if left.is_zero() {
                     stop.store(true, Ordering::Release);
                     drop(rx);
-                    Err("Scenery decode worker did not start within fifteen seconds".into())
+                    return Err(FrameError::TimedOut);
+                }
+                match ready_rx.recv_timeout(left.min(READY_POLL)) {
+                    Ok(Ok(())) => {
+                        if cancellation.is_cancelled() {
+                            stop.store(true, Ordering::Release);
+                            drop(rx);
+                            return Err(FrameError::Cancelled);
+                        }
+                        return Ok(Self {
+                            path,
+                            next: step,
+                            target,
+                            stop,
+                            cancel: cancellation.clone(),
+                            rx: Some(rx),
+                            worker: Some(worker),
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        stop.store(true, Ordering::Release);
+                        drop(rx);
+                        return Err(FrameError::from(error));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        stop.store(true, Ordering::Release);
+                        drop(rx);
+                        return Err(FrameError::Failed(
+                            "Scenery decode worker stopped before it was ready".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -259,14 +526,27 @@ mod mf {
         }
 
         pub(super) fn read(&mut self) -> Result<Arc<RenderImage>, String> {
+            if self.cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
             let rx = self
                 .rx
                 .as_ref()
                 .ok_or_else(|| "Scenery decoder was already closed".to_string())?;
-            let image = rx
-                .recv_timeout(Duration::from_secs(3))
-                .map_err(|_| "Scenery decode worker timed out or disconnected".to_string())??;
-            self.next += 1;
+            let image = match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(result) => result?,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.cancel.is_cancelled() => {
+                    return Err(CANCELLED.into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(TIMED_OUT.into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) if self.cancel.is_cancelled() => {
+                    return Err(CANCELLED.into());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Scenery decode worker stopped".into());
+                }
+            };
+            self.next = self.next.wrapping_add(1);
             Ok(image)
         }
     }
@@ -275,8 +555,10 @@ mod mf {
         fn drop(&mut self) {
             // Stop signal plus receiver close is enough for a healthy worker to
             // exit. Never join here: Drop can run on the UI thread and a stalled
-            // Media Foundation read would freeze the launcher. The worker
-            // detaches and finishes on its own.
+            // Media Foundation read would freeze the launcher. The worker keeps
+            // its process-wide lease until that native call returns and the
+            // thread actually exits, so a blocked abandoned reader remains
+            // counted instead of silently accumulating.
             self.stop.store(true, Ordering::Release);
             drop(self.rx.take());
             self.worker = None;
@@ -467,17 +749,25 @@ mod mf {
         lut: Option<ScaleLut>,
         pool: Option<RowPool>,
         pool_seq: u64,
+        stop: Arc<AtomicBool>,
+        cancel: Cancellation,
         // Keeps this worker thread's COM apartment initialised for as long as
         // the reader exists; the guard drops on the same thread that opened it.
         _com: ComGuard,
     }
 
     impl Decoder {
-        fn open(path: &Path) -> Result<Self, String> {
+        fn open(path: &Path, stop: Arc<AtomicBool>, cancel: Cancellation) -> Result<Self, String> {
+            if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
             let com = start()?;
             let (reader, width, height, stride, format) = source(path).map_err(|error| {
                 format!("Media Foundation cannot open {}: {error}", path.display())
             })?;
+            if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
             Ok(Self {
                 path: path.to_owned(),
                 width,
@@ -488,12 +778,43 @@ mod mf {
                 lut: None,
                 pool: None,
                 pool_seq: 0,
+                stop,
+                cancel,
                 _com: com,
             })
         }
 
-        fn skip(&mut self, count: usize) -> Result<(), String> {
+        fn check_cancelled(&self) -> Result<(), String> {
+            if self.stop.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+                Err(CANCELLED.into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn skip(&mut self, count: usize, fps: u8) -> Result<(), String> {
+            self.check_cancelled()?;
+            if count >= SEEK_MIN_FRAMES {
+                match self.seek_to_last(count - 1, fps) {
+                    Ok(()) => return Ok(()),
+                    // A budget timeout is transient: do not spend more work on a
+                    // sequential walk that the same budget would also miss.
+                    Err(error) if error == CANCELLED || error == TIMED_OUT => return Err(error),
+                    // A failed attempt may have consumed samples; only a fresh
+                    // reader reproduces the sequential path exactly.
+                    Err(_) => {
+                        self.check_cancelled()?;
+                        self.reopen()?;
+                    }
+                }
+            }
+            self.skip_sequential(count)
+        }
+
+        /// The original open walk: decode every frame from the start.
+        fn skip_sequential(&mut self, count: usize) -> Result<(), String> {
             for _ in 0..count {
+                self.check_cancelled()?;
                 if self.next_sample()?.is_none() {
                     self.rewind()?;
                     if self.next_sample()?.is_none() {
@@ -502,6 +823,77 @@ mod mf {
                 }
             }
             Ok(())
+        }
+
+        /// Positions the reader just before `index + 1`, accepting the seek only
+        /// when sample times prove the walk followed the manifest timeline. The
+        /// landing keyframe is whatever the media source chooses; no GOP layout
+        /// is assumed. The walk is capped at the same sample count as a linear
+        /// open and at the packaged decode budget. A rejected seek still falls
+        /// back to the sequential walk, so it can cost both attempts.
+        fn seek_to_last(&mut self, index: usize, fps: u8) -> Result<(), String> {
+            self.check_cancelled()?;
+            let target = frame_tick(index, fps)
+                .ok_or_else(|| format!("Cannot seek to frame {index} at {fps} fps"))?;
+            let max_samples = index
+                .checked_add(1)
+                .ok_or_else(|| format!("Cannot seek past frame {index}"))?;
+            let started = Instant::now();
+            unsafe {
+                let _ = self
+                    .reader
+                    .Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32);
+                self.reader
+                    .SetCurrentPosition(&GUID::zeroed(), &position(target))
+                    .map_err(|error| format!("Media Foundation seek failed: {error}"))?;
+            }
+            let mut landed = false;
+            let mut last: Option<usize> = None;
+            let mut samples = 0usize;
+            loop {
+                self.check_cancelled()?;
+                if samples >= max_samples {
+                    return Err(format!(
+                        "Media Foundation did not reach frame {index} within one linear pass"
+                    ));
+                }
+                if started.elapsed() >= SEEK_BUDGET {
+                    return Err(TIMED_OUT.into());
+                }
+                let sample = self
+                    .next_sample()?
+                    .ok_or_else(|| "Packaged scenery ended before the seek target".to_string())?;
+                samples = samples.saturating_add(1);
+                // An explicit non-clean landing says the decoder started
+                // without its reference frames. An absent attribute is not
+                // evidence either way, so the timestamp walk still decides.
+                if !landed
+                    && unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }
+                        .is_ok_and(|clean| clean == 0)
+                {
+                    return Err("Media Foundation did not land on a clean point".into());
+                }
+                landed = true;
+                let time = unsafe { sample.GetSampleTime() }.map_err(|error| {
+                    format!("Media Foundation returned no sample time: {error}")
+                })?;
+                let found = tick_frame(time, fps)
+                    .ok_or_else(|| format!("Sample time {time} is off the packaged timeline"))?;
+                match last {
+                    None if found <= index => {}
+                    None => return Err(format!("Seek landed after frame {index}")),
+                    Some(previous) if found != previous.saturating_add(1) => {
+                        return Err(format!(
+                            "Seek walk skipped from frame {previous} to {found}"
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                last = Some(found);
+                if found == index {
+                    return Ok(());
+                }
+            }
         }
 
         fn read(&mut self, target: Option<(u32, u32)>) -> Result<Arc<RenderImage>, String> {
@@ -547,11 +939,8 @@ mod mf {
         }
 
         fn rewind(&mut self) -> Result<(), String> {
-            let mut pos = PROPVARIANT::default();
+            let pos = position(0);
             unsafe {
-                let inner = &mut *pos.Anonymous.Anonymous;
-                inner.vt = VT_I8;
-                inner.Anonymous.hVal = 0;
                 if self
                     .reader
                     .Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
@@ -564,12 +953,18 @@ mod mf {
                     return Ok(());
                 }
             }
+            self.reopen()
+        }
+
+        fn reopen(&mut self) -> Result<(), String> {
+            self.check_cancelled()?;
             let (reader, width, height, stride, format) = source(&self.path).map_err(|error| {
                 format!(
                     "Media Foundation cannot reopen {}: {error}",
                     self.path.display()
                 )
             })?;
+            self.check_cancelled()?;
             self.reader = reader;
             self.width = width;
             self.height = height;
@@ -643,15 +1038,21 @@ mod mf {
     fn decode_worker(
         path: &Path,
         skip: usize,
+        fps: u8,
         target: &AtomicU64,
-        stop: &AtomicBool,
+        control: &WorkerControl,
         ready_tx: mpsc::SyncSender<Result<(), String>>,
         tx: mpsc::SyncSender<Result<Arc<RenderImage>, String>>,
     ) {
-        let mut decoder = match Decoder::open(path).and_then(|mut d| {
-            d.skip(skip)?;
-            Ok(d)
-        }) {
+        if control.stop.load(Ordering::Acquire) || control.cancel.is_cancelled() {
+            let _ = ready_tx.send(Err(CANCELLED.into()));
+            return;
+        }
+        let mut decoder = match Decoder::open(path, control.stop.clone(), control.cancel.clone())
+            .and_then(|mut d| {
+                d.skip(skip, fps)?;
+                Ok(d)
+            }) {
             Ok(decoder) => {
                 let _ = ready_tx.send(Ok(()));
                 decoder
@@ -662,7 +1063,7 @@ mod mf {
             }
         };
 
-        while !stop.load(Ordering::Acquire) {
+        while !control.stop.load(Ordering::Acquire) && !control.cancel.is_cancelled() {
             let item = decoder.read(unpack_target(target.load(Ordering::Relaxed)));
             let failed = item.is_err();
             if tx.send(item).is_err() || failed {
@@ -975,9 +1376,139 @@ mod mf {
         Ok(ComGuard)
     }
 
+    /// Serializes the tests that drive the real Media Foundation decoder.
+    ///
+    /// Merge-group 47301390445 observed a reader startup timeout. Serializing
+    /// native decode tests prevents them competing for process-wide startup. The
+    /// guard is test-only and process-local, so production deadlines, the
+    /// worker cap and recovery are untouched. Poisoning is ignored: one failed
+    /// decode must not cascade into every later decoder test.
+    #[cfg(test)]
+    pub(super) fn decode_guard() -> std::sync::MutexGuard<'static, ()> {
+        static DECODE: Mutex<()> = Mutex::new(());
+        DECODE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn timeline_mapping_only_accepts_frame_timestamps() {
+            assert_eq!(frame_tick(0, 30), Some(0));
+            assert_eq!(frame_tick(1, 30), Some(333_333));
+            assert_eq!(tick_frame(0, 30), Some(0));
+            assert_eq!(tick_frame(333_333, 30), Some(1));
+            // A millisecond of encoder rounding still maps to the frame.
+            assert_eq!(tick_frame(340_000, 30), Some(1));
+            // Half a frame away is not the same frame.
+            assert_eq!(tick_frame(360_000, 30), None);
+            assert_eq!(tick_frame(-1, 30), None);
+            assert_eq!(frame_tick(1, 0), None);
+            assert_eq!(tick_frame(0, 0), None);
+        }
+
+        #[test]
+        fn timeline_mapping_rejects_timestamps_outside_the_supported_range() {
+            // Pack files are untrusted: a huge index must be rejected instead
+            // of overflowing the tick arithmetic. Extreme sample timestamps
+            // must not panic; the `i128` walk returns either a mapped frame or
+            // `None`.
+            assert_eq!(frame_tick(usize::MAX, 30), None);
+            let _ = tick_frame(i64::MAX, 60);
+            let _ = tick_frame(i64::MIN, 60);
+        }
+
+        #[test]
+        fn capacity_is_reported_as_unavailable_not_corrupt_media() {
+            let capacity = FrameError::Unavailable(WORKER_CAPACITY.into());
+            assert!(matches!(&capacity, FrameError::Unavailable(_)));
+            assert_ne!(
+                capacity,
+                FrameError::Failed(WORKER_CAPACITY.into()),
+                "an exhausted worker pool says nothing about the movie"
+            );
+        }
+
+        #[test]
+        fn worker_capacity_refuses_a_reader_until_a_slot_is_freed() {
+            let budget = WorkerBudget::new(2);
+            let first = budget.try_acquire().expect("first worker slot");
+            let second = budget.try_acquire().expect("second worker slot");
+            assert_eq!(budget.live(), 2);
+            assert!(
+                budget.try_acquire().is_none(),
+                "the cap must refuse another native reader"
+            );
+            drop(first);
+            assert_eq!(budget.live(), 1);
+            let replacement = budget.try_acquire().expect("freed worker slot");
+            assert_eq!(budget.live(), 2);
+            drop(second);
+            drop(replacement);
+            assert_eq!(budget.live(), 0);
+        }
+
+        #[test]
+        fn an_abandoned_reader_keeps_its_workers_slot_until_the_thread_exits() {
+            let budget = Arc::new(WorkerBudget::new(1));
+            let worker_budget = Arc::clone(&budget);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            // The production worker can block inside a Media Foundation call;
+            // this channel block exercises the same lease lifetime without
+            // invoking the native decoder.
+            let worker = std::thread::spawn(move || {
+                let lease = worker_budget.try_acquire().expect("worker slot");
+                started_tx.send(()).expect("report start");
+                let _ = release_rx.recv();
+                drop(lease);
+                done_tx.send(()).expect("report exit");
+            });
+            started_rx.recv().expect("worker started");
+            assert_eq!(budget.live(), 1);
+
+            let (_tx, rx) = mpsc::sync_channel(1);
+            let reader = Reader {
+                path: PathBuf::new(),
+                next: 0,
+                target: Arc::new(AtomicU64::new(pack_target(None))),
+                stop: Arc::new(AtomicBool::new(false)),
+                cancel: Cancellation::default(),
+                rx: Some(rx),
+                worker: Some(worker),
+            };
+            drop(reader);
+            assert_eq!(
+                budget.live(),
+                1,
+                "Reader::drop cannot interrupt a blocked native read"
+            );
+
+            release_tx.send(()).expect("release worker");
+            done_rx.recv().expect("worker exits");
+            assert_eq!(budget.live(), 0);
+        }
+
+        #[test]
+        fn a_guarded_seek_reaches_the_same_frame_as_a_sequential_walk() {
+            let _decode = decode_guard();
+            let mp4 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/scenery/movie.mp4");
+            let stop = Arc::new(AtomicBool::new(false));
+            let cancel = Cancellation::default();
+            let mut sequential = Decoder::open(&mp4, stop.clone(), cancel.clone()).unwrap();
+            sequential.skip_sequential(16).unwrap();
+            let reference = sequential.read(None).unwrap();
+
+            let mut sought = Decoder::open(&mp4, stop, cancel).unwrap();
+            sought.seek_to_last(15, 30).unwrap();
+            let replayed = sought.read(None).unwrap();
+            assert_eq!(replayed.as_bytes(0), reference.as_bytes(0));
+        }
 
         #[test]
         fn bottom_up_buffers_are_flipped_into_top_down_rows() {
@@ -996,6 +1527,7 @@ mod mf {
         #[test]
         #[ignore = "compare RGB32 vs NV12 Media Foundation decode and conversion latency"]
         fn compare_mf_decode_paths() {
+            let _decode = decode_guard();
             use std::time::Instant;
             use windows::Win32::Media::MediaFoundation::{
                 MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MFVideoFormat_NV12,
@@ -1255,17 +1787,157 @@ mod mf {
                 }
             }
         }
+        #[test]
+        fn cover_dimensions_never_upscales_and_stays_even() {
+            for (src_w, src_h) in [(64u32, 64u32), (320, 180), (960, 540), (4096, 2160)] {
+                for target in [
+                    None,
+                    Some((0, 0)),
+                    Some((1, 1)),
+                    Some((1368, 770)),
+                    Some((1920, 1080)),
+                    Some((8192, 4320)),
+                ] {
+                    let (width, height) = cover_dimensions(src_w, src_h, target);
+                    assert_eq!(width % 2, 0, "{src_w}x{src_h} {target:?}");
+                    assert_eq!(height % 2, 0, "{src_w}x{src_h} {target:?}");
+                    assert!(width >= 64 && height >= 64, "{src_w}x{src_h} {target:?}");
+                    assert!(
+                        width <= src_w && height <= src_h,
+                        "{src_w}x{src_h} {target:?}"
+                    );
+                    if matches!(target, None | Some((0, 0))) {
+                        assert_eq!((width, height), (src_w, src_h));
+                    }
+                }
+            }
+            assert_eq!(cover_dimensions(960, 540, Some((480, 270))), (480, 270));
+            assert_eq!(cover_dimensions(960, 540, Some((640, 360))), (640, 360));
+            assert_eq!(cover_dimensions(960, 540, Some((1368, 770))), (960, 540));
+        }
+
+        #[test]
+        fn nv12_planes_rejects_truncated_and_narrow_buffers() {
+            let (width, height, pitch) = (64usize, 64usize, 64usize);
+            let valid = vec![128u8; pitch * (height + height / 2)];
+            let frame = nv12_planes(
+                valid.as_ptr(),
+                valid.len() as u32,
+                width as u32,
+                height as u32,
+                pitch as i32,
+            )
+            .expect("a complete NV12 buffer is accepted");
+            assert_eq!(frame.pitch, pitch);
+            assert_eq!((frame.width, frame.height), (width, height));
+            assert_eq!(frame.y_plane.len(), pitch * height);
+            assert_eq!(frame.uv_plane.len(), pitch * (height / 2));
+
+            assert!(
+                nv12_planes(
+                    valid.as_ptr(),
+                    (valid.len() - 1) as u32,
+                    width as u32,
+                    height as u32,
+                    pitch as i32,
+                )
+                .is_err()
+            );
+            assert!(
+                nv12_planes(
+                    valid.as_ptr(),
+                    valid.len() as u32,
+                    width as u32,
+                    height as u32,
+                    (pitch - 2) as i32,
+                )
+                .is_err()
+            );
+            assert!(
+                nv12_planes(
+                    valid.as_ptr(),
+                    valid.len() as u32,
+                    width as u32,
+                    height as u32,
+                    -(pitch as i32),
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn nv12_planes_accepts_aligned_plane_heights() {
+            let (width, height, pitch) = (64usize, 66usize, 64usize);
+            for plane_height in [height.next_multiple_of(16), height.next_multiple_of(32)] {
+                let data = vec![128u8; pitch * (plane_height + plane_height / 2)];
+                let frame = nv12_planes(
+                    data.as_ptr(),
+                    data.len() as u32,
+                    width as u32,
+                    height as u32,
+                    pitch as i32,
+                )
+                .expect("an aligned plane is accepted");
+                assert_eq!(frame.y_plane.len(), pitch * height);
+                assert_eq!(frame.uv_plane.len(), pitch * (height / 2));
+            }
+        }
+
+        #[test]
+        fn scale_lut_indices_stay_inside_the_source_rows() {
+            for (src_w, src_h, dst_w, dst_h) in [
+                (64usize, 64usize, 64usize, 64usize),
+                (64, 64, 32, 32),
+                (320, 180, 160, 90),
+                (960, 540, 480, 270),
+                (4096, 2160, 1368, 770),
+            ] {
+                let lut = ScaleLut::new(src_w, src_h, dst_w, dst_h);
+                assert_eq!(lut.sx0.len(), dst_w);
+                assert_eq!(lut.sx1.len(), dst_w);
+                assert_eq!(lut.ux.len(), dst_w);
+                for ((x0, x1), ux) in lut.sx0.iter().zip(&lut.sx1).zip(&lut.ux) {
+                    assert!(*x0 < src_w);
+                    assert!(*x1 < src_w);
+                    assert!(*ux + 1 < src_w);
+                    assert_eq!(*ux % 2, 0);
+                }
+            }
+        }
+
+        #[test]
+        fn rgb32_copy_rejects_truncated_buffers_and_narrow_strides() {
+            let data = [0u8; 2 * 2 * 4];
+            let image = copy(data.as_ptr(), data.len() as u32, 2, 2, 8)
+                .expect("a complete RGB32 buffer is accepted");
+            assert_eq!(image.as_raw().len(), 16);
+            assert!(image.pixels().all(|pixel| pixel.0[3] == 255));
+            assert!(copy(data.as_ptr(), (data.len() - 1) as u32, 2, 2, 8).is_err());
+            assert!(copy(data.as_ptr(), data.len() as u32, 2, 2, 4).is_err());
+        }
+
+        #[test]
+        fn viewport_targets_round_trip_and_zero_means_unbounded() {
+            assert_eq!(pack_target(None), 0);
+            assert_eq!(pack_target(Some((0, 0))), 0);
+            assert_eq!(unpack_target(0), None);
+            for target in [(1u32, 1u32), (320, 180), (3840, 2160), (u32::MAX, u32::MAX)] {
+                assert_eq!(unpack_target(pack_target(Some(target))), Some(target));
+            }
+        }
     }
 }
 
 #[cfg(not(windows))]
 mod mf {
     use super::super::package::Movie;
+    use super::FrameError;
     use gpui::RenderImage;
     use std::{path::PathBuf, sync::Arc};
 
     /// Keeps the package contract identical on platforms without a qualified
-    /// decoder; every read reports that bundled artwork should be used.
+    /// decoder; every read reports that no native decoder is available and
+    /// bundled artwork should be used.
     pub(super) struct Reader {
         path: PathBuf,
         frames: usize,
@@ -1277,7 +1949,8 @@ mod mf {
             movie: &Movie,
             step: usize,
             _target: Option<(u32, u32)>,
-        ) -> Result<Self, String> {
+            _cancellation: &super::Cancellation,
+        ) -> Result<Self, FrameError> {
             Ok(Self {
                 path: movie.motion().to_owned(),
                 frames: movie.frames as usize,
@@ -1291,12 +1964,12 @@ mod mf {
             self.next
         }
         pub(super) fn set_target(&mut self, _target: Option<(u32, u32)>) {}
-        pub(super) fn read(&mut self) -> Result<Arc<RenderImage>, String> {
+        pub(super) fn read(&mut self) -> Result<Arc<RenderImage>, FrameError> {
             self.next = (self.next + 1) % self.frames.max(1);
-            Err(format!(
+            Err(FrameError::Unavailable(format!(
                 "No in-process scenery decoder is qualified on {}",
                 std::env::consts::OS
-            ))
+            )))
         }
     }
 }
@@ -1312,9 +1985,32 @@ mod tests {
     }
 
     #[test]
-    fn decodes_packaged_movies_in_process_at_the_encoded_size() {
+    fn a_cancelled_movie_decode_opens_no_reader() {
         let movie = movie();
-        let (reader, first) = frame(None, &movie, 0, None).unwrap();
+        let cancellation = Cancellation::default();
+        cancellation.cancel();
+        assert_eq!(
+            frame(None, &movie, 0, None, &cancellation).err(),
+            Some(FrameError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn frame_errors_separate_transient_stops_from_media_failure() {
+        assert_eq!(FrameError::from(CANCELLED), FrameError::Cancelled);
+        assert_eq!(FrameError::from(TIMED_OUT), FrameError::TimedOut);
+        assert_eq!(
+            FrameError::from("Media Foundation reported a decode error"),
+            FrameError::Failed("Media Foundation reported a decode error".into())
+        );
+    }
+
+    #[test]
+    fn decodes_packaged_movies_in_process_at_the_encoded_size() {
+        let _decode = mf::decode_guard();
+        let movie = movie();
+        let cancel = Cancellation::default();
+        let (reader, first) = frame(None, &movie, 0, None, &cancel).unwrap();
         let size = first.size(0);
         assert_eq!((size.width.0, size.height.0), (320, 180));
         let bytes = first.as_bytes(0).unwrap();
@@ -1333,7 +2029,7 @@ mod tests {
         );
         assert!(bytes.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
 
-        let (reader, later) = frame(Some(reader), &movie, 15, None).unwrap();
+        let (reader, later) = frame(Some(reader), &movie, 15, None, &cancel).unwrap();
         let moved = first
             .as_bytes(0)
             .unwrap()
@@ -1347,17 +2043,24 @@ mod tests {
         drop(reader);
 
         // Reopening mid-loop and wrapping both land on the requested frame.
-        let (_, direct) = frame(None, &movie, 10, None).unwrap();
-        let (mut reader, _) = frame(None, &movie, 0, None).unwrap();
+        let (_, direct) = frame(None, &movie, 10, None, &cancel).unwrap();
+        let (mut reader, _) = frame(None, &movie, 0, None, &cancel).unwrap();
         let mut last = None;
+        let mut late = None;
         for step in 1..=30 {
-            let (next, image) = frame(Some(reader), &movie, step, None).unwrap();
+            let (next, image) = frame(Some(reader), &movie, step, None, &cancel).unwrap();
             reader = next;
             if step == 10 {
                 assert_eq!(image.as_bytes(0), direct.as_bytes(0));
             }
+            if step == 29 {
+                late = Some(image.as_bytes(0).unwrap().to_vec());
+            }
             last = Some(image);
         }
+        // A reopen near the end of the loop lands on the same frame too.
+        let (_, reopened) = frame(None, &movie, 29, None, &cancel).unwrap();
+        assert_eq!(reopened.as_bytes(0).unwrap(), late.unwrap());
         assert_eq!(last.unwrap().as_bytes(0), first.as_bytes(0));
     }
 
@@ -1391,18 +2094,27 @@ mod tests {
         if !matches!(generated, Ok(status) if status.success()) {
             return;
         }
+        let _decode = mf::decode_guard();
         let movie = Movie::test(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scenery/movie.jpg"),
             bframe,
             30,
         );
-        let (mut reader, first) = frame(None, &movie, 0, None).unwrap();
+        let cancel = Cancellation::default();
+        let (mut reader, first) = frame(None, &movie, 0, None, &cancel).unwrap();
         let mut last = None;
+        let mut mid = None;
         for step in 1..=30 {
-            let (next, image) = frame(Some(reader), &movie, step, None).unwrap();
+            let (next, image) = frame(Some(reader), &movie, step, None, &cancel).unwrap();
             reader = next;
+            if step == 17 {
+                mid = Some(image.as_bytes(0).unwrap().to_vec());
+            }
             last = Some(image);
         }
+        // Reopening a B-frame stream mid-loop must not change the frame.
+        let (_, reopened) = frame(None, &movie, 17, None, &cancel).unwrap();
+        assert_eq!(reopened.as_bytes(0).unwrap(), mid.unwrap());
         assert_eq!(last.unwrap().as_bytes(0), first.as_bytes(0));
     }
 }

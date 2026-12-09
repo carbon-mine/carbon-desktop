@@ -608,7 +608,10 @@ mod tests {
         let mut packed = test_profile();
         packed.imported_pack = Some(carbon_profiles::ImportedPack {
             name: "Synthetic pack".into(),
-            loader: Some("fabric-loader 0.16.10".into()),
+            loader: Some(
+                carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10")
+                    .unwrap(),
+            ),
             pending_files: 2,
         });
         let report = observe(&packed, 21, Ok(Some(&choice)), Ok(&managed));
@@ -657,5 +660,241 @@ mod tests {
             personal_before,
             fs::read_dir(root.join("personal")).unwrap().count()
         );
+    }
+
+    #[test]
+    fn settings_value_boundaries_are_field_specific_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = java_home(temp.path(), "21", std::env::consts::ARCH);
+        let choice = JavaChoice::Directory(home);
+        let managed = available(21);
+        let cases = [
+            (512, 320, 240, None),
+            (16_384, 7_680, 4_320, None),
+            (511, 320, 240, Some(SettingField::MemoryMib)),
+            (16_385, 320, 240, Some(SettingField::MemoryMib)),
+            (2_048, 319, 240, Some(SettingField::WindowWidth)),
+            (2_048, 7_681, 240, Some(SettingField::WindowWidth)),
+            (2_048, 320, 239, Some(SettingField::WindowHeight)),
+            (2_048, 320, 4_321, Some(SettingField::WindowHeight)),
+        ];
+        for (memory_mib, window_width, window_height, expected) in cases {
+            let mut profile = test_profile();
+            profile.memory_mib = memory_mib;
+            profile.window_width = window_width;
+            profile.window_height = window_height;
+            let report = observe(&profile, 21, Ok(Some(&choice)), Ok(&managed));
+            match expected {
+                None => {
+                    assert_eq!(report.state, ValidationState::Valid);
+                    assert!(report.issues.is_empty());
+                }
+                Some(field) => {
+                    assert_eq!(report.state, ValidationState::Invalid);
+                    assert_eq!(report.issues.len(), 1);
+                    let issue = issue(&report, field);
+                    assert_eq!(issue.severity, Severity::Error);
+                    assert!(!issue.effective.is_empty());
+                    assert!(!issue.selected.is_empty());
+                    assert!(!issue.remediation.is_empty());
+                    let bounds = match field {
+                        SettingField::MemoryMib => "512 to 16384 MiB",
+                        SettingField::WindowWidth => "320 to 7680 pixels",
+                        SettingField::WindowHeight => "240 to 4320 pixels",
+                        _ => unreachable!(),
+                    };
+                    assert!(issue.effective.contains(bounds));
+                    let effective = report.effective.as_ref().unwrap();
+                    assert_eq!(effective.profile.memory_mib, memory_mib);
+                    assert_eq!(effective.profile.window_width, window_width);
+                    assert_eq!(effective.profile.window_height, window_height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_names_and_identifiers_are_explained_as_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = java_home(temp.path(), "21", std::env::consts::ARCH);
+        let choice = JavaChoice::Directory(home);
+        let managed = available(21);
+        for (name, id, field) in [
+            (" padded ", Uuid::new_v4(), SettingField::Name),
+            ("bad\u{202e}name", Uuid::new_v4(), SettingField::Name),
+            ("", Uuid::new_v4(), SettingField::Name),
+            ("Synthetic instance", Uuid::nil(), SettingField::Instance),
+        ] {
+            let mut profile = test_profile();
+            profile.name = name.into();
+            profile.id = id;
+            let report = observe(&profile, 21, Ok(Some(&choice)), Ok(&managed));
+            assert_eq!(report.state, ValidationState::Invalid, "{name:?}");
+            let issue = issue(&report, field);
+            assert_eq!(issue.severity, Severity::Error, "{name:?}");
+            assert!(!issue.reason.is_empty(), "{name:?}");
+            assert!(!issue.remediation.is_empty(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn missing_version_java_requirement_cannot_be_validated() {
+        let managed = available(21);
+        let report = observe(
+            &test_profile(),
+            0,
+            Ok(Some(&JavaChoice::Managed)),
+            Ok(&managed),
+        );
+        assert_eq!(report.state, ValidationState::CannotValidate);
+        let issue = issue(&report, SettingField::JavaVersion);
+        assert_eq!(issue.severity, Severity::Unavailable);
+        assert!(issue
+            .reason
+            .contains("does not declare a supported Java requirement"));
+        assert_eq!(report.effective.as_ref().unwrap().java.required_major, 0);
+        assert!(report.message.contains("cannot be validated"));
+    }
+
+    #[test]
+    fn unsupported_and_repair_needed_managed_states_are_unavailable() {
+        for (managed, managed_state, needle) in [
+            (
+                RuntimeStatus::Unsupported { major: 21 },
+                "unsupported",
+                "No Carbon-managed Java build is published",
+            ),
+            (
+                RuntimeStatus::RepairNeeded {
+                    major: 21,
+                    release: "test",
+                    download_bytes: 1,
+                },
+                "repairNeeded",
+                "integrity check",
+            ),
+        ] {
+            let report = observe(
+                &test_profile(),
+                21,
+                Ok(Some(&JavaChoice::Managed)),
+                Ok(&managed),
+            );
+            assert_eq!(report.state, ValidationState::CannotValidate);
+            let issue = issue(&report, SettingField::ManagedJava);
+            assert_eq!(issue.severity, Severity::Unavailable);
+            assert!(issue.reason.contains(needle));
+            let effective = report.effective.as_ref().unwrap();
+            assert_eq!(effective.java.managed_state, managed_state);
+            assert_ne!(effective.java.state, "compatible");
+        }
+    }
+
+    #[test]
+    fn prepared_managed_runtime_that_no_longer_matches_cannot_validate() {
+        let temp = tempfile::tempdir().unwrap();
+        let wrong_major = java_home(temp.path(), "17", std::env::consts::ARCH);
+        let managed = ready(21, &wrong_major);
+        let report = observe(
+            &test_profile(),
+            21,
+            Ok(Some(&JavaChoice::Managed)),
+            Ok(&managed),
+        );
+        assert_eq!(report.state, ValidationState::Invalid);
+        let version_issue = issue(&report, SettingField::JavaVersion);
+        assert!(version_issue.reason.contains("does not satisfy"));
+        let effective = report.effective.as_ref().unwrap();
+        assert_eq!(effective.java.major, Some(17));
+        assert_eq!(effective.java.managed_state, "ready");
+
+        let missing_home = temp.path().join("managed-home-removed");
+        let managed = ready(21, &missing_home);
+        let report = observe(
+            &test_profile(),
+            21,
+            Ok(Some(&JavaChoice::Managed)),
+            Ok(&managed),
+        );
+        assert_eq!(report.state, ValidationState::CannotValidate);
+        assert_eq!(
+            issue(&report, SettingField::JavaHome).severity,
+            Severity::Unavailable
+        );
+        assert_ne!(report.state, ValidationState::Valid);
+    }
+
+    #[test]
+    fn automatic_java_is_judged_from_the_observed_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let compatible = java_home(temp.path(), "21", std::env::consts::ARCH);
+        let managed = ready(21, &compatible);
+        let report = observe(&test_profile(), 21, Ok(None), Ok(&managed));
+        assert_eq!(report.state, ValidationState::Valid);
+        assert_eq!(
+            report.effective.as_ref().unwrap().java.source,
+            "Automatic (JAVA_HOME or PATH)"
+        );
+
+        let wrong = java_home(temp.path(), "17", std::env::consts::ARCH);
+        let managed = ready(21, &wrong);
+        let report = observe(&test_profile(), 21, Ok(None), Ok(&managed));
+        assert_eq!(report.state, ValidationState::Invalid);
+        let issue = issue(&report, SettingField::JavaVersion);
+        assert!(issue.reason.contains("No Java selection was saved"));
+    }
+
+    #[test]
+    fn unreadable_java_choice_is_unavailable_not_valid() {
+        let managed = available(21);
+        let report = observe(
+            &test_profile(),
+            21,
+            Err("storage fault".into()),
+            Ok(&managed),
+        );
+        assert_eq!(report.state, ValidationState::CannotValidate);
+        let issue = issue(&report, SettingField::JavaSource);
+        assert_eq!(issue.severity, Severity::Unavailable);
+        let effective = report.effective.as_ref().unwrap();
+        assert_eq!(effective.java.source, "Unavailable");
+        assert!(!report.message.contains("storage fault"));
+    }
+
+    #[test]
+    fn validation_output_never_repeats_the_selected_absolute_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("private-jdk-name");
+        let choice = JavaChoice::Directory(home);
+        let managed = available(21);
+        let report = observe(&test_profile(), 21, Ok(Some(&choice)), Ok(&managed));
+        assert_eq!(report.state, ValidationState::CannotValidate);
+        let path = temp.path().to_string_lossy();
+        assert!(!report.message.contains(path.as_ref()));
+        for issue in &report.issues {
+            for value in [
+                &issue.effective,
+                &issue.selected,
+                &issue.reason,
+                &issue.remediation,
+            ] {
+                assert!(!value.contains(path.as_ref()));
+            }
+        }
+        let effective = report.effective.as_ref().unwrap();
+        assert_eq!(effective.java.source, "Selected Java folder");
+        assert_eq!(effective.java.state, "missing");
+    }
+
+    #[test]
+    fn unavailable_reason_is_fail_closed_and_truncated() {
+        let report = unavailable("x".repeat(500));
+        assert_eq!(report.state, ValidationState::CannotValidate);
+        assert!(report.effective.is_none());
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].severity, Severity::Unavailable);
+        assert_eq!(report.issues[0].field, SettingField::Instance);
+        assert_eq!(report.message.chars().count(), 403);
+        assert!(report.message.ends_with("..."));
     }
 }
