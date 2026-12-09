@@ -725,7 +725,7 @@ fn offline_cached_installs_refuse_traversing_pins_and_unbounded_objects() {
     fs::write(&pointer, serde_json::to_vec(&escaping).unwrap()).unwrap();
     assert!(cache::Cache::open(root)
         .unwrap()
-        .pin("1.20.4", "release")
+        .pin_any("1.20.4")
         .unwrap()
         .is_none());
     assert!(offline().is_err());
