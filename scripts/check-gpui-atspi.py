@@ -27,12 +27,20 @@ def descendants(element):
             yield from descendants(child)
 
 
-def describe(root, path):
-    nodes = [
-        {"role": node.get_role_name(), "name": node.get_name(),
-         "interfaces": node.get_interfaces()}
-        for node in descendants(root)
-    ]
+def describe(root, path, attempts=3):
+    for attempt in range(1, attempts + 1):
+        try:
+            nodes = [
+                {"role": node.get_role_name(), "name": node.get_name(),
+                 "interfaces": node.get_interfaces()}
+                for node in descendants(root)
+            ]
+            break
+        except GLib.Error:
+            if attempt == attempts:
+                raise
+            # A committed render can replace a platform element mid-enumeration.
+            time.sleep(0.25)
     path.write_text(json.dumps(nodes, ensure_ascii=False, indent=2), encoding="utf-8")
     return len(nodes)
 
