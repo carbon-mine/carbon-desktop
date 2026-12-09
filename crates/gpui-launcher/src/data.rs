@@ -213,6 +213,246 @@ pub fn size_label(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn seeded_review_root() -> DataRoot {
+        DataRoot::open(true, true, false).unwrap()
+    }
+
+    #[test]
+    fn seeded_snapshot_load_is_stable_and_does_not_duplicate_instances() {
+        let root = seeded_review_root();
+
+        let first = carbon_store::snapshot(&root.path).unwrap();
+        assert_eq!(first.message, "Local fixture library.");
+        assert_eq!(first.instances.len(), 1);
+        let instance = &first.instances[0];
+        assert_eq!(instance.id, carbon_store::InstanceId::Sample);
+        assert_eq!(instance.name, "Forest sample");
+        assert_eq!(instance.phase, carbon_store::Phase::Idle);
+        assert_eq!(instance.generation, carbon_store::Generation::A);
+        assert!(instance.healthy);
+        assert_eq!(instance.save_revision, 0);
+        assert!(instance.review.is_none());
+
+        let second = carbon_store::snapshot(&root.path).unwrap();
+        assert_eq!(second.instances.len(), first.instances.len());
+        assert_eq!(second.instances[0].id, instance.id);
+
+        let profiles = carbon_profiles::list(&root.path).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Vanilla survival");
+        assert_eq!(profiles[0].version.id(), "26.3");
+    }
+
+    #[test]
+    fn unseeded_snapshot_load_does_not_fabricate_library_content() {
+        let root = DataRoot::open(true, false, false).unwrap();
+
+        assert!(carbon_profiles::list(&root.path).unwrap().is_empty());
+        let snapshot = carbon_store::snapshot(&root.path).unwrap();
+        assert!(snapshot.instances.is_empty());
+        assert_eq!(snapshot.metrics.object_count, 0);
+        assert_eq!(snapshot.metrics.active_logical_bytes, 0);
+    }
+
+    #[test]
+    fn missing_fixture_index_is_not_recreated_beside_existing_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        fs::create_dir_all(root.join("objects")).unwrap();
+        let content = root.join("objects").join("existing-object");
+        fs::write(&content, b"preserve me").unwrap();
+
+        let error = carbon_store::snapshot(&root).unwrap_err();
+        assert!(error.contains("index is missing"), "{error}");
+        assert!(!root.join("library.json").exists());
+        assert_eq!(fs::read(&content).unwrap(), b"preserve me");
+    }
+
+    #[test]
+    fn malformed_fixture_index_is_preserved_verbatim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let index = root.join("library.json");
+        let malformed = b"{ this is not a fixture index";
+        fs::write(&index, malformed).unwrap();
+
+        let error = carbon_store::snapshot(&root).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(fs::read(&index).unwrap(), malformed);
+        assert!(!root.join(".fixture-write.tmp").exists());
+    }
+
+    #[test]
+    fn malformed_profile_index_is_preserved_without_reseeding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        carbon_profiles::seed_review_library(&root, false).unwrap();
+        let index = root.join("personal").join("profiles.json");
+        let malformed = b"{\"version\":1,\"profiles\":[";
+        fs::write(&index, malformed).unwrap();
+
+        let error = carbon_profiles::list(&root).unwrap_err();
+        assert!(error.contains("unreadable"), "{error}");
+        assert_eq!(fs::read(&index).unwrap(), malformed);
+    }
+
+    #[test]
+    fn missing_profile_index_beside_initialized_data_is_not_recreated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        carbon_profiles::seed_review_library(&root, false).unwrap();
+        let index = root.join("personal").join("profiles.json");
+        fs::remove_file(&index).unwrap();
+
+        let error = carbon_profiles::list(&root).unwrap_err();
+        assert!(error.contains("index is missing"), "{error}");
+        assert!(!index.exists());
+    }
+
+    #[test]
+    fn read_only_profile_probe_does_not_create_a_missing_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+
+        assert!(
+            carbon_profiles::existing_profile(&root, uuid::Uuid::nil())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn offline_prepare_without_cached_metadata_fails_before_writing_game_files() {
+        let root = seeded_review_root();
+        let profile = carbon_profiles::list(&root.path).unwrap()[0].id;
+        let activity = Activity::default();
+        let digest = "0".repeat(40);
+
+        let error = match prepare(&root.path, profile, &digest, true, &activity) {
+            Ok(_) => panic!("offline preparation without cached metadata unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert!(error.contains("metadata is missing or damaged"), "{error}");
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        assert_eq!(
+            error,
+            "Game file preparation is unsupported on this platform."
+        );
+        assert!(!root.path.join("game-files-v1").exists());
+        assert_eq!(carbon_profiles::list(&root.path).unwrap().len(), 1);
+        assert_eq!(
+            carbon_store::snapshot(&root.path).unwrap().instances.len(),
+            1
+        );
+        assert_eq!(activity.latest(), Update::Busy("Starting…"));
+    }
+
+    #[test]
+    fn unknown_profile_is_rejected_before_review_or_prepare_touches_a_destination() {
+        let root = seeded_review_root();
+        let unknown = uuid::Uuid::nil();
+        let activity = Activity::default();
+        let digest = "0".repeat(40);
+
+        let review_error = match review(&root.path, unknown) {
+            Ok(_) => panic!("review of an unknown profile unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(
+            review_error.contains("Select an existing personal instance first."),
+            "{review_error}"
+        );
+        let prepare_error = match prepare(&root.path, unknown, &digest, true, &activity) {
+            Ok(_) => panic!("preparation of an unknown profile unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert!(
+            prepare_error.contains("Select an existing personal instance first."),
+            "{prepare_error}"
+        );
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        assert_eq!(
+            prepare_error,
+            "Game file preparation is unsupported on this platform."
+        );
+        assert!(!root.path.join("game-files-v1").exists());
+        assert_eq!(carbon_profiles::list(&root.path).unwrap().len(), 1);
+        assert_eq!(
+            carbon_store::snapshot(&root.path).unwrap().instances.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn fixture_mutations_stay_within_their_disposable_root() {
+        let first = seeded_review_root();
+        let second = seeded_review_root();
+        assert_ne!(first.path, second.path);
+
+        carbon_store::apply(&first.path, carbon_store::Action::CreateRepeat).unwrap();
+        assert_eq!(
+            carbon_store::snapshot(&first.path).unwrap().instances.len(),
+            2
+        );
+        let second_snapshot = carbon_store::snapshot(&second.path).unwrap();
+        assert_eq!(second_snapshot.instances.len(), 1);
+        assert!(
+            second_snapshot
+                .instances
+                .iter()
+                .all(|instance| instance.id == carbon_store::InstanceId::Sample)
+        );
+        assert_eq!(carbon_profiles::list(&first.path).unwrap().len(), 1);
+        assert_eq!(carbon_profiles::list(&second.path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn activity_reports_cancellation_without_hiding_the_last_update() {
+        let activity = Activity::default();
+        assert_eq!(activity.latest(), Update::Busy("Starting…"));
+        assert!(activity.progress(Update::Busy("Reviewing install")));
+        assert_eq!(activity.latest(), Update::Busy("Reviewing install"));
+
+        assert!(activity.java_progress(0, 0));
+        assert_eq!(
+            activity.latest(),
+            Update::Busy("Verifying and preparing Java…")
+        );
+        assert!(activity.java_progress(64, 128));
+        assert_eq!(
+            activity.latest(),
+            Update::Transfer(Transfer {
+                phase: "Downloading managed JDK",
+                files: None,
+                bytes: (64, 128),
+            })
+        );
+        assert!(activity.java_progress(128, 128));
+        assert_eq!(
+            activity.latest(),
+            Update::Busy("Verifying and preparing Java…")
+        );
+
+        activity.cancel.store(true, Ordering::Release);
+        assert!(!activity.progress(Update::Busy("Stopping")));
+        assert_eq!(activity.latest(), Update::Busy("Stopping"));
+    }
+
+    #[test]
+    fn size_labels_switch_units_at_the_documented_boundaries() {
+        assert_eq!(size_label(0), "0 KiB");
+        assert_eq!(size_label(1023), "1 KiB");
+        assert_eq!(size_label(1024), "1 KiB");
+        assert_eq!(size_label(1024 * 1024 - 1), "1024 KiB");
+        assert_eq!(size_label(1024 * 1024), "1.0 MiB");
+        assert_eq!(size_label(1024 * 1024 * 3 / 2), "1.5 MiB");
+    }
 
     #[test]
     fn committed_jdk_can_be_recovered_only_for_the_reviewed_metadata() {
