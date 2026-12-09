@@ -15,7 +15,7 @@ The composer's native host refuses with `PlayBlocker::IsolationRequired` at
 `grant_available`, before it prepares a reservation
 (`crates/play/src/lib.rs:681-701`, `crates/account/src/play.rs:256-258, 267-269`),
 and the fixture path remains the only path that launches anything
-(`crates/session/src/launch.rs:16-19`). S23-3 records ratification now that S22-1's seam (#273, #275; the per-run
+(`crates/session/src/launch.rs:16-19`). S23-3 records ratification now that the S22 seam (#273, #275; the per-run
 scratch path in #280) and S23-2b (#277) have landed; the runner-side grant
 reader is still outstanding, so the decision is decided but not yet ratified,
 and this ADR stays Proposed until the owner ratifies it.
@@ -233,9 +233,9 @@ A separate-model docs-vs-code review of the merged documents found six material
 errors, corrected in PR #282: the requested-grant-roots contradiction, the
 `IsolationRequired` vs `InstallationRequired` fail-closed variant, runner
 `java_major` + scratch consumption, the three-argument constructor, the
-`PREPARED-*` mapping, and citation drift after #280. The S0.1 review below had
-checked the design, not the merged code, and several statements here were never
-true after the seam was rewritten.
+`PREPARED-*` mapping, and citation drift after #280. Several statements here were
+already stale when #277 and #280 rewrote the seam; the review checked the prose
+against the merged code.
 
 ### 2026-12-09 — CodeRabbit review of PR #282
 
