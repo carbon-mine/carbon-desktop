@@ -3,21 +3,22 @@
 # README screenshots
 
 The README images come from the real native GPUI launcher, captured on the hosted
-Windows runner and published as a static, image-only GitHub Pages site.
+Windows runner and published to the same GitHub Pages site as the user
+documentation.
 
 ## Pipeline
 
 1. `.github/workflows/readme-screenshots.yml` runs on `pull_request` and `push`
    events that touch the workflow, the capture script, or this directory, and on
-   a completed `Desktop CI` run for a `main` push. Pull request and bare main-push
-   runs only capture; a bare main push never deploys.
+   a completed `Desktop CI` run for a `main` push. It captures and uploads the
+   `readme-screenshots-<sha>` artifact only; it does not write to Pages.
 2. The job builds the locked `carbon-desktop-gpui` package for
    `x86_64-pc-windows-msvc` and runs `scripts/capture-readme-screenshots.ps1`.
    The script seeds the deterministic `default` fixture library into a disposable
    root, forces dark appearance, waits for the real `CARBON_LIBRARY_READY`
    marker, drives the window through UI Automation, and hard-fails on blank,
    uniform, duplicate or unstable captures.
-3. Already-published screens:
+3. Published screens:
 
    | ID | File | View |
    | --- | --- | --- |
@@ -25,13 +26,17 @@ Windows runner and published as a static, image-only GitHub Pages site.
    | `library-compact` | `library-compact.png` | compact window, library list |
    | `instance-compact` | `instance-compact.png` | compact window, selected instance |
 
-4. Deployment is limited to a completed `Desktop CI` **push** run on `main` that
-   succeeded for the exact captured commit: the job asserts that the triggering
-   workflow run is that successful push run, then checks the captured commit is
-   still the tip of `main`. A pull request or bare main push therefore captures
-   but cannot publish, and a deploy never starts before that commit's main
-   Desktop CI is green. The deploy job re-checks the tip before publishing, so a
-   late job cannot overwrite newer screenshots.
+4. `.github/workflows/docs-site.yml` publishes. It runs after a successful
+   `README screenshots` run on `main`, or by manual dispatch with the
+   `screenshot_run_id` of an existing capture. It requires the capture to have
+   been triggered by a completed `Desktop CI` **push** run for the same commit,
+   requires that commit to still be the tip of `main`, downloads the named
+   artifact, and verifies its manifest and PNG hashes. It then builds `/docs/`
+   from the reviewed contract pin and assembles one Pages artifact containing
+   the three PNGs, `manifest.json` and `docs/`. The deploy job re-checks the
+   `main` tip immediately before the single non-cancelling Pages deployment.
+   A capture failure therefore blocks publication and writes nothing, and a
+   moved `main` refuses the deploy. The root layout is unchanged.
 
 ## Published layout
 
@@ -45,21 +50,25 @@ The site serves stable URLs directly under
   `commit`, `generatedAt`, `appearance` and each screenshot's `id`, `file`,
   `alt`, `width`, `height`, `bytes` and `sha256`.
 
-The Pages artifact intentionally contains only those PNG files and the manifest.
-There is no root `index.html`, so `https://carbon-mine.github.io/carbon-desktop/`
-returns the Pages 404 page: the site is a stable asset host for the README, not a
-browsable gallery. The images and manifest are public and directly addressable,
-and there is no HTML landing page or directory listing. Do not add one.
+At the root, the Pages artifact intentionally contains only those PNG files and
+the manifest. The same artifact also carries the built documentation under
+`docs/`. There is no root `index.html`, so
+`https://carbon-mine.github.io/carbon-desktop/` returns the Pages 404 page: the
+root is a stable asset host for the README, not a browsable gallery. The images
+and manifest are public and directly addressable, and there is no root HTML
+landing page or directory listing. Do not add one.
 
 ## Verifying a publish
 
 ```sh
-gh run list --repo carbon-mine/carbon-desktop --workflow "README screenshots" --limit 3
+gh run list --repo carbon-mine/carbon-desktop --workflow "Documentation site" --limit 3
 curl -sS https://carbon-mine.github.io/carbon-desktop/manifest.json
 ```
 
-Then confirm the manifest `commit` is the current `origin/main` tip and that each
-`sha256` matches the downloaded image:
+The documentation deploy runs `scripts/verify_published_site.py --pin <pin>
+--capture <sha>` and fails unless the advertised manifest matches the assembled
+artifact. Confirm the manifest `commit` is the captured `origin/main` tip and
+that each `sha256` matches the downloaded image:
 
 ```sh
 curl -sS https://carbon-mine.github.io/carbon-desktop/library-wide.png | sha256sum

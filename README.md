@@ -7,6 +7,7 @@
   <p>
     <a href="#quick-start">Quick start</a> ·
     <a href="#what-you-can-do">Features</a> ·
+    <a href="https://carbon-mine.github.io/carbon-desktop/docs/">Documentation</a> ·
     <a href="#project-status">Project status</a> ·
     <a href="LICENSE">MPL 2.0</a>
   </p>
