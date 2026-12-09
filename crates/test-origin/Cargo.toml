@@ -1,0 +1,11 @@
+[package]
+name = "carbon-test-origin"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+# Test-only crate. It must never appear under a production `[dependencies]`
+# table: no shipped crate may depend on it, so a release build never compiles
+# it. Test suites add it as a `[dev-dependencies]` entry.
+[dependencies]

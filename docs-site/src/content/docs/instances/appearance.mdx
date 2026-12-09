@@ -1,0 +1,39 @@
+---
+title: Appearance and accessibility
+description: The System, Light, and Dark appearances, how controls are reached by keyboard and assistive technology, and the accessibility qualifications still open.
+lifecycle: shipped
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+
+Carbon Desktop ships System, Light, and Dark appearances. System follows the platform appearance and reacts to operating-system changes while it stays selected. Each launched library keeps its own appearance preference.
+
+View offers the three choices with a selection mark on the active one. On Windows, View is a native menu-bar menu; on Linux it opens from the toolbar as a themed floating window.
+
+## Visual treatment
+
+The workspace is grayscale and uses contrast for primary actions: a current-row rail highlights the selected instance, a rule marks the selected tab, and an independent focus ring shows keyboard focus. Typography uses Segoe UI on Windows and the platform UI font on Linux.
+
+Motion is proportional and respects the platform reduced-motion preference. A focus ring needs visible clearance around its control inside scroll regions, so it is not clipped by a long list.
+
+## Keyboard and assistive technology
+
+The library, dialogs, and menus are reachable without a pointer. Ctrl+F focuses search, Enter selects the first filtered instance, Ctrl+N opens a new instance, Ctrl+O opens Import pack, Ctrl+W closes the launcher, and F6 focuses Activity. Tab moves between controls, and Escape returns from an owned window.
+
+Live visual controls project roles, names, focus, actions, and state through AccessKit Windows UI Automation and Linux AT-SPI. An accessibility action invokes the same application operation as the visual control. Opening a popup disables accessibility actions in its owner; closing it restores them.
+
+Platform services own their file-picker controls. A popup exposes its own semantic tree, including field values, version choices, confirmation, and validation.
+
+## Still open
+
+The following are not qualified and should not be assumed:
+
+- Narrator, NVDA, and a complete speech walkthrough.
+- Windows High Contrast behaviour.
+- Native Wayland and the macOS native accessibility adapter.
+- Exact per-character geometry for the custom editor.
+
+On macOS, GPUI's File and View menus and the native accessibility adapter are still pending. See <DocLink to="instances/library/">The instance library</DocLink> for the full keyboard set and folder headings.
+
+<SourceNote paths={['docs/gpui.md', 'docs/gpui-accessibility.md', 'design-system/README.md']} />

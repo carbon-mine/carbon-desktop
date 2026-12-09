@@ -1,13 +1,23 @@
 pub mod launch;
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+mod measure;
 mod plan;
+mod report;
 #[cfg(test)]
 mod tests;
 mod transfer;
 mod view;
-use super::{cache, prepare, release_type, selected, PreparedVersion};
+use super::{cache, prepare, selected, PreparedVersion};
+pub(crate) use plan::kind_support;
+#[cfg(test)]
+pub(crate) use plan::UnsupportedReason;
 #[cfg(test)]
 use plan::INDEX_LIMIT;
 use plan::{Object, Plan, Platform};
+pub use report::{
+    game_file_store_summary, GameFileStoreState, GameFileStoreSummary, StoreGenerationCounts,
+    StoreObjectCounts, StoreReceiptCounts,
+};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
@@ -17,9 +27,11 @@ use std::{
 };
 use uuid::Uuid;
 pub use view::{
-    has_instance_view, lease_installed_view, prepare_instance_view, InstancePaths,
+    has_instance_view, lease_installed_view, prepare_instance_view, InstanceBinding, InstancePaths,
     InstanceViewSummary, PreparedInstanceView,
 };
+
+pub(super) const RECEIPT_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,7 +116,7 @@ impl Store {
     }
 
     fn has_receipt(&self, expected: &Receipt) -> Result<bool, String> {
-        let Some(raw) = cache::read(&self.receipt(expected.profile_id), 4096)? else {
+        let Some(raw) = cache::read(&self.receipt(expected.profile_id), RECEIPT_BYTES)? else {
             return Ok(false);
         };
         if serde_json::from_slice::<Receipt>(&raw).ok().as_ref() != Some(expected) {
@@ -146,7 +158,7 @@ pub fn has_game_install(root: &Path, profile_id: Uuid) -> Result<bool, String> {
 fn current_receipt(root: &Path, profile_id: Uuid) -> Result<Option<(Store, Receipt)>, String> {
     let version = selected(root, profile_id)?;
     let cache = cache::Cache::open(root)?;
-    let Some(pin) = cache.pin(version.id(), release_type(version))? else {
+    let Some(pin) = cache.pin_any(version.id())? else {
         return Ok(None);
     };
     let store = Store::open(root, cache.client_dir()?)?;
@@ -201,7 +213,7 @@ fn ensure_selection(root: &Path, plan: &GameFilePlan) -> Result<(), String> {
     let version = selected(root, plan.profile_id)?;
     if version.id() == plan.version
         && cache::Cache::open(root)?
-            .pin(version.id(), release_type(version))?
+            .pin_any(version.id())?
             .is_some_and(|p| p.sha1 == plan.metadata_sha1)
     {
         Ok(())
@@ -337,8 +349,14 @@ fn prepare_with(
         paths: &plan.paths,
     })
     .map_err(|_| "Could not encode the verified game file map.")?;
+    #[cfg(test)]
+    crate::fault::check("storeGeneration")
+        .map_err(|_| "Could not publish the verified game file map. Check free disk space.")?;
     cache::publish(&store.generation(&s.platform, &s.metadata_sha1), &manifest)?;
     let receipt = Receipt::new(s.profile_id, &s.version, &s.metadata_sha1, &s.platform);
+    #[cfg(test)]
+    crate::fault::check("storeReceipt")
+        .map_err(|_| "Could not publish game file activation. Check free disk space.")?;
     cache::publish(
         &store.receipt(s.profile_id),
         &serde_json::to_vec(&receipt).map_err(|_| "Could not encode game file activation.")?,

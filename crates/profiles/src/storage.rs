@@ -181,6 +181,14 @@ pub(super) fn save(dir: &Path, library: &Library) -> Result<(), String> {
     publish(dir, INDEX, NEXT, &bytes)
 }
 
+/// The staged instance publication record.
+///
+/// Format 1 is a pack import: the display name is the pack's name and a pack
+/// requirement is mandatory. Format 2 is any complete record created by
+/// [`crate::create_instance`], which may omit a pack requirement and may carry a
+/// display name that differs from the recorded pack name. Both formats publish
+/// through the same staging directory and completion marker, so recovery keeps a
+/// single path.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PackImport {
@@ -189,15 +197,35 @@ struct PackImport {
 }
 
 impl PackImport {
+    fn journal(profile: &Profile) -> Self {
+        let pack_import = profile
+            .imported_pack
+            .as_ref()
+            .is_some_and(|pack| pack.name == profile.name);
+        Self {
+            format: if pack_import { 1 } else { 2 },
+            profile: profile.clone(),
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
-        if self.format != 1
-            || !self
-                .profile
-                .imported_pack
-                .as_ref()
-                .is_some_and(|pack| pack.name == self.profile.name && pack.pending_files <= 4096)
-        {
-            return Err("Invalid staged pack import record. Preserve the library.".into());
+        let pack_named = self
+            .profile
+            .imported_pack
+            .as_ref()
+            .is_some_and(|pack| pack.name == self.profile.name);
+        let pending_bounded = !self
+            .profile
+            .imported_pack
+            .as_ref()
+            .is_some_and(|pack| pack.pending_files > 4096);
+        let valid = match self.format {
+            1 => pack_named && pending_bounded,
+            2 => pending_bounded,
+            _ => false,
+        };
+        if !valid {
+            return Err("Invalid staged instance import record. Preserve the library.".into());
         }
         self.profile.validate()
     }
@@ -221,10 +249,7 @@ pub(super) fn import(
     {
         return Err("Could not allocate a new instance directory.".into());
     }
-    let journal = PackImport {
-        format: 1,
-        profile: profile.clone(),
-    };
+    let journal = PackImport::journal(profile);
     journal.validate()?;
     let bytes =
         serde_json::to_vec(&journal).map_err(|_| "Could not encode the pack import record.")?;

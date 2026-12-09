@@ -543,6 +543,44 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_run_leaves_the_other_runs_scratch_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let first_run = Uuid::new_v4();
+        let second_run = Uuid::new_v4();
+        let first_scratch = root.path().join("scratch").join(first_run.to_string());
+        let second_scratch = root.path().join("scratch").join(second_run.to_string());
+        fs::create_dir_all(&first_scratch).unwrap();
+        fs::create_dir_all(&second_scratch).unwrap();
+        fs::write(second_scratch.join("marker"), b"another run").unwrap();
+
+        let first = register(
+            first_run,
+            instance(),
+            job::test_boundary(first_run, root.path()).unwrap(),
+        );
+        first.running();
+        let second = register(
+            second_run,
+            instance(),
+            job::test_boundary(second_run, root.path()).unwrap(),
+        );
+        second.running();
+
+        assert_eq!(stop_soon(first_run).unwrap().phase, RunPhase::Draining);
+        wait_drained(first_run);
+
+        assert!(first_scratch.is_dir(), "the stopped run keeps its scratch");
+        assert!(
+            second_scratch.join("marker").is_file(),
+            "stopping one run never reaps another run's scratch"
+        );
+        assert_eq!(inspect(second_run).unwrap().phase, RunPhase::Running);
+
+        assert_eq!(stop_soon(second_run).unwrap().phase, RunPhase::Draining);
+        wait_drained(second_run);
+    }
+
+    #[test]
     fn a_repeated_stop_reports_the_drain_without_signalling_again() {
         let root = tempfile::tempdir().unwrap();
         let run = Uuid::new_v4();

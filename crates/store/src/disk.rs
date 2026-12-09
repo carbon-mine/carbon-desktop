@@ -131,7 +131,12 @@ pub(crate) fn write_json(path: &Path, state: &impl Serialize) -> Result<(), Stri
     atomic_write(path, &bytes)
 }
 
-pub(crate) fn allocation(path: &Path, meta: &Metadata) -> Option<u64> {
+/// Physical bytes allocated for one existing regular file, when the platform reports them.
+///
+/// Unix uses the block count already cached in `meta`. Windows opens `path` to read the live
+/// allocation size, so `meta` is only a convenience there. `None` means the platform or
+/// filesystem cannot report allocation. Callers must refuse links and special files first.
+pub fn allocation(path: &Path, meta: &Metadata) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

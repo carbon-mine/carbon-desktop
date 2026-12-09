@@ -6,16 +6,16 @@ use gpui::Context;
 use std::{path::Path, time::Duration};
 use uuid::Uuid;
 
+/// One neutral state for a build with no Microsoft application registration.
+pub const UNAVAILABLE_ACCOUNT: &str = "Minecraft account sign-in is not configured in this build. No account can be added or changed here.";
+
 pub struct AccountPanel {
     service: Accounts,
     pub snapshot: AccountView,
     pub browser_error: Option<String>,
-    pub launcher_error: Option<String>,
-    pub launcher_opening: bool,
     dialog_visible: bool,
     monitoring: bool,
-    client_configured: bool,
-    client_pending_restart: bool,
+    registration_configured: bool,
 }
 
 impl AccountPanel {
@@ -31,36 +31,25 @@ impl AccountPanel {
 
     fn with_service(service: Accounts) -> Self {
         let snapshot = service.snapshot();
-        let client_configured = service.custom_client_configured();
-        let client_pending_restart = service.custom_client_pending_restart();
+        let registration_configured = service.compiled_client_configured()
+            || service.custom_client_active()
+            || service.custom_client_configured();
         Self {
             service,
             snapshot,
             browser_error: None,
-            launcher_error: None,
-            launcher_opening: false,
             dialog_visible: false,
             monitoring: false,
-            client_configured,
-            client_pending_restart,
+            registration_configured,
         }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.service.snapshot();
-        let client_configured = self.service.custom_client_configured();
-        let client_pending_restart = self.service.custom_client_pending_restart();
         let snapshot_changed = self.snapshot != snapshot;
-        let client_changed = self.client_configured != client_configured
-            || self.client_pending_restart != client_pending_restart;
         self.snapshot = snapshot;
-        self.client_configured = client_configured;
-        self.client_pending_restart = client_pending_restart;
         if snapshot_changed {
             self.browser_error = None;
-            self.launcher_error = None;
-        }
-        if snapshot_changed || client_changed {
             cx.notify();
         }
         if !self.monitoring && self.needs_poll() {
@@ -110,17 +99,14 @@ impl AccountPanel {
     }
 
     pub fn switch(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.can_check()
-            && self.snapshot.active_account != Some(id)
-            && self.account(id).is_some()
-        {
+        if self.can_switch(id) {
             self.service.switch(id);
             self.refresh(cx);
         }
     }
 
     pub fn refresh_selected(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.can_check() && self.snapshot.active_account == Some(id) {
+        if self.can_refresh(id) {
             self.service.refresh_selected();
             self.refresh(cx);
         }
@@ -138,56 +124,6 @@ impl AccountPanel {
             self.browser_error = self.service.open_browser().err();
             cx.notify();
         }
-    }
-
-    pub fn open_minecraft_launcher(&mut self, cx: &mut Context<Self>) {
-        if self.is_simulated() {
-            self.launcher_error = Some(
-                "The developer simulation does not open the Minecraft Launcher or a download page."
-                    .to_owned(),
-            );
-            cx.notify();
-            return;
-        }
-        if self.launcher_opening {
-            return;
-        }
-        self.launcher_opening = true;
-        self.launcher_error = None;
-        cx.notify();
-
-        let launch = cx
-            .background_executor()
-            .spawn(async { Self::open_minecraft_launcher_action() });
-        cx.spawn(async move |panel, cx| {
-            let result = launch.await;
-            let _ = panel.update(cx, |panel, cx| {
-                panel.launcher_opening = false;
-                panel.launcher_error = result.err();
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn open_minecraft_launcher_action() -> Result<(), String> {
-        #[cfg(windows)]
-        if crate::official_launcher::activate_official_minecraft_launcher().is_ok() {
-            return Ok(());
-        }
-        carbon_account::desktop::open_minecraft_download()
-    }
-
-    pub fn custom_client_allowed(&self) -> bool {
-        self.service.custom_client_allowed()
-    }
-
-    pub fn custom_client_active(&self) -> bool {
-        self.service.custom_client_active()
-    }
-
-    pub fn custom_client_configured(&self) -> bool {
-        self.client_configured
     }
 
     /// True when this panel runs the opt-in developer provider.
@@ -275,56 +211,13 @@ impl AccountPanel {
         if let Some(simulation) = self.service.simulation() {
             simulation.set_entitlement(persona, entitlement);
         }
-        if self
-            .snapshot
-            .active_account
-            .and_then(Persona::from_profile_id)
-            == Some(persona)
-            && self.can_check()
+        if let Some(active) = self.snapshot.active_account
+            && Persona::from_profile_id(active) == Some(persona)
+            && self.can_refresh(active)
         {
             self.service.refresh_selected();
         }
         self.refresh(cx);
-    }
-
-    /// The stored opt-in differs from the registration this process is using.
-    pub fn custom_client_pending_restart(&self) -> bool {
-        self.client_pending_restart
-    }
-
-    /// Registration edits must not race an in-flight account operation.
-    pub fn client_setting_editable(&self) -> bool {
-        !self.pending()
-    }
-
-    /// Plain copy for the paused account actions while a restart is required.
-    pub fn restart_message(&self) -> &'static str {
-        if self.client_configured {
-            "Account actions wait for a restart. Restart Carbon Desktop to apply the saved public client ID."
-        } else {
-            "Account actions wait for a restart. Restart Carbon Desktop to finish removing the per-install public client ID."
-        }
-    }
-
-    pub fn set_custom_client(&mut self, value: &str) -> Result<(), String> {
-        let result = self.service.set_custom_client(value);
-        if result.is_ok() {
-            self.sync_client_setting();
-        }
-        result
-    }
-
-    pub fn clear_custom_client(&mut self) -> Result<(), String> {
-        let result = self.service.clear_custom_client();
-        if result.is_ok() {
-            self.sync_client_setting();
-        }
-        result
-    }
-
-    fn sync_client_setting(&mut self) {
-        self.client_configured = self.service.custom_client_configured();
-        self.client_pending_restart = self.service.custom_client_pending_restart();
     }
 
     pub fn signed_in(&self) -> bool {
@@ -364,26 +257,70 @@ impl AccountPanel {
     }
 
     pub fn can_add(&self) -> bool {
-        !self.client_pending_restart
-            && self.snapshot.removal_retry.is_none()
+        self.snapshot.removal_retry.is_none()
             && matches!(
                 self.snapshot.state,
                 AccountState::SignedOut | AccountState::SignedIn | AccountState::Error
             )
     }
 
+    /// Global exclusion while a job is in flight or the build is unconfigured.
     pub fn can_check(&self) -> bool {
-        !self.client_pending_restart
-            && !self.pending()
-            && !self.unavailable()
-            && self.snapshot.removal_retry.is_none()
+        !self.pending() && !self.unavailable()
+    }
+
+    /// Switching is scoped to a known, inactive account. A failed removal only
+    /// blocks further work for that account; other saved accounts stay usable.
+    pub fn can_switch(&self, id: Uuid) -> bool {
+        self.can_check()
+            && self.snapshot.active_account != Some(id)
+            && self.account(id).is_some()
+            && self.snapshot.removal_retry != Some(id)
+    }
+
+    /// Refreshing is scoped to the active account. The account whose credential
+    /// deletion failed must be retried or signed out rather than re-verified.
+    pub fn can_refresh(&self, id: Uuid) -> bool {
+        self.can_check()
+            && self.snapshot.active_account == Some(id)
+            && self.account(id).is_some()
+            && self.snapshot.removal_retry != Some(id)
     }
 
     pub fn can_sign_out(&self, id: Uuid) -> bool {
-        !self.client_pending_restart
-            && !self.pending()
+        !self.pending()
             && self.account(id).is_some()
             && self.snapshot.removal_retry.is_none_or(|retry| retry == id)
+    }
+
+    /// The one body action for a new account, or a retry after a recoverable error.
+    pub fn sign_in_label(&self) -> Option<&'static str> {
+        if !self.can_add() {
+            return None;
+        }
+        Some(if self.is_simulated() {
+            if self.snapshot.state == AccountState::Error {
+                "Retry simulated sign-in"
+            } else {
+                "Start simulated sign-in"
+            }
+        } else if self.snapshot.state == AccountState::Error {
+            "Retry sign-in with Microsoft"
+        } else if self.snapshot.accounts.is_empty() {
+            "Sign in with Microsoft"
+        } else {
+            "Add Microsoft account"
+        })
+    }
+
+    /// One neutral state for a build without a Microsoft registration. A worker
+    /// that failed after a registration was resolved keeps its specific reason.
+    pub fn unavailable_message(&self) -> &str {
+        if self.is_simulated() || self.registration_configured {
+            self.snapshot.message.as_str()
+        } else {
+            UNAVAILABLE_ACCOUNT
+        }
     }
 
     pub fn play_hint(&self) -> &'static str {
@@ -395,10 +332,8 @@ impl AccountPanel {
             } else {
                 "Sign in to check a test account. Protected game launch is unavailable in this build."
             }
-        } else if self.client_pending_restart {
-            "Restart Carbon Desktop before using Minecraft accounts. Protected game launch is unavailable in this build."
         } else if self.unavailable() {
-            "Minecraft account sign-in is not configured. Open account setup or use the Minecraft Launcher."
+            "Minecraft account sign-in is not configured in this build."
         } else if self.signed_in() {
             "This account is signed in. Protected game launch is unavailable in this build."
         } else if self.active_account().is_some() {
@@ -415,13 +350,12 @@ mod tests {
 
     #[cfg(feature = "dev-account-simulation")]
     #[test]
-    fn a_simulated_panel_is_marked_as_a_test_account_and_offers_no_client_setting() {
+    fn a_simulated_panel_is_marked_as_a_test_account() {
         let root = tempfile::tempdir().unwrap();
         carbon_account::simulation::mark_root(root.path()).unwrap();
         let panel =
             AccountPanel::new_simulated(root.path(), carbon_account::simulation::Simulation::new());
         assert!(panel.is_simulated());
-        assert!(!panel.custom_client_allowed());
         assert!(panel.play_hint().contains("test account"));
         assert!(!panel.play_hint().contains("Signed in"));
     }
@@ -473,7 +407,26 @@ mod tests {
             !panel.can_add(),
             "an Add command must never stand in for a removal retry"
         );
-        assert!(!panel.can_check());
+        assert!(
+            panel.can_check(),
+            "one failed removal must not disable unrelated account checks"
+        );
+        assert!(
+            !panel.can_switch(active),
+            "the retry target is blocked from switching"
+        );
+        assert!(
+            !panel.can_refresh(active),
+            "the retry target is blocked from refreshing"
+        );
+        assert!(
+            panel.can_refresh(other),
+            "the active unaffected account can still refresh"
+        );
+        assert!(
+            !panel.can_switch(other),
+            "the active account is refreshed rather than switched"
+        );
         assert!(panel.can_sign_out(active));
         assert!(!panel.can_sign_out(other));
 
@@ -491,42 +444,209 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_client_change_pauses_account_mutations_until_restart() {
+    fn a_removal_retry_only_blocks_that_account_until_work_is_in_flight() {
         let root = tempfile::tempdir().unwrap();
         let mut panel = AccountPanel::new(root.path());
+        let retry = Uuid::new_v4();
+        let active = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        panel.snapshot.accounts = vec![
+            AccountSummary {
+                id: retry,
+                name: "Forest".into(),
+                verified: true,
+            },
+            AccountSummary {
+                id: active,
+                name: "Coast".into(),
+                verified: true,
+            },
+            AccountSummary {
+                id: other,
+                name: "Valley".into(),
+                verified: false,
+            },
+        ];
+        panel.snapshot.active_account = Some(active);
+        panel.snapshot.state = AccountState::Error;
+        panel.snapshot.removal_retry = Some(retry);
+
+        assert!(!panel.can_add(), "Add must not obscure the pending retry");
+        assert!(panel.can_check());
+        assert!(!panel.can_switch(retry), "the retry target cannot switch");
+        assert!(!panel.can_refresh(retry), "the retry target cannot refresh");
+        assert!(panel.can_refresh(active), "the active account can refresh");
+        assert!(
+            !panel.can_switch(active),
+            "the active account is not a switch target"
+        );
+        assert!(
+            panel.can_switch(other),
+            "an unaffected saved account can switch"
+        );
+        assert!(
+            !panel.can_refresh(other),
+            "only the active account refreshes"
+        );
+        assert!(panel.can_sign_out(retry));
+        assert!(
+            !panel.can_sign_out(active),
+            "another removal must wait for the retry"
+        );
+        assert!(
+            !panel.can_sign_out(other),
+            "another removal must wait for the retry"
+        );
+
+        let unknown = Uuid::new_v4();
+        assert!(!panel.can_switch(unknown));
+        assert!(!panel.can_refresh(unknown));
+        assert!(!panel.can_sign_out(unknown));
+
+        panel.snapshot.state = AccountState::Starting;
+        assert!(
+            !panel.can_check(),
+            "an in-flight job excludes every account action"
+        );
+        assert!(!panel.can_switch(other));
+        assert!(!panel.can_refresh(active));
+        assert!(!panel.can_sign_out(retry));
+    }
+
+    #[test]
+    fn the_primary_sign_in_action_tracks_state_and_saved_accounts() {
+        let root = tempfile::tempdir().unwrap();
+        let mut panel = AccountPanel::new(root.path());
+        panel.snapshot.state = AccountState::SignedOut;
+        assert_eq!(panel.sign_in_label(), Some("Sign in with Microsoft"));
+
         let account = Uuid::new_v4();
         panel.snapshot.accounts = vec![AccountSummary {
             id: account,
             name: "Forest".into(),
             verified: true,
         }];
-        panel.snapshot.active_account = Some(account);
-        panel.snapshot.state = AccountState::SignedIn;
-        assert!(panel.can_add());
-        assert!(panel.can_check());
-        assert!(panel.can_sign_out(account));
+        assert_eq!(panel.sign_in_label(), Some("Add Microsoft account"));
 
-        panel.client_configured = true;
-        panel.client_pending_restart = true;
-        assert!(
-            !panel.can_add(),
-            "an Add command cannot run under the previous registration"
+        panel.snapshot.state = AccountState::Error;
+        assert_eq!(
+            panel.sign_in_label(),
+            Some("Retry sign-in with Microsoft"),
+            "a recoverable error replaces the primary action in the same position"
         );
-        assert!(!panel.can_check());
-        assert!(!panel.can_sign_out(account));
-        assert!(panel.custom_client_pending_restart());
-        assert!(panel.play_hint().starts_with("Restart Carbon Desktop"));
-        assert!(panel.restart_message().contains("apply the saved"));
 
-        panel.snapshot.state = AccountState::Unavailable;
-        assert!(panel.play_hint().starts_with("Restart Carbon Desktop"));
+        panel.snapshot.removal_retry = Some(account);
+        assert_eq!(
+            panel.sign_in_label(),
+            None,
+            "an Add command must never stand in for a removal retry"
+        );
 
-        panel.client_pending_restart = false;
+        panel.snapshot.removal_retry = None;
+        panel.snapshot.state = AccountState::Starting;
+        assert_eq!(panel.sign_in_label(), None);
         panel.snapshot.state = AccountState::AwaitingBrowser;
-        assert!(
-            !panel.client_setting_editable(),
-            "a registration edit must not race an account operation"
+        assert_eq!(panel.sign_in_label(), None);
+        panel.snapshot.state = AccountState::Unavailable;
+        assert_eq!(panel.sign_in_label(), None);
+    }
+
+    #[test]
+    fn an_unconfigured_build_has_one_neutral_unavailable_message() {
+        let root = tempfile::tempdir().unwrap();
+        let mut panel = AccountPanel::new(root.path());
+        panel.registration_configured = false;
+        panel.snapshot.state = AccountState::Unavailable;
+        panel.snapshot.message = "stale setup copy".into();
+        assert_eq!(panel.unavailable_message(), UNAVAILABLE_ACCOUNT);
+        assert!(!panel.unavailable_message().contains("Launcher"));
+
+        panel.registration_configured = true;
+        panel.snapshot.message = "The sign-in worker could not start.".into();
+        assert_eq!(
+            panel.unavailable_message(),
+            "The sign-in worker could not start."
         );
-        assert!(!panel.can_check());
+    }
+
+    /// Every serialized field name must stay free of credential vocabulary.
+    fn assert_no_credential_field_names(value: &serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, nested) in map {
+                    let key = key.to_ascii_lowercase();
+                    assert!(
+                        !key.contains("token")
+                            && !key.contains("secret")
+                            && !key.contains("credential")
+                            && !key.contains("password"),
+                        "the account projection must not gain a credential field: {key}"
+                    );
+                    assert_no_credential_field_names(nested);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_no_credential_field_names(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The account projection is the only state the panel renders or
+    /// serializes. This is a structural, tempdir-only check: it does not
+    /// exercise the OS keychain or a live provider, and no credential is ever
+    /// asserted absent from storage that the panel does not own.
+    #[test]
+    fn account_projections_never_expose_synthetic_credentials_from_a_fixture_root() {
+        let root = tempfile::tempdir().unwrap();
+        let token = "synthetic-refresh-token-4f8c2d9b";
+        std::fs::write(
+            root.path().join("synthetic-credentials.json"),
+            format!(r#"{{"kind":"synthetic","refresh_token":"{token}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("credentials.json"),
+            format!(r#"{{"access_token":"{token}"}}"#),
+        )
+        .unwrap();
+
+        let id = Uuid::new_v4();
+        let projected = AccountView {
+            state: AccountState::SignedIn,
+            message: "Minecraft: Java Edition account verified.".into(),
+            name: Some("Forest".into()),
+            user_code: Some("ABCD-1234".into()),
+            accounts: vec![AccountSummary {
+                id,
+                name: "Forest".into(),
+                verified: true,
+            }],
+            active_account: Some(id),
+            cancellable: false,
+            removal_retry: None,
+        };
+
+        let panel = AccountPanel::new(root.path());
+        for rendered in [
+            serde_json::to_string(&projected).unwrap(),
+            serde_json::to_string(&panel.snapshot).unwrap(),
+            panel.snapshot.message.clone(),
+            panel.toolbar_label().to_owned(),
+            panel.play_hint().to_owned(),
+            panel.sign_in_label().unwrap_or_default().to_owned(),
+            panel.unavailable_message().to_owned(),
+            panel.browser_error.clone().unwrap_or_default(),
+        ] {
+            assert!(
+                !rendered.contains(token),
+                "panel state must never echo credential material: {rendered}"
+            );
+        }
+
+        assert_no_credential_field_names(&serde_json::to_value(&projected).unwrap());
+        assert_no_credential_field_names(&serde_json::to_value(&panel.snapshot).unwrap());
     }
 }

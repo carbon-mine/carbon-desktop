@@ -320,4 +320,38 @@ mod tests {
         assert!(screen_relative_area(display, 0., 0., 0., 1080.).is_none());
         assert!(screen_relative_area(display, f64::NAN, 0., 1920., 1080.).is_none());
     }
+
+    #[test]
+    fn a_work_area_larger_than_its_display_is_clipped() {
+        let display = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let area = screen_relative_area(display, -20., -30., 1960., 1140.).unwrap();
+        assert_eq!(
+            area,
+            Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)))
+        );
+    }
+
+    #[test]
+    fn a_work_area_outside_its_display_has_none() {
+        let display = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        assert!(screen_relative_area(display, 2000., 0., 100., 100.).is_none());
+        assert!(screen_relative_area(display, -100., 0., 50., 100.).is_none());
+    }
+
+    #[test]
+    fn a_negative_origin_work_area_is_clipped_to_its_display() {
+        let display = Bounds::new(point(px(-1920.), px(0.)), size(px(1920.), px(1080.)));
+        let oversized = Bounds::new(point(px(-1920.), px(-50.)), size(px(1920.), px(1180.)));
+        assert_eq!(intersect(oversized, display), Some(display));
+    }
+
+    #[test]
+    fn partial_overlap_is_intersected_not_shifted() {
+        let display = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        let area = screen_relative_area(display, 1800., 1000., 500., 500.).unwrap();
+        assert_eq!(
+            area,
+            Bounds::new(point(px(1800.), px(1000.)), size(px(120.), px(80.)))
+        );
+    }
 }

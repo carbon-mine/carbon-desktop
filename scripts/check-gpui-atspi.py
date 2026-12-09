@@ -14,12 +14,8 @@ gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
 UNAVAILABLE_ACCOUNT = (
-    "Minecraft account sign-in is not configured. "
-    "Use account setup or the Minecraft Launcher."
-)
-LAUNCHER_FALLBACK = (
-    "Opens the installed Minecraft Launcher on Windows when available, "
-    "or the official download page."
+    "Minecraft account sign-in is not configured in this build. "
+    "No account can be added or changed here."
 )
 
 
@@ -31,14 +27,43 @@ def descendants(element):
             yield from descendants(child)
 
 
-def describe(root, path):
-    nodes = [
-        {"role": node.get_role_name(), "name": node.get_name(),
-         "interfaces": node.get_interfaces()}
-        for node in descendants(root)
-    ]
+def describe(root, path, attempts=3):
+    for attempt in range(1, attempts + 1):
+        try:
+            nodes = [
+                {"role": node.get_role_name(), "name": node.get_name(),
+                 "interfaces": node.get_interfaces()}
+                for node in descendants(root)
+            ]
+            break
+        except GLib.Error:
+            if attempt == attempts:
+                raise
+            # A committed render can replace a platform element mid-enumeration.
+            time.sleep(0.25)
     path.write_text(json.dumps(nodes, ensure_ascii=False, indent=2), encoding="utf-8")
     return len(nodes)
+
+
+def enable_atspi_bus():
+    """Enable AT-SPI on a fresh session bus so AccessKit publishes its tree."""
+    if os.environ.get("AT_SPI_BUS_ADDRESS"):
+        return
+    from gi.repository import Gio
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    bus.call_sync(
+        "org.a11y.Bus",
+        "/org/a11y/bus",
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        GLib.Variant(
+            "(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", True))
+        ),
+        GLib.VariantType.new("()"),
+        Gio.DBusCallFlags.NONE,
+        5000,
+        None,
+    )
 
 
 def run(executable, evidence, activate_x11, expect_unavailable_account=False):
@@ -139,17 +164,14 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                 wait(lambda: named(dialog, UNAVAILABLE_ACCOUNT),
                      "Account dialog did not explain unavailable sign-in.")
                 assert named(dialog, "Sign in with Microsoft", "push button") is None
-                wait(lambda: named(dialog, LAUNCHER_FALLBACK),
-                     "Account dialog did not describe the launcher fallback.")
-                assert named(dialog, "Open Minecraft Launcher", "push button") is not None
-                assert named(dialog, "Open Microsoft browser") is None
+                assert named(dialog, "Open Minecraft Launcher", "push button") is None
+                assert named(dialog, "Open in browser", "push button") is None
                 close = wait(lambda: named(dialog, "Close", "push button"),
                              "Unavailable account dialog has no Close action.")
                 activate(close)
                 wait(lambda: window("Minecraft account") is None, "Account dialog did not close.")
                 foreground("Carbon Desktop")
-                print("PASS unconfigured account button, explanation, "
-                      "launcher fallback, and Close.")
+                print("PASS unconfigured account button, neutral unavailable state, and Close.")
             search = wait(lambda: named(main, "Find an instance"), "Missing actual GPUI search.")
             main_count = describe(main, evidence / "linux-main-tree.json")
             assert main_count >= 100
@@ -210,5 +232,6 @@ if __name__ == "__main__":
                         help="Check the account window in a build without a Microsoft registration")
     args = parser.parse_args()
     Atspi.init()
+    enable_atspi_bus()
     run(args.executable.resolve(), args.evidence.resolve(), args.activate_x11,
         args.expect_unavailable_account)

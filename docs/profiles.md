@@ -56,6 +56,38 @@ Those operations remain blocked until protected launch, confirmed world entry
 and a transactional world-operation service are independently qualified. No
 managed-world overlay is written by this slice.
 
+## Top-level content inventory
+
+`carbon_profiles::content_inventory(root, id)` reads one known personal
+profile's existing `instances-v1/<profile UUID>/game` directory and returns the
+top-level `resourcepacks` and `shaderpacks` folders. It requires an initialized
+profile library and never creates a root, profile, game folder or lock file.
+
+Each category reports one state: `listed` with bounded display entries, `empty`,
+`missing` or `unavailable`. An entry is an ordinary directory, a regular `.zip`
+file or another regular file. A missing game root is `missing`; a linked,
+reparse-point or unreadable path is refused or reported unavailable without
+being followed. The scan does not open archives, parse pack metadata, read file
+contents or write inventory state. It does not inspect worlds, datapacks,
+configuration, mods or any folder outside the two named categories.
+
+At most 256 displayable entries are returned per category. `omitted` reports
+that more displayable entries were observed than are returned.
+`scan_limited` separately reports that the folder scan stopped at its
+observation limit, so the folder may hold entries that were never observed.
+The flags stay separate because a stopped scan can return every entry it
+observed. Display labels are direct entry names bounded to 120 characters,
+with path separators, control characters and directional formatting marks
+omitted. Results contain no directory path.
+
+## Validation
+
+`carbon_profiles::validation::validate(profile)` performs pure static checks over one saved profile snapshot: the version-4 identity and normalized name rules, the inclusive memory and window bounds, and imported-pack and server-binding constraints. `carbon_setup::validate_settings(root, id, required_java_major)` adds passive runtime observation: the selected Java source, resolved version, Java major and declared architecture, ordinary-file readability of the selected Java home, the Carbon-managed runtime state, and the version-to-Java requirement. `SetupReport.validation` carries the same result on every explicit `report`, `inspect` and `select_java_home` review.
+
+The result has one `ValidationState`: `valid`, `invalid`, `blocked` or `cannotValidate`. It also carries a display projection of the effective version, memory, window, launch mode and Java source, plus one `SettingIssue` per problem with its severity, field, effective value, selected value, reason and remediation. Issue text and the display projection never include absolute paths, account identifiers or tokens; the Java home appears only as the selected-location label.
+
+Validation is read-only. It acquires no install lease, publishes no edit, does not repair an invalid override, does not silently fall back to managed Java, and does not make an imported-pack or server-bound profile launchable. It never executes Java and never calls `prepare_managed_java`; the managed runtime is observed with the existing passive metadata inspection. If the runtime store, selected home or saved choice cannot be observed, the state is `cannotValidate`, never `valid`. Linked directories, reparse points and special files are refused without being followed. JVM arguments are not validated because the profile contract carries none.
+
 ## Persistence and recovery
 
 The personal index lives under `personal/profiles.json` inside the library root. Names and IDs stay inside this versioned JSON document. A separate lock file serializes cooperating app processes, including first use. The index is limited to 4 MiB. The writer stages and syncs the replacement in the same directory, then renames it into place. Unix also syncs the directory. An interrupted scratch file is ignored by readers and replaced on the next write. A persistent initialization marker distinguishes a first launch from a missing index.
@@ -69,5 +101,7 @@ The Setup screen stores a chosen Java home or managed-runtime preference in a se
 ## Verification
 
 Run `cargo test --locked -p carbon-profiles` at the repository root. The suite checks the exact JSON contract, Unicode names and invalid bounds, creation order and stable IDs, clone independence, reopen, corrupted or missing metadata, a partial scratch file, a blocked write and four concurrent first-use processes. Unix adds a linked-directory refusal check. Run `cargo clippy --locked -p carbon-profiles --all-targets -- -D warnings` for Rust lint.
+
+Run `cargo test --locked -p carbon-setup` for the synthetic validation matrix: inclusive static bounds, per-field out-of-range issues, a selected Java major mismatch, a wrong declared architecture, an unreadable selected home, managed Java absent versus prepared, an unobservable runtime store, a linked Java home on Unix, imported-pack and server-binding constraints, and read-only storage behavior. These checks use inert release metadata and never execute Java.
 
 The tests use disposable libraries. Native Windows NTFS and WSL2 Linux temporary storage exercise the respective filesystem implementations. Neither environment supplies evidence of booting a selected Minecraft version, and these process-level checks do not simulate a host power loss.
