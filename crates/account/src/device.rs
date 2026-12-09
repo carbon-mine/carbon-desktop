@@ -41,8 +41,8 @@ pub enum AccountError {
 impl fmt::Display for AccountError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidRegistration => "Enter a public client ID to configure Minecraft sign-in.",
-            Self::RegistrationRejected => "Microsoft rejected sign-in for the configured client. Check the client configuration or use the Minecraft Launcher.",
+            Self::InvalidRegistration => "Minecraft sign-in is not configured for this build. Configure the Microsoft client registration and try again.",
+            Self::RegistrationRejected => "Microsoft rejected sign-in for the configured client. Check the client registration and try again.",
             Self::Cancelled => "Microsoft sign-in was cancelled.",
             Self::Expired => "The sign-in authorization expired. Start sign-in again.",
             Self::Declined => "Microsoft sign-in was declined.",
@@ -56,7 +56,7 @@ impl fmt::Display for AccountError {
             Self::XboxProfileRequired => "This Microsoft account needs an Xbox profile to continue.",
             Self::XboxRestricted => "Xbox restricted this account. Check the account's age, family, region or other Xbox settings.",
             Self::XboxRejected => "Xbox did not authorize this account. Check the Xbox account and try again.",
-            Self::MinecraftRejected => "Minecraft Services rejected sign-in for the configured client. Check the client configuration or use the Minecraft Launcher.",
+            Self::MinecraftRejected => "Minecraft Services rejected sign-in for the configured client. Check the client registration and try again.",
             Self::NotEntitled => "Minecraft Services did not confirm a Minecraft: Java Edition entitlement for this account.",
             Self::MinecraftProfileRequired => "Set up a Minecraft: Java Edition profile for this account, then try again.",
         })
@@ -593,8 +593,11 @@ fn expires_at(started: Instant, seconds: u64) -> Result<Instant, AccountError> {
 fn allowed_browser_url(value: &str) -> Result<String, AccountError> {
     let url = Url::parse(value).map_err(|_| AccountError::InvalidResponse)?;
     if url.scheme() == "https"
-        && matches!(url.host_str(), Some("microsoft.com" | "www.microsoft.com"))
-        && url.path() == "/devicelogin"
+        && matches!(
+            (url.host_str(), url.path()),
+            (Some("microsoft.com" | "www.microsoft.com"), "/devicelogin")
+                | (Some("www.microsoft.com"), "/link")
+        )
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
@@ -681,3 +684,455 @@ fn xbox_token(response: &Response) -> Result<XboxReply, AccountError> {
 #[cfg(test)]
 #[path = "device_tests.rs"]
 mod tests;
+
+/// Invariants of the device-code state machine that do not depend on the network layer.
+///
+/// Each case drives the flow with a scripted in-process transport and a synthetic clock.
+/// Nothing here contacts Microsoft, opens a browser or touches an OS credential store.
+#[cfg(test)]
+mod invariants {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+    };
+    use zeroize::Zeroizing;
+
+    const CLIENT: Uuid = Uuid::from_u128(1);
+    const OTHER_CLIENT: Uuid = Uuid::from_u128(9);
+    const DEVICE_CODE: &str = "synthetic-device-code";
+    const MARKER: &str = "synthetic-provider-secret-marker";
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Call {
+        Device(Uuid),
+        Poll(Uuid, String),
+    }
+
+    struct Script {
+        now: Cell<Instant>,
+        latency: Cell<Duration>,
+        calls: RefCell<Vec<Call>>,
+        replies: RefCell<VecDeque<Result<Response, AccountError>>>,
+    }
+
+    impl Script {
+        fn new(replies: impl IntoIterator<Item = Result<Response, AccountError>>) -> Self {
+            Self {
+                now: Cell::new(Instant::now()),
+                latency: Cell::new(Duration::ZERO),
+                calls: RefCell::new(Vec::new()),
+                replies: RefCell::new(replies.into_iter().collect()),
+            }
+        }
+
+        fn advance(&self, seconds: u64) {
+            self.now.set(self.now.get() + Duration::from_secs(seconds));
+        }
+
+        fn attempts(&self) -> usize {
+            self.calls.borrow().len()
+        }
+
+        fn begin(&self) -> Result<DeviceLogin, AccountError> {
+            self.begin_with(&|| false)
+        }
+
+        fn begin_with(&self, cancelled: &dyn Fn() -> bool) -> Result<DeviceLogin, AccountError> {
+            Flow::new(self, &|| self.now.get(), cancelled).begin(CLIENT)
+        }
+
+        fn poll(&self, login: &mut DeviceLogin) -> Result<DevicePoll, AccountError> {
+            self.poll_with(login, &|| false)
+        }
+
+        fn poll_with(
+            &self,
+            login: &mut DeviceLogin,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<DevicePoll, AccountError> {
+            Flow::new(self, &|| self.now.get(), cancelled).poll(CLIENT, login)
+        }
+
+        fn complete(&self) {
+            assert!(self.replies.borrow().is_empty(), "scripted replies remain");
+        }
+    }
+
+    impl Transport for Script {
+        fn send(&self, request: Request<'_>, timeout: Duration) -> Result<Response, AccountError> {
+            assert!(timeout > Duration::ZERO && timeout <= REQUEST_TIMEOUT);
+            let call = match request {
+                Request::Device(id) => Call::Device(id),
+                Request::Poll(id, code) => Call::Poll(id, code.to_owned()),
+                _ => panic!("unexpected provider operation"),
+            };
+            self.calls.borrow_mut().push(call);
+            self.now.set(self.now.get() + self.latency.get());
+            self.replies
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected provider request")
+        }
+    }
+
+    fn reply(status: u16, payload: Value) -> Result<Response, AccountError> {
+        Ok(Response {
+            status,
+            body: Zeroizing::new(serde_json::to_vec(&payload).expect("synthetic reply")),
+            retry_after: None,
+        })
+    }
+
+    fn raw_reply(status: u16, body: &[u8]) -> Result<Response, AccountError> {
+        Ok(Response {
+            status,
+            body: Zeroizing::new(body.to_vec()),
+            retry_after: None,
+        })
+    }
+
+    fn challenge_payload(expires_in: u64, interval: Option<u64>) -> Value {
+        let mut payload = json!({
+            "device_code": DEVICE_CODE,
+            "user_code": "ABCD-EFGH",
+            "verification_uri": "https://www.microsoft.com/devicelogin",
+            "expires_in": expires_in,
+        });
+        if let Some(seconds) = interval {
+            payload["interval"] = json!(seconds);
+        }
+        payload
+    }
+
+    fn challenge(expires_in: u64, interval: Option<u64>) -> Result<Response, AccountError> {
+        reply(200, challenge_payload(expires_in, interval))
+    }
+
+    fn challenge_with(mutate: impl FnOnce(&mut Value)) -> Result<Response, AccountError> {
+        let mut payload = challenge_payload(180, None);
+        mutate(&mut payload);
+        reply(200, payload)
+    }
+
+    fn pending(result: Result<DevicePoll, AccountError>, seconds: u64) {
+        match result {
+            Ok(DevicePoll::Pending { retry_after }) => {
+                assert_eq!(retry_after, Duration::from_secs(seconds))
+            }
+            _ => panic!("expected a pending challenge"),
+        }
+    }
+
+    #[test]
+    fn challenge_lifetime_and_poll_interval_bounds_are_enforced() {
+        for (expires_in, interval) in [(0, None), (3601, None), (180, Some(0)), (180, Some(3601))] {
+            let script = Script::new([challenge(expires_in, interval)]);
+            assert_eq!(
+                script.begin().err(),
+                Some(AccountError::InvalidResponse),
+                "expires_in {expires_in} interval {interval:?}"
+            );
+        }
+
+        for (expires_in, interval, wait) in [
+            (1, None, 1),
+            (3600, None, 5),
+            (180, Some(1), 1),
+            (180, Some(3600), 180),
+        ] {
+            let script = Script::new([challenge(expires_in, interval)]);
+            let mut login = script.begin().expect("accepted challenge");
+            assert_eq!(login.challenge().expires_in_seconds, expires_in);
+            pending(script.poll(&mut login), wait);
+            assert_eq!(script.attempts(), 1, "a gated poll must not send");
+        }
+    }
+
+    #[test]
+    fn challenge_fields_are_validated_before_the_first_poll() {
+        let rejected = vec![
+            challenge_with(|payload| payload["user_code"] = json!("")),
+            challenge_with(|payload| payload["user_code"] = json!("ABCD_EFGH")),
+            challenge_with(|payload| payload["user_code"] = json!("ABCD EFGH")),
+            challenge_with(|payload| payload["user_code"] = json!("A".repeat(33))),
+            challenge_with(|payload| payload["device_code"] = json!("")),
+            challenge_with(|payload| payload["device_code"] = json!("has space")),
+            challenge_with(|payload| payload["device_code"] = json!("a".repeat(64 * 1024 + 1))),
+            challenge_with(|payload| {
+                payload["verification_uri"] = json!("https://evil.test/devicelogin")
+            }),
+            challenge_with(|payload| {
+                payload["verification_uri"] = json!("https://www.microsoft.com/devicelogin?code=1")
+            }),
+            challenge_with(|payload| payload["expires_in"] = json!("180")),
+            challenge_with(|payload| {
+                payload
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("device_code");
+            }),
+            raw_reply(200, b"not json"),
+        ];
+        for rejected in rejected {
+            let script = Script::new([rejected]);
+            assert_eq!(script.begin().err(), Some(AccountError::InvalidResponse));
+            assert_eq!(script.attempts(), 1);
+            script.complete();
+        }
+
+        let script = Script::new([reply(
+            200,
+            json!({
+                "device_code": "opaque+device/code~1",
+                "user_code": "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+                "verification_uri": "https://microsoft.com/devicelogin",
+                "expires_in": 900,
+                "interval": 5,
+            }),
+        )]);
+        let login = script.begin().expect("accepted challenge");
+        assert_eq!(login.challenge().user_code.len(), 32);
+        assert_eq!(
+            login.challenge().verification_uri,
+            "https://microsoft.com/devicelogin"
+        );
+        script.complete();
+    }
+
+    #[test]
+    fn begin_reports_provider_faults_without_echoing_them() {
+        for (status, code, expected) in [
+            (400, "invalid_client", AccountError::RegistrationRejected),
+            (
+                400,
+                "unauthorized_client",
+                AccountError::RegistrationRejected,
+            ),
+            (400, "invalid_scope", AccountError::RegistrationRejected),
+            (401, "invalid_grant", AccountError::SignInRejected),
+            (403, "consent_required", AccountError::SignInRejected),
+            (429, "rate_limited", AccountError::TemporarilyUnavailable),
+            (500, "server_error", AccountError::TemporarilyUnavailable),
+            (503, "server_error", AccountError::TemporarilyUnavailable),
+            (418, "teapot", AccountError::InvalidResponse),
+        ] {
+            let script = Script::new([reply(
+                status,
+                json!({ "error": code, "error_description": MARKER }),
+            )]);
+            let error = script.begin().err().expect("rejected challenge");
+            assert_eq!(error, expected, "status {status} code {code}");
+            let text = error.to_string();
+            assert!(!text.contains(MARKER), "provider text leaked: {text}");
+            assert!(!format!("{error:?}").contains(MARKER));
+            script.complete();
+        }
+    }
+
+    #[test]
+    fn slow_down_widens_the_interval_and_never_polls_early() {
+        let script = Script::new([
+            challenge(600, Some(5)),
+            reply(400, json!({ "error": "authorization_pending" })),
+            reply(400, json!({ "error": "slow_down" })),
+            reply(400, json!({ "error": "slow_down" })),
+            reply(400, json!({ "error": "authorization_pending" })),
+        ]);
+        let mut login = script.begin().expect("challenge");
+        pending(script.poll(&mut login), 5);
+        assert_eq!(script.attempts(), 1);
+
+        script.advance(5);
+        pending(script.poll(&mut login), 5);
+        assert_eq!(script.attempts(), 2);
+
+        pending(script.poll(&mut login), 5);
+        assert_eq!(script.attempts(), 2, "a gated poll must not send");
+
+        script.advance(5);
+        pending(script.poll(&mut login), 10);
+        script.advance(10);
+        pending(script.poll(&mut login), 15);
+        script.advance(15);
+        pending(script.poll(&mut login), 15);
+        assert_eq!(script.attempts(), 5);
+        script.complete();
+    }
+
+    #[test]
+    fn provider_delays_are_capped_and_never_outlive_the_challenge() {
+        let script = Script::new([challenge(600, Some(5)), reply(429, json!({}))]);
+        let mut login = script.begin().expect("challenge");
+        script.advance(5);
+        pending(script.poll(&mut login), 30);
+        script.complete();
+
+        let mut advertised = reply(429, json!({}));
+        advertised.as_mut().expect("reply").retry_after = Some(Duration::from_secs(120));
+        let script = Script::new([challenge(600, Some(5)), advertised]);
+        let mut login = script.begin().expect("challenge");
+        script.advance(5);
+        pending(script.poll(&mut login), 120);
+        script.complete();
+
+        let script = Script::new([
+            challenge(600, Some(5)),
+            reply(503, json!({})),
+            reply(503, json!({})),
+            reply(503, json!({})),
+            reply(503, json!({})),
+            reply(503, json!({})),
+        ]);
+        let mut login = script.begin().expect("challenge");
+        for (wait, next) in [(5, 10), (10, 20), (20, 40), (40, 60), (60, 60)] {
+            script.advance(wait);
+            pending(script.poll(&mut login), next);
+        }
+        script.complete();
+
+        let mut endless = reply(503, json!({}));
+        endless.as_mut().expect("reply").retry_after = Some(Duration::MAX);
+        let script = Script::new([challenge(20, Some(5)), endless]);
+        let mut login = script.begin().expect("challenge");
+        script.advance(5);
+        pending(script.poll(&mut login), 15);
+        script.advance(15);
+        assert_eq!(script.poll(&mut login).err(), Some(AccountError::Expired));
+        assert_eq!(script.attempts(), 2);
+        script.complete();
+    }
+
+    #[test]
+    fn expiry_and_denial_end_the_attempt() {
+        let script = Script::new([challenge(20, Some(5))]);
+        let mut login = script.begin().expect("challenge");
+        script.advance(20);
+        assert_eq!(script.poll(&mut login).err(), Some(AccountError::Expired));
+        assert_eq!(script.attempts(), 1);
+        assert_eq!(script.poll(&mut login).err(), Some(AccountError::Finished));
+        script.complete();
+
+        let script = Script::new([challenge(1, None)]);
+        script.latency.set(Duration::from_secs(2));
+        assert_eq!(script.begin().err(), Some(AccountError::Expired));
+        script.complete();
+
+        for (code, expected) in [
+            ("expired_token", AccountError::Expired),
+            ("bad_verification_code", AccountError::Expired),
+            ("authorization_declined", AccountError::Declined),
+            ("access_denied", AccountError::Declined),
+        ] {
+            let script = Script::new([
+                challenge(600, Some(5)),
+                reply(400, json!({ "error": code })),
+            ]);
+            let mut login = script.begin().expect("challenge");
+            script.advance(5);
+            assert_eq!(script.poll(&mut login).err(), Some(expected), "code {code}");
+            assert_eq!(script.poll(&mut login).err(), Some(AccountError::Finished));
+            script.complete();
+        }
+    }
+
+    #[test]
+    fn cancellation_is_checked_before_any_provider_operation() {
+        let script = Script::new([challenge(600, Some(5))]);
+        assert_eq!(
+            script.begin_with(&|| true).err(),
+            Some(AccountError::Cancelled)
+        );
+        assert_eq!(script.attempts(), 0);
+
+        let mut login = script.begin().expect("challenge");
+        script.advance(5);
+        assert_eq!(
+            script.poll_with(&mut login, &|| true).err(),
+            Some(AccountError::Cancelled)
+        );
+        assert_eq!(script.attempts(), 1);
+        assert_eq!(script.poll(&mut login).err(), Some(AccountError::Finished));
+        script.complete();
+    }
+
+    #[test]
+    fn poll_is_bound_to_the_requesting_client_and_its_challenge() {
+        let script = Script::new([
+            challenge(600, Some(5)),
+            reply(400, json!({ "error": "authorization_pending" })),
+        ]);
+        let mut login = script.begin().expect("challenge");
+        assert_eq!(*script.calls.borrow(), vec![Call::Device(CLIENT)]);
+
+        let now = || script.now.get();
+        let flow = Flow::new(&script, &now, &|| false);
+        assert_eq!(
+            flow.poll(OTHER_CLIENT, &mut login).err(),
+            Some(AccountError::InvalidChallenge)
+        );
+        assert_eq!(script.attempts(), 1);
+
+        script.advance(5);
+        pending(script.poll(&mut login), 5);
+        assert_eq!(
+            *script.calls.borrow(),
+            vec![
+                Call::Device(CLIENT),
+                Call::Poll(CLIENT, DEVICE_CODE.to_owned()),
+            ]
+        );
+        script.complete();
+    }
+
+    #[test]
+    fn errors_and_public_surfaces_never_expose_tokens() {
+        const ERRORS: [AccountError; 18] = [
+            AccountError::InvalidRegistration,
+            AccountError::RegistrationRejected,
+            AccountError::Cancelled,
+            AccountError::Expired,
+            AccountError::Declined,
+            AccountError::Finished,
+            AccountError::InvalidChallenge,
+            AccountError::InvalidRefreshToken,
+            AccountError::RefreshRejected,
+            AccountError::TemporarilyUnavailable,
+            AccountError::InvalidResponse,
+            AccountError::SignInRejected,
+            AccountError::XboxProfileRequired,
+            AccountError::XboxRestricted,
+            AccountError::XboxRejected,
+            AccountError::MinecraftRejected,
+            AccountError::NotEntitled,
+            AccountError::MinecraftProfileRequired,
+        ];
+        let mut messages = std::collections::BTreeSet::new();
+        for error in ERRORS {
+            let text = error.to_string();
+            assert!(!text.contains(MARKER), "token marker leaked: {text}");
+            assert!(!text.contains(DEVICE_CODE), "device code leaked: {text}");
+            assert!(messages.insert(text), "error copy must stay distinct");
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains(MARKER)
+                    && debug
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+                "Debug must stay a bare variant name: {debug}"
+            );
+        }
+
+        let script = Script::new([challenge(180, Some(5))]);
+        let login = script.begin().expect("challenge");
+        let projection = serde_json::to_value(login.challenge()).expect("challenge projection");
+        assert_eq!(projection.as_object().expect("object").len(), 3);
+        assert!(!projection.to_string().contains(DEVICE_CODE));
+        script.complete();
+
+        let account = AuthenticatedAccount::synthetic(Uuid::from_u128(2), "Sample_42", MARKER);
+        assert!(!format!("{:?}", account.profile()).contains(MARKER));
+        assert_eq!(account.refresh_token(), Some(MARKER));
+    }
+}

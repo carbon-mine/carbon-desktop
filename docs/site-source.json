@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "repository": "https://github.com/carbon-mine/carbon-desktop",
+  "channel": {
+    "name": "current",
+    "display": "Current",
+    "commit": "7024787f0d4dc0ab7df42216ea28ae0562749be2",
+    "route": "/docs/"
+  },
+  "site": {
+    "origin": "https://carbon-mine.github.io",
+    "base_path": "/carbon-desktop/",
+    "docs_base_path": "/carbon-desktop/docs/"
+  },
+  "sources": {
+    "shell": "docs-site",
+    "content": "docs-site/src/content/docs",
+    "design_tokens": "design-system/inherited/tokens.css",
+    "design_fonts": "design-system/fonts.css",
+    "design_verifier": "design-system/verify_seed.py"
+  }
+}

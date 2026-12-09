@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
+#![cfg_attr(
+    not(all(windows, target_arch = "x86_64")),
+    allow(dead_code, unused_imports)
+)]
 use crate::SessionError;
 use std::{
     fs::{self, File, TryLockError},
@@ -507,5 +511,429 @@ mod tests {
                 "case {index} was modified while fenced"
             );
         }
+    }
+}
+
+/// How the prepared run's network boundary was observed at preparation time.
+///
+/// S0 never claims an enforced denial: [`Self::OfflineEgressDenied`] is reserved
+/// for a run whose independent egress guard has actually proven it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkBoundaryReport {
+    OfflineEgressDenied,
+    Unverified,
+}
+
+/// The roots a composer asks the runner to authorize for one launch.
+///
+/// These are requested roots, not the authorized set: admission intersects
+/// them with the installation grant and the live private-save and network
+/// observations. Paths are redacted from [`fmt::Debug`]; only the category
+/// counts are printable.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequestedGrants {
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+}
+
+impl RequestedGrants {
+    pub fn new(
+        read: impl IntoIterator<Item = PathBuf>,
+        write: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        Self {
+            read: read.into_iter().collect(),
+            write: write.into_iter().collect(),
+        }
+    }
+
+    /// No roots requested; used by the fixture backend until the native runner
+    /// consumes the set.
+    pub fn empty() -> Self {
+        Self::new([], [])
+    }
+
+    pub fn read(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    pub fn write(&self) -> &[PathBuf] {
+        &self.write
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty() && self.write.is_empty()
+    }
+}
+
+impl std::fmt::Debug for RequestedGrants {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RequestedGrants")
+            .field("read", &self.read.len())
+            .field("write", &self.write.len())
+            .finish()
+    }
+}
+
+/// The admissable shape of a run. Deliberately carries no executable or
+/// command: the activated installation decides those, not this request. The
+/// requested roots let the runner intersect what the launch needs with what
+/// admission authorized instead of re-deriving the set from the plan.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LaunchRequest {
+    pub java_major: u16,
+    pub requested_grants: RequestedGrants,
+    pub scratch: PathBuf,
+}
+
+impl LaunchRequest {
+    pub fn new(java_major: u16, requested_grants: RequestedGrants, scratch: PathBuf) -> Self {
+        Self {
+            java_major,
+            requested_grants,
+            scratch,
+        }
+    }
+}
+
+impl std::fmt::Debug for LaunchRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LaunchRequest")
+            .field("java_major", &self.java_major)
+            .field("requested_grants", &self.requested_grants)
+            .field(
+                "scratch",
+                &if self.scratch.as_os_str().is_empty() {
+                    "absent"
+                } else {
+                    "present"
+                },
+            )
+            .finish()
+    }
+}
+
+/// The per-run directory under protected state that holds the child's temporary
+/// files. It is derived from the held lease, never from the caller's path.
+fn scratch_path(state_path: &Path, run: Uuid) -> PathBuf {
+    state_path.join("scratch").join(run.to_string())
+}
+
+/// One run's concrete terminal result, named by the run the supervisor admitted.
+#[derive(Debug)]
+pub struct RunHandle {
+    run: Uuid,
+    report: crate::SessionReport,
+}
+
+impl RunHandle {
+    pub fn run(&self) -> Uuid {
+        self.run
+    }
+
+    pub fn report(&self) -> &crate::SessionReport {
+        &self.report
+    }
+}
+
+/// A prepared run: it has claimed the instance's protected-state lease and
+/// assigned a run ID, but has not spawned anything.
+///
+/// Dropping or cancelling a prepared reservation retires only the claim; it can
+/// never leave a process tree or a published sample behind. The single source of
+/// truth for whether protected saves may be opened still lives in
+/// [`crate::windows_state`]; this seam only lets callers prepare and inspect a
+/// run before the existing admission path takes over.
+pub struct Reservation {
+    root: PathBuf,
+    instance: Uuid,
+    run: Uuid,
+    network: NetworkBoundaryReport,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    lease: Option<crate::windows_state::StateLease>,
+}
+
+impl Reservation {
+    /// Claim the instance's protected-state lease without spawning. On builds
+    /// without the protected backend this refuses before touching the
+    /// filesystem, so no partial state is ever created off Windows.
+    pub fn prepare(root: &Path, instance: Uuid) -> Result<Self, SessionError> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let lease =
+                crate::windows_state::StateLease::acquire(root, instance).map_err(|error| {
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        SessionError::Busy
+                    } else {
+                        SessionError::Isolation(error)
+                    }
+                })?;
+            Ok(Self {
+                root: root.to_path_buf(),
+                instance,
+                run: Uuid::new_v4(),
+                network: NetworkBoundaryReport::Unverified,
+                lease: Some(lease),
+            })
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            let _ = (root, instance);
+            Err(SessionError::Unsupported)
+        }
+    }
+
+    pub fn instance(&self) -> Uuid {
+        self.instance
+    }
+
+    /// The run ID reserved at preparation. The admission path names the concrete
+    /// run reported by [`RunHandle::run`]; it never reuses this placeholder.
+    pub fn run(&self) -> Uuid {
+        self.run
+    }
+
+    /// The scratch directory this run may own inside protected state. It is
+    /// derived from the held lease and the reserved run, so a caller cannot
+    /// substitute a path outside the instance's protected state.
+    pub fn scratch(&self) -> Result<PathBuf, SessionError> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let lease = self.lease.as_ref().ok_or_else(|| {
+                SessionError::Isolation(io::Error::other(
+                    "The prepared protected-state lease is no longer held.",
+                ))
+            })?;
+            Ok(scratch_path(lease.state_path(), self.run))
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            Err(SessionError::Unsupported)
+        }
+    }
+
+    /// What preparation observed about egress. Preparation alone never proves a
+    /// denial, so S0 always reports [`NetworkBoundaryReport::Unverified`].
+    pub fn network(&self) -> NetworkBoundaryReport {
+        self.network
+    }
+
+    /// Whether the protected-state lease proves clean exclusive ownership of
+    /// this exact instance. Only the platform verifier may answer `true`, and
+    /// a prior run's unresolved journal keeps the answer false.
+    pub fn private_saves_verified(&self) -> bool {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            self.lease.as_ref().is_some_and(|lease| {
+                lease.verify_instance(self.instance).is_ok()
+                    && matches!(lease.unfinished_run(), Ok(None))
+            })
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
+    /// Release the claim without spawning or publishing anything.
+    pub fn cancel(self) {}
+
+    /// Enter the existing admission path for this prepared instance.
+    ///
+    /// S1 will hand the prepared lease straight to the supervisor; in S0 the
+    /// prepared claim is released first and the established path re-acquires it,
+    /// so every existing recovery, lock and drain rule still applies unchanged.
+    #[allow(unused_mut)]
+    pub fn start(mut self, request: LaunchRequest) -> Result<RunHandle, SessionError> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            // The scratch may only be the path derived from the held lease and
+            // the reserved run. Refuse before releasing the claim or spawning.
+            let expected = self
+                .lease
+                .as_ref()
+                .map(|lease| scratch_path(lease.state_path(), self.run));
+            if expected.as_deref() != Some(request.scratch.as_path()) {
+                return Err(SessionError::Isolation(io::Error::other(
+                    "The launch scratch does not belong to this reservation.",
+                )));
+            }
+            // Release the preparation claim before the admission path locks the
+            // same instance again; holding it would report Busy against us.
+            let _ = self.lease.take();
+            let mut admitted = None;
+            let report = crate::run_with_admission_scratch(
+                &self.root,
+                self.instance,
+                request.java_major,
+                Some(&request.scratch),
+                |run| admitted = Some(run),
+            )?;
+            Ok(RunHandle {
+                run: admitted.ok_or(SessionError::RecoveryRequired)?,
+                report,
+            })
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            let _ = (&self.root, self.instance, request);
+            Err(SessionError::Unsupported)
+        }
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn prepare_claims_state_without_spawning_or_creating_sample_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+        assert_eq!(reservation.instance(), instance);
+        assert_eq!(reservation.network(), NetworkBoundaryReport::Unverified);
+        assert!(reservation.private_saves_verified());
+        assert!(root
+            .path()
+            .join("instances-v1")
+            .join(instance.to_string())
+            .join("protected-state-v1")
+            .is_dir());
+        assert!(!root.path().join("sample-sessions").exists());
+        drop(reservation);
+        assert!(!root.path().join("sample-sessions").exists());
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn pending_recovery_is_not_reported_as_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        {
+            let mut lease =
+                crate::windows_state::StateLease::acquire(root.path(), instance).unwrap();
+            lease.prepare(Uuid::new_v4()).unwrap();
+        }
+
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+
+        assert!(!reservation.private_saves_verified());
+        reservation.cancel();
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn cancel_releases_the_claim_without_spawning() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+        let run = reservation.run();
+        reservation.cancel();
+        assert!(!root.path().join("sample-sessions").exists());
+        // Cancelling retires the lease, so the same instance prepares again and
+        // the next preparation gets its own run ID.
+        let next = Reservation::prepare(root.path(), instance).unwrap();
+        assert_ne!(next.run(), run);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn a_second_preparation_reports_busy_without_side_effects() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let _held = Reservation::prepare(root.path(), instance).unwrap();
+        assert!(matches!(
+            Reservation::prepare(root.path(), instance),
+            Err(SessionError::Busy)
+        ));
+        assert!(!root.path().join("sample-sessions").exists());
+    }
+
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    #[test]
+    fn prepare_refuses_before_touching_the_filesystem_off_windows() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            Reservation::prepare(root.path(), Uuid::new_v4()),
+            Err(SessionError::Unsupported)
+        ));
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn launch_request_debug_never_prints_the_scratch_path() {
+        let request = LaunchRequest::new(
+            21,
+            RequestedGrants::empty(),
+            PathBuf::from("C:\\Synthetic Scratch\\secret-7f3a"),
+        );
+
+        let debug = format!("{request:?}");
+
+        assert!(debug.contains("scratch: \"present\""));
+        assert!(!debug.contains("Synthetic"));
+        assert!(!debug.contains("7f3a"));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn scratch_is_derived_from_protected_state_and_unique_per_run() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let state = root
+            .path()
+            .join("instances-v1")
+            .join(instance.to_string())
+            .join("protected-state-v1");
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+
+        let scratch = reservation.scratch().unwrap();
+
+        assert_eq!(
+            scratch,
+            state.join("scratch").join(reservation.run().to_string())
+        );
+        assert!(
+            !scratch.exists(),
+            "preparing reserves the path without creating it"
+        );
+        reservation.cancel();
+        let next = Reservation::prepare(root.path(), instance).unwrap();
+        assert_ne!(
+            next.scratch().unwrap(),
+            scratch,
+            "each reserved run gets its own scratch"
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn start_refuses_a_scratch_outside_the_protected_state() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+        let outside = root.path().join("scratch");
+        let request = LaunchRequest::new(21, RequestedGrants::empty(), outside);
+
+        let error = reservation.start(request).unwrap_err();
+
+        assert!(matches!(error, SessionError::Isolation(_)));
+        assert!(!root.path().join("sample-sessions").exists());
     }
 }

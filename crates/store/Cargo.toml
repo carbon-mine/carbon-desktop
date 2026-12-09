@@ -15,4 +15,5 @@ sha2 = "0.11"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+carbon-test-origin = { path = "../test-origin" }
 tempfile = "3"

@@ -608,7 +608,10 @@ mod tests {
         let mut packed = test_profile();
         packed.imported_pack = Some(carbon_profiles::ImportedPack {
             name: "Synthetic pack".into(),
-            loader: Some("fabric-loader 0.16.10".into()),
+            loader: Some(
+                carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10")
+                    .unwrap(),
+            ),
             pending_files: 2,
         });
         let report = observe(&packed, 21, Ok(Some(&choice)), Ok(&managed));
