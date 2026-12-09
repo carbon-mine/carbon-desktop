@@ -36,10 +36,10 @@ Anchors cited by `CDESK-69` comment `13199` and reused by this protocol:
 
 | Anchor | Why it matters |
 | --- | --- |
-| `docs/ci.md:34` | Baseline review: final diff, player-facing UI review, disposable library at wide and narrow sizes, layout hierarchy, spacing, typography, active and focus states, native dialogs, keyboard navigation, error recovery, light and dark, with build and surfaces recorded. |
-| `docs/ci.md:36` | PR CI must never imply production gameplay qualification; hosted or virtual runs never replace physical hardware or provider gates. |
-| `docs/gpui.md:93-106` | Existing evidence and remaining unverified areas that this review must not silently claim. |
-| `docs/gpui-accessibility.md:28-34` | Open accessibility qualifications; Narrator, Orca speech and High Contrast remain separate qualifications. |
+| `docs/ci.md:38` | Baseline review: final diff, player-facing UI review, disposable library at wide and narrow sizes, layout hierarchy, spacing, typography, active and focus states, native dialogs, keyboard navigation, error recovery, light and dark, with build and surfaces recorded. |
+| `docs/ci.md:40` | PR CI must never imply production gameplay qualification; hosted or virtual runs never replace physical hardware or provider gates. |
+| `docs/gpui.md:95-108` | Existing evidence and remaining unverified areas that this review must not silently claim. |
+| `docs/gpui-accessibility.md:36` | Open accessibility qualifications; Narrator, Orca speech and High Contrast remain separate qualifications. |
 | `docs/discovery/README.md:5` | "Observed" applies only after running the cited release. |
 | `docs/retention.md:22-45` | Preservation guarantees and explicit deletion modes that migration and recovery walks must not cross. |
 | `design-system/README.md` | Visual and interaction conventions to review against. |
@@ -175,7 +175,7 @@ made. Record the triggering PR and SHA in the log.
 
 Paths not listed above do not by themselves reset the matrices, but a PR that
 changes player-facing behavior still requires the UI and interaction review in
-`docs/ci.md:34`.
+`docs/ci.md:38`.
 
 ## Automation aids
 
@@ -228,7 +228,7 @@ surfaces actually inspected.
 No review has been run in this slice. The first real run replaces the template
 row with a dated record and moves the template to the evidence record template
 section above. Each record must name the build SHA, the surfaces inspected, and
-anything left unverified, per `docs/ci.md:34`.
+anything left unverified, per `docs/ci.md:38`.
 
 ## Safety and privacy
 
