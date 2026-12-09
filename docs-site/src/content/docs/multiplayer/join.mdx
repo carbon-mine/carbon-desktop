@@ -1,0 +1,49 @@
+---
+title: Join a server
+description: How a server-bound instance stores its address, and why Join server is unavailable in Carbon Desktop.
+lifecycle: in-development
+pagefind: false
+head:
+  - tag: meta
+    attrs:
+      name: robots
+      content: noindex
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+import StatusNotice from '../../../components/StatusNotice.astro';
+
+<StatusNotice detail="Join server is unavailable. A saved address, a copied address, and a JVM or WSL process start are not a join; no authenticated multiplayer join is qualified in this build." />
+
+An instance can store one optional Minecraft Java server address. In **Settings**, use **Set server address**, then **Save changes**, **Cancel**, or clear the address and save to remove it.
+
+Enter a DNS hostname, an IPv4 address, or an IPv6 address in brackets. An explicit port is optional. Parsing and storage perform no DNS lookup, no server probe, and no account check, and reject non-ASCII input or an address longer than 260 characters.
+
+## What a saved address does
+
+A bound instance shows the address and local pack in **Multiplayer** on its Overview and Settings. **Copy server address** sends the exact saved text to the desktop clipboard.
+
+Opening the editor, selecting an instance, and copying an address do not start Minecraft, reach the server, look up DNS, sync a pack, or download content. A copied address is not a connection.
+
+Binding, changing, or clearing the address preserves the instance ID, game directory, save data, settings, and installed profile and pack pins. A normal clone and a new pack import start unbound. Binding an ordinary instance leaves its worlds and other launch targets intact so they return if the binding is removed.
+
+## Why Join is unavailable
+
+The local readiness model is deliberately narrow. It reports only local binding and pack state:
+
+| State | Shipped message |
+| --- | --- |
+| No address | "Set a server address to keep it with this instance." |
+| Local pack needs files or a loader | "Join server is unavailable. This local pack still needs supported client files or a qualified loader." |
+| Protected launch unavailable | "Join server is unavailable while protected Minecraft launch is unavailable." |
+
+These states do not authorize an online-mode join. `LaunchMode::OnlineMultiplayer` exists in the launch model, but the planner is not invoked with it and no join evidence is recorded. A bound instance shows **Review join** with **Join unavailable**.
+
+## What qualification would require
+
+Join evidence would have to distinguish three ordered phases: the protected launcher started the intended client process, the client made an explicit connection attempt, and independent evidence confirmed the player reached the server. None of those phases is achieved today. A world or server address is not proof that the destination is online, that the local pack matches it, or that an account can join.
+
+See <DocLink to="play/launch-status/">Play and Join status</DocLink> for the authorization gates and <DocLink to="worlds/browse/">Browse local saves</DocLink> for saved destinations inside the target chooser.
+
+<SourceNote paths={['docs/server-bound-instances.md', 'docs/multiplayer-join.md', 'crates/profiles/src/server.rs']} />

@@ -367,7 +367,8 @@ pub(super) fn build(
     if manifest.inherits_from.is_some() || manifest.minecraft_arguments.is_some() {
         return Err(PlanError::UnsupportedLegacy);
     }
-    if manifest.id != profile.version.id() || manifest.kind != crate::release_type(profile.version)
+    if manifest.id != profile.version.id()
+        || !crate::VersionKind::parse(&manifest.kind).preparation_supported()
     {
         return Err(PlanError::InvalidProfile);
     }
@@ -395,4 +396,306 @@ pub(super) fn build(
         &manifest.kind,
     )?;
     Ok(Arguments { jvm, game })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carbon_profiles::VanillaVersion;
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    fn platform(label: &str) -> Platform {
+        Platform::launch_platform(label).expect("reviewed launch platform")
+    }
+
+    fn rule(action: &str) -> Rule {
+        Rule {
+            action: action.to_owned(),
+            os: None,
+            features: BTreeMap::new(),
+        }
+    }
+
+    fn os_rule(action: &str, name: Option<&str>, arch: Option<&str>) -> Rule {
+        Rule {
+            os: Some(Os {
+                name: name.map(str::to_owned),
+                arch: arch.map(str::to_owned),
+            }),
+            ..rule(action)
+        }
+    }
+
+    fn group(rules: Vec<Rule>, values: &[&str]) -> Conditional {
+        Conditional::When(ConditionalGroup {
+            rules,
+            value: match values {
+                [only] => Values::One((*only).to_owned()),
+                many => Values::Many(many.iter().map(|value| (*value).to_owned()).collect()),
+            },
+        })
+    }
+
+    #[test]
+    fn os_and_arch_rules_match_only_the_planned_platform() {
+        let windows = platform("windows-x86_64");
+        let linux = platform("linux-x86_64");
+        assert_eq!(os_rule("allow", None, None).matches(windows), Ok(true));
+        assert_eq!(
+            os_rule("allow", Some("windows"), None).matches(windows),
+            Ok(true)
+        );
+        assert_eq!(
+            os_rule("allow", Some("windows"), None).matches(linux),
+            Ok(false)
+        );
+        for arch in ["x86_64", "amd64", "x64"] {
+            assert_eq!(
+                os_rule("allow", Some("linux"), Some(arch)).matches(linux),
+                Ok(true),
+                "{arch}"
+            );
+        }
+        for arch in ["aarch64", "arm64", "x86", "i386", "i686", "riscv64"] {
+            assert_eq!(
+                os_rule("allow", None, Some(arch)).matches(linux),
+                Ok(false),
+                "{arch}"
+            );
+        }
+        assert_eq!(
+            os_rule("allow", Some("osx"), Some("x86_64")).matches(windows),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn feature_rules_refuse_names_outside_the_reviewed_set() {
+        let windows = platform("windows-x86_64");
+        let with_feature = |name: &str, expected: bool| {
+            let mut conditional = rule("allow");
+            conditional.features.insert(name.to_owned(), expected);
+            conditional
+        };
+        assert_eq!(
+            with_feature("has_custom_resolution", true).matches(windows),
+            Ok(true)
+        );
+        assert_eq!(
+            with_feature("has_custom_resolution", false).matches(windows),
+            Ok(false)
+        );
+        for name in [
+            "is_demo_user",
+            "has_quick_plays_support",
+            "is_quick_play_singleplayer",
+            "is_quick_play_multiplayer",
+            "is_quick_play_realms",
+        ] {
+            assert_eq!(
+                with_feature(name, false).matches(windows),
+                Ok(true),
+                "{name}"
+            );
+            assert_eq!(
+                with_feature(name, true).matches(windows),
+                Ok(false),
+                "{name}"
+            );
+        }
+        // An unknown feature is refused even when the rule claims it is disabled.
+        assert_eq!(
+            with_feature("has_custom_argument", false).matches(windows),
+            Err(PlanError::UnsupportedRule)
+        );
+    }
+
+    #[test]
+    fn rule_and_value_counts_are_bounded() {
+        let windows = platform("windows-x86_64");
+        let with_rule_count = |count: usize| {
+            let rules = (0..count).map(|_| rule("allow")).collect();
+            let argument = group(rules, &["--demo"]);
+            select(&[argument], windows).map(|values| values.join(","))
+        };
+        assert_eq!(with_rule_count(0), Err(PlanError::UnsupportedRule));
+        assert_eq!(with_rule_count(1).unwrap(), "--demo");
+        assert_eq!(with_rule_count(32).unwrap(), "--demo");
+        assert_eq!(with_rule_count(33), Err(PlanError::UnsupportedRule));
+
+        let values: Vec<String> = (0..129).map(|index| format!("--arg{index}")).collect();
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let argument = group(vec![rule("allow")], &refs[..128]);
+        assert_eq!(select(&[argument], windows).unwrap().len(), 128);
+        let argument = group(vec![rule("allow")], &refs);
+        assert_eq!(
+            select(&[argument], windows),
+            Err(PlanError::MalformedManifest)
+        );
+    }
+
+    #[test]
+    fn later_matching_rules_override_earlier_ones() {
+        let windows = platform("windows-x86_64");
+        let linux = platform("linux-x86_64");
+
+        let allow_then_disallow = || {
+            group(
+                vec![rule("allow"), os_rule("disallow", Some("linux"), None)],
+                &["--demo"],
+            )
+        };
+        assert_eq!(
+            select(&[allow_then_disallow()], windows).unwrap(),
+            vec!["--demo"]
+        );
+        assert!(select(&[allow_then_disallow()], linux).unwrap().is_empty());
+
+        let disallow_then_allow = || {
+            group(
+                vec![os_rule("disallow", Some("linux"), None), rule("allow")],
+                &["--demo"],
+            )
+        };
+        assert_eq!(
+            select(&[disallow_then_allow()], linux).unwrap(),
+            vec!["--demo"]
+        );
+
+        let always_disallowed = || {
+            group(
+                vec![rule("disallow"), os_rule("disallow", Some("windows"), None)],
+                &["--demo"],
+            )
+        };
+        assert!(select(&[always_disallowed()], windows).unwrap().is_empty());
+
+        // Unknown actions are refused rather than treated as a disallow.
+        assert_eq!(
+            select(&[group(vec![rule("discourage")], &["--demo"])], windows),
+            Err(PlanError::UnsupportedRule)
+        );
+    }
+
+    fn profile() -> Profile {
+        Profile {
+            id: Uuid::from_u128(0xb031_a91d_0dd0_4d14_812b_3331_0281_9a66),
+            name: "Synthetic review".into(),
+            version: VanillaVersion::Release26_3,
+            memory_mib: 2048,
+            window_width: 1280,
+            window_height: 720,
+            icon_id: None,
+            imported_pack: None,
+            server_address: None,
+        }
+    }
+
+    fn manifest() -> Value {
+        json!({
+            "id": "26.3", "type": "release", "mainClass": MAIN_CLASS,
+            "javaVersion": { "majorVersion": 25 },
+            "arguments": {
+                "game": [
+                    "--username", "${auth_player_name}", "--uuid", "${auth_uuid}",
+                    "--accessToken", "${auth_access_token}", "--version", "${version_name}",
+                    "--gameDir", "${game_directory}", "--assetsDir", "${assets_root}",
+                    "--assetIndex", "${assets_index_name}",
+                    {"rules": [{"action": "allow", "features": {"has_custom_resolution": true}}],
+                     "value": ["--width", "${resolution_width}", "--height", "${resolution_height}"]}
+                ],
+                "jvm": [
+                    {"rules": [{"action": "allow"}, {"action": "disallow", "os": {"name": "linux"}}],
+                     "value": "-XX:HeapDumpPath=MojangTricksIntelDriversForPerformance_javaw.exe_minecraft.exe.heapdump"},
+                    "-Djava.library.path=${natives_directory}/java", "-cp", "${classpath}"
+                ]
+            }
+        })
+    }
+
+    fn build_with(raw: &Value, platform: Platform) -> Result<Arguments, PlanError> {
+        let classpath = [
+            Path::new("/Synthetic Review/libraries/first.jar").to_path_buf(),
+            Path::new("/Synthetic Review/versions/26.3/26.3.jar").to_path_buf(),
+        ];
+        build(
+            &serde_json::to_vec(raw).unwrap(),
+            platform,
+            &profile(),
+            25,
+            Material {
+                asset_index: "55",
+                classpath: &classpath,
+                log: None,
+            },
+        )
+    }
+
+    fn replace_placeholder(value: &mut Value, from: &str, to: &str) {
+        match value {
+            Value::String(text) if text == from => *text = to.to_owned(),
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|item| replace_placeholder(item, from, to)),
+            Value::Object(map) => map
+                .values_mut()
+                .for_each(|item| replace_placeholder(item, from, to)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn unresolved_placeholders_are_refused_instead_of_passed_through() {
+        let windows = platform("windows-x86_64");
+        let resolved = build_with(&manifest(), windows).unwrap();
+        assert!(resolved.game.iter().any(|argument| matches!(
+            argument,
+            GameArgument::Value(value) if value.to_str() == Some("1280")
+        )));
+        assert!(resolved.game.iter().any(|argument| matches!(
+            argument,
+            GameArgument::Value(value) if value.to_str() == Some("720")
+        )));
+
+        for (from, to) in [
+            ("${assets_index_name}", "${unresolved}"),
+            ("${auth_uuid}", "${unreviewed_identity}"),
+            ("${resolution_width}", "${resolution_width_unreviewed}"),
+            ("${classpath}", "${classpath}.jar"),
+            (
+                "-Djava.library.path=${natives_directory}/java",
+                "-Djava.library.path=${natives_directory}/unreviewed",
+            ),
+            (
+                "-Djava.library.path=${natives_directory}/java",
+                "-Djava.library.path=${game_directory}/java",
+            ),
+            (
+                "-Djava.library.path=${natives_directory}/java",
+                "-Dlog4j.configurationFile=${path}",
+            ),
+        ] {
+            let mut raw = manifest();
+            replace_placeholder(&mut raw, from, to);
+            assert_eq!(
+                build_with(&raw, windows).err(),
+                Some(PlanError::UnsupportedArgument),
+                "{to}"
+            );
+        }
+
+        // The same native search placeholder resolves when it names no subdirectory.
+        let mut raw = manifest();
+        replace_placeholder(
+            &mut raw,
+            "-Djava.library.path=${natives_directory}/java",
+            "-Djava.library.path=${natives_directory}",
+        );
+        let resolved = build_with(&raw, windows).unwrap();
+        assert!(resolved.jvm.iter().any(|argument| matches!(
+            argument,
+            JvmArgument::ReadOnlyNativeSearch { subdirectory: None }
+        )));
+    }
 }

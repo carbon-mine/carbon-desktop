@@ -276,3 +276,31 @@ fn unmarked_state_survives_an_interrupted_initial_enrollment() {
         assert_eq!(fs::read(&unfinished).unwrap(), b"orphan canary");
     }
 }
+
+#[test]
+fn verify_instance_accepts_only_the_registered_owner_and_journal() {
+    let (root, id, _) = fixture();
+    let mut lease = StateLease::acquire(root.path(), id).unwrap();
+    lease.verify_instance(id).unwrap();
+    assert_eq!(
+        lease.verify_instance(Uuid::new_v4()).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let run = Uuid::new_v4();
+    lease.prepare(run).unwrap();
+    lease.verify_instance(id).unwrap();
+
+    // A journal substituted from another instance is not proof for this lease.
+    let mut journal: Journal = read_json(&lease.control_path.join(JOURNAL))
+        .unwrap()
+        .unwrap();
+    journal.instance = Uuid::new_v4();
+    write_json(&lease.control_path, JOURNAL, &journal).unwrap();
+    assert!(lease.verify_instance(id).is_err());
+
+    // Restore the exact journal so the armed run can retire normally.
+    journal.instance = id;
+    write_json(&lease.control_path, JOURNAL, &journal).unwrap();
+    lease.retire_after_drain(run).unwrap();
+}

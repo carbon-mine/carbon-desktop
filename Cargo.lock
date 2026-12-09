@@ -889,6 +889,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-catalog"
+version = "0.0.0"
+dependencies = [
+ "carbon-compat",
+ "httpdate",
+ "reqwest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "carbon-compat"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "carbon-content"
+version = "0.0.0"
+dependencies = [
+ "carbon-compat",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "carbon-desktop-gpui"
 version = "0.0.0"
 dependencies = [
@@ -899,6 +933,8 @@ dependencies = [
  "ashpd 0.11.1",
  "async-channel 2.5.0",
  "carbon-account",
+ "carbon-catalog",
+ "carbon-compat",
  "carbon-pack",
  "carbon-profiles",
  "carbon-runtime",
@@ -928,6 +964,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-diagnostics"
+version = "0.0.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "carbon-isolation-probe"
 version = "0.0.0"
 dependencies = [
@@ -935,14 +984,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-lifecycle"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "carbon-migrate"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "carbon-pack"
 version = "0.0.0"
 dependencies = [
+ "carbon-compat",
  "carbon-profiles",
  "hex",
  "libc",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.11.2",
  "tempfile",
  "url",
@@ -951,9 +1020,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-play"
+version = "0.0.0"
+dependencies = [
+ "carbon-account",
+ "carbon-profiles",
+ "carbon-runtime",
+ "carbon-session",
+ "carbon-vanilla",
+ "uuid",
+]
+
+[[package]]
 name = "carbon-profiles"
 version = "0.0.0"
 dependencies = [
+ "carbon-compat",
  "serde",
  "serde_json",
  "tempfile",
@@ -982,6 +1064,7 @@ dependencies = [
 name = "carbon-session"
 version = "0.0.0"
 dependencies = [
+ "carbon-lifecycle",
  "carbon-runtime",
  "serde",
  "serde_json",
@@ -995,12 +1078,16 @@ dependencies = [
 name = "carbon-setup"
 version = "0.0.0"
 dependencies = [
+ "carbon-compat",
  "carbon-profiles",
  "carbon-runtime",
  "carbon-session",
  "carbon-vanilla",
+ "hex",
  "libc",
  "serde",
+ "sha1",
+ "sha2 0.11.2",
  "tempfile",
  "uuid",
 ]
@@ -1009,6 +1096,7 @@ dependencies = [
 name = "carbon-store"
 version = "0.0.0"
 dependencies = [
+ "carbon-test-origin",
  "hex",
  "serde",
  "serde_json",
@@ -1016,6 +1104,10 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "carbon-test-origin"
+version = "0.0.0"
 
 [[package]]
 name = "carbon-vanilla"
@@ -2989,6 +3081,12 @@ name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
+name = "httpdate"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hybrid-array"

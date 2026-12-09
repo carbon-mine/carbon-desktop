@@ -2,6 +2,8 @@
 mod cache;
 mod catalog;
 mod client;
+#[cfg(test)]
+mod fault;
 mod game;
 mod provider;
 pub use catalog::{
@@ -11,9 +13,11 @@ pub use catalog::{
 pub use client::{client_status, import_client, open_client_file, ClientState, ClientStatus};
 pub use game::launch;
 pub use game::{
-    game_file_plan, has_game_install, has_instance_view, lease_installed_view, prepare_game_files,
-    prepare_instance_view, prepare_reviewed_game_files, prepare_reviewed_instance, GameFilePlan,
-    GameFileProgress, GameFilesPrepared, InstancePaths, InstanceViewSummary, PreparedInstanceView,
+    game_file_plan, game_file_store_summary, has_game_install, has_instance_view,
+    lease_installed_view, prepare_game_files, prepare_instance_view, prepare_reviewed_game_files,
+    prepare_reviewed_instance, GameFilePlan, GameFileProgress, GameFileStoreState,
+    GameFileStoreSummary, GameFilesPrepared, InstanceBinding, InstancePaths, InstanceViewSummary,
+    PreparedInstanceView, StoreGenerationCounts, StoreObjectCounts, StoreReceiptCounts,
 };
 #[cfg(test)]
 mod tests;
@@ -164,14 +168,6 @@ fn selected(root: &Path, id: Uuid) -> Result<VanillaVersion, String> {
     Ok(profile.version)
 }
 
-fn release_type(version: VanillaVersion) -> &'static str {
-    if version == VanillaVersion::Snapshot24w14a {
-        "snapshot"
-    } else {
-        "release"
-    }
-}
-
 /// Resolve the version solely from the saved native profile. Offline mode reads only local data.
 pub fn prepare(root: &Path, profile_id: Uuid, offline: bool) -> Result<PreparedVersion, String> {
     prepare_with(root, profile_id, offline, provider::fetch)
@@ -185,9 +181,9 @@ fn prepare_with(
 ) -> Result<PreparedVersion, String> {
     let version = selected(root, profile_id)?;
     let id = version.id();
-    let kind = release_type(version);
     let store = cache::Cache::open(root)?;
-    let prepared = if let Some(cached) = store.read(id, kind, profile_id)? {
+    let prepared = if let Some(cached) = store.read_any(id, profile_id)? {
+        game::kind_support(&cached.release_type).map_err(|reason| reason.message().to_owned())?;
         cached
     } else {
         if offline {
@@ -209,9 +205,10 @@ fn prepare_with(
             .map_err(|_| "Could not read Mojang's version list. Retry preparation later.")?;
         let mut matches = listing.versions.into_iter().filter(|entry| entry.id == id);
         let pin = matches.next().ok_or("Mojang's version list does not contain the selected version. Choose another version or retry later.")?;
-        if matches.next().is_some() || !pin.valid_for(id, kind) {
+        if matches.next().is_some() || !pin.valid_for(id, &pin.kind) {
             return Err("Mojang's version entry has an unexpected identity, digest or metadata source. Preparation stopped.".into());
         }
+        game::kind_support(&pin.kind).map_err(|reason| reason.message().to_owned())?;
         let raw = fetch(&pin.url, &pin.path(), VERSION_LIMIT)?;
         let prepared = verified(&raw, &pin, profile_id, Origin::Network)?;
         store.publish(&pin, &raw)?;

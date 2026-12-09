@@ -16,6 +16,8 @@ signed-registry cell below is `Pending (Not Run)`.
 Anchors were re-verified with `git show` against `origin/main` at
 `08a24de5cf7fa79ec79a01cfc9133b575edfdacd`
 (`docs(discovery): link social integration deferral (CDESK-88 follow-up) (#119)`).
+The `docs/release-gates.md` anchors were re-checked on 2026-12-07 for the CDESK-77 S1
+release-evidence-record change.
 Plan comment `13188` states its base as `16d802c0`; the store, fixture, storage and
 owner-review anchors it cites still resolve at `08a24de5`, with the line numbers re-derived
 for that commit below. The only movement since `74be17f` is seven inserted lines at
@@ -81,7 +83,7 @@ cannot start until `CDESK-53` supplies a contract.
 - Repair is limited to immutable objects; no silent rewrite of saves or settings.
   Retention rules are in `docs/retention.md` (`docs/retention.md:30`, `:56-60`).
 - A green hosted or virtual CI run is build, test and lint evidence only; it is not
-  gameplay or provider qualification (`docs/release-gates.md:42-43`).
+  gameplay or provider qualification (`docs/release-gates.md:56`).
 
 ## Non-goals and gates
 
@@ -97,7 +99,7 @@ cannot start until `CDESK-53` supplies a contract.
   these A/B release cases and their evidence shape, not to the runtime host, which
   `CDESK-57` owns.
 - A qualification record here is supporting evidence, not release promotion
-  (`docs/release-gates.md:1-3`, `:15`).
+  (`docs/release-gates.md:20-26`, `:51`).
 
 ## Local M0 record
 
@@ -108,7 +110,8 @@ matrix.
 
 ## Anchor index
 
-All line numbers verified at `origin/main` `08a24de5`. Store anchors after
+All line numbers verified at `origin/main` `08a24de5`, except the `docs/release-gates.md`
+anchors, re-checked on 2026-12-07 for CDESK-77 S1. Store anchors after
 `crates/store/src/lib.rs:18` moved by seven lines relative to `74be17f`.
 
 | Anchor | What it establishes |
@@ -144,9 +147,9 @@ All line numbers verified at `origin/main` `08a24de5`. Store anchors after
 | `docs/storage.md:58` | Existing store test coverage |
 | `docs/storage.md:62-68` | Loopback HTTP transfer and 1 GiB workload bounds |
 | `docs/owner-review.md:6` | M0 record: interrupted B leaves A playable; signed/gameplay evidence pending |
-| `docs/release-gates.md:1-3` | Release promotion is separate from PR CI and merge |
-| `docs/release-gates.md:15` | Release evidence requires exact tested commit SHA |
-| `docs/release-gates.md:42-43` | Hosted or virtual runs are not gameplay qualification |
+| `docs/release-gates.md:20-26` | Release promotion is separate from PR CI and merge |
+| `docs/release-gates.md:51` | Release evidence requires exact tested commit SHA |
+| `docs/release-gates.md:56` | Hosted or virtual runs are not gameplay qualification |
 | `docs/retention.md:30` | Shared cache conservatism |
 | `docs/retention.md:56-60` | Safety boundaries for deletion and recovery |
 

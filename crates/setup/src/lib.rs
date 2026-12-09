@@ -1,9 +1,13 @@
 //! Framework-neutral instance inspection and selection of verified Java runtimes.
 mod java;
+mod loader_metadata;
 mod validate;
 use carbon_profiles::{JavaChoice, VanillaVersion};
 use carbon_vanilla::launch::{preview_launch_inputs, LaunchMode, LaunchSummary, PlanError};
 pub use java::RuntimeReport;
+pub use loader_metadata::{
+    LoaderMetadataDescriptor, LoaderMetadataError, PinnedLoaderMetadata, VerifiedLoaderMetadata,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -250,5 +254,420 @@ mod launch_tests {
             report.message,
             before.elapsed().as_secs_f64()
         );
+    }
+}
+
+/// Setup preparation and preview boundaries, exercised only against temporary libraries.
+#[cfg(test)]
+mod setup_invariants {
+    use super::*;
+    use std::{
+        cell::RefCell,
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    const METADATA_VERSION: &str = "26.3";
+    const METADATA_SHA1: &str = "df3dbd323b97f1a3f66981145e00e4df55adad37";
+    const METADATA: &[u8] = br#"{"id":"26.3","type":"release","javaVersion":{"majorVersion":25},"downloads":{"client":{"size":7,"sha1":"0000000000000000000000000000000000000000"}},"assetIndex":{"id":"26","size":2,"sha1":"1111111111111111111111111111111111111111"},"libraries":[]}"#;
+    const OFFLINE_REFUSAL: &str = "Verified version metadata is missing or damaged. Prepare this profile online once, then retry offline.";
+
+    fn seeded_profile(root: &Path) -> Uuid {
+        carbon_profiles::seed_review_library(root, false).unwrap();
+        carbon_profiles::list(root).unwrap()[0].id
+    }
+
+    /// Publish a synthetic provider response exactly where the offline cache reads it.
+    fn seed_cached_metadata(root: &Path) {
+        let cache = root.join("vanilla-metadata-v1");
+        fs::create_dir_all(cache.join("objects")).unwrap();
+        fs::create_dir_all(cache.join("versions")).unwrap();
+        fs::write(cache.join("objects").join(METADATA_SHA1), METADATA).unwrap();
+        let pin = format!(
+            r#"{{"id":"{METADATA_VERSION}","type":"release","sha1":"{METADATA_SHA1}","url":"https://piston-meta.mojang.com/v1/packages/{METADATA_SHA1}/{METADATA_VERSION}.json"}}"#
+        );
+        fs::write(
+            cache
+                .join("versions")
+                .join(format!("{METADATA_VERSION}.json")),
+            pin,
+        )
+        .unwrap();
+    }
+
+    fn tree(root: &Path) -> Vec<PathBuf> {
+        fn walk(directory: &Path, paths: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                paths.push(path.clone());
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    walk(&path, paths);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(root, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    fn has_runtime_generation(root: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(root) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("java-"))
+    }
+
+    #[test]
+    fn unknown_instance_is_refused_before_preparation_creates_cache_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        seeded_profile(&root);
+        let error = inspect(&root, Uuid::new_v4(), true)
+            .err()
+            .expect("an unknown instance must be refused");
+        assert_eq!(error, "Select an existing personal instance first.");
+        assert!(!root.join("vanilla-metadata-v1").exists());
+        assert!(!root.join("game-files-v1").exists());
+        assert!(!has_runtime_generation(&root));
+    }
+
+    #[test]
+    fn incomplete_import_is_refused_before_cache_or_game_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let pack = carbon_profiles::ImportedPack {
+            name: "Synthetic loader pack".into(),
+            loader: Some(
+                carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10")
+                    .unwrap(),
+            ),
+            pending_files: 1,
+        };
+        let profile = carbon_profiles::import_instance(
+            &root,
+            Uuid::new_v4(),
+            carbon_profiles::VanillaVersion::Release26_3,
+            pack,
+            |stage| {
+                fs::write(stage.join("pack.mrpack"), b"synthetic pack")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let error = inspect(&root, profile.id, true)
+            .err()
+            .expect("an incomplete import must be refused");
+        assert_eq!(
+            error,
+            "This pack still needs its loader or listed client files. Vanilla preparation cannot complete this instance."
+        );
+        assert!(!root.join("vanilla-metadata-v1").exists());
+        assert!(!root.join("game-files-v1").exists());
+        assert!(!has_runtime_generation(&root));
+    }
+
+    #[test]
+    fn cold_offline_preparation_refuses_without_publishing_cache_or_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        let error = inspect(&root, id, true)
+            .err()
+            .expect("a cold offline inspection must be refused");
+        assert_eq!(error, OFFLINE_REFUSAL);
+        assert!(!root
+            .join("vanilla-metadata-v1/versions")
+            .join(format!("{METADATA_VERSION}.json"))
+            .exists());
+        assert_eq!(
+            fs::read_dir(root.join("vanilla-metadata-v1/objects"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(!root.join("game-files-v1").exists());
+        assert!(!root.join("instances-v1").exists());
+        assert!(!has_runtime_generation(&root));
+    }
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn cached_metadata_drives_report_without_claiming_game_files_are_prepared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let report = inspect(&root, id, true).unwrap();
+        assert_eq!(report.metadata.profile_id, id);
+        assert_eq!(report.metadata.version, METADATA_VERSION);
+        assert_eq!(report.metadata.java_major, 25);
+        assert_eq!(report.metadata.metadata_sha1, METADATA_SHA1);
+        assert_eq!(report.metadata.origin, carbon_vanilla::Origin::Cache);
+        assert_eq!(
+            report.client_file.status,
+            carbon_vanilla::ClientState::Missing
+        );
+        assert_eq!(
+            report.client_file.expected_sha1,
+            "0000000000000000000000000000000000000000"
+        );
+        assert!(!report.game_files_cached);
+        assert!(!report.game_files_prepared);
+        assert_eq!(
+            report.blocked_reasons,
+            vec!["Protected Minecraft launch is unavailable in this build."]
+        );
+        // Only a Windows x86_64 build can include the protected session fixture.
+        if !cfg!(all(windows, target_arch = "x86_64")) {
+            assert!(!report.session_supported);
+        }
+        assert_eq!(
+            fs::read(root.join("vanilla-metadata-v1/objects").join(METADATA_SHA1)).unwrap(),
+            METADATA
+        );
+    }
+
+    /// The cached provider metadata is platform neutral, but observing the
+    /// private game files is not. A host without native preparation support
+    /// must refuse instead of reporting the metadata cache as prepared game
+    /// files.
+    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+    #[test]
+    fn cached_metadata_never_claims_game_files_without_native_preparation_support() {
+        const UNSUPPORTED: &str = "Game file preparation is unsupported on this platform.";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let prepared = carbon_vanilla::prepare(&root, id, true).unwrap();
+        assert_eq!(prepared.origin, carbon_vanilla::Origin::Cache);
+        let observed = report(&root, prepared);
+        if cfg!(any(windows, target_os = "linux")) {
+            // ARM and 32-bit Windows and Linux hosts still plan game files, so
+            // only the metadata cache may be observed here.
+            let report = observed.expect("game file planning is supported on this host");
+            assert!(!report.game_files_cached);
+            assert!(!report.game_files_prepared);
+        } else {
+            let error = observed
+                .err()
+                .expect("game file preparation is unsupported on this host");
+            assert_eq!(error, UNSUPPORTED);
+        }
+        // Observation may create the empty game-file directories, but it must
+        // never publish a receipt, object or instance view.
+        assert!(
+            tree(&root.join("game-files-v1"))
+                .iter()
+                .all(|path| path.is_dir()),
+            "observation must not write game files"
+        );
+        assert!(!root.join("instances-v1").exists());
+    }
+
+    #[test]
+    fn profile_version_change_is_refused_before_client_state_and_install_observations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let meta = carbon_vanilla::prepare(&root, id, true).unwrap();
+        let mut profile = carbon_profiles::list(&root).unwrap().remove(0);
+        profile.version = carbon_profiles::VanillaVersion::Release1_21_1;
+        carbon_profiles::change(&root, carbon_profiles::ProfileAction::Edit(profile)).unwrap();
+        let error = report(&root, meta)
+            .err()
+            .expect("a changed profile version must be refused");
+        assert_eq!(
+            error,
+            "The profile version changed. Reopen the instance and check again."
+        );
+        assert!(!root.join("vanilla-metadata-v1/clients").exists());
+        assert!(!root.join("game-files-v1").exists());
+    }
+
+    #[test]
+    fn stale_reviewed_pin_is_refused_before_managed_java_transfer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let stale = "0".repeat(40);
+        let calls = RefCell::new(Vec::new());
+        let error = prepare_managed_java(&root, id, &stale, |done, total| {
+            calls.borrow_mut().push((done, total));
+            true
+        })
+        .err()
+        .expect("a stale reviewed pin must be refused");
+        assert_eq!(
+            error,
+            "The reviewed Minecraft version has changed. Review the installation again before downloading a JDK."
+        );
+        assert!(calls.borrow().is_empty());
+        assert!(!has_runtime_generation(&root));
+        assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
+    }
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn cancelled_managed_java_preparation_publishes_no_runtime_or_choice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let meta = carbon_vanilla::prepare(&root, id, true).unwrap();
+        let calls = RefCell::new(Vec::new());
+        let error = prepare_managed_java(&root, id, &meta.metadata_sha1, |done, total| {
+            calls.borrow_mut().push((done, total));
+            false
+        })
+        .err()
+        .expect("a cancelled preparation must be reported");
+        assert_eq!(
+            error,
+            "Java preparation was cancelled. You can retry from the profile."
+        );
+        let calls = calls.into_inner();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 0);
+        assert!(calls[0].1 > 0);
+        assert!(!has_runtime_generation(&root));
+        assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
+    }
+
+    /// Platforms without a pinned runtime must refuse the same call instead of
+    /// returning early without publishing a runtime or a Java choice.
+    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+    #[test]
+    fn managed_java_preparation_refuses_without_a_platform_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let meta = carbon_vanilla::prepare(&root, id, true).unwrap();
+        let calls = RefCell::new(Vec::new());
+        let error = prepare_managed_java(&root, id, &meta.metadata_sha1, |done, total| {
+            calls.borrow_mut().push((done, total));
+            true
+        })
+        .err()
+        .expect("an unavailable platform runtime must be refused");
+        assert_eq!(
+            error,
+            "A managed runtime is unavailable for this Java version and platform."
+        );
+        assert!(calls.borrow().is_empty());
+        assert!(!has_runtime_generation(&root));
+        assert!(carbon_profiles::java_choice(&root, id).unwrap().1.is_none());
+    }
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn launch_preview_refuses_unavailable_imported_and_unleased_instances() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+
+        let unknown = review_installed_launch_inputs(&root, Uuid::new_v4());
+        assert!(unknown.summary.is_none());
+        assert_eq!(
+            unknown.message,
+            "This instance is unavailable. Reload your instance list and retry."
+        );
+
+        let pack_root = tmp.path().join("pack-library");
+        fs::create_dir_all(&pack_root).unwrap();
+        let pack = carbon_profiles::ImportedPack {
+            name: "Synthetic loader pack".into(),
+            loader: Some(
+                carbon_profiles::LoaderSpec::from_pack_dependency("fabric-loader", "0.16.10")
+                    .unwrap(),
+            ),
+            pending_files: 1,
+        };
+        let imported = carbon_profiles::import_instance(
+            &pack_root,
+            Uuid::new_v4(),
+            carbon_profiles::VanillaVersion::Release26_3,
+            pack,
+            |stage| {
+                fs::write(stage.join("pack.mrpack"), b"synthetic pack")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let imported_review = review_installed_launch_inputs(&pack_root, imported.id);
+        assert!(imported_review.summary.is_none());
+        assert_eq!(
+            imported_review.message,
+            "Imported packs require their own launch preparation."
+        );
+
+        // Review refuses before leasing a view and must not create or alter storage.
+        let before = tree(&root);
+        let review = review_installed_launch_inputs(&root, id);
+        assert!(review.summary.is_none());
+        assert_eq!(
+            review.message,
+            "Prepare or verify this instance's private game files before reviewing launch inputs."
+        );
+        assert_eq!(before, tree(&root));
+        assert!(!root.join("instances-v1").exists());
+    }
+
+    /// The same review must report platform unavailability rather than a
+    /// vacuous pass when the host cannot plan launches.
+    #[cfg(not(all(any(windows, target_os = "linux"), target_arch = "x86_64")))]
+    #[test]
+    fn launch_preview_reports_platform_unavailability_without_touching_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let before = tree(&root);
+        let review = review_installed_launch_inputs(&root, id);
+        assert!(review.summary.is_none());
+        assert_eq!(
+            review.message,
+            "Vanilla launch input review is unavailable on this platform."
+        );
+        assert_eq!(before, tree(&root));
+        assert!(!root.join("instances-v1").exists());
+    }
+
+    #[test]
+    fn setup_refusals_do_not_reveal_the_library_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        let messages = vec![
+            inspect(&root, Uuid::new_v4(), true)
+                .err()
+                .expect("an unknown instance must be refused"),
+            inspect(&root, id, true)
+                .err()
+                .expect("a cold offline inspection must be refused"),
+            prepare_managed_java(&root, id, &"0".repeat(40), |_, _| true)
+                .err()
+                .expect("a stale reviewed pin must be refused"),
+            review_installed_launch_inputs(&root, Uuid::new_v4()).message,
+        ];
+
+        let root_text = root.to_string_lossy().into_owned();
+        let temp_text = tmp.path().to_string_lossy().into_owned();
+        for message in messages {
+            assert!(!message.contains(&root_text), "{message}");
+            assert!(!message.contains(&temp_text), "{message}");
+            assert!(!message.is_empty());
+        }
     }
 }

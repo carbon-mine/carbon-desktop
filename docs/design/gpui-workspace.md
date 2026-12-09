@@ -27,3 +27,12 @@ The dark instance heading borrows the grayscale falloff from the Carbon Panel ho
 The Windows functional walkthrough selected a compatible Java 25 folder, prepared the managed JDK, reviewed and installed the real Mojang 26.3 plan, and opened Activity back to the same install. A fixture missing-file simulation and repair ran while the personal game folder was being prepared. The fixture tabs handled Home and End and exposed separate storage, private settings and repair operations. The reviewed Forest settings pack created its own instance and materialized `game/config/forest.txt`. Evidence is in the local `.artifacts/gpui-functional-qa/` folder.
 
 The disposable Windows walkthrough includes wide and narrow library/instance checks, Ctrl+F / 099 / Enter, Escape returning to the visible search, Ctrl+N showing an owned Create window, and Ctrl+O opening the OS picker followed by owned Import review. The settings-only pack was imported to a new profile ID and materialized its reviewed override at `game/config/forest.txt`. Win32 window ownership and input were verified independently of the absence of GPUI app controls in UI Automation. See the [GPUI build, comparison and known limits](../gpui.md).
+
+## Bounded library rail (variant A, CDESK-96)
+
+The accepted Library uses the bounded searchable rail, not the deferred Resume dashboard (variant B).
+
+- Rail width band: 190 to 290 logical px, default 236, resize steps 8 and 20 px. Source: `crates/gpui-launcher/src/main.rs` constants `RAIL_MIN_WIDTH`, `RAIL_MAX_WIDTH`, `RAIL_DEFAULT_WIDTH`, `RAIL_STEP`, `RAIL_STEP_LARGE`, and `clamp_rail_width`.
+- Stage thresholds on the content width: 736 compact, 1008 standard, 1200 wide. Source: `crates/gpui-launcher/src/layout.rs` constants `COMPACT_MIN_WIDTH`, `STANDARD_MIN_WIDTH`, `WIDE_MIN_WIDTH`; classification in `layout_stage`, which clamps the rail first. The wide stage additionally requires `width - rail - 264 >= 560` logical px for the main column.
+- Splitter, drag, keyboard (Home, End, Left/Right arrows, Shift-arrows, Enter) and accessibility behaviour: `crates/gpui-launcher/src/view.rs` rail resizer path.
+- Deferred and separate from this note: Q2 native Windows 200 percent scaling evidence and Q3 native Linux / AT-SPI interaction verification. These are verification-only slices with no code change expected; Q3 may touch `crates/gpui-launcher/src/accessibility.rs` only if AT-SPI reports the wrong role or value. Variant B, first-run size, Home shelf, folders and maps are owned by other tickets and are not implemented here.
