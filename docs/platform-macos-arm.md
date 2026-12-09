@@ -70,9 +70,9 @@ CI startup smoke and Windows UIA checks are currently Windows x64-specific workf
 
 App-owned runtime JDK pins are currently missing for macOS and ARM64 targets.
 
-`crates/runtime/src/artifact.rs` defines `artifact(major: u16)` with an explicit architecture gate:
+`crates/runtime/src/artifact.rs` defines `artifact(major: u16)` with an explicit architecture gate in `artifact_for` (`crates/runtime/src/artifact.rs:52-54`):
 
-- It returns `None` when `!cfg!(target_arch = "x86_64")`.
+- It returns `None` when `arch != "x86_64"`.
 - It only provides pinned Temurin artifacts for `windows` and `linux` on x64, for JDK majors 17, 21, and 25.
 - It has no macOS artifact entries.
 - It has no ARM64 artifact entries for Windows ARM64 or Linux ARM64.
