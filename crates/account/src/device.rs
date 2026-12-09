@@ -41,8 +41,8 @@ pub enum AccountError {
 impl fmt::Display for AccountError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::InvalidRegistration => "Enter a public client ID to configure Minecraft sign-in.",
-            Self::RegistrationRejected => "Microsoft rejected sign-in for the configured client. Check the client configuration or use the Minecraft Launcher.",
+            Self::InvalidRegistration => "Minecraft sign-in is not configured for this build. Configure the Microsoft client registration and try again.",
+            Self::RegistrationRejected => "Microsoft rejected sign-in for the configured client. Check the client registration and try again.",
             Self::Cancelled => "Microsoft sign-in was cancelled.",
             Self::Expired => "The sign-in authorization expired. Start sign-in again.",
             Self::Declined => "Microsoft sign-in was declined.",
@@ -56,7 +56,7 @@ impl fmt::Display for AccountError {
             Self::XboxProfileRequired => "This Microsoft account needs an Xbox profile to continue.",
             Self::XboxRestricted => "Xbox restricted this account. Check the account's age, family, region or other Xbox settings.",
             Self::XboxRejected => "Xbox did not authorize this account. Check the Xbox account and try again.",
-            Self::MinecraftRejected => "Minecraft Services rejected sign-in for the configured client. Check the client configuration or use the Minecraft Launcher.",
+            Self::MinecraftRejected => "Minecraft Services rejected sign-in for the configured client. Check the client registration and try again.",
             Self::NotEntitled => "Minecraft Services did not confirm a Minecraft: Java Edition entitlement for this account.",
             Self::MinecraftProfileRequired => "Set up a Minecraft: Java Edition profile for this account, then try again.",
         })
@@ -593,8 +593,11 @@ fn expires_at(started: Instant, seconds: u64) -> Result<Instant, AccountError> {
 fn allowed_browser_url(value: &str) -> Result<String, AccountError> {
     let url = Url::parse(value).map_err(|_| AccountError::InvalidResponse)?;
     if url.scheme() == "https"
-        && matches!(url.host_str(), Some("microsoft.com" | "www.microsoft.com"))
-        && url.path() == "/devicelogin"
+        && matches!(
+            (url.host_str(), url.path()),
+            (Some("microsoft.com" | "www.microsoft.com"), "/devicelogin")
+                | (Some("www.microsoft.com"), "/link")
+        )
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()

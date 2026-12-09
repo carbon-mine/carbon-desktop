@@ -10,6 +10,11 @@ default = []
 # Non-default developer/test boundary. Enables the in-process account
 # simulation and its explicit --dev-account-simulation startup flag.
 dev-account-simulation = ["carbon-account/dev-simulation"]
+# Explicitly opt-in native review entry for the CDESK-123 community world
+# component. Enables the review modules, the synthetic catalog constructors and
+# the example. The descriptor-only dependencies are optional and are linked only
+# when this feature is on; the production launcher never enables it.
+dev-community-worlds-review = ["dep:carbon-catalog", "dep:carbon-compat"]
 
 [dependencies]
 anyhow = "1"
@@ -24,6 +29,8 @@ carbon-session = { path = "../session" }
 carbon-setup = { path = "../setup" }
 carbon-runtime = { path = "../runtime" }
 carbon-vanilla = { path = "../vanilla" }
+carbon-catalog = { path = "../catalog", optional = true }
+carbon-compat = { path = "../compat", optional = true }
 gpui = "=0.2.2"
 zune-core = "=0.5.3"
 zune-jpeg = "=0.5.15"
@@ -60,3 +67,8 @@ raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 embed-resource = "3"
+
+[[example]]
+name = "community_worlds_review"
+path = "examples/community_worlds_review.rs"
+required-features = ["dev-community-worlds-review"]

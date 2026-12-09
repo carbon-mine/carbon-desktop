@@ -2,10 +2,13 @@
 //! On-demand preparation of pinned Eclipse Temurin runtimes. This crate never launches Java.
 mod archive;
 mod artifact;
+mod inventory;
 mod storage;
 
 #[cfg(test)]
 mod tests;
+
+pub use inventory::{inventory, verify, Generation, GenerationState};
 
 use artifact::{artifact, Artifact};
 use serde::Serialize;
@@ -57,6 +60,20 @@ impl RuntimeStatus {
             _ => None,
         }
     }
+}
+
+/// A deliberately cheap, incomplete observation of a managed runtime.
+///
+/// `PresentUnverified` means the pinned generation and expected files appear
+/// present; it is not evidence that the archive or installed tree passed
+/// integrity checks. Use [`inspect`] or [`lease_verified`] for the full
+/// verification path before treating a runtime as ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimePresence {
+    Unsupported,
+    Missing,
+    RepairNeeded,
+    PresentUnverified,
 }
 
 #[derive(Debug)]
@@ -167,12 +184,47 @@ pub fn inspect(root: &Path, java_major: u16) -> Result<RuntimeStatus, RuntimeErr
     inspect_supported(root, java_major, spec)
 }
 
-/// Fast presence check for the library UI. Only prepare/inspect verifies the complete JDK.
+/// Legacy fast presence check for existing callers.
+///
+/// A returned [`RuntimeStatus::Ready`] only establishes that the pinned files
+/// are present; it is not an integrity result. New callers should use
+/// [`observe_presence`], and [`inspect`] or [`lease_verified`] for the full
+/// verification path.
 pub fn installed(root: &Path, major: u16) -> Result<RuntimeStatus, RuntimeError> {
     let Some(spec) = artifact(major) else {
         return Ok(RuntimeStatus::Unsupported { major });
     };
     installed_pinned(root, major, spec)
+}
+
+/// Cheap, read-only presence observation for a pinned managed runtime.
+///
+/// This checks only that the generation, archive length, and required files
+/// are present. It never hashes the archive or reads its contents, so
+/// [`RuntimePresence::PresentUnverified`] must not be treated as proof that
+/// the runtime is usable. Call [`inspect`] or [`lease_verified`] for complete
+/// verification. A concurrent preparation returns [`RuntimeError::Busy`].
+pub fn observe_presence(root: &Path, major: u16) -> Result<RuntimePresence, RuntimeError> {
+    let Some(spec) = artifact(major) else {
+        return Ok(RuntimePresence::Unsupported);
+    };
+    presence_pinned(root, major, spec)
+}
+
+/// Map the existing installed checks onto an explicitly unverified presence
+/// result. This preserves current caller behavior while making migration away
+/// from the legacy `Ready` shortcut deliberate.
+fn presence_pinned(
+    root: &Path,
+    major: u16,
+    spec: &Artifact,
+) -> Result<RuntimePresence, RuntimeError> {
+    Ok(match installed_pinned(root, major, spec)? {
+        RuntimeStatus::Unsupported { .. } => RuntimePresence::Unsupported,
+        RuntimeStatus::Available { .. } => RuntimePresence::Missing,
+        RuntimeStatus::RepairNeeded { .. } => RuntimePresence::RepairNeeded,
+        RuntimeStatus::Ready { .. } => RuntimePresence::PresentUnverified,
+    })
 }
 
 /// Fast presence check against an explicit pin, separated from host lookup so

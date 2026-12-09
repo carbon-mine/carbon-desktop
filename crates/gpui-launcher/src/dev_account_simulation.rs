@@ -54,7 +54,7 @@ pub(crate) fn gate(
     Ok(())
 }
 
-pub(crate) fn prepare(root: &Path) -> Result<Session> {
+pub(crate) fn prepare(root: &Path, removal_failure: bool) -> Result<Session> {
     gate(true, true, cfg!(debug_assertions), Some(root))?;
     let guarded = dev_fixtures::guard(root)?;
     let account_root = guarded.path.join(ACCOUNT_DIR);
@@ -83,9 +83,13 @@ pub(crate) fn prepare(root: &Path) -> Result<Session> {
     if !root_is_marked(&account_root) {
         bail!("The developer account root marker could not be confirmed.");
     }
+    let simulation = Simulation::new();
+    if removal_failure {
+        simulation.fail_next_removal();
+    }
     Ok(Session {
         account_root,
-        simulation: Simulation::new(),
+        simulation,
     })
 }
 
@@ -116,10 +120,10 @@ mod tests {
     #[test]
     fn prepare_marks_and_owns_the_simulation_root() {
         let root = tempfile::tempdir().unwrap();
-        let session = prepare(root.path()).unwrap();
+        let session = prepare(root.path(), false).unwrap();
         assert!(session.account_root.ends_with(ACCOUNT_DIR));
         assert!(session.account_root.join(ROOT_MARKER_FILE).is_file());
-        let reopened = prepare(root.path()).unwrap();
+        let reopened = prepare(root.path(), false).unwrap();
         assert_eq!(reopened.account_root, session.account_root);
         assert!(
             session
@@ -130,22 +134,36 @@ mod tests {
     }
 
     #[test]
+    fn prepare_arms_the_removal_failure_only_when_requested() {
+        let root = tempfile::tempdir().unwrap();
+        let failing = prepare(root.path(), true).unwrap();
+        assert!(failing.simulation.take_removal_failure());
+        assert!(
+            !failing.simulation.take_removal_failure(),
+            "the seam is consumed once"
+        );
+
+        let ordinary = prepare(root.path(), false).unwrap();
+        assert!(!ordinary.simulation.take_removal_failure());
+    }
+
+    #[test]
     fn a_non_directory_account_root_is_refused() {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join(ACCOUNT_DIR), b"not a directory").unwrap();
-        assert!(prepare(root.path()).is_err());
+        assert!(prepare(root.path(), false).is_err());
     }
 
     #[test]
     fn an_unsupported_marker_is_refused_without_deleting_anything() {
         let root = tempfile::tempdir().unwrap();
-        let session = prepare(root.path()).unwrap();
+        let session = prepare(root.path(), false).unwrap();
         let marker = session.account_root.join(ROOT_MARKER_FILE);
         let mut value: serde_json::Value =
             serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
         value["version"] = serde_json::json!(999);
         fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
-        assert!(prepare(root.path()).is_err());
+        assert!(prepare(root.path(), false).is_err());
         assert!(marker.is_file(), "a refused marker is preserved");
     }
 
