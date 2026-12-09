@@ -9,23 +9,33 @@ This document defines the qualification runbook, evidence checklist, and artifac
 - This slice is documentation only. It records the contract draft and evidence shape required before any qualification claim.
 - Every claim in this document is local/fixture/contract-draft unless backed by a separately recorded native qualification artifact on an approved host.
 - CDESK-53 signed contract is not available. Do not claim signed-registry interoperability, independent registry trust, or cross-implementation publication compatibility from this document or from local fixtures.
-- Hosted or virtual CI evidence never replaces physical hardware or provider qualification gates (`docs/release-gates.md:43`).
+- Hosted or virtual CI evidence never replaces physical hardware or provider qualification gates (`docs/release-gates.md:98`).
 - A WSL or JVM process start alone does not qualify a join (`docs/server-bound-instances.md:20`, `docs/multiplayer-join.md:56`).
 - Process start, connection attempt, and confirmed in-game join must be recorded as separate phases; no phase may be inferred from another (`docs/multiplayer-join.md:13-22`, `docs/server-bound-instances.md:20`).
 
-## Verified anchors (origin/main at `08a24de5`)
+## Related documents
+
+Adjacent drafts and records merged after this draft's pinned base:
+
+- [Registry subscription and release contract](registry-subscription-release-contract.md) — CDESK-54-side contract draft, blocked on the same CDESK-53 handoff, with its own acceptance matrix; complementary to this document's publication/join evidence schema.
+- [Prepared launch handoff](launch-handoff.md) and [ADR 0007](adr/0007-prepared-launch-handoff.md) (Proposed) — the prepared-launch seam the join phases in this runbook ride on.
+- [Acceptance matrix](acceptance-matrix.md) row A8 (`:111`) — the OS-level authenticated multiplayer join row, blocked by `GATE-ACCOUNT`, `GATE-MULTIPLAYER`, `GATE-IMPL-PLAY`, and `GATE-IMPL-JOIN`.
+- [Packaging qualification matrix](packaging.md) — publication/distribution adjacency for the artifacts this runbook publishes, installs, and verifies.
+
+## Verified anchors (origin/main at `78707c3b`)
 
 Every anchor below was re-read at `origin/main`
-`08a24de5cf7fa79ec79a01cfc9133b575edfdacd`. Line numbers are not portable across commits;
-re-read them if that SHA changes. Only `docs/discovery/README.md` moved relative to
-`74be17f` (three inserted lines at `:11-13`), so its anchors are re-derived for this commit.
+`78707c3b546a9a70d585c45e9e4d50329df76191`. Line numbers are not portable across commits;
+re-read them if that SHA changes. `docs/release-gates.md` was rewritten on 2026-12-07
+(`d3df6da`) and `docs/discovery/README.md` content moved since the pinned base, so anchors
+in both files are re-derived for this commit.
 
 | Anchor | Verified fact used by this contract draft |
 | --- | --- |
-| `docs/release-gates.md:11` | Release promotion is a separate owner-approved gate; merge/CI is not release promotion. |
-| `docs/release-gates.md:15-24` | Promotion evidence must identify exact tested SHA and required evidence categories. |
-| `docs/release-gates.md:26-37` | Manual gate registry covers Windows/Linux/macOS native hardware, provider/account, and distribution signing gates. |
-| `docs/release-gates.md:39-45` | PR CI cannot publish packages, upload private inputs, or imply production gameplay qualification. |
+| `docs/release-gates.md:3`, `:24-26`, `:99` | Release promotion is a separate owner-approved gate; merge/CI is not release promotion. |
+| `docs/release-gates.md:47`, `:51` | Promotion evidence must identify exact tested SHA and required evidence categories. |
+| `docs/release-gates.md:81-91` | Manual gate registry covers Windows/Linux/macOS native hardware, provider/account, and distribution signing gates. |
+| `docs/release-gates.md:95-97` | PR CI cannot publish packages, upload private inputs, or imply production gameplay qualification. |
 | `docs/server-bound-instances.md:7` | Carbon does not currently offer a working Join server or Open Minecraft for bound instances. |
 | `docs/server-bound-instances.md:19` | CDESK-27 still needs approved account reference/entitlement, protected runner, exact qualified game/loader Quick Play combination, and independent connection verification. |
 | `docs/server-bound-instances.md:20` | CDESK-26 needs real authorized online-mode server, matching local pack, native Windows/Linux, approved app registration; evidence must distinguish process start, connection attempt, confirmed in-game join; includes stopped/unreachable, mismatched pack, manual fallback. |
@@ -36,7 +46,7 @@ re-read them if that SHA changes. Only `docs/discovery/README.md` moved relative
 | `docs/multiplayer-join.md:50-59` | External qualification gates require approved registration/native sign-in, protected launch path, authorized server with matching pinned local pack, native Windows and Linux, separate phase evidence, and failure coverage. |
 | [crates/profiles/src/server.rs:169-183](../crates/profiles/src/server.rs#L169-L183) | Local `ServerJoinReadiness` is narrow (`NoServer`, `UnqualifiedPack`, `ProtectedLaunchUnavailable`) and reports local explanations only; no account/provider/server/network authorization. |
 | [crates/profiles/src/server.rs:186-198](../crates/profiles/src/server.rs#L186-L198) | Join readiness is derived from local binding and imported-pack qualification state only. |
-| `docs/discovery/README.md:118-119` | C2 handoff requires independent fixture registry reference/hosting semantics, maintainer publish instruction, matching online-mode server inputs, and expected verification/install/update/denial/recovery results for both consumers. |
+| `docs/discovery/README.md:147-148` | C2 handoff requires independent fixture registry reference/hosting semantics, maintainer publish instruction, matching online-mode server inputs, and expected verification/install/update/denial/recovery results for both consumers. |
 | `docs/gpui.md:17-54` | GPUI build/run path and `--ready-file` startup marker provide an application-side timing signal; on-screen image and matched external interval are needed for paint/comparison qualification. |
 
 ## Prerequisites and gates
@@ -172,4 +182,4 @@ Every unrun qualification cell is `Pending (Not Run)`. A cell may be updated onl
 - Do not record credentials, bearer tokens, reusable session material, private keys, or raw private server secrets in evidence artifacts.
 - Do not store personal libraries, game downloads, or unrelated user-owned paths in the repository.
 - Preserve instance data through failure and recovery cases; destructive cleanup is out of scope for this qualification contract.
-- Any claim that depends on a manual gate must cite the corresponding release-gates/manual-evidence record; absence of evidence blocks promotion (`docs/release-gates.md:15-37`).
+- Any claim that depends on a manual gate must cite the corresponding release-gates/manual-evidence record; absence of evidence blocks promotion (`docs/release-gates.md:47`, `:83`).
