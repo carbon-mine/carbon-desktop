@@ -1,0 +1,83 @@
+---
+// SPDX-License-Identifier: MPL-2.0
+// A citation to a published-in-repository source document.
+//
+// The link is always an absolute repository URL at the contract pin, never a
+// site route and never an exported file. The pin and repository come from the
+// generated version index, so a pin-only re-pin moves every citation at once and
+// no page hard-codes a commit.
+interface Props {
+	paths: string[];
+}
+
+type VersionIndex = {
+	repository: string;
+	build_mode: 'publication' | 'preview' | 'local';
+	versions: Array<{
+		channel: string;
+		display: string;
+		commit: string;
+		route: string;
+		default: boolean;
+	}>;
+};
+
+const generated = import.meta.glob<VersionIndex>('../generated/version-index.json', {
+	eager: true,
+	import: 'default',
+});
+const index = Object.values(generated)[0];
+
+if (!index) {
+	throw new Error(
+		'docs-site/src/generated/version-index.json is missing. Generate it with `python scripts/build_site.py --preview` before running the Astro build.',
+	);
+}
+
+const entry = index.versions.find((version) => version.default) ?? index.versions[0];
+if (!entry) {
+	throw new Error('version-index.json has no version entry. Re-run scripts/build_site.py.');
+}
+
+const commit = entry.commit.trim();
+if (!/^[0-9a-f]{40}$/.test(commit)) {
+	throw new Error('A source citation requires the full 40-character lowercase hex pin.');
+}
+
+const { paths } = Astro.props;
+const links = paths.map((path) => ({
+	path,
+	href: `${index.repository}/blob/${commit}/${path.replace(/^\/+/, '')}`,
+}));
+---
+<p class="source-note">
+	<span class="source-label">Source:</span>
+	{
+		links.map((link, position) => (
+			<>
+				{position > 0 && <span class="source-separator"> · </span>}
+				<a href={link.href}>{link.path}</a>
+			</>
+		))
+	}
+</p>
+
+<style>
+	.source-note {
+		margin: 2rem 0 0;
+		padding-top: 0.75rem;
+		border-top: 1px solid var(--sl-color-gray-6);
+		color: var(--sl-color-gray-3);
+		font-size: var(--sl-text-body-sm);
+	}
+
+	.source-label {
+		color: var(--sl-color-gray-2);
+		font-weight: 600;
+	}
+
+	a {
+		color: var(--sl-color-gray-2);
+		text-underline-offset: 2px;
+	}
+</style>

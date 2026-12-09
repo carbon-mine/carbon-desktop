@@ -1,0 +1,15 @@
+---
+// SPDX-License-Identifier: MPL-2.0
+// Internal documentation link that survives the Pages base path. Use `to=""` for
+// the documentation home and a slug such as `getting-started/install/` otherwise.
+// Markdown-relative links break as soon as a page moves between groups, so every
+// cross-page link goes through this component.
+interface Props {
+	to?: string;
+}
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const { to = '' } = Astro.props;
+const href = `${base}/${String(to).replace(/^\/+/, '')}`;
+---
+<a href={href}><slot /></a>

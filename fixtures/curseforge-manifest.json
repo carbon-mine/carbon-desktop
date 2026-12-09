@@ -1,0 +1,29 @@
+{
+  "manifestType": "minecraftModpack",
+  "manifestVersion": 1,
+  "name": "Synthetic Carbon CurseForge Fixture",
+  "version": "1.0.0",
+  "author": "Carbon Desktop",
+  "minecraft": {
+    "version": "1.21.1",
+    "modLoaders": [
+      {
+        "id": "fabric-0.16.10",
+        "primary": true
+      }
+    ]
+  },
+  "files": [
+    {
+      "projectID": 1001,
+      "fileID": 2002,
+      "required": true
+    },
+    {
+      "projectID": 3003,
+      "fileID": 4004,
+      "required": false
+    }
+  ],
+  "overrides": "overrides"
+}

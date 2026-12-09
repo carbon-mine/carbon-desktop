@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A labelled window for the repository-owned isolation fixture. No Minecraft launches.
+//! [`launch`] validates the typed handoff a production runner will consume.
 use serde::Serialize;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+use std::path::PathBuf;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+use std::sync::{Mutex, OnceLock};
 use std::{
     fmt, io,
     path::Path,
@@ -9,10 +14,21 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
-mod reservation;
+pub mod boundary;
+pub mod launch;
+pub mod preflight;
+pub mod reservation;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
+
+pub use boundary::{BoundaryId, BoundaryKind, IsolationAvailability, ProbeKind, UnsupportedReason};
+pub use launch::{LaunchArg, LaunchEnvironment, LaunchGrants, LaunchSpec, LaunchSpecError};
+pub use preflight::{
+    BubblewrapFacts, BubblewrapVersion, CgroupFacts, HostFacts, UserNamespaces, MINIMUM_BUBBLEWRAP,
+};
+pub use reservation::{
+    LaunchRequest, NetworkBoundaryReport, RequestedGrants, Reservation, RunHandle,
+};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod windows_state;
@@ -61,6 +77,93 @@ pub const fn supported() -> bool {
     false
 }
 
+/// Acquire the shared lifecycle lock, initializing an older library first.
+///
+/// A library created before the lock existed has no `personal/lifecycle.lock`.
+/// The shared path must not manufacture it, so a missing lock falls back to the
+/// exclusive path's one-time creation and then takes the shared lock the run
+/// holds. The exclusive attempt is non-blocking: a concurrent lifecycle mutation
+/// still reports [`SessionError::Busy`], and a root the lifecycle crate refuses
+/// stays unavailable.
+fn shared_lifecycle(root: &Path) -> Result<carbon_lifecycle::LifecycleLock, SessionError> {
+    match carbon_lifecycle::try_shared(root) {
+        Ok(guard) => Ok(guard),
+        Err(carbon_lifecycle::LifecycleError::Unavailable) => {
+            match carbon_lifecycle::try_exclusive(root) {
+                Ok(guard) => {
+                    drop(guard);
+                    carbon_lifecycle::try_shared(root).map_err(lifecycle_error)
+                }
+                // Another run may be initializing the same legacy library. Its
+                // exclusive guard is brief, so retry the shared acquisition
+                // once instead of failing a sample that could proceed.
+                Err(carbon_lifecycle::LifecycleError::Busy) => {
+                    carbon_lifecycle::try_shared(root).map_err(lifecycle_error)
+                }
+                Err(error) => Err(lifecycle_error(error)),
+            }
+        }
+        Err(error) => Err(lifecycle_error(error)),
+    }
+}
+
+fn lifecycle_error(error: carbon_lifecycle::LifecycleError) -> SessionError {
+    match error {
+        carbon_lifecycle::LifecycleError::Busy => SessionError::Busy,
+        _ => SessionError::Data(io::Error::other(
+            "The instance lifecycle lock is unavailable.",
+        )),
+    }
+}
+
+/// One shared lifecycle guard kept alive because recovery is still owed.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+struct RetainedLease {
+    root: PathBuf,
+    profile: Uuid,
+    _guard: carbon_lifecycle::LifecycleLock,
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn retained_leases() -> &'static Mutex<Vec<RetainedLease>> {
+    static LEASES: OnceLock<Mutex<Vec<RetainedLease>>> = OnceLock::new();
+    LEASES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Keep this process's lifecycle guard after a recovery-required run.
+///
+/// The pending record alone only fences this profile; the shared lock is what
+/// keeps every lifecycle mutation out until a later run confirms the previous
+/// process tree is gone. A guard for the same root and profile is already
+/// effective, so retain it once.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn retain_recovery_lease(root: &Path, profile: Uuid, guard: carbon_lifecycle::LifecycleLock) {
+    let root = root.to_path_buf();
+    let mut leases = retained_leases()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if leases
+        .iter()
+        .any(|lease| lease.root == root && lease.profile == profile)
+    {
+        return;
+    }
+    leases.push(RetainedLease {
+        root,
+        profile,
+        _guard: guard,
+    });
+}
+
+/// Release the retained guard once a run has drained cleanly.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn release_recovery_lease(root: &Path, profile: Uuid) {
+    let mut leases = retained_leases()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    leases.retain(|lease| !(lease.root == root && lease.profile == profile));
+}
+
 /// Run the fixed local window to completion for an existing app-owned profile.
 /// This blocking call accepts no executable, user-controlled directory or command arguments.
 pub fn run(root: &Path, profile_id: Uuid, java_major: u16) -> Result<SessionReport, SessionError> {
@@ -78,21 +181,86 @@ pub fn run_with_admission(
     java_major: u16,
     on_admitted: impl FnMut(Uuid),
 ) -> Result<SessionReport, SessionError> {
+    run_with_admission_scratch(root, profile_id, java_major, None, on_admitted)
+}
+
+/// The same admission path with a caller-supplied per-run scratch directory.
+/// The prepared reservation uses this so the child's temporary files stay
+/// inside the instance's protected state; the direct sample path has none.
+pub(crate) fn run_with_admission_scratch(
+    root: &Path,
+    profile_id: Uuid,
+    java_major: u16,
+    scratch: Option<&Path>,
+    on_admitted: impl FnMut(Uuid),
+) -> Result<SessionReport, SessionError> {
     if profile_id.get_version() != Some(uuid::Version::Random) {
         return Err(SessionError::InvalidProfile);
     }
     if !supported() {
         return Err(SessionError::Unsupported);
     }
+    // A run is shared activity on the library. Hold the lifecycle lock for the
+    // whole run so a lifecycle mutation cannot begin after this point, and fail
+    // closed when a mutation already holds it. The guard is dropped when this
+    // function returns, after the run has drained. When recovery cannot yet
+    // confirm the previous tree is gone, the guard stays retained: the pending
+    // record alone would not stop a mutation for another profile.
+    let lifecycle = shared_lifecycle(root)?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         let mut on_admitted = on_admitted;
-        windows::run(root, profile_id, java_major, false, &mut on_admitted)
+        let result = windows::run(
+            root,
+            profile_id,
+            java_major,
+            scratch,
+            false,
+            &mut on_admitted,
+        );
+        settle_run(root, profile_id, lifecycle, result)
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {
-        let _ = (root, java_major, on_admitted);
+        let _ = (
+            root,
+            profile_id,
+            java_major,
+            scratch,
+            on_admitted,
+            lifecycle,
+        );
         Err(SessionError::Unsupported)
+    }
+}
+
+/// Retain or release the run's lifecycle guard according to its outcome.
+///
+/// A run that could not confirm the previous process tree is gone keeps the
+/// shared lock alive in this process, so a lifecycle mutation stays `Busy`
+/// instead of trusting only the profile's pending record. A clean drain
+/// releases both the run's guard and any guard a previous recovery retained.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn settle_run(
+    root: &Path,
+    profile_id: Uuid,
+    lifecycle: carbon_lifecycle::LifecycleLock,
+    result: Result<SessionReport, SessionError>,
+) -> Result<SessionReport, SessionError> {
+    match result {
+        Err(SessionError::RecoveryRequired) => {
+            retain_recovery_lease(root, profile_id, lifecycle);
+            Err(SessionError::RecoveryRequired)
+        }
+        Ok(report) => {
+            drop(lifecycle);
+            release_recovery_lease(root, profile_id);
+            Ok(report)
+        }
+        Err(error) => {
+            drop(lifecycle);
+            Err(error)
+        }
     }
 }
 
@@ -286,5 +454,179 @@ pub fn stop(run: Uuid) -> Result<RunState, RunControlError> {
     {
         let _ = run;
         Err(RunControlError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use carbon_lifecycle::LifecycleError;
+
+    /// A host temp path can enter through an alias, such as `/var` on macOS.
+    fn fixture() -> tempfile::TempDir {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        tempfile::tempdir_in(parent).unwrap()
+    }
+
+    fn initialized_root() -> tempfile::TempDir {
+        let root = fixture();
+        drop(carbon_lifecycle::try_exclusive(root.path()).unwrap());
+        root
+    }
+
+    #[test]
+    fn shared_acquisition_initializes_a_library_created_before_the_lock() {
+        let root = fixture();
+        std::fs::create_dir(root.path().join("personal")).unwrap();
+        let lock = root.path().join("personal").join("lifecycle.lock");
+        assert!(!lock.exists());
+
+        let guard = shared_lifecycle(root.path()).unwrap();
+        assert!(lock.is_file());
+        drop(guard);
+        assert!(carbon_lifecycle::try_shared(root.path()).is_ok());
+    }
+
+    #[test]
+    fn shared_acquisition_still_reports_a_writer_as_busy() {
+        let root = fixture();
+        let writer = carbon_lifecycle::try_exclusive(root.path()).unwrap();
+        assert!(matches!(
+            shared_lifecycle(root.path()),
+            Err(SessionError::Busy)
+        ));
+        drop(writer);
+    }
+
+    #[test]
+    fn shared_acquisition_refuses_an_unavailable_root() {
+        let base = fixture();
+        let file = base.path().join("root-file");
+        std::fs::write(&file, b"not a directory").unwrap();
+        assert!(matches!(
+            shared_lifecycle(&file),
+            Err(SessionError::Data(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_acquisition_never_follows_a_linked_root() {
+        use std::os::unix::fs::symlink;
+
+        let base = fixture();
+        let physical = base.path().join("physical");
+        std::fs::create_dir(&physical).unwrap();
+        let alias = base.path().join("alias");
+        symlink(&physical, &alias).unwrap();
+
+        assert!(matches!(
+            shared_lifecycle(&alias),
+            Err(SessionError::Data(_))
+        ));
+        assert!(!physical.join("personal").exists());
+    }
+
+    #[test]
+    fn a_recovery_required_run_keeps_the_lifecycle_guard() {
+        let root = initialized_root();
+        let profile = Uuid::new_v4();
+        let guard = carbon_lifecycle::try_shared(root.path()).unwrap();
+
+        let result = settle_run(
+            root.path(),
+            profile,
+            guard,
+            Err(SessionError::RecoveryRequired),
+        );
+        assert!(matches!(result, Err(SessionError::RecoveryRequired)));
+        assert!(matches!(
+            carbon_lifecycle::try_exclusive(root.path()),
+            Err(LifecycleError::Busy)
+        ));
+
+        release_recovery_lease(root.path(), profile);
+        assert!(carbon_lifecycle::try_exclusive(root.path()).is_ok());
+    }
+
+    #[test]
+    fn a_drained_run_releases_the_lifecycle_guard() {
+        let root = initialized_root();
+        let profile = Uuid::new_v4();
+        let guard = carbon_lifecycle::try_shared(root.path()).unwrap();
+        let report = SessionReport {
+            sample_count: 1,
+            saved: true,
+        };
+
+        let result = settle_run(root.path(), profile, guard, Ok(report));
+        assert!(matches!(result, Ok(report) if report.saved));
+        assert!(carbon_lifecycle::try_exclusive(root.path()).is_ok());
+    }
+
+    #[test]
+    fn another_run_error_releases_only_its_own_guard() {
+        let root = initialized_root();
+        let profile = Uuid::new_v4();
+        let guard = carbon_lifecycle::try_shared(root.path()).unwrap();
+
+        let result = settle_run(
+            root.path(),
+            profile,
+            guard,
+            Err(SessionError::RuntimeNotReady),
+        );
+        assert!(matches!(result, Err(SessionError::RuntimeNotReady)));
+        assert!(carbon_lifecycle::try_exclusive(root.path()).is_ok());
+    }
+
+    #[test]
+    fn a_retained_guard_blocks_lifecycle_mutations_until_released() {
+        let root = initialized_root();
+        let profile = Uuid::new_v4();
+        let shared = carbon_lifecycle::try_shared(root.path()).unwrap();
+        retain_recovery_lease(root.path(), profile, shared);
+
+        assert!(matches!(
+            carbon_lifecycle::try_exclusive(root.path()),
+            Err(LifecycleError::Busy)
+        ));
+
+        release_recovery_lease(root.path(), profile);
+        assert!(carbon_lifecycle::try_exclusive(root.path()).is_ok());
+    }
+
+    #[test]
+    fn a_retained_guard_is_scoped_to_its_library_and_profile() {
+        let first = initialized_root();
+        let second = initialized_root();
+        let profile = Uuid::new_v4();
+        let shared = carbon_lifecycle::try_shared(first.path()).unwrap();
+        retain_recovery_lease(first.path(), profile, shared);
+
+        // Another library is not fenced by this recovery.
+        assert!(carbon_lifecycle::try_exclusive(second.path()).is_ok());
+        // Another profile's release does not drop this guard.
+        release_recovery_lease(first.path(), Uuid::new_v4());
+        assert!(matches!(
+            carbon_lifecycle::try_exclusive(first.path()),
+            Err(LifecycleError::Busy)
+        ));
+
+        release_recovery_lease(first.path(), profile);
+        assert!(carbon_lifecycle::try_exclusive(first.path()).is_ok());
+    }
+
+    #[test]
+    fn retaining_the_same_lease_twice_is_released_once() {
+        let root = initialized_root();
+        let profile = Uuid::new_v4();
+        let first = carbon_lifecycle::try_shared(root.path()).unwrap();
+        retain_recovery_lease(root.path(), profile, first);
+        let second = carbon_lifecycle::try_shared(root.path()).unwrap();
+        retain_recovery_lease(root.path(), profile, second);
+
+        release_recovery_lease(root.path(), profile);
+        assert!(carbon_lifecycle::try_exclusive(root.path()).is_ok());
     }
 }

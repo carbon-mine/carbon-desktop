@@ -1,0 +1,61 @@
+---
+title: Report a problem
+description: What to collect for a bug report, and which values must never be shared.
+lifecycle: shipped
+---
+
+import DocLink from '../../../components/DocLink.astro';
+import SourceNote from '../../../components/SourceNote.astro';
+
+A useful report lets someone else reproduce the problem without exposing credentials or personal data. Collect only what the problem needs.
+
+## What to collect
+
+- The build commit, and which edition and library root you used. GPUI, the historical Svelte/Tauri shell, and disposable review runs use separate roots.
+- Your operating system, architecture, and display scaling.
+- Exact steps from a known state, including whether the library was normal or disposable.
+- The redacted status text or dialog title you saw, quoted exactly.
+- When it helps, a screenshot of the generic interface. Crop or cover anything that identifies you.
+- Whether you ran a source build, and which local checks passed.
+
+Useful shipped status text includes:
+
+- "Sign-in unavailable"
+- "Set a server address to keep it with this instance."
+- "Join server is unavailable while protected Minecraft launch is unavailable."
+- "Launch targets changed in another window. Refresh the list and try again."
+- "Offline play is unavailable until Carbon can verify a provider-authorized offline entitlement."
+
+## What never to share
+
+Never paste any of the following into a report, screenshot, or log excerpt:
+
+- A client ID value, device code, access token, refresh credential, or clipboard dump containing one.
+- An account name, profile ID, or instance ID.
+- A personal library path or a path to a save, screenshot, or game file.
+- A real server address.
+- A personal library screenshot.
+
+If a dialog shows a code, copy the surrounding state rather than the code itself.
+
+## Checks you can quote
+
+If you build from source, these local checks are the ones the repository documents:
+
+```sh
+python design-system/verify_seed.py
+cargo fmt --all -- --check
+cargo build --locked -p carbon-desktop-gpui
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
+
+Report which command failed and its first useful error line. A green command is build and test evidence only; it does not qualify native gameplay, OS credential stores, or interactive accessibility.
+
+## Related pages
+
+- <DocLink to="troubleshooting/install-and-startup/">Install and startup problems</DocLink>
+- <DocLink to="troubleshooting/setup-and-downloads/">Setup and download problems</DocLink>
+- <DocLink to="troubleshooting/accounts-and-play/">Account and Play problems</DocLink>
+
+<SourceNote paths={['docs/ci.md', 'docs/gpui.md']} />

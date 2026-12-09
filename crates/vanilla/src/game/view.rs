@@ -18,6 +18,88 @@ const MAX_VIEW_FILES: usize = 32_768;
 const VIEW_BINDING: &str = ".carbon-view.json";
 const CANCELLED: &str = "Private game preparation was cancelled. Retry to prepare this profile.";
 
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+thread_local! {
+    static INTERRUPTION: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only one-shot stop at a named copy or publish boundary. A production build compiles the
+/// check to `false`, so copy and publish behavior is unchanged.
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn interrupted(point: &'static str) -> bool {
+    INTERRUPTION.with(|armed| {
+        if armed.get() == Some(point) {
+            armed.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(not(all(test, target_arch = "x86_64", any(windows, target_os = "linux"))))]
+#[inline(always)]
+fn interrupted(_: &'static str) -> bool {
+    false
+}
+
+/// Scoped test seam. Dropping the guard clears an armed point that the operation never reached,
+/// so a stopped or panicking preparation cannot leak the interruption into a later test.
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[must_use = "hold the interruption guard across the operation"]
+pub(super) struct Interruption(&'static str);
+
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+impl Drop for Interruption {
+    fn drop(&mut self) {
+        INTERRUPTION.with(|armed| {
+            if armed.get() == Some(self.0) {
+                armed.set(None);
+            }
+        });
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(super) fn interrupt_at(point: &'static str) -> Interruption {
+    INTERRUPTION.with(|armed| armed.set(Some(point)));
+    Interruption(point)
+}
+
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+thread_local! {
+    static EXIT_POINT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only abrupt termination at a named publication boundary, so a child process can be
+/// re-executed to prove reopen after an unclean stop. A production build compiles the check to
+/// nothing.
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+fn process_exit_at(point: &'static str) {
+    let armed = EXIT_POINT.with(|armed| {
+        if armed.get() == Some(point) {
+            armed.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if armed {
+        std::process::exit(23);
+    }
+}
+
+#[cfg(not(all(test, target_arch = "x86_64", any(windows, target_os = "linux"))))]
+#[inline(always)]
+fn process_exit_at(_: &'static str) {}
+
+/// Arm a one-shot abrupt exit for the next preparation in this process. Used only by the
+/// re-executed crash helper.
+#[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
+pub(super) fn exit_at(point: &'static str) {
+    EXIT_POINT.with(|armed| armed.set(Some(point)));
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceViewSummary {
@@ -88,6 +170,14 @@ impl InstancePaths {
     }
 }
 
+/// Local instance identity and the exact content activation it was verified against.
+/// This intentionally carries no account identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstanceBinding {
+    pub instance: Uuid,
+    pub activation_digest: [u8; 32],
+}
+
 /// Holds the profile's view lease. Keep it alive while consuming these paths.
 #[derive(Debug)]
 pub struct PreparedInstanceView {
@@ -105,6 +195,14 @@ impl PreparedInstanceView {
 
     pub fn summary(&self) -> &InstanceViewSummary {
         &self.summary
+    }
+
+    /// The exact local instance binding this verified view authorizes.
+    pub fn binding(&self) -> InstanceBinding {
+        InstanceBinding {
+            instance: self.summary.profile_id,
+            activation_digest: super::launch::activation_digest(self),
+        }
     }
 
     pub(super) fn plan(&self) -> &Plan {
@@ -206,7 +304,7 @@ fn installed_pin(root: &Path, profile: &Profile) -> Result<Option<crate::Pin>, S
     let id = profile.version.id();
     Ok(cache::read(&versions.join(format!("{id}.json")), 4096)?
         .and_then(|raw| serde_json::from_slice::<crate::Pin>(&raw).ok())
-        .filter(|pin| pin.valid_for(id, crate::release_type(profile.version))))
+        .filter(|pin| pin.valid_for(id, &pin.kind)))
 }
 
 /// Lease and verify the activated private view without repairing or acquiring files.
@@ -480,11 +578,17 @@ fn build_content(
         cache::directory(&staged.join(relative))?;
     }
     for (relative, source) in &layout.files {
+        #[cfg(test)]
+        crate::fault::check("viewCreate")
+            .map_err(|_| "Could not create a private game file. Check free disk space.")?;
         let mut destination = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(staged.join(relative))
             .map_err(|_| "Could not create a private game file. Check free disk space.")?;
+        #[cfg(test)]
+        crate::fault::check("viewWrite")
+            .map_err(|_| "Could not write private game content. Check free disk space.")?;
         match source {
             Source::Object(object) => {
                 let path = store.object(object, &plan.client_sha1)?;
@@ -506,15 +610,30 @@ fn build_content(
                 .write_all(raw)
                 .map_err(|_| "Could not write private version data. Check free disk space.")?,
         }
+        #[cfg(test)]
+        crate::fault::check("viewSync")
+            .map_err(|_| "Could not sync private content. Check storage and retry.")?;
         destination
             .sync_all()
             .map_err(|_| "Could not sync private content. Check storage and retry.")?;
         progress.complete(source, phase)?;
+        // Test-only stop after a committed stage file, so the fixture also exercises cleanup of
+        // a partial stage. A production build compiles this check to `false`.
+        if interrupted("copy") {
+            return Err("Could not create a private game file. Check free disk space.".into());
+        }
     }
+    #[cfg(test)]
+    crate::fault::check("viewDirSync")
+        .map_err(|_| "Could not sync private content. Check storage and retry.")?;
     for relative in layout.dirs.iter().rev() {
         cache::sync_dir(&staged.join(relative))?;
     }
-    cache::sync_dir(staged)
+    cache::sync_dir(staged)?;
+    // Test-only abrupt stop after the complete stage tree is synced. A production build
+    // compiles this check to nothing.
+    process_exit_at("stageSynced");
+    Ok(())
 }
 
 fn recover(content: &Path, previous: &Path, staged: &Path) -> Result<(), String> {
@@ -532,25 +651,27 @@ fn recover(content: &Path, previous: &Path, staged: &Path) -> Result<(), String>
 
 fn publish(content: &Path, previous: &Path, staged: &Path, owner: &Path) -> Result<(), String> {
     if ordinary_dir(content)? {
-        fs::rename(content, previous)
-            .map_err(|_| "Could not set aside the previous private game content.")?;
+        if interrupted("publishSetAside") || fs::rename(content, previous).is_err() {
+            return Err("Could not set aside the previous private game content.".into());
+        }
+        // Test-only abrupt stop after the previous generation is set aside.
+        process_exit_at("setAsideDone");
     }
-    if fs::rename(staged, content).is_err() {
+    if interrupted("publishActivate") || fs::rename(staged, content).is_err() {
         recover(content, previous, staged)?;
         return Err("Could not publish private game content. Check storage and retry.".into());
     }
+    // Test-only abrupt stops around the final owner sync and previous-generation removal.
+    process_exit_at("activateDone");
     cache::sync_dir(owner)?;
-    remove_owned_dir(previous)
+    process_exit_at("ownerSynced");
+    remove_owned_dir(previous)?;
+    process_exit_at("previousRemoved");
+    Ok(())
 }
 
 pub(super) fn supports_layout(plan: &Plan) -> Result<(), String> {
-    if Platform::launch_platform(&plan.summary.platform).is_none() {
-        return Err("Private vanilla game preparation supports Windows and Linux x86-64.".into());
-    }
-    if !plan.native_archives.is_empty() {
-        return Err("This Minecraft version requires legacy native archive extraction. Private launch preparation is unavailable for this plan.".into());
-    }
-    Ok(())
+    super::plan::layout_support(plan).map_err(|reason| reason.message().to_owned())
 }
 
 /// Cheap setup status only. An explicit prepare fully verifies every byte again.

@@ -10,6 +10,7 @@ mod icon;
 use super::theme::{Partition, compact_action, label};
 use super::{Launcher, account_panel::AccountPanel};
 use crate::library_folders::FolderRequest;
+use crate::view::DetailAction;
 use accesskit::Role;
 use account::AccountDialog;
 use carbon_pack::PackReview;
@@ -43,6 +44,20 @@ pub(super) fn home_picker(launcher: &Launcher) -> Kind {
     Kind::HomeTargets(home_targets::HomeSnapshot::read(launcher))
 }
 
+/// The ranked commands that did not fit inline. The same list is shown in the
+/// parent's inline row; opening this window reveals the overflow.
+pub(crate) struct ActionsDialog {
+    /// The inline command that opened this popup; it regains focus on close.
+    pub(super) opener: &'static str,
+    pub(super) actions: Vec<DetailAction>,
+}
+
+impl ActionsDialog {
+    pub(super) fn new(opener: &'static str, actions: Vec<DetailAction>) -> Self {
+        Self { opener, actions }
+    }
+}
+
 pub(crate) enum Kind {
     Profile(Mode, Option<Profile>),
     Icon(Profile),
@@ -54,6 +69,7 @@ pub(crate) enum Kind {
     Account(Entity<AccountPanel>),
     Settings(LibraryMode),
     Folders(FoldersSnapshot, FolderRequest),
+    Actions(ActionsDialog),
     CloseGuard,
 }
 
@@ -88,6 +104,7 @@ struct Popup {
     pack: Option<(PathBuf, PackReview)>,
     settings: Option<LibraryMode>,
     folders: Option<FolderDialog>,
+    actions: Option<ActionsDialog>,
     notice: Option<&'static str>,
     close_guard: bool,
     stop_requested: bool,
@@ -111,6 +128,7 @@ fn title(kind: &Kind) -> &'static str {
         Kind::Account(_) => "Minecraft account",
         Kind::Settings(_) => "App settings",
         Kind::Folders(..) => "Library folders",
+        Kind::Actions(_) => "More actions",
         Kind::CloseGuard => "Protected sample is running",
     }
 }
@@ -142,6 +160,7 @@ pub(crate) fn open(
         Kind::Account(_) => (470., 360.),
         Kind::Settings(_) => (470., 330.),
         Kind::Folders(..) => (520., 430.),
+        Kind::Actions(_) => (420., 260.),
         Kind::CloseGuard => (360., 186.),
     };
     let bounds = Bounds::centered_at(window.bounds().center(), size(width, px(height)));
@@ -230,6 +249,7 @@ impl Popup {
         let mut scene = None;
         let mut settings = None;
         let mut folders = None;
+        let mut actions = None;
         let mut close_guard = false;
         let (form, pack, notice, account) = match kind {
             Kind::Icon(profile) => {
@@ -331,12 +351,7 @@ impl Popup {
             }
             Kind::Account(panel) => {
                 focus.focus(window);
-                (
-                    None,
-                    None,
-                    None,
-                    Some(AccountDialog::new(panel, window, cx)),
-                )
+                (None, None, None, Some(AccountDialog::new(panel, cx)))
             }
             Kind::Settings(mode) => {
                 focus.focus(window);
@@ -355,6 +370,11 @@ impl Popup {
                 if browse {
                     focus.focus(window);
                 }
+                (None, None, None, None)
+            }
+            Kind::Actions(dialog) => {
+                focus.focus(window);
+                actions = Some(dialog);
                 (None, None, None, None)
             }
             Kind::CloseGuard => {
@@ -415,6 +435,7 @@ impl Popup {
             pack,
             settings,
             folders,
+            actions,
             notice,
             close_guard,
             stop_requested: false,
@@ -456,6 +477,67 @@ impl Popup {
                 let _ = weak.update(cx, |this, cx| f(this, window, cx));
             },
         )
+    }
+
+    /// Commands that did not fit inline. Rows stay full width so a label is
+    /// never truncated, and a disabled row keeps its reason.
+    fn actions_content(
+        &self,
+        dialog: &ActionsDialog,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette;
+        let mut content = div().id(dialog.opener).flex().flex_col().gap_3().w_full();
+        for action in &dialog.actions {
+            let treatment = if action.primary {
+                Partition::Primary
+            } else {
+                Partition::Neutral
+            };
+            let disabled = action.is_disabled();
+            let id = action.id;
+            let owner = self.owner.clone();
+            let parent = self.parent;
+            let mut entry = div().flex().flex_col().gap_1().w_full().child(self.control(
+                label(
+                    compact_action(id, p, treatment, disabled, cx).w_full(),
+                    action.label.clone(),
+                    p,
+                    treatment,
+                    disabled,
+                ),
+                id,
+                action.label.as_ref(),
+                Role::Button,
+                disabled,
+                None,
+                cx,
+                move |_, window, cx| {
+                    // Close the overflow first: its release clears the parent's
+                    // popup and restores focus to the opener before the command
+                    // runs, so a command that opens another popup is not erased.
+                    window.remove_window();
+                    let owner = owner.clone();
+                    let _ = parent.update(cx, |_, window, _cx| {
+                        window.on_next_frame(move |window, cx| {
+                            let _ = owner.update(cx, |launcher, cx| {
+                                launcher.perform_detail_action(id, window, cx);
+                            });
+                        });
+                    });
+                },
+            ));
+            if let Some(reason) = &action.disabled_reason {
+                entry = entry.child(self.accessibility.text(
+                    div().text_sm().text_color(p.muted).child(reason.clone()),
+                    format!("{id}-reason"),
+                    reason.clone(),
+                    Role::Label,
+                ));
+            }
+            content = content.child(entry);
+        }
+        content
     }
 
     fn save_settings_mode(&mut self, mode: LibraryMode, cx: &mut Context<Self>) {
@@ -912,6 +994,9 @@ impl Render for Popup {
         if let Some(dialog) = &self.folders {
             content = content.child(self.folder_content(dialog, cx));
         }
+        if let Some(dialog) = &self.actions {
+            content = content.child(self.actions_content(dialog, cx));
+        }
         if let Some(error) = &self.error {
             let reason = if self.pack.is_some() {
                 format!("Could not import this pack. {error}")
@@ -950,6 +1035,7 @@ impl Render for Popup {
             || self.home.is_some()
             || self.settings.is_some()
             || self.folders.is_some()
+            || self.actions.is_some()
             || self
                 .targets
                 .as_ref()
