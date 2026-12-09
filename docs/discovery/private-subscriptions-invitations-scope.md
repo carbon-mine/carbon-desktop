@@ -44,7 +44,7 @@ The live ticket requires recorded owner decisions and access requirements for op
 
 The retained baseline — a desktop can obtain, verify, install, update and roll back releases from an independent registry without Panel, invitation or private subscription — is ADR 0006's independent-registry clause (`docs/adr/0006-private-subscriptions-scope.md:25-29`) and is the acceptance test for B and C there and here.
 
-Open owner questions (audience ownership, grant scope vocabulary, key custody, revocation semantics, data residency, mirroring terms, evidence requirements) are recorded in ADR 0006's owner-decision table (`docs/adr/0006-private-subscriptions-scope.md:31-46`) and are not duplicated here.
+Open owner questions (audience ownership, grant scope vocabulary, key custody, revocation semantics, data residency, support path) are recorded in ADR 0006's owner-decision table (`docs/adr/0006-private-subscriptions-scope.md:31-46`), with evidence expectations in its consequences clause (`:50`), and are not duplicated here.
 
 Grant, audience, withdrawal and rotation mechanics are sketched in `docs/registry-config-grants-rotation.md` (CDESK-56); that document is a local, fixture-only contract draft, not a delivered guarantee.
 
@@ -72,7 +72,7 @@ Data classes are defined in `docs/retention.md` (`docs/retention.md:7-21`, `:32-
 
 | Option (per ADR 0006) | Data classes that may cross the trust boundary | Classes that must not cross | Retention reference |
 | --- | --- | --- | --- |
-| A — independent local registry (default) | Release bytes/metadata only | All player data, credentials, indexes | `docs/retention.md:14`, `:20`, `:30` |
+| A — independent local registry (default) | Release bytes/metadata only | All player data, credentials, indexes | `docs/retention.md:13`, `:14`, `:20`, `:30` |
 | B — private Panel libraries (subscription stream) | Release bytes/metadata; audience identity (open question) | Instance player data; credentials/tokens; personal indexes | `docs/retention.md:14`, `:20`, `:30` |
 | B — invitation and grant model | Release bytes/metadata; grant/audience identifiers | Instance player data; credentials; tokens/keys | `docs/retention.md:14`, `:20`, `:30` |
 | C — Panel-assisted publishing | Release bytes/metadata; publishing metadata | Instance player data; credentials; personal indexes | `docs/retention.md:14`, `:17`, `:20` |
@@ -88,7 +88,7 @@ Shared immutable caches (`game-files-v1`) and replaceable metadata (`vanilla-met
 | Panel-published artifact | verified by the desktop under the same contract as any publisher | Pending (Not Run) |
 | Revoked or withdrawn access | new install blocked; existing safe A remains | Pending (Not Run) |
 | Token or invitation identifiers | never logged or rendered | Pending (Not Run) |
-| Ambiguous ownership | recorded as a pending owner-decision field in ADR 0006, not assumed | Recorded in this document |
+| Ambiguous ownership | recorded as pending owner-decision fields (e.g. Named operators) in ADR 0006, not assumed | Recorded in this document |
 
 Signed-registry replay for any case above is `Blocked (CDESK-53 In Progress)`.
 
