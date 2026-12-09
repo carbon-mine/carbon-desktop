@@ -199,17 +199,29 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                 # already hold focus, so the FOCUSED assertions below can only
                 # pass from the actual keypresses, never from the programmatic
                 # focus and accessibility actions used elsewhere in this check.
-                # Source basis for the stop order (the library rail paint
-                # order in crates/gpui-launcher/src/view.rs): the search
+                # Source basis for the stop order: the library rail paint
+                # order in crates/gpui-launcher/src/view.rs is the search
                 # input, then the folder command row ("New folder", plus
-                # "Manage folders" once any folder exists), then the instance
-                # rows. gpui focus_next/focus_prev visit tab stops in that
-                # paint order and the single-line search propagates the tab
-                # keybinding to the Root handler, so the folder command is the
-                # real stop between the search field and the filtered row.
+                # "Manage folders" once any folder exists), then the grouped
+                # list. Every folder heading is its own tab stop
+                # (library_folders.rs heading_focus), so the grouped headings
+                # ("<folder> folder, Instances", "Ungrouped folder, Instances")
+                # are real stops between the commands and the instance rows.
+                # gpui focus_next/focus_prev visit tab stops in paint order and
+                # the single-line search propagates the tab keybinding to the
+                # Root handler, so the walk below must pass those stops.
                 def focus_is(name, expected=True):
                     control = named(main, name)
                     return control is not None and has_state(control, Atspi.StateType.FOCUSED) == expected
+
+                def focused_name():
+                    try:
+                        for node in descendants(main):
+                            if has_state(node, Atspi.StateType.FOCUSED):
+                                return node.get_name()
+                    except GLib.Error:
+                        return None
+                    return None
 
                 foreground("Carbon Desktop")
                 wait(lambda: focus_is(option_name, False),
@@ -229,11 +241,27 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                          lambda: "Tab past New folder did not stop on Manage folders; "
                                  f"focus sits on {focused_names(main)}.", seconds=10)
                     walked.append("Manage folders")
-                key("Tab")
-                wait(lambda: focus_is(option_name),
-                     lambda: "Tab past the folder commands did not focus the filtered "
-                             f"entry; focus sits on {focused_names(main)}.", seconds=10)
-                walked.append(option_name)
+                for _ in range(6):
+                    before = walked[-1]
+                    key("Tab")
+
+                    def moved():
+                        name = focused_name()
+                        return name if name not in (None, before) else None
+
+                    stop = wait(moved,
+                                lambda: "Tab left no control focused or kept the "
+                                        f"previous stop; focus sits on {focused_names(main)}.",
+                                seconds=10)
+                    walked.append(stop)
+                    if stop == option_name:
+                        break
+                    assert stop.endswith(", Instances"), (
+                        "Unexpected stop between the folder commands and the filtered "
+                        f"row: {stop!r}; focus sits on {focused_names(main)}.")
+                else:
+                    raise RuntimeError("Tab never reached the filtered entry past the "
+                                       f"folder headings; focus sits on {focused_names(main)}.")
                 for previous in reversed(walked[:-1]):
                     key("shift+Tab")
                     wait(lambda: focus_is(previous),
@@ -241,9 +269,9 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                                  f"focus sits on {focused_names(main)}.", seconds=10)
                 key("shift+Tab")
                 wait(lambda: focus_is("Find an instance"),
-                     lambda: "Shift+Tab past the folder commands did not return focus "
+                     lambda: "Shift+Tab past the folder stops did not return focus "
                              f"to the search; focus sits on {focused_names(main)}.", seconds=10)
-                print("PASS real-keyboard Tab through the folder command to the filtered entry and Shift+Tab return.")
+                print("PASS real-keyboard Tab through the folder commands and headings to the filtered entry and Shift+Tab return.")
                 option = wait(lambda: named(main, option_name), "Filtered profile missing after keyboard traversal.")
             activate(option)
             wait(lambda: named(main, "Review instance 099", "heading"),
