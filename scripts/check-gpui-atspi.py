@@ -93,7 +93,7 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
                 except GLib.Error:
                     pass  # A committed render can replace a platform element between calls.
                 time.sleep(0.12)
-            raise RuntimeError(detail)
+            raise RuntimeError(detail() if callable(detail) else detail)
 
         def window(name):
             for item in descendants(Atspi.get_desktop(0)):
@@ -139,6 +139,19 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
             control.clear_cache()
             return control.get_state_set().contains(state)
 
+        def key(keys):
+            assert activate_x11
+            subprocess.run(["xdotool", "key", keys], check=True, timeout=10)
+
+        def focused_names(root):
+            try:
+                held = [f"{node.get_role_name()} {node.get_name()!r}"
+                        for node in descendants(root)
+                        if has_state(node, Atspi.StateType.FOCUSED)]
+            except GLib.Error:
+                return "unreadable AT-SPI state"
+            return ", ".join(held) if held else "nothing"
+
         missing_focus = []
 
         def verify_focus(control, label):
@@ -181,6 +194,31 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
             verify_focus(search, "Search")
             option = wait(lambda: named(main, "Review instance 099, Vanilla 24w14a"),
                           "Filtered profile missing.")
+            if activate_x11:
+                # CDESK-62 real-keyboard leg. The filtered entry must not
+                # already hold focus, so the FOCUSED assertions below can only
+                # pass from the actual keypresses, never from the programmatic
+                # focus and accessibility actions used elsewhere in this check.
+                # Source basis for the stop order: gpui focus_next/focus_prev
+                # visit tab stops in paint order, and the single-line search
+                # propagates the tab keybinding to the Root handler, so the
+                # instance row painted after the search input is next.
+                foreground("Carbon Desktop")
+                wait(lambda: not has_state(option, Atspi.StateType.FOCUSED),
+                     lambda: f"Filtered entry already focused before any keypress; "
+                             f"focus sits on {focused_names(main)}.", seconds=3)
+                wait(lambda: has_state(search, Atspi.StateType.FOCUSED),
+                     lambda: f"Search lost focus before the keyboard leg; "
+                             f"focus sits on {focused_names(main)}.", seconds=3)
+                key("Tab")
+                wait(lambda: has_state(option, Atspi.StateType.FOCUSED),
+                     lambda: "Tab from the search did not focus the filtered entry; "
+                             f"focus sits on {focused_names(main)}.", seconds=10)
+                key("shift+Tab")
+                wait(lambda: has_state(search, Atspi.StateType.FOCUSED),
+                     lambda: "Shift+Tab from the filtered entry did not return focus to "
+                             f"the search; focus sits on {focused_names(main)}.", seconds=10)
+                print("PASS real-keyboard Tab to the filtered entry and Shift+Tab return.")
             activate(option)
             wait(lambda: named(main, "Review instance 099", "heading"),
                  "AT-SPI selection did not update the real profile detail.")
