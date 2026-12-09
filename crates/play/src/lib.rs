@@ -70,6 +70,9 @@ pub trait SessionReservation {
     /// The egress boundary observed at preparation time.
     fn network(&self) -> NetworkBoundaryReport;
 
+    /// The per-run scratch directory inside the instance's protected state.
+    fn scratch(&self) -> Result<PathBuf, SessionError>;
+
     /// Consume the reservation and run one admitted session.
     fn start(self, request: LaunchRequest) -> Result<Self::Handle, SessionError>;
 }
@@ -109,6 +112,10 @@ impl SessionReservation for NativeReservation {
 
     fn network(&self) -> NetworkBoundaryReport {
         self.0.network()
+    }
+
+    fn scratch(&self) -> Result<PathBuf, SessionError> {
+        self.0.scratch()
     }
 
     fn start(self, request: LaunchRequest) -> Result<RunHandle, SessionError> {
@@ -290,18 +297,26 @@ impl PlannedLaunch<'_> {
 
     /// Realize exactly once, after the recheck and inside the admission
     /// closure, then hand only the requested roots across the session seam.
-    fn admit(&self, java_major: u16) -> Result<LaunchRequest, PlayError> {
+    fn admit(&self, java_major: u16, scratch: &Path) -> Result<LaunchRequest, PlayError> {
         match self {
             Self::Native { plan, view } => {
-                let command = realize(plan, view, java_major)?;
-                let request = LaunchRequest::new(java_major, command.requested_grants());
+                let command = realize(plan, view, java_major, scratch)?;
+                let request = LaunchRequest::new(
+                    java_major,
+                    command.requested_grants(),
+                    scratch.to_path_buf(),
+                );
                 // Consume the handoff into the validated S22-1 spec now, in the
                 // same closure, so no second argument builder can run later.
                 command.into_spec().map_err(PlayError::Spec)?;
                 Ok(request)
             }
             #[cfg(test)]
-            Self::Fixture(_) => Ok(LaunchRequest::new(java_major, RequestedGrants::empty())),
+            Self::Fixture(_) => Ok(LaunchRequest::new(
+                java_major,
+                RequestedGrants::empty(),
+                scratch.to_path_buf(),
+            )),
         }
     }
 }
@@ -507,8 +522,13 @@ fn realize_argv(
     game_dir: &Path,
     assets_dir: &Path,
     runtime_root: &Path,
+    scratch: &Path,
 ) -> Result<Vec<LaunchToken>, PlayError> {
     let mut argv = tokenize(jvm, &[], game_dir, assets_dir, runtime_root)?;
+    // The run's temporary directory is a realized path, never caller text.
+    let mut tmpdir = OsString::from("-Djava.io.tmpdir=");
+    tmpdir.push(scratch);
+    argv.push(LaunchToken::path(PathBuf::from(tmpdir)));
     argv.push(LaunchToken::plain(main_class));
     argv.extend(tokenize(&[], game, game_dir, assets_dir, runtime_root)?);
     Ok(argv)
@@ -578,6 +598,7 @@ fn realize(
     plan: &LaunchPlan<'_>,
     view: &PreparedInstanceView,
     runtime_major: u16,
+    scratch: &Path,
 ) -> Result<LaunchCommand, PlayError> {
     let executable = plan.executable().to_path_buf();
     let runtime_root = runtime_root(&executable)?;
@@ -588,6 +609,7 @@ fn realize(
         view.paths().game_dir(),
         view.paths().assets_dir(),
         &runtime_root,
+        scratch,
     )?;
     let binding = plan.binding();
     Ok(LaunchCommand {
@@ -708,6 +730,9 @@ impl<B: SessionBackend, E: Environment> Composer<B, E> {
             .backend
             .prepare(root, profile.id)
             .map_err(PlayError::Session)?;
+        // Capture the scratch once, before admission. The reservation owns the
+        // lease that derived it, so the admitted request cannot point elsewhere.
+        let scratch = reservation.scratch().map_err(PlayError::Session)?;
 
         let binding = lease.binding();
         check_instance(profile.id, binding.instance, reservation.instance())?;
@@ -741,7 +766,7 @@ impl<B: SessionBackend, E: Environment> Composer<B, E> {
         let admission = accounts.with_launch_authority(decision, Some(&installation), || {
             recheck_then_start(
                 || plan.recheck(profile, binding.activation_digest, reference),
-                || plan.admit(lease.runtime_major()),
+                || plan.admit(lease.runtime_major(), &scratch),
                 reservation,
             )
         });
@@ -800,7 +825,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     };
 
     const ROOT: &str = "Synthetic Review";
@@ -838,6 +863,7 @@ mod tests {
         reservation_instance: Option<Uuid>,
         private_saves_verified: bool,
         network: NetworkBoundaryReport,
+        observed_scratch: Arc<Mutex<Option<PathBuf>>>,
     }
 
     struct FixtureReservation {
@@ -845,6 +871,17 @@ mod tests {
         instance: Uuid,
         private_saves_verified: bool,
         network: NetworkBoundaryReport,
+        scratch: PathBuf,
+        observed_scratch: Arc<Mutex<Option<PathBuf>>>,
+    }
+
+    fn fixture_scratch(instance: Uuid) -> PathBuf {
+        Path::new(ROOT)
+            .join("instances-v1")
+            .join(instance.to_string())
+            .join("protected-state-v1")
+            .join("scratch")
+            .join("fixture-run")
     }
 
     impl SessionReservation for FixtureReservation {
@@ -862,7 +899,12 @@ mod tests {
             self.network
         }
 
-        fn start(self, _request: LaunchRequest) -> Result<Self::Handle, SessionError> {
+        fn scratch(&self) -> Result<PathBuf, SessionError> {
+            Ok(self.scratch.clone())
+        }
+
+        fn start(self, request: LaunchRequest) -> Result<Self::Handle, SessionError> {
+            *self.observed_scratch.lock().unwrap() = Some(request.scratch);
             self.starts.fetch_add(1, Ordering::SeqCst);
             Ok(MockRun {
                 instance: self.instance,
@@ -874,11 +916,14 @@ mod tests {
         type Reservation = FixtureReservation;
 
         fn prepare(&self, _root: &Path, instance: Uuid) -> Result<Self::Reservation, SessionError> {
+            let instance = self.reservation_instance.unwrap_or(instance);
             Ok(FixtureReservation {
                 starts: Arc::clone(&self.starts),
-                instance: self.reservation_instance.unwrap_or(instance),
+                instance,
                 private_saves_verified: self.private_saves_verified,
                 network: self.network,
+                scratch: fixture_scratch(instance),
+                observed_scratch: Arc::clone(&self.observed_scratch),
             })
         }
     }
@@ -982,6 +1027,8 @@ mod tests {
         }
     }
 
+    type ObservedScratch = Arc<Mutex<Option<PathBuf>>>;
+
     fn composer(
         network: NetworkBoundaryReport,
         private_saves_verified: bool,
@@ -990,7 +1037,21 @@ mod tests {
         Composer<FixtureBackend, FixtureEnvironment>,
         Arc<AtomicUsize>,
     ) {
+        let (composer, starts, _) = composer_observed(network, private_saves_verified, knobs);
+        (composer, starts)
+    }
+
+    fn composer_observed(
+        network: NetworkBoundaryReport,
+        private_saves_verified: bool,
+        knobs: Knobs,
+    ) -> (
+        Composer<FixtureBackend, FixtureEnvironment>,
+        Arc<AtomicUsize>,
+        ObservedScratch,
+    ) {
         let starts = Arc::new(AtomicUsize::new(0));
+        let observed_scratch = Arc::new(Mutex::new(None));
         let environment = FixtureEnvironment {
             generation: knobs
                 .generation
@@ -1006,10 +1067,12 @@ mod tests {
                     reservation_instance: knobs.reservation_instance,
                     private_saves_verified,
                     network,
+                    observed_scratch: Arc::clone(&observed_scratch),
                 },
                 environment,
             ),
             starts,
+            observed_scratch,
         )
     }
 
@@ -1045,6 +1108,25 @@ mod tests {
 
         assert_eq!(result.unwrap(), MockRun { instance });
         assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fixture_admission_carries_the_scratch_through_the_seam() {
+        let account = Uuid::new_v4();
+        let instance = Uuid::new_v4();
+        let profile = profile(instance);
+        let (composer, starts, observed) = composer_observed(offline(), true, Knobs::none());
+        let accounts = FixtureAuthority::new(account, Uuid::new_v4());
+
+        let result = begin(&composer, &accounts, account, &profile);
+
+        assert_eq!(result.unwrap(), MockRun { instance });
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(fixture_scratch(instance)),
+            "the admitted request carries the reservation's scratch"
+        );
     }
 
     #[test]
@@ -1388,6 +1470,32 @@ mod tests {
     }
 
     #[test]
+    fn realize_embeds_the_run_scratch_as_a_typed_path_token() {
+        let scratch = Path::new("Synthetic Scratch & Cavern");
+        let tokens = realize_argv(
+            &[JvmArgument::Value(OsString::from("-Xmx1G"))],
+            "net.minecraft.client.main.Main",
+            &[GameArgument::Value(OsString::from("--demo"))],
+            Path::new("Synthetic Game"),
+            Path::new("Synthetic Assets"),
+            Path::new("Synthetic Runtime"),
+            scratch,
+        )
+        .unwrap();
+
+        assert_eq!(tokens[1].class, TokenClass::Path);
+        match &tokens[1].value {
+            TokenValue::Path(value) => assert_eq!(
+                value,
+                Path::new("-Djava.io.tmpdir=Synthetic Scratch & Cavern"),
+                "the realized value carries the scratch as one path token"
+            ),
+            _ => panic!("the scratch must be a typed path token"),
+        }
+        assert_eq!(tokens[2].class, TokenClass::Plain);
+    }
+
+    #[test]
     fn the_main_class_follows_the_jvm_options() {
         let jvm = [
             JvmArgument::Value(OsString::from("-Xmx1G")),
@@ -1405,6 +1513,7 @@ mod tests {
             Path::new("Synthetic Game"),
             Path::new("Synthetic Assets"),
             Path::new("Synthetic Runtime"),
+            Path::new("Synthetic Scratch"),
         )
         .unwrap();
 
@@ -1429,13 +1538,18 @@ mod tests {
             .filter(|(_, value)| **value == Some(main))
             .map(|(index, _)| index)
             .collect();
-        assert_eq!(positions, vec![jvm.len()], "the main class occurs once");
+        let tmpdir = 1;
+        assert_eq!(
+            positions,
+            vec![jvm.len() + tmpdir],
+            "the main class occurs once"
+        );
         let main_position = positions[0];
         assert!(
             main_position > jvm.len() - 1,
             "the main class follows the last JVM option"
         );
-        let first_game = jvm.len() + 1;
+        let first_game = jvm.len() + 2;
         assert_eq!(
             text[first_game],
             Some(OsStr::new("--gameDir")),
