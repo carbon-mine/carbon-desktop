@@ -222,6 +222,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn every_integer_width_selects_the_documented_stage() {
         for rail in RAIL_BAND {
             for width in 0..=2400 {
