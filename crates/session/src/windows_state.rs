@@ -179,6 +179,12 @@ impl StateLease {
         })
     }
 
+    /// The protected state directory for this instance. Callers derive a run's
+    /// scratch below it; the lease itself never creates that scratch.
+    pub fn state_path(&self) -> &Path {
+        &self.state_path
+    }
+
     /// The recorded run, if any. A released file lock alone never proves drain.
     pub fn unfinished_run(&self) -> io::Result<Option<Uuid>> {
         Ok(self.journal()?.map(|journal| journal.run))

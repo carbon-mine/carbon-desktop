@@ -181,6 +181,19 @@ pub fn run_with_admission(
     java_major: u16,
     on_admitted: impl FnMut(Uuid),
 ) -> Result<SessionReport, SessionError> {
+    run_with_admission_scratch(root, profile_id, java_major, None, on_admitted)
+}
+
+/// The same admission path with a caller-supplied per-run scratch directory.
+/// The prepared reservation uses this so the child's temporary files stay
+/// inside the instance's protected state; the direct sample path has none.
+pub(crate) fn run_with_admission_scratch(
+    root: &Path,
+    profile_id: Uuid,
+    java_major: u16,
+    scratch: Option<&Path>,
+    on_admitted: impl FnMut(Uuid),
+) -> Result<SessionReport, SessionError> {
     if profile_id.get_version() != Some(uuid::Version::Random) {
         return Err(SessionError::InvalidProfile);
     }
@@ -197,12 +210,26 @@ pub fn run_with_admission(
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         let mut on_admitted = on_admitted;
-        let result = windows::run(root, profile_id, java_major, false, &mut on_admitted);
+        let result = windows::run(
+            root,
+            profile_id,
+            java_major,
+            scratch,
+            false,
+            &mut on_admitted,
+        );
         settle_run(root, profile_id, lifecycle, result)
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {
-        let _ = (root, profile_id, java_major, on_admitted, lifecycle);
+        let _ = (
+            root,
+            profile_id,
+            java_major,
+            scratch,
+            on_admitted,
+            lifecycle,
+        );
         Err(SessionError::Unsupported)
     }
 }

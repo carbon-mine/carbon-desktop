@@ -499,19 +499,45 @@ impl std::fmt::Debug for RequestedGrants {
 /// command: the activated installation decides those, not this request. The
 /// requested roots let the runner intersect what the launch needs with what
 /// admission authorized instead of re-deriving the set from the plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub java_major: u16,
     pub requested_grants: RequestedGrants,
+    pub scratch: PathBuf,
 }
 
 impl LaunchRequest {
-    pub fn new(java_major: u16, requested_grants: RequestedGrants) -> Self {
+    pub fn new(java_major: u16, requested_grants: RequestedGrants, scratch: PathBuf) -> Self {
         Self {
             java_major,
             requested_grants,
+            scratch,
         }
     }
+}
+
+impl std::fmt::Debug for LaunchRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LaunchRequest")
+            .field("java_major", &self.java_major)
+            .field("requested_grants", &self.requested_grants)
+            .field(
+                "scratch",
+                &if self.scratch.as_os_str().is_empty() {
+                    "absent"
+                } else {
+                    "present"
+                },
+            )
+            .finish()
+    }
+}
+
+/// The per-run directory under protected state that holds the child's temporary
+/// files. It is derived from the held lease, never from the caller's path.
+fn scratch_path(state_path: &Path, run: Uuid) -> PathBuf {
+    state_path.join("scratch").join(run.to_string())
 }
 
 /// One run's concrete terminal result, named by the run the supervisor admitted.
@@ -588,6 +614,25 @@ impl Reservation {
         self.run
     }
 
+    /// The scratch directory this run may own inside protected state. It is
+    /// derived from the held lease and the reserved run, so a caller cannot
+    /// substitute a path outside the instance's protected state.
+    pub fn scratch(&self) -> Result<PathBuf, SessionError> {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let lease = self.lease.as_ref().ok_or_else(|| {
+                SessionError::Isolation(io::Error::other(
+                    "The prepared protected-state lease is no longer held.",
+                ))
+            })?;
+            Ok(scratch_path(lease.state_path(), self.run))
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        {
+            Err(SessionError::Unsupported)
+        }
+    }
+
     /// What preparation observed about egress. Preparation alone never proves a
     /// denial, so S0 always reports [`NetworkBoundaryReport::Unverified`].
     pub fn network(&self) -> NetworkBoundaryReport {
@@ -623,14 +668,28 @@ impl Reservation {
     pub fn start(mut self, request: LaunchRequest) -> Result<RunHandle, SessionError> {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
+            // The scratch may only be the path derived from the held lease and
+            // the reserved run. Refuse before releasing the claim or spawning.
+            let expected = self
+                .lease
+                .as_ref()
+                .map(|lease| scratch_path(lease.state_path(), self.run));
+            if expected.as_deref() != Some(request.scratch.as_path()) {
+                return Err(SessionError::Isolation(io::Error::other(
+                    "The launch scratch does not belong to this reservation.",
+                )));
+            }
             // Release the preparation claim before the admission path locks the
             // same instance again; holding it would report Busy against us.
             let _ = self.lease.take();
             let mut admitted = None;
-            let report =
-                crate::run_with_admission(&self.root, self.instance, request.java_major, |run| {
-                    admitted = Some(run)
-                })?;
+            let report = crate::run_with_admission_scratch(
+                &self.root,
+                self.instance,
+                request.java_major,
+                Some(&request.scratch),
+                |run| admitted = Some(run),
+            )?;
             Ok(RunHandle {
                 run: admitted.ok_or(SessionError::RecoveryRequired)?,
                 report,
@@ -730,5 +789,70 @@ mod seam_tests {
             Err(SessionError::Unsupported)
         ));
         assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn launch_request_debug_never_prints_the_scratch_path() {
+        let request = LaunchRequest::new(
+            21,
+            RequestedGrants::empty(),
+            PathBuf::from("C:\\Synthetic Scratch\\secret-7f3a"),
+        );
+
+        let debug = format!("{request:?}");
+
+        assert!(debug.contains("scratch: \"present\""));
+        assert!(!debug.contains("Synthetic"));
+        assert!(!debug.contains("7f3a"));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn scratch_is_derived_from_protected_state_and_unique_per_run() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let state = root
+            .path()
+            .join("instances-v1")
+            .join(instance.to_string())
+            .join("protected-state-v1");
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+
+        let scratch = reservation.scratch().unwrap();
+
+        assert_eq!(
+            scratch,
+            state.join("scratch").join(reservation.run().to_string())
+        );
+        assert!(
+            !scratch.exists(),
+            "preparing reserves the path without creating it"
+        );
+        reservation.cancel();
+        let next = Reservation::prepare(root.path(), instance).unwrap();
+        assert_ne!(
+            next.scratch().unwrap(),
+            scratch,
+            "each reserved run gets its own scratch"
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn start_refuses_a_scratch_outside_the_protected_state() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = Uuid::new_v4();
+        std::fs::create_dir_all(root.path().join("instances-v1").join(instance.to_string()))
+            .unwrap();
+        let reservation = Reservation::prepare(root.path(), instance).unwrap();
+        let outside = root.path().join("scratch");
+        let request = LaunchRequest::new(21, RequestedGrants::empty(), outside);
+
+        let error = reservation.start(request).unwrap_err();
+
+        assert!(matches!(error, SessionError::Isolation(_)));
+        assert!(!root.path().join("sample-sessions").exists());
     }
 }
