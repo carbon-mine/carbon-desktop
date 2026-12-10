@@ -2,6 +2,7 @@
 use super::*;
 use crate::layout::{CONTEXT_WIDTH, LayoutStage, layout_stage, main_column_width};
 use accesskit::Role;
+use carbon_content::ContentState;
 use carbon_profiles::{
     ContentCategory, ContentFolder, ContentFolderState, ContentRootState, FolderMember,
     MemberResolution,
@@ -20,7 +21,7 @@ use library_folders::{
     FolderKey, FolderRequest, GroupedLibrary, LibraryItem, RecoveryRef, Section, reorder_target,
     scope_label,
 };
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 use theme::{
     Palette, Partition, compact_action, label as control_label, partition, partition_strip,
 };
@@ -31,6 +32,20 @@ pub(super) fn col() -> gpui::Div {
 pub(super) fn row() -> gpui::Div {
     div().flex().items_center()
 }
+fn mod_inventory_status(state: ContentState, enabled: bool) -> Cow<'static, str> {
+    let recorded = if enabled { "Enabled" } else { "Disabled" };
+    let issue = match state {
+        ContentState::Ready => return Cow::Borrowed(recorded),
+        ContentState::Untracked => return Cow::Borrowed("Untracked file"),
+        ContentState::Missing => "Missing file",
+        ContentState::Damaged => "Size changed",
+        ContentState::NameConflict => "Name conflict",
+        ContentState::UnsupportedKind => "Unsupported type",
+        ContentState::Interrupted => "Change interrupted",
+    };
+    Cow::Owned(format!("{recorded}, {issue}"))
+}
+
 /// Keep detail content mounted while softening only its first paint. The
 /// wrapper adds no id, focus handle or hit area, so selection, scroll and
 /// accessibility nodes are unchanged.
@@ -2695,7 +2710,7 @@ impl Launcher {
         result: &Result<carbon_content::ContentSnapshot, carbon_content::ContentError>,
         p: Palette,
     ) -> gpui::Div {
-        use carbon_content::{ContentError, ContentState as ModState, NoteReason};
+        use carbon_content::{ContentError, NoteReason};
 
         const MAX_VISIBLE_ROWS: usize = 256;
 
@@ -2738,22 +2753,15 @@ impl Launcher {
                 section.child(self.content_status("content-mods-empty", message.to_owned(), p));
         }
         let tracked = snapshot.entries.iter().map(|entry| {
-            let status = match entry.state {
-                ModState::Ready if entry.enabled => "Enabled",
-                ModState::Ready => "Disabled",
-                ModState::Untracked => "Untracked file",
-                ModState::Missing => "Missing file",
-                ModState::Damaged => "Size changed",
-                ModState::NameConflict => "Name conflict",
-                ModState::UnsupportedKind => "Unsupported type",
-                ModState::Interrupted => "Change interrupted",
-            };
-            (entry.filename.as_str(), status)
+            (
+                entry.filename.as_str(),
+                mod_inventory_status(entry.state, entry.enabled),
+            )
         });
         let untracked = snapshot
             .untracked
             .iter()
-            .map(|entry| (entry.filename.as_str(), "Untracked file"));
+            .map(|entry| (entry.filename.as_str(), Cow::Borrowed("Untracked file")));
         for (index, (name, status)) in tracked.chain(untracked).take(MAX_VISIBLE_ROWS).enumerate() {
             let label = name
                 .chars()
@@ -2770,7 +2778,7 @@ impl Launcher {
             section = section.child(self.inventory_row(
                 format!("content-mods-{index}"),
                 &label,
-                status,
+                &status,
                 p,
             ));
         }
@@ -4171,6 +4179,32 @@ mod tests {
     use super::*;
     use carbon_profiles::{ServerAddress, VanillaVersion};
     use std::collections::HashSet;
+
+    #[test]
+    fn mod_inventory_reports_recorded_state_alongside_reconciliation() {
+        for (state, issue) in [
+            (ContentState::Missing, "Missing file"),
+            (ContentState::Damaged, "Size changed"),
+            (ContentState::NameConflict, "Name conflict"),
+            (ContentState::UnsupportedKind, "Unsupported type"),
+            (ContentState::Interrupted, "Change interrupted"),
+        ] {
+            assert_eq!(
+                mod_inventory_status(state, true),
+                format!("Enabled, {issue}")
+            );
+            assert_eq!(
+                mod_inventory_status(state, false),
+                format!("Disabled, {issue}")
+            );
+        }
+        assert_eq!(mod_inventory_status(ContentState::Ready, true), "Enabled");
+        assert_eq!(mod_inventory_status(ContentState::Ready, false), "Disabled");
+        assert_eq!(
+            mod_inventory_status(ContentState::Untracked, false),
+            "Untracked file"
+        );
+    }
 
     fn summary(state: GameFileStoreState) -> GameFileStoreSummary {
         GameFileStoreSummary {
