@@ -342,6 +342,14 @@ try {
     Wait-Value { Named-Control $main 'Review instance 099' } 'UIA selection did not update the instance detail.' > $null
     $selected = $filtered.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
     if (!$selected) { throw 'The selected profile state was not exposed.' }
+    # Create in Worlds with no local saves, as on a first run.
+    Invoke-Control (Wait-Value { Named-Control $main 'App settings' } 'Missing App settings.')
+    $modeDialog = Wait-Value { Window-For $process 'App settings' } 'Missing library mode dialog.'
+    $worlds = Find-Control $modeDialog 'Worlds' 'RadioButton'
+    Select-Control $worlds
+    Wait-Value { $worlds.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } 'Worlds mode was not selected.' > $null
+    Invoke-Control (Named-Control $modeDialog 'Close')
+    Wait-Value { $null -eq (Window-For $process 'App settings') } 'Library mode dialog did not close.' > $null
     $new = Wait-Value {
         $action = Named-Control $main 'New instance'
         if (!$action) { $action = Named-Control $main '+  New instance' }
@@ -373,7 +381,24 @@ try {
     Wait-Value { (Read-Value $name) -eq 'AccessKit verification fixture' } 'UIA edit did not reach the GPUI form.' > $null
     Invoke-Control $save
     Wait-Value { $null -eq (Window-For $process 'New vanilla instance') } 'The valid form did not close after saving.' > $null
-    Wait-Value { Named-Control $main 'AccessKit verification fixture' } 'The saved profile was not selected.' > $null
+    $activityBefore = Wait-Value { Find-ControlPrefix $main 'AccessKit verification fixture' 'StatusBar' } 'Create did not report the saved instance in Activity.'
+    $completion = $activityBefore.Current.Name
+    if ($completion -notlike '*Instance saved.*') { throw "Unexpected Create outcome '$completion'." }
+    $modeFile = Get-ChildItem -LiteralPath $private -Recurse -File -Filter library-mode.json | Select-Object -First 1
+    if ((Get-Content -LiteralPath $modeFile.FullName -Raw | ConvertFrom-Json).mode -ne 'worlds') {
+        throw 'Saving the instance changed the preferred library mode before Show task.'
+    }
+    Invoke-Control (Wait-Value { Named-Control $main 'Show task' } 'Missing Show task for the created instance.')
+    $workspace = Wait-Value { Find-Control $main 'AccessKit verification fixture' 'Group' } 'Show task did not open the created instance.'
+    Wait-Value {
+        $task = Named-Control $workspace 'Current instance task'
+        $task -and $task.Current.HasKeyboardFocus -and $task.Current.BoundingRectangle.Width -gt 0 -and $task.Current.BoundingRectangle.Height -gt 0
+    } 'The created instance task panel did not receive visible focus.' > $null
+    Wait-Value { Named-Control $main "$completion Library switched to Instances mode." } 'Show task lost the completion message or mode change.' > $null
+    if ((Get-Content -LiteralPath $modeFile.FullName -Raw | ConvertFrom-Json).mode -ne 'instances') {
+        throw 'Show task did not persist the instance destination in this disposable library.'
+    }
+    'PASS Show task opened the saved instance from Worlds, focused its task and retained its completion message.'
     $profiles = Get-ChildItem -LiteralPath $private -Recurse -File -Filter profiles.json | Select-Object -First 1
     $saved = (Get-Content -LiteralPath $profiles.FullName -Raw | ConvertFrom-Json).profiles |
         Where-Object name -eq 'AccessKit verification fixture'
