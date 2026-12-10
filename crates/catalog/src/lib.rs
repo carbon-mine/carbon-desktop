@@ -71,8 +71,8 @@ pub use search_transport::{
 };
 
 pub use version::{
-    match_exact_version, parse_exact_version, ExactVersionError, ExactVersionMatch,
-    ExactVersionRecord, ExactVersionRequest, ProviderProjectId, VersionFile,
+    match_exact_version, parse_exact_version, DependencyType, ExactVersionError, ExactVersionMatch,
+    ExactVersionRecord, ExactVersionRequest, ProviderProjectId, VersionDependency, VersionFile,
     MAX_VERSION_RESPONSE_BYTES,
 };
 
