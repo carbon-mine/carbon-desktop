@@ -1370,8 +1370,10 @@ mod tests {
         // root keeps resolving and its unreferenced orphan stays a
         // diagnostic candidate.
         let client = b"game only failure client";
-        let pin = digest(b"game only failure metadata document");
+        let document = b"game only failure metadata document";
+        let pin = digest(document);
         fixture.generation(&pin, client, &[]);
+        fixture.metadata_object(document);
         write_file(
             &fixture
                 .root
