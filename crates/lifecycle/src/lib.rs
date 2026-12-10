@@ -62,9 +62,10 @@ pub struct LifecycleLock {
 
 /// Hold the lifecycle lock exclusively for the duration of a mutation.
 ///
-/// Creates `personal/` and `personal/lifecycle.lock` as ordinary entries when
-/// they are absent. A link, reparse point or special file fails closed, and a
-/// lock already held by anyone else reports [`LifecycleError::Busy`].
+/// On a fresh library, publishes the empty profile index under the profile
+/// writer lock before creating `personal/lifecycle.lock`. A missing index in
+/// an initialized or unexplained directory is refused. Links, reparse points
+/// and special files fail closed. Contention reports [`LifecycleError::Busy`].
 pub fn try_exclusive(root: &Path) -> Result<LifecycleLock, LifecycleError> {
     ordinary_root(root)?;
     let personal = root.join(PERSONAL);
@@ -74,6 +75,10 @@ pub fn try_exclusive(root: &Path) -> Result<LifecycleLock, LifecycleError> {
             return Err(LifecycleError::Unavailable);
         }
     }
+    carbon_profile_bootstrap::prepare_for_lifecycle(&personal).map_err(|error| match error {
+        carbon_profile_bootstrap::AdmissionError::Busy => LifecycleError::Busy,
+        carbon_profile_bootstrap::AdmissionError::Unavailable => LifecycleError::Unavailable,
+    })?;
     let file = open_lock(&personal.join(LOCK), true)?;
     lock(file, false)
 }

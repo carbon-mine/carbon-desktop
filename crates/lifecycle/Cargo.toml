@@ -6,6 +6,7 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+carbon-profile-bootstrap = { path = "../profile-bootstrap" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -6,6 +6,7 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+carbon-profile-bootstrap = { path = "../profile-bootstrap" }
 carbon-compat = { path = "../compat" }
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
@@ -13,6 +14,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
+carbon-lifecycle = { path = "../lifecycle" }
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]

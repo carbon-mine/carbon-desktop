@@ -988,6 +988,7 @@ dependencies = [
 name = "carbon-lifecycle"
 version = "0.0.0"
 dependencies = [
+ "carbon-profile-bootstrap",
  "libc",
  "tempfile",
 ]
@@ -1033,10 +1034,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-profile-bootstrap"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "carbon-profiles"
 version = "0.0.0"
 dependencies = [
  "carbon-compat",
+ "carbon-lifecycle",
+ "carbon-profile-bootstrap",
  "flate2",
  "serde",
  "serde_json",
