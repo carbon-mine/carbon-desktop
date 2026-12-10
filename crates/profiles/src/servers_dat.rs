@@ -559,7 +559,7 @@ fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), ServersDatError> {
             break;
         }
     }
-    let consumed = (bits.bit + 7) / 8;
+    let consumed = bits.bit.div_ceil(8);
     if consumed > data.len() {
         return Err(ServersDatError::Truncated);
     }
@@ -1278,7 +1278,7 @@ mod tests {
 
     impl BitWriter {
         fn bit(&mut self, set: bool) {
-            if self.bit % 8 == 0 {
+            if self.bit.is_multiple_of(8) {
                 self.bytes.push(0);
             }
             if set {
@@ -1337,8 +1337,8 @@ mod tests {
         let mut writer = BitWriter::default();
         writer.bits(1, 1); // final block
         writer.bits(2, 2); // dynamic Huffman
-        writer.bits(257 - 257, 5);
-        writer.bits(1 - 1, 5);
+        writer.bits(0, 5); // HLIT = 257 - 257
+        writer.bits(0, 5); // HDIST = 1 - 1
         writer.bits(18 - 4, 4);
         const ORDER: [usize; 19] = [
             16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
@@ -1534,7 +1534,8 @@ mod tests {
         let crc_position = good.len() - 8;
         bad_crc[crc_position] ^= 0xff;
 
-        let cases: Vec<(&str, Vec<u8>, fn(&ServersDatError) -> bool)> = vec![
+        type Case<'a> = (&'a str, Vec<u8>, fn(&ServersDatError) -> bool);
+        let cases: Vec<Case> = vec![
             ("truncated trailer", truncated_gzip, |error| {
                 matches!(error, ServersDatError::Truncated)
             }),
