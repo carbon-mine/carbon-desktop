@@ -24,7 +24,7 @@ The existence or contents of `session.lock` are insufficient to decide whether a
 | --- | --- | --- |
 | Java holder against a second JVM | Busy | Busy |
 | Java holder against Rust `File::try_lock` | Busy | Rust acquired despite Java holding the lock |
-| Rust standard holder against Java | Busy | Not a suitable guard on ext4 |
+| Rust standard holder against Java | Busy | Java acquired despite Rust holding its standard lock |
 | Java holder against POSIX process record lock | Outside this platform | Busy |
 | Java holder against Linux OFD record lock | Outside this platform | Busy |
 | Process record holder against Java after a distinct descriptor to the file closed in the holder | Outside this platform | Java acquired |

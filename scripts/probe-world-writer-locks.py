@@ -231,10 +231,11 @@ def run(args, directory):
     expect("after forced exit, Java", probe(java), "acquired")
     expect("after forced exit, native", probe(native), "acquired")
 
-    if os.name == "nt":
-        with holder(native, lock_file, directory / "native-ready"):
-            expect("Rust holder versus Java", probe(java), "busy")
-    else:
+    with holder(native, lock_file, directory / "native-ready"):
+        expect("Rust holder versus Java", probe(java),
+               "busy" if os.name == "nt" else "acquired")
+
+    if sys.platform == "linux":
         import fcntl
 
         with lock_file.open("r+b") as file:
