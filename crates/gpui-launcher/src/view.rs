@@ -833,11 +833,13 @@ impl Launcher {
         }
         if !query.is_empty() && grouped.matches() == 0 {
             entries.push(
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_color(p.muted)
-                    .child(empty_label)
+                self.accessibility
+                    .text(
+                        div().px_2().py_2().text_color(p.muted).child(empty_label),
+                        "library-no-matches",
+                        empty_label,
+                        Role::Status,
+                    )
                     .into_any_element(),
             );
         }
