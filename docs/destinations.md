@@ -20,7 +20,7 @@ The Home switcher offers **Import servers…** for the selected ordinary instanc
 
 The file is untrusted local input and is read by a bounded reader in [`crates/profiles/src/servers_dat.rs`](../crates/profiles/src/servers_dat.rs): gzip and NBT are decoded by hand with an 8 MiB source cap, an 8 MiB decompressed cap enforced while inflating, at most 4096 entries, a 64-byte name cap, a 255-byte address cap and a small nesting limit. Truncation, trailing bytes, unknown tags, a wrong list element type, bad UTF-8 in a field the import reads and oversized compression are all refused with a typed message. Icons are skipped by length and never decoded.
 
-The import is refuse-entire. If the merged list would exceed the import's 64-entry bound, if any address fails validation, or if the file fails to parse, the whole import is refused with a message naming the cause (the merged-limit refusal also reports present, incoming and limit counts), and `targets-<id>.json` is left byte-identical. Entries whose normalized address already exists for that instance are skipped and reported, not treated as an error. Changes are published once through the existing single-row compare-and-swap under the profile lock, so every existing row, label and selection survives untouched. A bound instance never shows the action.
+The import is refuse-entire. If the merged preferences would exceed the 4 MiB metadata budget, if any address fails validation, or if the file fails to parse, the whole import is refused with a message naming the cause, and `targets-<id>.json` is left byte-identical. Entries whose normalized address already exists for that instance are skipped and reported, not treated as an error. Changes are published once through the existing single-row compare-and-swap under the profile lock, so every existing row, label and selection survives untouched. A bound instance never shows the action.
 
 ## Address normalization
 
@@ -101,7 +101,7 @@ The following are recorded as out of scope rather than deferred implicitly:
 
 ## Verification scope
 
-Implemented and covered by the existing profiles tests: destination create, edit and remove by UUID, two entries with the same name, selection clearing when the selected destination is removed, revision conflicts, restart-equivalent reads, independent clone and import inventories, destination changes during an incomplete save scan, and the bound-instance refusal. Address normalization and rejection are covered separately. The import enforces a merged 64-entry cap (the `MAX_WORLD_LABELS` bound that otherwise governs world labels; manual adds are bounded only by the 4 MiB preference file) and has dedicated refuse-entire limit and dedupe tests.
+Implemented and covered by the existing profiles tests: destination create, edit and remove by UUID, two entries with the same name, selection clearing when the selected destination is removed, revision conflicts, restart-equivalent reads, independent clone and import inventories, destination changes during an incomplete save scan, and the bound-instance refusal. Address normalization and rejection are covered separately. The import accepts up to 4096 rows per file. Existing saved servers do not count towards that input limit. The merged inventory shares the 4 MiB encoded preference budget with manual edits.
 
 The launch planner tests cover the denial of a manifest group that requires Quick Play and assert that `--quickPlayMultiplayer` is absent from the planned vector.
 
