@@ -83,7 +83,8 @@ pub enum ForgePlanError {
     UnsupportedSchema { found: u64 },
     /// The document is a legacy `install`/`versionInfo` profile.
     LegacyInstallProfile,
-    /// A Maven coordinate is malformed.
+    /// A Maven coordinate is malformed, or its derived repository path would
+    /// fail this module's relative-path rules.
     InvalidCoordinate { coordinate: String },
     /// One coordinate is declared twice with different digests.
     DuplicateCoordinate { coordinate: String },
@@ -496,13 +497,23 @@ impl MavenCoordinate {
         {
             return Err(invalid());
         }
-        Ok(Self {
+        let coordinate = Self {
             group: parts[0].to_owned(),
             artifact: parts[1].to_owned(),
             version: parts[2].to_owned(),
             classifier: parts.get(3).map(|part| (*part).to_owned()),
             extension,
-        })
+        };
+        // Every coordinate names a repository file — a declared library, a
+        // processor jar or a processor classpath entry — so its derived path
+        // must satisfy the same relative-path rules this module enforces
+        // elsewhere. Reusing [`checked_relative_path`] keeps the component
+        // rules in one place, and mapping any refusal onto the coordinate's
+        // own error keeps a bad character a coordinate error at parse time.
+        if checked_relative_path("path", &coordinate.path()).is_err() {
+            return Err(invalid());
+        }
+        Ok(coordinate)
     }
 
     pub fn canonical(&self) -> String {
@@ -2705,6 +2716,55 @@ mod tests {
         assert_eq!(pom.canonical(), "g:a:1@pom");
         assert_eq!(pom.path(), "g/a/1/a-1.pom");
         assert_ne!(pom, implicit);
+    }
+
+    #[test]
+    fn coordinate_parse_refuses_paths_that_fail_the_relative_path_rules() {
+        // A coordinate names one repository file, so its derived path must
+        // satisfy the same rules `checked_relative_path` enforces. `?` used to
+        // slip through into `g/a?/1/a?-1.jar`, a path this module refuses.
+        for coordinate in [
+            "g:a?:1",
+            "g|a:1:1",
+            "a.con:x:1",
+            "g:a:1@ja?r",
+            "g:a:1:cla?s",
+        ] {
+            assert_eq!(
+                MavenCoordinate::parse(coordinate).unwrap_err(),
+                ForgePlanError::InvalidCoordinate {
+                    coordinate: coordinate.to_owned()
+                },
+                "{coordinate}"
+            );
+        }
+
+        let accepted = MavenCoordinate::parse("g:a:1").unwrap();
+        assert_eq!(accepted.path(), "g/a/1/a-1.jar");
+    }
+
+    #[test]
+    fn processor_coordinates_must_also_derive_safe_paths() {
+        // The library path check never runs for processor jars or classpath
+        // entries, so a forbidden character has to be refused where every
+        // coordinate is born: at parse time.
+        let bad_jar = br#"{"spec":1,"profile":"forge","version":"x","minecraft":"1.21.1","json":"/version.json","libraries":[],"processors":[{"jar":"g:a?:1","classpath":[],"args":[],"outputs":{"k":"out.jar"}}],"data":{}}"#;
+        assert_eq!(
+            ForgeInstallProfile::parse(LoaderFamily::Forge, bad_jar, &hosts(FORGE_HOSTS))
+                .unwrap_err(),
+            ForgePlanError::InvalidCoordinate {
+                coordinate: "g:a?:1".to_owned()
+            }
+        );
+
+        let bad_classpath = br#"{"spec":1,"profile":"forge","version":"x","minecraft":"1.21.1","json":"/version.json","libraries":[],"processors":[{"jar":"g:tools:1","classpath":["g|b:1"],"args":[],"outputs":{"k":"out.jar"}}],"data":{}}"#;
+        assert_eq!(
+            ForgeInstallProfile::parse(LoaderFamily::Forge, bad_classpath, &hosts(FORGE_HOSTS))
+                .unwrap_err(),
+            ForgePlanError::InvalidCoordinate {
+                coordinate: "processors[0].classpath[0] g|b:1".to_owned()
+            }
+        );
     }
 
     #[test]
