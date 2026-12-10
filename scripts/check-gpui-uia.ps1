@@ -342,6 +342,12 @@ try {
     Wait-Value { Named-Control $main 'Review instance 099' } 'UIA selection did not update the instance detail.' > $null
     $selected = $filtered.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
     if (!$selected) { throw 'The selected profile state was not exposed.' }
+    $new = Wait-Value {
+        $action = Named-Control $main 'New instance'
+        if (!$action) { $action = Named-Control $main '+  New instance' }
+        $action
+    } 'Missing New instance action.'
+    $newName = $new.Current.Name
     # Create in Worlds with no local saves, as on a first run.
     Invoke-Control (Wait-Value { Named-Control $main 'App settings' } 'Missing App settings.')
     $modeDialog = Wait-Value { Window-For $process 'App settings' } 'Missing library mode dialog.'
@@ -350,12 +356,10 @@ try {
     Wait-Value { $worlds.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } 'Worlds mode was not selected.' > $null
     Invoke-Control (Named-Control $modeDialog 'Close')
     Wait-Value { $null -eq (Window-For $process 'App settings') } 'Library mode dialog did not close.' > $null
-    $new = Wait-Value {
-        $action = Named-Control $main 'New instance'
-        if (!$action) { $action = Named-Control $main '+  New instance' }
-        $action
-    } 'Missing New instance action.'
-    Invoke-Control $new
+    Invoke-Control (Wait-Value {
+        $action = Named-Control $main $newName
+        if ($action -and $action.Current.IsEnabled) { $action }
+    } 'New instance is unavailable after the switch to Worlds.')
     $modal = Wait-Value { Window-For $process 'New vanilla instance' } 'UIA did not open the actual create window.'
     $name = Wait-Value { Named-Control $modal 'Instance name' } 'Missing name edit in the dialog.'
     $modalCount = Save-Tree $modal (Join-Path $evidence 'windows-dialog-tree.txt')
