@@ -9,7 +9,7 @@ use crate::WorldId;
 use cap_fs_ext::DirExt;
 use cap_std::fs::{Dir, Metadata};
 use serde::{Deserialize, Serialize};
-use std::{io, path::Path};
+use std::{ffi::OsStr, io, path::Path};
 use uuid::Uuid;
 
 /// At most this many displayable entries are returned for each folder.
@@ -202,22 +202,28 @@ pub fn world_data_packs(root: &Path, world: &WorldId) -> Result<ContentFolder, S
     let saves = game_root(root, world.instance)?
         .and_then(|game| ordinary_child(&game, "saves").ok())
         .ok_or(UNAVAILABLE)?;
-    // The library's direct-save inventory supplies exact directory spelling,
-    // including on case-insensitive filesystems. Display labels never match.
-    if !crate::targets::save_presence(root, world.instance)
-        .worlds
-        .contains(&world.directory)
+    if !crate::targets::valid_label(&world.directory, 255) {
+        return Err(UNAVAILABLE.into());
+    }
+    // Admit and open the exact name through the same pinned directory. The
+    // exact comparison matters even when the filesystem accepts case aliases.
+    for entry in saves
+        .entries()
+        .map_err(|_| UNAVAILABLE)?
+        .take(crate::targets::MAX_WORLD_ENTRIES)
     {
-        return Err(UNAVAILABLE.into());
+        if entry.map_err(|_| UNAVAILABLE)?.file_name() == OsStr::new(&world.directory) {
+            let save = ordinary_child(&saves, &world.directory).map_err(|_| UNAVAILABLE)?;
+            let level = save
+                .symlink_metadata("level.dat")
+                .map_err(|_| UNAVAILABLE)?;
+            if level.is_file() && ordinary(&level) {
+                return Ok(read_folder(&save, ContentCategory::DataPacks));
+            }
+            break;
+        }
     }
-    let save = ordinary_child(&saves, &world.directory).map_err(|_| UNAVAILABLE)?;
-    let level = save
-        .symlink_metadata("level.dat")
-        .map_err(|_| UNAVAILABLE)?;
-    if !level.is_file() || !ordinary(&level) {
-        return Err(UNAVAILABLE.into());
-    }
-    Ok(read_folder(&save, ContentCategory::DataPacks))
+    Err(UNAVAILABLE.into())
 }
 
 fn read_folder(parent: &Dir, category: ContentCategory) -> ContentFolder {

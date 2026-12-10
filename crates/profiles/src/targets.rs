@@ -11,7 +11,7 @@ use std::{
 use uuid::{Uuid, Version};
 
 const MAX_WORLD_LABELS: usize = 64;
-const MAX_WORLD_ENTRIES: usize = 4096;
+pub(super) const MAX_WORLD_ENTRIES: usize = 4096;
 // Destinations have no product-count cap; the whole preference document stays
 // within the bounded personal-metadata ceiling so one atomic rename can publish it.
 const MAX_PREFERENCE_BYTES: u64 = storage::MAX_INDEX_BYTES;
