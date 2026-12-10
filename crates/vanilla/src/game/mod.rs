@@ -33,6 +33,53 @@ pub use view::{
 
 pub(super) const RECEIPT_BYTES: u64 = 4096;
 
+/// Test-only diagnostics for the shared preparation lock on Linux.
+///
+/// The user-facing lock message is the same in every build. A Linux witness that cannot tell a
+/// held lock from an operating system error records the original [`std::fs::TryLockError`]
+/// here, next to the phase the witness was in, so a failure names the real cause. The module
+/// does not exist in a production build or in a Windows or macOS test build.
+#[cfg(all(test, target_os = "linux"))]
+mod lock_diagnostics {
+    use std::cell::{Cell, RefCell};
+    use std::fs::TryLockError;
+
+    thread_local! {
+        static PHASE: Cell<&'static str> = const { Cell::new("unset") };
+        static OUTCOME: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    /// Name the phase the current witness is in.
+    pub(super) fn set_phase(phase: &'static str) {
+        PHASE.with(|current| current.set(phase));
+    }
+
+    /// Describe the original lock failure instead of discarding it.
+    pub(super) fn describe(error: &TryLockError) -> String {
+        match error {
+            TryLockError::WouldBlock => {
+                "would-block: the lock is held by another handle".to_owned()
+            }
+            TryLockError::Error(error) => format!(
+                "io-error: kind={:?} raw={:?} message={error}",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        }
+    }
+
+    /// Record the outcome of the most recent lock attempt with the phase it happened in.
+    pub(super) fn record(outcome: &str) {
+        let phase = PHASE.with(|current| current.get());
+        OUTCOME.with(|current| current.replace(format!("phase={phase} lock={outcome}")));
+    }
+
+    /// The phase and outcome of the most recent lock attempt, for a failing witness message.
+    pub(super) fn last() -> String {
+        OUTCOME.with(|current| current.borrow().clone())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameFilePlan {
@@ -102,8 +149,13 @@ impl Store {
             .create(true)
             .open(path)
             .map_err(|_| "Could not open game preparation lock.")?;
-        lock.try_lock()
-            .map_err(|_| "Another game file operation is running. Check Activity and retry.")?;
+        lock.try_lock().map_err(|_error| {
+            #[cfg(all(test, target_os = "linux"))]
+            lock_diagnostics::record(&lock_diagnostics::describe(&_error));
+            "Another game file operation is running. Check Activity and retry."
+        })?;
+        #[cfg(all(test, target_os = "linux"))]
+        lock_diagnostics::record("acquired");
         Ok(lock)
     }
     fn generation(&self, platform: &str, pin: &str) -> PathBuf {
