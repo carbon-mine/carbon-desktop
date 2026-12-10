@@ -36,6 +36,8 @@ The design-time FFmpeg/libx264 trial re-encoded the first 195 original frames at
 
 ## What remained after release
 
+The [complete 24-second candidate qualification](windows-gpu-scenery-loop.md) now covers all 1,440 decoded frames, cold starts at every keyframe, native wrap timing, full-size image quality and measured optional package cost.
+
 Two release/reopen cycles retained the same D3D11 renderer device, then released that device. The reference harness intentionally mapped frames to score them. It recorded whole-process private commit and DXGI's per-process local/nonlocal segment usage. No decode or paint was requested during each two-second idle interval. Both original GPU cases registered zero additional process CPU ticks during those four between-cycle idle intervals. Short counters cannot establish long-duration power consumption. [Raw lifecycle snapshots](../../tools/experiments/windows-scenery-surface/startup-lifecycle.csv) · [DXGI process usage](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_4/nf-dxgi1_4-idxgiadapter3-queryvideomemoryinfo)
 
 | Original, first cycle | Private MiB after decode → two seconds after media release | DXGI local / nonlocal MiB after decode → after media release | After final device release |

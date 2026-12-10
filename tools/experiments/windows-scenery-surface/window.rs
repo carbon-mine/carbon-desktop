@@ -6,7 +6,13 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn carbon_research_init(clip: *const u16, readback: bool, freeze_at: i64);
+    fn carbon_research_init(
+        clip: *const u16,
+        readback: bool,
+        freeze_at: i64,
+        loop_trial: bool,
+        hold_landmarks: bool,
+    );
     fn carbon_research_finish();
 }
 
@@ -81,16 +87,25 @@ fn main() {
         .and_then(|v| v.to_str()?.parse::<u64>().ok())
         .unwrap_or(12)
         .clamp(2, 60);
-    let freeze_at = match args.next().as_deref().and_then(|v| v.to_str()) {
-        None => -1,
-        Some("freeze") => 29_999_000, // 3 s (allow for 100 ns PTS rounding)
-        Some("freeze-first") => 0,
-        _ => panic!("expected freeze, freeze-first, or no capture argument"),
-    };
+    let (freeze_at, loop_trial, hold_landmarks) =
+        match args.next().as_deref().and_then(|v| v.to_str()) {
+            None => (-1, false, false),
+            Some("freeze") => (29_999_000, false, false), // 3 s (allow for 100 ns PTS rounding)
+            Some("freeze-first") => (0, false, false),
+            Some("loop") => (-1, true, false),
+            Some("loop-witness") => (-1, true, true),
+            _ => panic!("expected freeze, freeze-first, loop, loop-witness or no capture argument"),
+        };
     let mut path: Vec<_> = clip.as_os_str().encode_wide().collect();
     path.push(0);
     unsafe {
-        carbon_research_init(path.as_ptr(), mode == "readback", freeze_at);
+        carbon_research_init(
+            path.as_ptr(),
+            mode == "readback",
+            freeze_at,
+            loop_trial,
+            hold_landmarks,
+        );
     }
     Application::new().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1024.), px(608.)), cx);

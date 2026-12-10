@@ -81,6 +81,9 @@ static std::unique_ptr<MediaThread> media;
 struct Experiment {
   std::wstring path;
   bool readback = false;
+  bool loop_trial = false, hold_landmarks = false;
+  unsigned completed_loops = 0, loop_start = 0;
+  Clock::time_point last_ready{};
   LONGLONG freeze_at = -1;
   LONGLONG sample_time = -1;
   bool mf_started = false;
@@ -212,8 +215,7 @@ struct Experiment {
 
   void decode(ID3D11DeviceContext *context) {
     ComPtr<IMFSample> sample;
-    // Short study uses a 24 s source; an unexpected EOS or format change ends
-    // the trial.
+    // The loop witness covers exactly one qualified 1,440-frame local fixture.
     for (unsigned i = 0; !sample && i < 16; ++i) {
       DWORD flags = 0;
       CHECK(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
@@ -221,8 +223,19 @@ struct Experiment {
       if (flags)
         std::fprintf(stderr, "reader_flags=%08lx frame=%u\n",
                      (unsigned long)flags, frames);
-      if (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))
-        throw Failure{E_FAIL, "stream ended or failed during the trial"};
+      if (flags & MF_SOURCE_READERF_ERROR)
+        throw Failure{E_FAIL, "stream failed during the trial"};
+      if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) && !sample) {
+        if (!loop_trial || frames - loop_start != 1440 || completed_loops >= 3)
+          throw Failure{E_UNEXPECTED,
+                        "unexpected loop length or end of study input"};
+        PROPVARIANT position{};
+        position.vt = VT_I8;
+        CHECK(reader->SetCurrentPosition(GUID_NULL, position));
+        loop_start = frames;
+        ++completed_loops;
+        continue;
+      }
       if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
         ComPtr<IMFMediaType> current;
         CHECK(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
@@ -314,6 +327,22 @@ struct Experiment {
       next += period;
       if (next < now)
         next = now + period;
+      if (loop_trial) {
+        const auto ready = Clock::now();
+        const auto index = frames - loop_start - 1;
+        if (index < 2 || index >= 1438)
+          std::fprintf(
+              stderr, "loop=%u index=%u pts=%lld ready_ms=%.3f gap_ms=%.3f\n",
+              completed_loops, index, sample_time,
+              std::chrono::duration<double, std::milli>(ready - first).count(),
+              frames == 1 ? 0.
+                          : std::chrono::duration<double, std::milli>(
+                                ready - last_ready)
+                                .count());
+        if (hold_landmarks && (index == 0 || index == 1439))
+          next = ready + std::chrono::milliseconds(1100);
+        last_ready = ready;
+      }
     }
     D3D11_TEXTURE2D_DESC back{};
     target->GetDesc(&back);
@@ -338,12 +367,15 @@ struct Experiment {
 };
 static std::unique_ptr<Experiment> trial;
 extern "C" void carbon_research_init(const wchar_t *file, bool readback,
-                                     LONGLONG freeze_at) {
+                                     LONGLONG freeze_at, bool loop_trial,
+                                     bool hold_landmarks) {
   media = std::make_unique<MediaThread>();
   trial = std::make_unique<Experiment>();
   trial->path = file;
   trial->readback = readback;
   trial->freeze_at = freeze_at;
+  trial->loop_trial = loop_trial;
+  trial->hold_landmarks = hold_landmarks;
 }
 extern "C" HRESULT carbon_research_surface(ID3D11Device *device,
                                            ID3D11DeviceContext *context,
