@@ -73,8 +73,10 @@ The local runs used native Windows x64 build 26300, NTFS and Rust 1.99.1,
 and Ubuntu x86_64 under WSL2 kernel 6.6.87.2 with ext4 temporary storage and
 Rust 1.96.0. The final four-scenario test binary passed 50 consecutive runs
 on Windows and 600 on WSL ext4 with the default parallel test harness. Each
-process and data file belonged to a disposable root. The termination cases
-exercise process exit. Power loss remains unqualified.
+process and data file belonged to a disposable root. The terminated holder
+had no descendant retaining its descriptors. Forced exit skips Rust
+destructors: a surviving inherited reference can still keep a lock busy, in
+which case recovery must remain fenced. Power loss remains unqualified.
 
 Keep the global guard as a conservative gate until every activity that can
 access a selected instance participates in the combined protocol. Per-instance
