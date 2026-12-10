@@ -7,7 +7,7 @@ use carbon_diagnostics::{DiagnosticCode, DiagnosticsBuffer};
 use carbon_profiles::{JavaChoice, VanillaVersion};
 use carbon_vanilla::launch::{preview_launch_inputs, LaunchMode, LaunchSummary, PlanError};
 pub use forge_family_plan::{
-    AllowedHosts, DataEntry, ForgeFileIdentity, ForgeInstallProfile, ForgePlanError,
+    plan_install, AllowedHosts, DataEntry, ForgeFileIdentity, ForgeInstallProfile, ForgePlanError,
     ForgeVersionDescriptor, InstallPlan, MavenCoordinate, VerifiedArtifact,
 };
 pub use java::RuntimeReport;

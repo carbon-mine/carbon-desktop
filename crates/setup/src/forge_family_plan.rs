@@ -25,7 +25,7 @@ use carbon_compat::{FileOrigin, LoaderFamily, Sha1Digest, Sha512Digest};
 use sha1::{Digest as _, Sha1};
 use sha2::{Digest as _, Sha512};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
     io::Read,
@@ -356,37 +356,41 @@ impl ForgeFileIdentity {
 
     /// Verify a stream against the pinned length and both digests.
     ///
-    /// The stream is consumed once. A clean early end is [`ShortFile`], extra
-    /// bytes are [`LengthMismatch`], an I/O failure is [`PartialRead`], and
-    /// only after the length matches are the digests compared.
+    /// The stream is consumed at most `size + 1` bytes: the reader is wrapped in
+    /// a `take`, and the first byte beyond the pinned length is refused as
+    /// [`LengthMismatch`] before any further read or hash work, so a hostile or
+    /// never-ending source cannot hold this call open. A clean early end is
+    /// [`ShortFile`], an I/O failure is [`PartialRead`], and only after the
+    /// length matches are the digests compared.
     ///
     /// [`ShortFile`]: ForgePlanError::ShortFile
     /// [`LengthMismatch`]: ForgePlanError::LengthMismatch
     /// [`PartialRead`]: ForgePlanError::PartialRead
-    pub fn verify(&self, mut reader: impl Read) -> Result<VerifiedForgeFile, ForgePlanError> {
+    pub fn verify(&self, reader: impl Read) -> Result<VerifiedForgeFile, ForgePlanError> {
         let mut sha1 = Sha1::new();
         let mut sha512 = Sha512::new();
         let mut total = 0u64;
         let mut buffer = [0u8; VERIFY_CHUNK];
+        let mut bounded = reader.take(self.size.saturating_add(1));
         loop {
-            let read = reader
+            let read = bounded
                 .read(&mut buffer)
                 .map_err(|_| ForgePlanError::PartialRead)?;
             if read == 0 {
                 break;
             }
             total += read as u64;
+            if total > self.size {
+                return Err(ForgePlanError::LengthMismatch {
+                    expected: self.size,
+                    actual: total,
+                });
+            }
             sha1.update(&buffer[..read]);
             sha512.update(&buffer[..read]);
         }
         if total < self.size {
             return Err(ForgePlanError::ShortFile {
-                expected: self.size,
-                actual: total,
-            });
-        }
-        if total > self.size {
-            return Err(ForgePlanError::LengthMismatch {
                 expected: self.size,
                 actual: total,
             });
@@ -516,12 +520,19 @@ impl MavenCoordinate {
 }
 
 /// One character class shared by every coordinate component.
+///
+/// Components feed the derived repository path, so they refuse everything the
+/// path validator refuses: a leading or trailing dot (which would produce an
+/// empty or aliased path segment), an interior `..`, reserved device names and
+/// control characters.
 fn coordinate_part(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_PATH_BYTES
         && !value.contains(['/', '\\', ':', '@', ' '])
-        && value != ".."
-        && value != "."
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && !reserved_device_name(value)
         && !value.chars().any(char::is_control)
 }
 
@@ -564,13 +575,13 @@ fn reserved_device_name(component: &str) -> bool {
         .unwrap_or(component)
         .trim_end_matches(['.', ' '])
         .to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|index| {
-                matches!(index, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-            })
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|index| matches!(index, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
 }
 
 /// A path inside the installer archive, such as `/version.json`.
@@ -639,7 +650,10 @@ impl LibraryEntry {
         let sha1 = Sha1Digest::parse(sha1).map_err(|_| ForgePlanError::UnpinnedLibrary {
             coordinate: canonical.clone(),
         })?;
-        let derived = coordinate.path();
+        // The derived path is validated like any other: it is built from the
+        // coordinate, but it still has to satisfy this module's own path rules
+        // before it can appear in a plan.
+        let derived = checked_relative_path("path", &coordinate.path())?;
         let path = match path {
             Some(path) => {
                 let path = checked_relative_path("path", path)?;
@@ -653,7 +667,16 @@ impl LibraryEntry {
             }
             None => derived.clone(),
         };
-        if !origin.as_str().ends_with(&format!("/{derived}")) {
+        // A pin is one exact source: a query or fragment is not part of the
+        // repository layout, so it is refused rather than silently ignored.
+        let origin_text = origin.as_str();
+        if origin_text.contains(['?', '#']) {
+            return Err(ForgePlanError::LibraryInsecureOrigin {
+                coordinate: canonical,
+            });
+        }
+        let origin_path = origin_text;
+        if !origin_path.ends_with(&format!("/{derived}")) {
             return Err(ForgePlanError::PathCoordinateMismatch {
                 coordinate: canonical,
                 path: origin.as_str().to_owned(),
@@ -822,7 +845,7 @@ impl ForgeInstallProfile {
         };
 
         let data = parse_data(member(entries, "data")?)?;
-        let tokens: Vec<&str> = data.iter().map(|entry| entry.token.as_str()).collect();
+        let tokens: BTreeSet<&str> = data.iter().map(|entry| entry.token.as_str()).collect();
         let libraries = parse_libraries(member(entries, "libraries")?, hosts)?;
         let processors = parse_processors(member(entries, "processors")?, &tokens)?;
         check_duplicate_coordinates(&libraries, &processors)?;
@@ -963,17 +986,27 @@ impl VerifiedArtifact {
 }
 
 /// One library step in an ordered plan.
+///
+/// It carries the pin the plan was built from: the origin, length and both
+/// digests, so gate 1's "both digests pinned" property holds in the plan's own
+/// data rather than by caller assertion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannedLibrary {
     coordinate: MavenCoordinate,
+    origin: FileOrigin,
     path: String,
     size: u64,
     sha1: Sha1Digest,
+    sha512: Sha512Digest,
 }
 
 impl PlannedLibrary {
     pub fn coordinate(&self) -> &MavenCoordinate {
         &self.coordinate
+    }
+
+    pub fn origin(&self) -> &FileOrigin {
+        &self.origin
     }
 
     pub fn path(&self) -> &str {
@@ -987,6 +1020,32 @@ impl PlannedLibrary {
     pub fn sha1(&self) -> &Sha1Digest {
         &self.sha1
     }
+
+    pub fn sha512(&self) -> &Sha512Digest {
+        &self.sha512
+    }
+}
+
+/// One pinned classpath entry of a processor step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedClasspathEntry {
+    coordinate: MavenCoordinate,
+    sha1: Sha1Digest,
+    sha512: Sha512Digest,
+}
+
+impl PlannedClasspathEntry {
+    pub fn coordinate(&self) -> &MavenCoordinate {
+        &self.coordinate
+    }
+
+    pub fn sha1(&self) -> &Sha1Digest {
+        &self.sha1
+    }
+
+    pub fn sha512(&self) -> &Sha512Digest {
+        &self.sha512
+    }
 }
 
 /// One processor step in an ordered plan.
@@ -996,7 +1055,8 @@ impl PlannedLibrary {
 pub struct PlannedProcessor {
     jar: MavenCoordinate,
     jar_sha1: Sha1Digest,
-    classpath: Vec<MavenCoordinate>,
+    jar_sha512: Sha512Digest,
+    classpath: Vec<PlannedClasspathEntry>,
     args: Vec<String>,
     outputs: Vec<(String, String)>,
 }
@@ -1010,7 +1070,11 @@ impl PlannedProcessor {
         &self.jar_sha1
     }
 
-    pub fn classpath(&self) -> &[MavenCoordinate] {
+    pub fn jar_sha512(&self) -> &Sha512Digest {
+        &self.jar_sha512
+    }
+
+    pub fn classpath(&self) -> &[PlannedClasspathEntry] {
         &self.classpath
     }
 
@@ -1071,9 +1135,10 @@ impl InstallPlan {
         ));
         for library in &self.libraries {
             lines.push(format!(
-                "library {} sha1={} size={} path={}",
+                "library {} sha1={} sha512={} size={} path={}",
                 library.coordinate.canonical(),
                 library.sha1.as_str(),
+                library.sha512.as_str(),
                 library.size,
                 library.path
             ));
@@ -1082,7 +1147,7 @@ impl InstallPlan {
             let classpath: Vec<String> = processor
                 .classpath
                 .iter()
-                .map(MavenCoordinate::canonical)
+                .map(|entry| format!("{}@{}", entry.coordinate.canonical(), entry.sha1.as_str()))
                 .collect();
             let outputs: Vec<String> = processor
                 .outputs
@@ -1090,9 +1155,10 @@ impl InstallPlan {
                 .map(|(key, path)| format!("{key}={path}"))
                 .collect();
             lines.push(format!(
-                "processor {} sha1={} classpath={} outputs={}",
+                "processor {} sha1={} sha512={} classpath={} outputs={}",
                 processor.jar.canonical(),
                 processor.jar_sha1.as_str(),
+                processor.jar_sha512.as_str(),
                 classpath.join(","),
                 outputs.join(";")
             ));
@@ -1200,9 +1266,11 @@ pub fn plan_install(
         }
         libraries.push(PlannedLibrary {
             coordinate: library.coordinate.clone(),
+            origin: identity.origin().clone(),
             path: library.path.clone(),
             size: library.size,
             sha1: library.sha1.clone(),
+            sha512: identity.sha512().clone(),
         });
     }
 
@@ -1216,10 +1284,23 @@ pub fn plan_install(
         let identity = verified[&coordinate];
         let mut outputs = processor.outputs.clone();
         outputs.sort();
+        // Each classpath entry is pinned in the plan: it must be one of the
+        // verified identities the caller supplied, so it cannot appear here
+        // without a digest.
+        let mut classpath = Vec::with_capacity(processor.classpath.len());
+        for dependency in &processor.classpath {
+            let entry = verified[&dependency.canonical()];
+            classpath.push(PlannedClasspathEntry {
+                coordinate: dependency.clone(),
+                sha1: entry.sha1().clone(),
+                sha512: entry.sha512().clone(),
+            });
+        }
         processors.push(PlannedProcessor {
             jar: processor.jar.clone(),
             jar_sha1: identity.sha1().clone(),
-            classpath: processor.classpath.clone(),
+            jar_sha512: identity.sha512().clone(),
+            classpath,
             args: processor.args.clone(),
             outputs,
         });
@@ -1260,22 +1341,12 @@ fn parse_libraries(
         let members = as_object(entry, &field)?;
         deny_unknown_fields(members, &["name", "url", "sha1", "size", "path"], &field)?;
         let coordinate = MavenCoordinate::parse(string_member(members, "name")?)?;
-        let canonical = coordinate.canonical();
-        let url = optional_string_member(members, "url").ok_or_else(|| {
-            ForgePlanError::UnpinnedLibrary {
-                coordinate: canonical.clone(),
-            }
-        })?;
-        let sha1 = optional_string_member(members, "sha1").ok_or_else(|| {
-            ForgePlanError::UnpinnedLibrary {
-                coordinate: canonical.clone(),
-            }
-        })?;
-        let size = optional_uint_member(members, "size").ok_or_else(|| {
-            ForgePlanError::UnpinnedLibrary {
-                coordinate: canonical.clone(),
-            }
-        })?;
+        // A wrong-typed or absent origin, digest and length are field errors, not
+        // "unpinned" ones: `UnpinnedLibrary` is reserved for a well-formed entry
+        // whose pin is refused (zero length or an unparsable SHA-1).
+        let url = string_member(members, "url")?;
+        let sha1 = string_member(members, "sha1")?;
+        let size = uint_member(members, "size")?;
         let path = optional_string_member(members, "path");
         libraries.push(LibraryEntry::pinned(
             coordinate, url, size, sha1, path, hosts,
@@ -1307,7 +1378,7 @@ fn parse_data(value: &json::Value) -> Result<Vec<DataEntry>, ForgePlanError> {
 
 fn parse_processors(
     value: &json::Value,
-    tokens: &[&str],
+    tokens: &BTreeSet<&str>,
 ) -> Result<Vec<ProcessorEntry>, ForgePlanError> {
     let mut processors = Vec::new();
     for (index, entry) in as_array(value, "processors")?.iter().enumerate() {
@@ -1336,7 +1407,7 @@ fn parse_processors(
         for argument in as_array(member(members, "args")?, "args")? {
             let argument = as_string(argument, "processor argument")?.to_owned();
             for token in referenced_tokens(&argument) {
-                if !tokens.contains(&token.as_str()) {
+                if !tokens.contains(token.as_str()) {
                     return Err(ForgePlanError::UnresolvedDataToken { token });
                 }
             }
@@ -1416,41 +1487,21 @@ fn data_token(token: &str) -> bool {
 
 fn check_duplicate_coordinates(
     libraries: &[LibraryEntry],
-    processors: &[ProcessorEntry],
+    _processors: &[ProcessorEntry],
 ) -> Result<(), ForgePlanError> {
-    let mut seen: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    // A coordinate declared twice is refused even when both declarations agree:
+    // two steps for one artifact would make the plan ambiguous about which
+    // declared path and pin apply.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for library in libraries {
         let coordinate = library.coordinate.canonical();
-        let digest = library.sha1.as_str().to_owned();
-        match seen.get(&coordinate) {
-            Some((size, sha1)) if *size != library.size || *sha1 != digest => {
-                return Err(ForgePlanError::DuplicateCoordinate { coordinate });
-            }
-            Some(_) => {}
-            None => {
-                seen.insert(coordinate, (library.size, digest));
-            }
+        if !seen.insert(coordinate.clone()) {
+            return Err(ForgePlanError::DuplicateCoordinate { coordinate });
         }
     }
-    // A processor dependency may repeat a library, but then it must be the very
-    // same artifact: the coordinate and digest still have to be unambiguous.
-    for processor in processors {
-        let mut coordinates: Vec<&MavenCoordinate> = vec![&processor.jar];
-        coordinates.extend(processor.classpath.iter());
-        for coordinate in coordinates {
-            let key = coordinate.canonical();
-            if let Some((size, sha1)) = seen.get(&key) {
-                if let Some(library) = libraries
-                    .iter()
-                    .find(|library| &library.coordinate.canonical() == &key)
-                {
-                    if library.size != *size || library.sha1.as_str() != sha1 {
-                        return Err(ForgePlanError::DuplicateCoordinate { coordinate: key });
-                    }
-                }
-            }
-        }
-    }
+    // A processor jar or classpath entry may repeat a library, but it cannot
+    // contradict it: the entry is that same library's own pin, so there is
+    // nothing further to compare once the library list is unambiguous.
     Ok(())
 }
 
@@ -1505,13 +1556,6 @@ fn uint_member(
     key: &'static str,
 ) -> Result<u64, ForgePlanError> {
     as_uint(member(entries, key)?, key)
-}
-
-fn optional_uint_member(entries: &[(String, json::Value)], key: &'static str) -> Option<u64> {
-    entries
-        .iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, value)| as_uint(value, key).ok())
 }
 
 fn as_object<'a>(
@@ -1661,6 +1705,10 @@ mod json {
             self.expect(b'{')?;
             self.skip_whitespace();
             let mut entries: Vec<(String, Value)> = Vec::new();
+            // Duplicate detection through a set: a per-key scan of `entries`
+            // would make parsing quadratic in an object with many members, and
+            // the parser is deliberately callable on unverified bytes.
+            let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             if self.peek() == Some(b'}') {
                 self.at += 1;
                 return Ok(Value::Object(entries));
@@ -1668,7 +1716,7 @@ mod json {
             loop {
                 self.skip_whitespace();
                 let key = self.string()?;
-                if entries.iter().any(|(name, _)| name == &key) {
+                if !keys.insert(key.clone()) {
                     return Err(ForgePlanError::DuplicateKey { key });
                 }
                 self.skip_whitespace();
@@ -2263,12 +2311,21 @@ mod tests {
             }
         );
 
+        // An absent pin is a field error naming the missing member, distinct from
+        // `UnpinnedLibrary`, which is reserved for a present pin that is refused.
         let unpinned = br#"{"spec":1,"profile":"forge","version":"x","minecraft":"1.21.1","json":"/version.json","libraries":[{"name":"g:a:1","url":"https://maven.minecraftforge.net/g/a/1/a-1.jar"}],"processors":[],"data":{}}"#;
         assert_eq!(
             ForgeInstallProfile::parse(LoaderFamily::Forge, unpinned, &hosts(FORGE_HOSTS))
                 .unwrap_err(),
-            ForgePlanError::UnpinnedLibrary {
-                coordinate: "g:a:1".to_owned()
+            ForgePlanError::MissingField { field: "sha1" }
+        );
+        let mistyped = br#"{"spec":1,"profile":"forge","version":"x","minecraft":"1.21.1","json":"/version.json","libraries":[{"name":"g:a:1","url":"https://maven.minecraftforge.net/g/a/1/a-1.jar","sha1":17,"size":1}],"processors":[],"data":{}}"#;
+        assert_eq!(
+            ForgeInstallProfile::parse(LoaderFamily::Forge, mistyped, &hosts(FORGE_HOSTS))
+                .unwrap_err(),
+            ForgePlanError::FieldType {
+                field: "sha1".to_owned(),
+                expected: "string"
             }
         );
     }
@@ -2482,13 +2539,13 @@ mod tests {
             vec![
                 format!("plan forge staging={}", tmp.path().display()),
                 format!(
-                    "library {COREMODS} sha1={SHA1_B} size=2048 path=net/minecraftforge/coremods/5.2.3/coremods-5.2.3.jar"
+                    "library {COREMODS} sha1={SHA1_B} sha512={SHA512_STUB} size=2048 path=net/minecraftforge/coremods/5.2.3/coremods-5.2.3.jar"
                 ),
                 format!(
-                    "library {FORGE_UNIVERSAL} sha1={SHA1_A} size=1024 path=net/minecraftforge/forge/1.21.1-47.2.0/forge-1.21.1-47.2.0-universal.jar"
+                    "library {FORGE_UNIVERSAL} sha1={SHA1_A} sha512={SHA512_STUB} size=1024 path=net/minecraftforge/forge/1.21.1-47.2.0/forge-1.21.1-47.2.0-universal.jar"
                 ),
                 format!(
-                    "processor {INSTALLERTOOLS} sha1={SHA1_C} classpath={INSTALLERTOOLS} outputs={{output}}=data/mappings.tsrg"
+                    "processor {INSTALLERTOOLS} sha1={SHA1_C} sha512={SHA512_STUB} classpath=net.minecraftforge:installertools:1.4.2@{SHA1_C} outputs={{output}}=data/mappings.tsrg"
                 ),
                 "data MCP_DATA client=data/client.lzma".to_owned(),
                 "data MC_JAR client=[net.minecraft:client:1.21.1]".to_owned(),
@@ -2512,5 +2569,126 @@ mod tests {
             !missing.exists(),
             "planning must not create the staging root"
         );
+    }
+
+    /// A reader that serves `limit` bytes and then fails loudly, so any read
+    /// past the bound fails the test instead of hanging.
+    struct BoundedReader {
+        served: usize,
+        limit: usize,
+    }
+
+    impl std::io::Read for BoundedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let remaining = self.limit - self.served;
+            assert!(
+                remaining > 0,
+                "verification read past the pinned length + 1 byte"
+            );
+            let count = remaining.min(buffer.len()).min(16);
+            buffer[..count].fill(0x5a);
+            self.served += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn verification_never_reads_past_one_byte_over_the_pin() {
+        let pin = identity("https://maven.minecraftforge.net/g/a/1/a-1.jar", SHA1_A, 64);
+        let mut reader = BoundedReader {
+            served: 0,
+            limit: 65,
+        };
+        assert_eq!(
+            pin.verify(&mut reader).unwrap_err(),
+            ForgePlanError::LengthMismatch {
+                expected: 64,
+                actual: 65
+            }
+        );
+        assert_eq!(reader.served, 65, "the extra byte is consumed exactly once");
+    }
+
+    #[test]
+    fn staging_root_that_is_a_regular_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("staging");
+        std::fs::write(&file, b"not a directory").unwrap();
+        assert_eq!(
+            plan_install(&minimal_profile(), &forge_artifacts(), &file).unwrap_err(),
+            ForgePlanError::InvalidStagingRoot
+        );
+    }
+
+    #[test]
+    fn planning_leaves_the_staging_root_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("keep.txt"), b"keep").unwrap();
+        std::fs::create_dir(tmp.path().join("keep-dir")).unwrap();
+        let before: Vec<String> = {
+            let mut names: Vec<String> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        plan_install(&minimal_profile(), &forge_artifacts(), tmp.path()).unwrap();
+        let after: Vec<String> = {
+            let mut names: Vec<String> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(before, after, "planning must not write into staging");
+    }
+
+    #[test]
+    fn duplicate_identical_library_declarations_are_refused() {
+        let duplicated = MINIMAL.replace(
+            "\"libraries\": [",
+            &format!(
+                "\"libraries\": [\n    {{\n      \"name\": \"{COREMODS}\",\n      \"url\": \"{COREMODS_URL}\",\n      \"sha1\": \"{SHA1_B}\",\n      \"size\": 2048\n    }},"
+            ),
+        );
+        assert_eq!(
+            ForgeInstallProfile::parse(
+                LoaderFamily::Forge,
+                duplicated.as_bytes(),
+                &hosts(FORGE_HOSTS)
+            )
+            .unwrap_err(),
+            ForgePlanError::DuplicateCoordinate {
+                coordinate: COREMODS.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn deeply_nested_unknown_json_is_refused_at_the_depth_limit() {
+        let deep = format!(
+            r#"{{"spec":1,"extra":{}{}}}"#,
+            "[".repeat(64),
+            "]".repeat(64)
+        );
+        assert!(matches!(
+            ForgeInstallProfile::parse(LoaderFamily::Forge, deep.as_bytes(), &hosts(FORGE_HOSTS)),
+            Err(ForgePlanError::MalformedJson { .. })
+        ));
+    }
+
+    #[test]
+    fn a_library_url_with_a_query_cannot_be_pinned() {
+        let queried = MINIMAL.replace(COREMODS_URL, &format!("{COREMODS_URL}?download=1"));
+        assert!(matches!(
+            ForgeInstallProfile::parse(
+                LoaderFamily::Forge,
+                queried.as_bytes(),
+                &hosts(FORGE_HOSTS)
+            ),
+            Err(ForgePlanError::LibraryInsecureOrigin { .. })
+        ));
     }
 }
