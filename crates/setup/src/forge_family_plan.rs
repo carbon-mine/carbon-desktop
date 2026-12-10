@@ -1481,31 +1481,35 @@ fn identities_conflict(left: &ForgeFileIdentity, right: &ForgeFileIdentity) -> b
 /// rewrite contract can bind intermediate and final output identity and order
 /// after authentic metadata verification.
 ///
-/// Keys are scanned in sorted order and claims at one key in sorted-label order,
-/// so the reported pair never depends on input order. `path` is the lowest
-/// literal declared path at the lowest keyed destination.
+/// Keys are scanned in sorted order. Claims at one key are ordered by their
+/// coordinate or output label, then raw arguments, so their selection never
+/// depends on input order. The reported path is the lowest literal declared
+/// path at the lowest keyed destination.
 fn check_destinations(
     libraries: &[PlannedLibrary],
     processors: &[PlannedProcessor],
 ) -> Result<(), ForgePlanError> {
-    let mut destinations: BTreeMap<Vec<String>, Vec<DestinationClaim>> = BTreeMap::new();
+    let mut destinations: BTreeMap<Vec<String>, Vec<DestinationClaim<'_>>> = BTreeMap::new();
     for library in libraries {
         destinations
             .entry(destination_key("path", &library.path)?)
             .or_default()
             .push(DestinationClaim {
                 label: library.coordinate.canonical(),
+                args: &[],
                 path: library.path.clone(),
                 pin: Some(DestinationPin::library(library)),
             });
     }
     for processor in processors {
+        let jar = processor.jar.canonical();
         for (key, path) in &processor.outputs {
             destinations
                 .entry(destination_key("outputs", path)?)
                 .or_default()
                 .push(DestinationClaim {
-                    label: processor_label(processor, key),
+                    label: format!("processor {jar} output {key}"),
+                    args: &processor.args,
                     path: path.clone(),
                     // A processor output has no independently verified bytes.
                     pin: None,
@@ -1514,8 +1518,7 @@ fn check_destinations(
     }
     for claims in destinations.values_mut() {
         claims.sort_by(|left, right| {
-            left.label
-                .cmp(&right.label)
+            left.cmp_label(right)
                 .then_with(|| left.path.cmp(&right.path))
         });
     }
@@ -1572,15 +1575,34 @@ fn destination_key(field: &'static str, path: &str) -> Result<Vec<String>, Forge
 }
 
 /// One entry that would write at a destination.
-struct DestinationClaim {
+struct DestinationClaim<'a> {
     label: String,
+    /// The arguments distinguish derivations with the same jar and output key.
+    /// Borrow them so only the two reported claims need full diagnostic labels.
+    args: &'a [String],
     path: String,
     /// Library bytes are proven; a processor output has no proven pin.
     pin: Option<DestinationPin>,
 }
 
+impl DestinationClaim<'_> {
+    fn cmp_label(&self, other: &Self) -> std::cmp::Ordering {
+        self.label
+            .cmp(&other.label)
+            .then_with(|| self.args.cmp(other.args))
+    }
+
+    fn diagnostic_label(&self) -> String {
+        if self.args.is_empty() {
+            self.label.clone()
+        } else {
+            format!("{} args {:?}", self.label, self.args)
+        }
+    }
+}
+
 /// Whether every claim is a library step, all pinning the same bytes.
-fn claims_are_one_library(claims: &[DestinationClaim]) -> bool {
+fn claims_are_one_library(claims: &[DestinationClaim<'_>]) -> bool {
     let Some(first) = claims.first() else {
         return true;
     };
@@ -1593,7 +1615,9 @@ fn claims_are_one_library(claims: &[DestinationClaim]) -> bool {
 }
 
 /// The sorted first claim and the first claim whose proof disagrees with it.
-fn first_disagreement(claims: &[DestinationClaim]) -> (&DestinationClaim, &DestinationClaim) {
+fn first_disagreement<'a, 'args>(
+    claims: &'a [DestinationClaim<'args>],
+) -> (&'a DestinationClaim<'args>, &'a DestinationClaim<'args>) {
     let first = &claims[0];
     let other = claims[1..]
         .iter()
@@ -1609,43 +1633,31 @@ fn first_disagreement(claims: &[DestinationClaim]) -> (&DestinationClaim, &Desti
 }
 
 /// The two entry labels in sorted order, so the message is order-independent.
-fn ordered_labels(left: &DestinationClaim, right: &DestinationClaim) -> (String, String) {
-    if left.label <= right.label {
-        (left.label.clone(), right.label.clone())
+fn ordered_labels(left: &DestinationClaim<'_>, right: &DestinationClaim<'_>) -> (String, String) {
+    let left = left.diagnostic_label();
+    let right = right.diagnostic_label();
+    if left <= right {
+        (left, right)
     } else {
-        (right.label.clone(), left.label.clone())
+        (right, left)
     }
 }
 
 /// The claim with the lowest literal path at one key, then the lowest label.
-fn lowest_claim(claims: &[DestinationClaim]) -> &DestinationClaim {
+fn lowest_claim<'a, 'args>(claims: &'a [DestinationClaim<'args>]) -> &'a DestinationClaim<'args> {
     claims
         .iter()
         .min_by(|left, right| {
             left.path
                 .cmp(&right.path)
-                .then_with(|| left.label.cmp(&right.label))
+                .then_with(|| left.cmp_label(right))
         })
         .expect("destination keys are only created with at least one claim")
 }
 
 /// The lowest literal declared path at one keyed destination.
-fn lowest_path(claims: &[DestinationClaim]) -> String {
+fn lowest_path(claims: &[DestinationClaim<'_>]) -> String {
     lowest_claim(claims).path.clone()
-}
-
-/// Name one processor output so a refusal can tell two derivations apart.
-///
-/// The arguments are part of the name because two steps may share a jar and an
-/// output key; without them the collision message would print the same entry
-/// twice.
-fn processor_label(processor: &PlannedProcessor, key: &str) -> String {
-    let jar = processor.jar.canonical();
-    if processor.args.is_empty() {
-        format!("processor {jar} output {key}")
-    } else {
-        format!("processor {jar} output {key} args {:?}", processor.args)
-    }
 }
 
 /// The bytes one library step would put at a destination, as far as the plan
@@ -3600,7 +3612,7 @@ mod tests {
         // what the step writes, so the pair is refused and both entries are
         // named distinctly enough to be found.
         let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}},{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","b"],"outputs":{"k":"data/shared.bin"}}],"data":{}}"#;
-        let profile =
+        let mut profile =
             ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
         let artifacts = vec![artifact(
             "com.example:tools:1.0",
@@ -3610,6 +3622,11 @@ mod tests {
         let staging = tempfile::tempdir().unwrap();
 
         let err = plan_install(&profile, &artifacts, staging.path()).unwrap_err();
+        profile.processors.reverse();
+        assert_eq!(
+            plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+            err
+        );
         let ForgePlanError::DestinationCollision {
             path,
             coordinate,
