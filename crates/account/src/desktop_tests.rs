@@ -639,12 +639,28 @@ fn wait_for(accounts: &Accounts, predicate: impl Fn(&AccountView) -> bool) {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for the simulated account state: {:?} {}",
+            "timed out waiting for the simulated account state: {:?} {} (committing={})",
             accounts.snapshot().state,
-            accounts.snapshot().message
+            accounts.snapshot().message,
+            accounts.commit_in_progress()
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[cfg(feature = "dev-simulation")]
+fn wait_for_commit(accounts: &Accounts) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        // A healthy simulated commit is narrower than one 20 ms poll tick, so
+        // completion (which is only reachable through `Core::commit`) also
+        // counts as evidence that the phase was reached.
+        if accounts.commit_in_progress() || accounts.snapshot().state == AccountState::SignedIn {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
 }
 
 #[cfg(feature = "dev-simulation")]
@@ -685,6 +701,11 @@ fn simulated_accounts_sign_in_switch_restore_deny_and_remove() {
         view.state == AccountState::AwaitingBrowser
     });
     assert!(simulation.approve());
+    assert!(
+        wait_for_commit(&accounts),
+        "approved sign-in never reached the commit phase: {}",
+        accounts.snapshot().message
+    );
     wait_for(&accounts, |view| view.state == AccountState::SignedIn);
     assert_eq!(
         accounts.snapshot().active_account,
@@ -705,6 +726,11 @@ fn simulated_accounts_sign_in_switch_restore_deny_and_remove() {
         view.state == AccountState::AwaitingBrowser
     });
     assert!(simulation.approve());
+    assert!(
+        wait_for_commit(&accounts),
+        "approved sign-in never reached the commit phase: {}",
+        accounts.snapshot().message
+    );
     wait_for(&accounts, |view| {
         view.state == AccountState::SignedIn
             && view.active_account == Some(Persona::Coast.profile_id())
@@ -792,6 +818,11 @@ fn simulated_removal_failure_is_retryable_without_blocking_the_other_account() {
             view.state == AccountState::AwaitingBrowser
         });
         assert!(simulation.approve());
+        assert!(
+            wait_for_commit(&accounts),
+            "approved sign-in never reached the commit phase: {}",
+            accounts.snapshot().message
+        );
         wait_for(&accounts, |view| {
             view.state == AccountState::SignedIn
                 && view.active_account == Some(persona.profile_id())
@@ -844,6 +875,29 @@ fn simulated_removal_failure_is_retryable_without_blocking_the_other_account() {
         .accounts
         .iter()
         .any(|account| account.id == Persona::Forest.profile_id()));
+}
+
+#[cfg(feature = "dev-simulation")]
+#[test]
+fn commit_witness_stays_down_when_the_transition_is_suppressed() {
+    use crate::simulation::Simulation;
+
+    let root = tempfile::tempdir().unwrap();
+    crate::simulation::mark_root(root.path()).unwrap();
+    let simulation = Simulation::new();
+    let accounts = Accounts::simulated(root.path(), simulation.clone());
+    wait_for(&accounts, |view| view.state == AccountState::SignedOut);
+
+    accounts.begin();
+    wait_for(&accounts, |view| {
+        view.state == AccountState::AwaitingBrowser
+    });
+    assert!(simulation.cancel_pending());
+    assert!(
+        !wait_for_commit(&accounts),
+        "witness fired with no commit phase: {}",
+        accounts.snapshot().message
+    );
 }
 
 #[cfg(feature = "dev-simulation")]
