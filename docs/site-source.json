@@ -4,7 +4,7 @@
   "channel": {
     "name": "current",
     "display": "Current",
-    "commit": "0c92deedb0b876c39662979467350ae10f12044c",
+    "commit": "9228f7ff25e181ce56c26e3cbc008dbda382ab5c",
     "route": "/docs/"
   },
   "site": {
