@@ -2,7 +2,7 @@
 use super::*;
 use crate::layout::{CONTEXT_WIDTH, LayoutStage, layout_stage, main_column_width};
 use accesskit::Role;
-use carbon_content::ContentState;
+use carbon_content::ContentState as ModState;
 use carbon_profiles::{
     ContentCategory, ContentFolder, ContentFolderState, ContentRootState, FolderMember,
     MemberResolution,
@@ -32,16 +32,16 @@ pub(super) fn col() -> gpui::Div {
 pub(super) fn row() -> gpui::Div {
     div().flex().items_center()
 }
-fn mod_inventory_status(state: ContentState, enabled: bool) -> Cow<'static, str> {
+fn mod_inventory_status(state: ModState, enabled: bool) -> Cow<'static, str> {
     let recorded = if enabled { "Enabled" } else { "Disabled" };
     let issue = match state {
-        ContentState::Ready => return Cow::Borrowed(recorded),
-        ContentState::Untracked => return Cow::Borrowed("Untracked file"),
-        ContentState::Missing => "Missing file",
-        ContentState::Damaged => "Size changed",
-        ContentState::NameConflict => "Name conflict",
-        ContentState::UnsupportedKind => "Unsupported type",
-        ContentState::Interrupted => "Change interrupted",
+        ModState::Ready => return Cow::Borrowed(recorded),
+        ModState::Untracked => return Cow::Borrowed("Untracked file"),
+        ModState::Missing => "Missing file",
+        ModState::Damaged => "Size changed",
+        ModState::NameConflict => "Name conflict",
+        ModState::UnsupportedKind => "Unsupported type",
+        ModState::Interrupted => "Change interrupted",
     };
     Cow::Owned(format!("{recorded}, {issue}"))
 }
@@ -4183,11 +4183,11 @@ mod tests {
     #[test]
     fn mod_inventory_reports_recorded_state_alongside_reconciliation() {
         for (state, issue) in [
-            (ContentState::Missing, "Missing file"),
-            (ContentState::Damaged, "Size changed"),
-            (ContentState::NameConflict, "Name conflict"),
-            (ContentState::UnsupportedKind, "Unsupported type"),
-            (ContentState::Interrupted, "Change interrupted"),
+            (ModState::Missing, "Missing file"),
+            (ModState::Damaged, "Size changed"),
+            (ModState::NameConflict, "Name conflict"),
+            (ModState::UnsupportedKind, "Unsupported type"),
+            (ModState::Interrupted, "Change interrupted"),
         ] {
             assert_eq!(
                 mod_inventory_status(state, true),
@@ -4198,10 +4198,10 @@ mod tests {
                 format!("Disabled, {issue}")
             );
         }
-        assert_eq!(mod_inventory_status(ContentState::Ready, true), "Enabled");
-        assert_eq!(mod_inventory_status(ContentState::Ready, false), "Disabled");
+        assert_eq!(mod_inventory_status(ModState::Ready, true), "Enabled");
+        assert_eq!(mod_inventory_status(ModState::Ready, false), "Disabled");
         assert_eq!(
-            mod_inventory_status(ContentState::Untracked, false),
+            mod_inventory_status(ModState::Untracked, false),
             "Untracked file"
         );
     }
