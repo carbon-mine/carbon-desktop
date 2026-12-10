@@ -73,6 +73,9 @@ pub enum TargetAction {
         directory: String,
         label: Option<String>,
     },
+    /// Add several local-server destinations in one transaction. The opt-in
+    /// `servers.dat` import uses this so a refused import publishes nothing.
+    ImportDestinations(Vec<SavedDestination>),
     /// Remove a label only if the folder is still confirmed missing. This is the
     /// stale-cleanup-safe counterpart to `LabelWorld { label: None }`.
     ForgetMissingLabel(String),
@@ -385,6 +388,26 @@ impl Preferences {
                         address,
                     });
                 }
+            }
+            TargetAction::ImportDestinations(rows) => {
+                let present = self.destinations.len();
+                if present + rows.len() > MAX_WORLD_LABELS {
+                    return Err(format!(
+                        "This instance has {present} saved servers and the file adds {}; the limit is {MAX_WORLD_LABELS}. Nothing was imported.",
+                        rows.len()
+                    ));
+                }
+                let mut ids = HashSet::new();
+                for row in &rows {
+                    if row.id.get_version() != Some(Version::Random) || !ids.insert(row.id) {
+                        return Err(
+                            "Imported saved servers carry an invalid identity. Nothing was imported."
+                                .into(),
+                        );
+                    }
+                    validate_target_label(&row.name)?;
+                }
+                self.destinations.extend(rows);
             }
             TargetAction::LabelWorld { directory, label } => match label {
                 Some(label) => {
