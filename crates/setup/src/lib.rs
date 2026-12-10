@@ -154,10 +154,21 @@ pub fn select_java_home(
 ) -> Result<SetupReport, String> {
     let (version, _) = expected_choice(root, &meta)?;
     let major = required_java(&meta)?;
-    let actual = java::inspect_home(&home, major, "Selected Java folder")
-        .ok_or("Choose the Java home containing its release metadata and bin directory.")?;
+    let actual = java::inspect_selected(&home, major).map_err(|reason| {
+        format!("{reason} Choose a Java home containing its release metadata and bin directory.")
+    })?;
     if actual.state != "compatible" {
-        return Err(format!("This instance requires Java {major} for this operating system and CPU. Choose another Java home."));
+        if let Some(selected_major) = actual.major.filter(|selected| *selected != major) {
+            return Err(format!(
+                "The selected folder declares Java {selected_major}. Choose a Java {major} folder for this operating system and CPU."
+            ));
+        }
+        let architecture = actual.architecture.as_deref().unwrap_or("unknown");
+        return Err(format!(
+            "The selected folder does not match this operating system or CPU. It declares architecture {architecture}. Choose Java {major} for {} ({}).",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ));
     }
     carbon_profiles::select_java(root, meta.profile_id, version, JavaChoice::Directory(home))?;
     report(root, meta).map_err(|reason| {
@@ -628,6 +639,53 @@ mod setup_invariants {
         entries
             .flatten()
             .any(|entry| entry.file_name().to_string_lossy().starts_with("java-"))
+    }
+
+    #[test]
+    fn rejected_java_homes_explain_the_mismatch_and_preserve_the_saved_choice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let id = seeded_profile(&root);
+        seed_cached_metadata(&root);
+        let version = VanillaVersion::Release26_3;
+        carbon_profiles::select_java(&root, id, version, JavaChoice::Managed).unwrap();
+        let choices = root.join("personal/java.json");
+        let saved = fs::read(&choices).unwrap();
+        let home = tmp.path().join("private-java-directory");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        let java = if cfg!(windows) { "java.exe" } else { "java" };
+        fs::write(home.join("bin").join(java), b"inert test fixture").unwrap();
+
+        let other_arch = if std::env::consts::ARCH == "aarch64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+        for (major, arch, expected) in [
+            (17, std::env::consts::ARCH, "declares Java 17"),
+            (
+                25,
+                other_arch,
+                "does not match this operating system or CPU",
+            ),
+        ] {
+            fs::write(
+                home.join("release"),
+                format!(
+                    "JAVA_VERSION={major}.0.2\nOS_ARCH={arch}\nOS_NAME={}\n",
+                    std::env::consts::OS,
+                ),
+            )
+            .unwrap();
+            let metadata = carbon_vanilla::prepare(&root, id, true).unwrap();
+            let error = select_java_home(&root, metadata, home.clone())
+                .err()
+                .expect("an incompatible Java home must be rejected");
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("Choose Java 25") || error.contains("Choose a Java 25"));
+            assert!(!error.contains("private-java-directory"), "{error}");
+            assert_eq!(fs::read(&choices).unwrap(), saved);
+        }
     }
 
     #[test]
