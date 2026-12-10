@@ -1037,6 +1037,7 @@ name = "carbon-profiles"
 version = "0.0.0"
 dependencies = [
  "carbon-compat",
+ "flate2",
  "serde",
  "serde_json",
  "tempfile",
