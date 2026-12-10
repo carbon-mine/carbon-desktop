@@ -20,6 +20,9 @@ The deferred profile customization and optional account services scope, with the
 conditions for revisiting, is recorded in
 [profile customization deferral](profile-customization-deferral.md).
 
+The package-manager distribution research and its channel qualification
+requirements are in [package-manager channels](package-manager-channels.md).
+
 ## Launcher comparison
 
 | Reference and maturity | Platform scope used here | Evidence and open check |
