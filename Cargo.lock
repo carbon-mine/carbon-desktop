@@ -1037,8 +1037,11 @@ dependencies = [
 name = "carbon-lifecycle"
 version = "0.0.0"
 dependencies = [
+ "cap-fs-ext",
+ "cap-std",
  "libc",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]
