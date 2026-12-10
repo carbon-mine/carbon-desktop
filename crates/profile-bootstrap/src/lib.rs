@@ -167,5 +167,7 @@ pub fn prepare_for_lifecycle(dir: &Path) -> Result<(), AdmissionError> {
         }
         seed_missing_index(dir).map_err(|_| AdmissionError::Unavailable)?;
     }
-    Ok(())
+    // A fork may retain the underlying file description after this handle
+    // closes. Finish the writer handoff before acquiring the lifecycle guard.
+    lock.unlock().map_err(|_| AdmissionError::Unavailable)
 }
