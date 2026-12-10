@@ -935,6 +935,7 @@ dependencies = [
  "carbon-account",
  "carbon-catalog",
  "carbon-compat",
+ "carbon-content",
  "carbon-diagnostics",
  "carbon-pack",
  "carbon-profiles",

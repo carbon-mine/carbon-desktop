@@ -91,6 +91,25 @@ fn row<'a>(snapshot: &'a ContentSnapshot, name: &str) -> &'a crate::ContentRow {
 }
 
 #[test]
+fn inspect_refuses_an_inventory_that_exceeds_the_scan_limit() {
+    let tree = tree();
+    let mods = mods(&tree);
+    for index in 0..MAX_ENTRIES {
+        File::create(mods.join(format!("sample-{index}.jar"))).unwrap();
+    }
+    assert_eq!(
+        inspect(&tree.root, tree.id).unwrap().untracked.len(),
+        MAX_ENTRIES
+    );
+
+    File::create(mods.join("over-limit.jar")).unwrap();
+    assert!(matches!(
+        inspect(&tree.root, tree.id),
+        Err(ContentError::LimitExceeded)
+    ));
+}
+
+#[test]
 fn index_round_trips_local_and_provider_sources() {
     let provider = json!({
         "filename": "Sodium.jar",

@@ -1,5 +1,6 @@
 use crate::{
-    model::ContentIndex, store, ContentEntry, ContentError, ContentSource, MAX_FILE_BYTES,
+    model::ContentIndex, store, ContentEntry, ContentError, ContentSource, MAX_ENTRIES,
+    MAX_FILE_BYTES,
 };
 use carbon_compat::{is_safe_path_component, ContentKind, Sha1Digest, Sha512Digest};
 use std::{
@@ -399,17 +400,22 @@ impl Listing {
             lower: BTreeMap::new(),
             notes: Vec::new(),
         };
-        let meta = match fs::symlink_metadata(dir) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(listing),
-            Err(error) => return Err(ContentError::Io(error)),
-        };
-        if !meta.is_dir() || !store::ordinary(&meta) {
-            return Err(store::invalid(
-                "content location is not an ordinary directory",
-            ));
+        for path in dir.parent().into_iter().chain(std::iter::once(dir)) {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() && store::ordinary(&meta) => {}
+                Ok(_) => {
+                    return Err(store::invalid(
+                        "content location is not an ordinary directory",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(listing),
+                Err(error) => return Err(ContentError::Io(error)),
+            }
         }
-        for item in fs::read_dir(dir).map_err(ContentError::Io)? {
+        for (index, item) in fs::read_dir(dir).map_err(ContentError::Io)?.enumerate() {
+            if index == MAX_ENTRIES {
+                return Err(ContentError::LimitExceeded);
+            }
             let item = item.map_err(ContentError::Io)?;
             let name = match item.file_name().into_string() {
                 Ok(name) => name,
