@@ -2625,6 +2625,9 @@ impl Launcher {
                 "Content",
                 Role::Heading,
             ))
+            .when_some(self.selected_world().filter(|_| self.library_mode == LibraryMode::Worlds), |panel, world| {
+                panel.child(self.world_pack_section(world, p, cx))
+            })
             .child(div().text_sm().text_color(p.muted).child(
                 "Read-only inventory of top-level resource packs and shader packs in this instance's game folder. Carbon does not open pack archives.",
             ));
@@ -2672,6 +2675,59 @@ impl Launcher {
             .into_any_element()
     }
 
+    fn world_pack_section(
+        &self,
+        world: &LibraryWorld,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let current = self
+            .world_packs
+            .as_ref()
+            .filter(|read| read.world == world.id);
+        let label = format!("Data packs for {}", world.display_name);
+        let section = col()
+            .gap_2()
+            .child(self.accessibility.text(
+                div().font_semibold().child(label.clone()),
+                "world-packs-heading",
+                label,
+                Role::Heading,
+            ))
+            .child(command_row(p).child(self.command(
+                p,
+                "read-world-packs",
+                if current.is_none() {
+                    "Inspect data packs"
+                } else {
+                    "Refresh data packs"
+                },
+                false,
+                self.popup.is_some() || current.is_some_and(|read| read.result.is_none()),
+                cx,
+                |this, _, cx| this.read_world_packs(cx),
+            )));
+        match current.map(|read| &read.result) {
+            None => section,
+            Some(None) => section.child(self.content_status(
+                "world-packs-loading",
+                "Reading local data packs…".into(),
+                p,
+            )),
+            Some(Some(Err(message))) => {
+                section.child(self.content_status("world-packs-error", message.clone(), p))
+            }
+            Some(Some(Ok(folder))) => section
+                .child(self.content_status(
+                    "world-packs-activation",
+                    "Minecraft manages activation for this world.".into(),
+                    p,
+                ))
+                .child(self.content_folder(folder, p)),
+        }
+        .into_any_element()
+    }
+
     fn content_status(&self, id: impl Into<String>, text: String, p: Palette) -> AnyElement {
         self.accessibility
             .text(
@@ -2687,6 +2743,7 @@ impl Launcher {
         let key = match folder.category {
             ContentCategory::ResourcePacks => "resource-packs",
             ContentCategory::ShaderPacks => "shader-packs",
+            ContentCategory::DataPacks => "world-data-packs",
         };
         let summary = match folder.state {
             ContentFolderState::Missing => "Not present".to_owned(),
@@ -2717,7 +2774,7 @@ impl Launcher {
             ContentFolderState::Missing => {
                 section = section.child(self.content_status(
                     format!("content-{key}-missing"),
-                    "This folder is not in the instance's game folder. Carbon did not create it."
+                    if folder.category == ContentCategory::DataPacks { "This world has no data-pack folder." } else { "This folder is not in the instance's game folder. Carbon did not create it." }
                         .to_owned(),
                     p,
                 ));
