@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use cap_std::{ambient_authority, fs::Dir};
 use carbon_lifecycle::world_writer::{WorldReadGuard, WorldWriterError};
-use std::{fs, path::Path};
+use std::path::Path;
 
 const MARKER: &str = "session.lock";
 
@@ -26,7 +26,7 @@ mod platform_tests {
     use super::*;
     use std::{
         env,
-        fs::{File, FileTimes},
+        fs::{self, File, FileTimes},
         process::{Child, Command, Stdio},
         thread,
         time::{Duration, Instant, SystemTime},
