@@ -36,7 +36,7 @@ pub(super) const RECEIPT_LIMIT: usize = 1024;
 const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
 pub(super) const TOTAL_MANIFEST_LIMIT: u64 = 64 * 1024 * 1024;
 pub(super) const REFERENCE_LIMIT: usize = 65_536;
-/// Writer schema maximum: 32,768 asset paths + 2,048 libraries Ã— 2 paths +
+/// Writer schema maximum: 32,768 asset paths + 2,048 libraries to 2 paths +
 /// client/index/log. Repeated paths may share one object digest.
 pub(super) const PLAN_PATH_LIMIT: usize = MAX_UNIQUE_OBJECTS + 2 * MAX_LIBRARIES + 3;
 

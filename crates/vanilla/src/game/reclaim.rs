@@ -677,6 +677,11 @@ fn game_receipt_counts(
                     if named.contains(&key) {
                         reachable.insert(key);
                     } else {
+                        // A valid receipt proves its generation is active, so
+                        // the manifest it names being unreadable or absent is
+                        // a missing reference source: the scan fails closed
+                        // instead of offering that generation's bytes.
+                        sources.references.fail_closed = true;
                         sources.dangling_receipts += 1;
                     }
                 }
@@ -1191,6 +1196,28 @@ mod tests {
             value.buckets.reachable_bytes,
             (client.len() + library.len()) as u64
         );
+    }
+
+    #[test]
+    fn dangling_receipt_fails_the_scan_closed() {
+        let fixture = FixtureStore::new();
+        let library = b"dangling receipt library bytes";
+        fixture.game_object(library, false);
+        // A valid receipt naming a generation whose manifest is absent from
+        // `generations/`: the receipt proves the generation is active, so the
+        // scan must fail closed instead of offering its objects.
+        let pin = digest(b"dangling receipt generation manifest");
+        fixture.receipt(&pin);
+
+        let value = report(&fixture.root);
+
+        assert_eq!(value.state, ReclaimState::Indeterminate);
+        assert_eq!(value.game_files.state, ReclaimState::Indeterminate);
+        assert_eq!(value.game_files.counts.receipts, 1);
+        assert_eq!(value.game_files.counts.dangling_receipts, 1);
+        let entry = &value.game_files.objects[&digest(library)];
+        assert_eq!(object_status(entry), ObjectStatus::Indeterminate);
+        assert_eq!(value.buckets.reclaimable_bytes, 0);
     }
 
     #[test]
