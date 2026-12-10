@@ -76,8 +76,9 @@ Instances mode inside that disposable root. It launches with
 `--fixture-activity` and `CARBON_RESPONSIVENESS=1`. The app must emit
 `CARBON_INTERACTION <phase> <milliseconds>` markers. Run on an interactive
 Windows desktop so the disposable window can receive physical search input.
-The summary records the executable SHA-256 and the optional supplied build
-commit and build profile separately from the harness checkout.
+The harness checks the executable SHA-256 before and after the run. The
+summary records that hash and the optional supplied build commit and build
+profile separately from the harness checkout.
 
 In `responsiveness.csv`, `app_marker_ms` is the app's whole-millisecond
 marker value. `uia_action_ms` measures the action block, including its

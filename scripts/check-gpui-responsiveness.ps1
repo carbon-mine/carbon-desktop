@@ -648,6 +648,9 @@ try {
     Read-Markers
     Drain-ProgressMarkers
 
+    if ((Get-FileHash -LiteralPath $executablePath -Algorithm SHA256).Hash -ne $executableHash) {
+        throw 'The executable changed during the run. Use a stable binary and retry.'
+    }
     $budgets = [ordered]@{
         'search-idle' = 50
         'search-loaded' = 100
