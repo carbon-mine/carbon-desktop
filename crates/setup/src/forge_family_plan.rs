@@ -146,6 +146,14 @@ pub enum ForgePlanError {
         coordinate: String,
         other: String,
     },
+    /// A destination component is not ASCII.
+    ///
+    /// This planning slice compares destinations by lowercased components only,
+    /// so it cannot prove that two canonically equivalent Unicode spellings name
+    /// different files on every filesystem. Until real installer qualification
+    /// verifies filesystem equivalence, such a destination is refused rather than
+    /// planned under a key that may alias.
+    NonPortableDestination { path: String },
 }
 
 impl fmt::Display for ForgePlanError {
@@ -304,6 +312,10 @@ impl fmt::Display for ForgePlanError {
             } => write!(
                 formatter,
                 "plan entries {coordinate} and {other} both claim destination {path}, which the plan cannot prove is one verified file"
+            ),
+            Self::NonPortableDestination { path } => write!(
+                formatter,
+                "destination {path} has a non-ASCII component, which this plan cannot key portably"
             ),
         }
     }
@@ -1258,7 +1270,9 @@ fn quote_arg(argument: &str) -> String {
 /// 2. `MissingArtifact`, then `UnexpectedArtifact`.
 /// 3. `SizeConflict`, then `DigestConflict`, then `OriginConflict` within one
 ///    coordinate, and the lowest conflicting coordinate across the profile.
-/// 4. `DestinationCollision`, when two plan entries claim one portable
+/// 4. `NonPortableDestination`, when a destination has a non-ASCII component
+///    this slice cannot key portably.
+/// 5. `DestinationCollision`, when two plan entries claim one portable
 ///    destination: equal keyed path components, or one keyed path being a
 ///    proper component-prefix of the other. Libraries and processor outputs
 ///    share one destination namespace. A key is only allowed when every claim
@@ -1541,8 +1555,19 @@ fn check_destinations(
 /// The path is revalidated here rather than trusted. Parsing already refuses
 /// unsafe paths, but the plan's destination namespace must not depend on some
 /// other site having done so.
+///
+/// Components must be ASCII. Lowercasing alone does not make canonically
+/// equivalent Unicode spellings one key, and this slice cannot verify how a
+/// given filesystem normalises them, so a non-ASCII destination is refused
+/// instead of planned under a key that may alias. Real filesystem equivalence
+/// belongs to installer qualification, not to this planning gate.
 fn destination_key(field: &'static str, path: &str) -> Result<Vec<String>, ForgePlanError> {
     checked_relative_path(field, path)?;
+    if !path.is_ascii() {
+        return Err(ForgePlanError::NonPortableDestination {
+            path: path.to_owned(),
+        });
+    }
     Ok(path.split('/').map(str::to_lowercase).collect())
 }
 
@@ -3628,6 +3653,57 @@ mod tests {
                     .to_owned(),
                 other: "processor com.example:tools:1.0 output k args [\"--task\", \"a\"]"
                     .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn non_ascii_destination_components_are_refused() {
+        // Keying by lowercased components cannot prove that canonically
+        // equivalent Unicode spellings are one file on every filesystem, so a
+        // non-ASCII destination is refused before anything else can alias it.
+        let staging = tempfile::tempdir().unwrap();
+
+        let processor_document = r#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":[],"outputs":{"k":"data/café.bin"}}],"data":{}}"#;
+        let processor_profile = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            processor_document.as_bytes(),
+            &hosts(&[]),
+        )
+        .unwrap();
+        let processor_artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        assert_eq!(
+            plan_install(&processor_profile, &processor_artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::NonPortableDestination {
+                path: "data/café.bin".to_owned(),
+            }
+        );
+
+        // A library's derived repository path is keyed the same way.
+        let library_bytes = bytes_of("cafe\n", 64);
+        let library_document = format!(
+            r#"{{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[{{"name":"com.example:café:1.0","url":"https://maven.example.invalid/com/example/café/1.0/café-1.0.jar","sha1":"{}","size":64}}],"processors":[],"data":{{}}}}"#,
+            hex::encode(Sha1::digest(&library_bytes))
+        );
+        let library_profile = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            library_document.as_bytes(),
+            &hosts(&["maven.example.invalid"]),
+        )
+        .unwrap();
+        let library_artifacts = vec![artifact(
+            "com.example:café:1.0",
+            "https://maven.example.invalid/com/example/café/1.0/café-1.0.jar",
+            &library_bytes,
+        )];
+        assert_eq!(
+            plan_install(&library_profile, &library_artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::NonPortableDestination {
+                path: "com/example/café/1.0/café-1.0.jar".to_owned(),
             }
         );
     }
