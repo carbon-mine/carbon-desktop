@@ -756,6 +756,27 @@ struct ScreenshotSync {
     pending: Option<(Uuid, String)>,
 }
 
+struct WorldPacksRead {
+    world: WorldId,
+    request: Uuid,
+    result: Option<Result<carbon_profiles::ContentFolder, String>>,
+}
+
+impl WorldPacksRead {
+    fn finish(
+        &mut self,
+        world: &WorldId,
+        request: Uuid,
+        result: Result<carbon_profiles::ContentFolder, String>,
+    ) -> bool {
+        if &self.world != world || self.request != request || self.result.is_some() {
+            return false;
+        }
+        self.result = Some(result);
+        true
+    }
+}
+
 struct Launcher {
     #[cfg(target_os = "linux")]
     reduced_motion: bool,
@@ -771,6 +792,7 @@ struct Launcher {
     worlds_loading: bool,
     worlds_request: Option<Uuid>,
     selected_world: Option<WorldId>,
+    world_packs: Option<WorldPacksRead>,
     folders: Option<carbon_profiles::FolderSnapshot>,
     folders_issue: Option<String>,
     folders_request: Option<Uuid>,
@@ -998,6 +1020,7 @@ impl Launcher {
             worlds_loading: false,
             worlds_request: None,
             selected_world: None,
+            world_packs: None,
             folders: None,
             folders_issue: None,
             folders_request: None,
@@ -1154,6 +1177,7 @@ impl Launcher {
                             // Keep the identity so a background reload cannot
                             // silently replace it with another readable world
                             // and backing instance.
+                            this.world_packs = None;
                             this.message = "The selected world is no longer available. Choose another world or reload the library.".to_owned();
                         }
                         this.ensure_world_selection(cx);
@@ -1197,6 +1221,7 @@ impl Launcher {
     }
 
     fn select_world(&mut self, id: WorldId, cx: &mut Context<Self>) {
+        self.world_packs = None;
         let Some(world) = self
             .worlds
             .as_ref()
@@ -1221,6 +1246,9 @@ impl Launcher {
     }
 
     fn apply_library_mode(&mut self, mode: LibraryMode, cx: &mut Context<Self>) {
+        if self.library_mode != mode {
+            self.world_packs = None;
+        }
         self.library_mode = mode;
         // A switch from the workspace or empty state is the same preference as
         // the App settings radio, so persist it and survive the next start.
@@ -1238,6 +1266,42 @@ impl Launcher {
                 "Library mode: Instances. Existing instances and saves are unchanged.".to_owned()
             }
         };
+        cx.notify();
+    }
+
+    fn read_world_packs(&mut self, cx: &mut Context<Self>) {
+        if self.review || self.library_mode != LibraryMode::Worlds || self.tab != Tab::Content {
+            return;
+        }
+        let Some(world) = self.selected_world().map(|world| world.id.clone()) else {
+            return;
+        };
+        let request = Uuid::new_v4();
+        self.world_packs = Some(WorldPacksRead {
+            world: world.clone(),
+            request,
+            result: None,
+        });
+        let root = self.root.path.clone();
+        let target = world.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { carbon_profiles::world_data_packs(&root, &target) });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            this.update(cx, |this, cx| {
+                if this.selected_world.as_ref() == Some(&world)
+                    && this
+                        .world_packs
+                        .as_mut()
+                        .is_some_and(|entry| entry.finish(&world, request, result))
+                {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -3450,6 +3514,33 @@ mod tests {
         assert_eq!(clamp_rail_width(236.), 236.);
         assert_eq!(clamp_rail_width(400.), RAIL_MAX_WIDTH);
         assert!((RAIL_MIN_WIDTH..=RAIL_MAX_WIDTH).contains(&RAIL_DEFAULT_WIDTH));
+    }
+
+    #[test]
+    fn a_data_pack_read_cannot_replace_a_newer_world_or_refresh() {
+        let instance = Uuid::new_v4();
+        let world = WorldId::new(instance, "Valley");
+        let request = Uuid::new_v4();
+        let mut read = WorldPacksRead {
+            world: world.clone(),
+            request,
+            result: None,
+        };
+        assert!(!read.finish(
+            &WorldId::new(instance, "Peaks"),
+            request,
+            Err("old world".into())
+        ));
+        assert!(!read.finish(
+            &WorldId::new(Uuid::new_v4(), "Valley"),
+            request,
+            Err("other instance".into())
+        ));
+        assert!(!read.finish(&world, Uuid::new_v4(), Err("older request".into())));
+        assert!(read.result.is_none());
+        assert!(read.finish(&world, request, Err("latest".into())));
+        assert!(!read.finish(&world, request, Err("duplicate".into())));
+        assert_eq!(read.result, Some(Err("latest".into())));
     }
 
     #[test]
