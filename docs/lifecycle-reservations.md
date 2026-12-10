@@ -15,6 +15,9 @@ A backup uses `world-backups-v1/<instance>/<world-directory-hash>/<destination>`
 The caller selects and pins the private parent. The helper accepts UUIDs only,
 with separate random v4 IDs for the journal operation, source instance and fresh
 destination. Callers read these IDs from a validated operation journal.
+The existing profile reader also admits some UUIDs with v4 version bits and
+a different variant. A caller encountering such a legacy source must report
+the operation as unavailable and preserve its files and original UUID.
 
 `reserve` claims the generated leaf with exclusive directory creation. On
 collision it leaves every existing entry intact. Through the opened directory,
@@ -83,11 +86,15 @@ reservation helper does not move, edit or delete an existing instance.
 - **Admission.** Use the order in [the revised lifecycle
   plan](https://carbonpanel.atlassian.net/browse/CDESK-31?focusedCommentId=14481):
   library lifecycle guard, instance view lease, sample/run fence, then profile
-  index lock. A reader that discovers unfinished mutation under the index lock
-  must release it and re-open in this order. Re-read the selected UUID and
-  submitted edit snapshot. Unresolved run evidence or missing writer coverage
-  blocks mutation. Qualification must also order multiple instance leases for
-  cross-instance operations.
+  index lock. The [backup contract](world-backup-lease.md#acquisition-order)
+  additionally places all per-instance leases before the view lease, in
+  ascending instance-UUID order and released in reverse. The combined
+  candidate puts the global lifecycle guard outside those instance leases.
+  Before integrating either writer, exercise this order with simultaneous
+  run, clone, backup and removal attempts, including an index reader that
+  discovers a journal, releases its lock and retries from the outer guard.
+  Re-read the selected UUID and submitted edit snapshot. Unresolved run
+  evidence or missing writer coverage blocks mutation.
 - **Keep files.** Detach only the selected registration. Every private tree and
   shared object survives each interruption. The proposed Keep operation has no
   deletion journal. Its multi-file sidecar cleanup still needs a crash test:
