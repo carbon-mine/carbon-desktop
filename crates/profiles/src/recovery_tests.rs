@@ -333,12 +333,17 @@ fn linked_entries_inside_an_instance_tree_are_skipped_without_being_followed() {
         return;
     }
     // A linked pack entry is skipped, and a linked category folder is
-    // reported as unavailable rather than followed.
-    if !link_directory(&leak_packs, &game.join("resourcepacks").join("Leaked"))
-        || !link_directory(&leak_packs, &game.join("shaderpacks"))
-    {
+    // reported as unavailable rather than followed. The two links are
+    // attempted independently, so a host that can create one but not the
+    // other still verifies every assertion that does not depend on the
+    // missing link.
+    let pack_link = link_directory(&leak_packs, &game.join("resourcepacks").join("Leaked"));
+    let category_link = link_directory(&leak_packs, &game.join("shaderpacks"));
+    if !pack_link {
         eprintln!("skipping linked-entry check: this host cannot create a directory link");
-        return;
+    }
+    if !category_link {
+        eprintln!("skipping linked-category check: this host cannot create a directory link");
     }
 
     // The saves scan reports only the ordinary world; the linked entry is not
@@ -357,18 +362,22 @@ fn linked_entries_inside_an_instance_tree_are_skipped_without_being_followed() {
     // category folder is refused and reported, not followed.
     let inventory = content_inventory(root, seeded.profile.id).unwrap();
     assert_eq!(inventory.game_root, ContentRootState::Present);
-    let packs = &inventory.folders[0];
-    assert_eq!(packs.state, ContentFolderState::Listed);
-    assert_eq!(
-        packs
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect::<Vec<_>>(),
-        ["Bright.zip"]
-    );
-    assert_eq!(inventory.folders[1].state, ContentFolderState::Unavailable);
-    assert!(inventory.folders[1].entries.is_empty());
+    if pack_link {
+        let packs = &inventory.folders[0];
+        assert_eq!(packs.state, ContentFolderState::Listed);
+        assert_eq!(
+            packs
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Bright.zip"]
+        );
+    }
+    if category_link {
+        assert_eq!(inventory.folders[1].state, ContentFolderState::Unavailable);
+        assert!(inventory.folders[1].entries.is_empty());
+    }
 
     // Nothing outside the root was followed, and the links themselves were
     // never replaced or repaired.
