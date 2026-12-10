@@ -5,8 +5,9 @@
 //! bounded shape Carbon needs: a gzip-compressed, big-endian NBT document whose
 //! root compound holds a `servers` list of compounds with `name`, `ip` and an
 //! optional `icon`/`acceptTextures`. Every other tag is skipped without being
-//! interpreted, and every length is checked against a fixed budget before any
-//! allocation. A file that cannot be read completely is refused as a whole.
+//! interpreted, every length is checked against a fixed budget before any
+//! allocation, and decompression stops at a fixed output budget. A file that
+//! cannot be read completely is refused as a whole.
 //!
 //! Import policy: addresses already saved for the instance are skipped and
 //! counted, and an import that would grow the destination list past the
@@ -15,11 +16,12 @@
 
 use crate::targets::{change_instance_targets, instance_targets, TargetAction};
 use crate::{validate_target_label, SavedDestination, ServerAddress};
+use flate2::bufread::GzDecoder;
 use std::{
     collections::HashSet,
     fmt,
     fs::{self, File},
-    io::Read,
+    io::{self, Read},
     path::Path,
 };
 use uuid::Uuid;
@@ -47,7 +49,6 @@ pub enum ServersDatError {
     Truncated,
     TrailingBytes,
     InvalidDeflate(&'static str),
-    InvalidHuffman(&'static str),
     InvalidNbt(&'static str),
     UnsupportedTag(u8),
     UnexpectedTag {
@@ -103,9 +104,6 @@ impl fmt::Display for ServersDatError {
             }
             Self::InvalidDeflate(reason) => {
                 write!(f, "The selected file is corrupt: {reason}.")
-            }
-            Self::InvalidHuffman(reason) => {
-                write!(f, "The selected file uses an invalid compression code table: {reason}.")
             }
             Self::InvalidNbt(reason) => {
                 write!(f, "The selected file is not a readable Minecraft server list: {reason}.")
@@ -261,7 +259,7 @@ pub fn import_saved_servers(
 
 fn read_saved_servers(source: &Path) -> Result<Vec<ImportedServer>, ServersDatError> {
     let bytes = read_source(source)?;
-    let payload = decompress(&bytes)?;
+    let payload = decompress(bytes)?;
     parse_servers(&payload)
 }
 
@@ -296,7 +294,63 @@ fn read_source(source: &Path) -> Result<Vec<u8>, ServersDatError> {
 
 // --- gzip container -------------------------------------------------------
 
-fn decompress(bytes: &[u8]) -> Result<Vec<u8>, ServersDatError> {
+/// A gzip member header with every optional field absent.
+const PLAIN_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+const TRAILER_BYTES: usize = 8;
+/// What flate2 reports when a member's trailer disagrees with its contents.
+const CHECKSUM_MISMATCH: &str = "corrupt gzip stream does not have a matching checksum";
+
+/// Inflates exactly one gzip member, refusing anything else in the file.
+///
+/// The deflate stream itself is flate2's; Carbon keeps the decisions the
+/// decoder cannot make: which headers are acceptable, how much output is too
+/// much, and that nothing may follow the member.
+fn decompress(mut bytes: Vec<u8>) -> Result<Vec<u8>, ServersDatError> {
+    let header = header_len(&bytes)?;
+    // The header was judged above by rules that are deliberately not flate2's:
+    // the header checksum is unchecked and the name and comment are not capped.
+    // Swap in an equivalent header without optional fields so flate2 sees only
+    // the deflate stream and its trailer.
+    let stream = bytes.len() - header;
+    bytes.copy_within(header.., PLAIN_HEADER.len());
+    bytes.truncate(PLAIN_HEADER.len() + stream);
+    bytes[..PLAIN_HEADER.len()].copy_from_slice(&PLAIN_HEADER);
+
+    // One byte past the bound is read so an oversized stream is told apart
+    // from one that ends exactly at it.
+    let mut decoder = GzDecoder::new(bytes.as_slice());
+    let mut payload = Vec::new();
+    let read = (&mut decoder)
+        .take(MAX_DECOMPRESSED_BYTES as u64 + 1)
+        .read_to_end(&mut payload);
+    if payload.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(ServersDatError::DecompressedTooLarge {
+            limit: MAX_DECOMPRESSED_BYTES,
+        });
+    }
+    let unread = decoder.get_ref().len();
+    read.map_err(|error| member_error(&error, unread))?;
+    // A single-member decoder stops after the trailer and leaves whatever
+    // follows it unread, whether that is a second member or stray bytes.
+    if unread != 0 {
+        return Err(ServersDatError::TrailingBytes);
+    }
+    Ok(payload)
+}
+
+fn member_error(error: &io::Error, unread: usize) -> ServersDatError {
+    if error.to_string() == CHECKSUM_MISMATCH {
+        ServersDatError::BadChecksum
+    } else if unread < TRAILER_BYTES {
+        // The input ran out before the trailer did.
+        ServersDatError::Truncated
+    } else {
+        ServersDatError::InvalidDeflate("the deflate stream cannot be decoded")
+    }
+}
+
+/// Checks the member header and returns its length in bytes.
+fn header_len(bytes: &[u8]) -> Result<usize, ServersDatError> {
     let mut reader = ByteReader::new(bytes);
     let magic = reader.take(2)?;
     if magic[0] != 0x1f || magic[1] != 0x8b {
@@ -325,29 +379,9 @@ fn decompress(bytes: &[u8]) -> Result<Vec<u8>, ServersDatError> {
         reader.skip_c_string()?;
     }
     if flags & 0x02 != 0 {
-        reader.take(2)?; // header CRC; the payload CRC below is the real check
+        reader.take(2)?; // header CRC; the payload CRC in the trailer is the real check
     }
-    let deflate = reader.rest();
-    let (payload, consumed) = inflate(deflate)?;
-    if consumed > deflate.len() {
-        return Err(ServersDatError::Truncated);
-    }
-    let trailer = &deflate[consumed..];
-    if trailer.len() < 8 {
-        return Err(ServersDatError::Truncated);
-    }
-    if trailer.len() > 8 {
-        return Err(ServersDatError::TrailingBytes);
-    }
-    let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    if crc32(&payload) != expected_crc {
-        return Err(ServersDatError::BadChecksum);
-    }
-    let expected_size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    if payload.len() as u32 != expected_size {
-        return Err(ServersDatError::BadChecksum);
-    }
-    Ok(payload)
+    Ok(reader.position())
 }
 
 struct ByteReader<'a> {
@@ -387,393 +421,10 @@ impl<'a> ByteReader<'a> {
         Ok(())
     }
 
-    fn rest(&self) -> &'a [u8] {
-        &self.bytes[self.at..]
+    fn position(&self) -> usize {
+        self.at
     }
 }
-
-// --- bounded DEFLATE ------------------------------------------------------
-
-const LENGTH_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LENGTH_EXTRA: [u8; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-const DISTANCE_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DISTANCE_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-
-struct Bits<'a> {
-    data: &'a [u8],
-    bit: usize,
-}
-
-impl<'a> Bits<'a> {
-    fn bit(&mut self) -> Result<u32, ServersDatError> {
-        let byte = *self
-            .data
-            .get(self.bit >> 3)
-            .ok_or(ServersDatError::Truncated)?;
-        let value = (byte >> (self.bit & 7)) & 1;
-        self.bit += 1;
-        Ok(u32::from(value))
-    }
-
-    /// Little-endian multi-bit value, as DEFLATE stores non-Huffman fields.
-    fn bits(&mut self, count: u8) -> Result<u32, ServersDatError> {
-        let mut value = 0u32;
-        for index in 0..count {
-            value |= self.bit()? << index;
-        }
-        Ok(value)
-    }
-
-    fn align(&mut self) {
-        self.bit = (self.bit + 7) & !7;
-    }
-
-    fn aligned_bytes(&mut self, count: usize) -> Result<&'a [u8], ServersDatError> {
-        let start = self.bit >> 3;
-        let end = start.checked_add(count).ok_or(ServersDatError::Truncated)?;
-        let slice = self
-            .data
-            .get(start..end)
-            .ok_or(ServersDatError::Truncated)?;
-        self.bit = end * 8;
-        Ok(slice)
-    }
-}
-
-struct Huffman {
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-}
-
-impl Huffman {
-    fn new(lengths: &[u8]) -> Result<Self, ServersDatError> {
-        let mut counts = [0u16; 16];
-        for &length in lengths {
-            if length > 15 {
-                return Err(ServersDatError::InvalidHuffman(
-                    "a code is longer than 15 bits",
-                ));
-            }
-            if length > 0 {
-                counts[usize::from(length)] += 1;
-            }
-        }
-        let total: usize = lengths.iter().filter(|length| **length > 0).count();
-        if total == 0 {
-            return Err(ServersDatError::InvalidHuffman("the code table is empty"));
-        }
-        let mut left: i32 = 1;
-        for count in counts.iter().skip(1) {
-            left = (left << 1) - i32::from(*count);
-            if left < 0 {
-                return Err(ServersDatError::InvalidHuffman(
-                    "the code table is over-subscribed",
-                ));
-            }
-        }
-        if left > 0 && total != 1 {
-            return Err(ServersDatError::InvalidHuffman(
-                "the code table is incomplete",
-            ));
-        }
-        let mut offsets = [0u16; 16];
-        for length in 1..15 {
-            offsets[length + 1] = offsets[length] + counts[length];
-        }
-        let mut symbols = vec![0u16; total];
-        for (symbol, &length) in lengths.iter().enumerate() {
-            if length > 0 {
-                let slot = usize::from(offsets[usize::from(length)]);
-                if slot >= symbols.len() {
-                    return Err(ServersDatError::InvalidHuffman(
-                        "the code table is inconsistent",
-                    ));
-                }
-                symbols[slot] = symbol as u16;
-                offsets[usize::from(length)] += 1;
-            }
-        }
-        Ok(Self { counts, symbols })
-    }
-
-    fn decode(&self, bits: &mut Bits<'_>) -> Result<u16, ServersDatError> {
-        let mut code: i32 = 0;
-        let mut first: i32 = 0;
-        let mut index: usize = 0;
-        for length in 1..=15 {
-            code |= bits.bit()? as i32;
-            let count = i32::from(self.counts[length]);
-            if code - first < count {
-                let slot = index + (code - first) as usize;
-                return self
-                    .symbols
-                    .get(slot)
-                    .copied()
-                    .ok_or(ServersDatError::InvalidHuffman(
-                        "the code table is inconsistent",
-                    ));
-            }
-            index += count as usize;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        Err(ServersDatError::InvalidHuffman(
-            "a code is longer than 15 bits",
-        ))
-    }
-}
-
-fn inflate(data: &[u8]) -> Result<(Vec<u8>, usize), ServersDatError> {
-    let mut bits = Bits { data, bit: 0 };
-    let mut out = Vec::new();
-    loop {
-        let final_block = bits.bit()? == 1;
-        match bits.bits(2)? {
-            0 => stored_block(&mut bits, &mut out)?,
-            1 => {
-                let (literals, distances) = fixed_tables()?;
-                compressed_block(&mut bits, &mut out, &literals, distances.as_ref())?;
-            }
-            2 => {
-                let (literals, distances) = dynamic_tables(&mut bits)?;
-                compressed_block(&mut bits, &mut out, &literals, distances.as_ref())?;
-            }
-            _ => {
-                return Err(ServersDatError::InvalidDeflate(
-                    "the reserved block type is used",
-                ));
-            }
-        }
-        if final_block {
-            break;
-        }
-    }
-    let consumed = bits.bit.div_ceil(8);
-    if consumed > data.len() {
-        return Err(ServersDatError::Truncated);
-    }
-    Ok((out, consumed))
-}
-
-fn stored_block(bits: &mut Bits<'_>, out: &mut Vec<u8>) -> Result<(), ServersDatError> {
-    bits.align();
-    let length = bits.bits(16)? as usize;
-    let complement = bits.bits(16)? as usize;
-    if length != (!complement & 0xffff) {
-        return Err(ServersDatError::InvalidDeflate(
-            "a stored block has inconsistent lengths",
-        ));
-    }
-    let chunk = bits.aligned_bytes(length)?;
-    if out.len() + length > MAX_DECOMPRESSED_BYTES {
-        return Err(ServersDatError::DecompressedTooLarge {
-            limit: MAX_DECOMPRESSED_BYTES,
-        });
-    }
-    out.extend_from_slice(chunk);
-    Ok(())
-}
-
-fn fixed_tables() -> Result<(Huffman, Option<Huffman>), ServersDatError> {
-    let mut literals = [0u8; 288];
-    for (symbol, length) in literals.iter_mut().enumerate() {
-        *length = match symbol {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
-        };
-    }
-    let distances = [5u8; 32];
-    Ok((Huffman::new(&literals)?, Some(Huffman::new(&distances)?)))
-}
-
-fn dynamic_tables(bits: &mut Bits<'_>) -> Result<(Huffman, Option<Huffman>), ServersDatError> {
-    let literal_count = bits.bits(5)? as usize + 257;
-    let distance_count = bits.bits(5)? as usize + 1;
-    let code_count = bits.bits(4)? as usize + 4;
-    if literal_count > 286 {
-        return Err(ServersDatError::InvalidDeflate(
-            "a dynamic block declares too many literal codes",
-        ));
-    }
-    if distance_count > 32 {
-        return Err(ServersDatError::InvalidDeflate(
-            "a dynamic block declares too many distance codes",
-        ));
-    }
-    const ORDER: [usize; 19] = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-    let mut code_lengths = [0u8; 19];
-    for &symbol in ORDER.iter().take(code_count) {
-        code_lengths[symbol] = bits.bits(3)? as u8;
-    }
-    let code_table = Huffman::new(&code_lengths)?;
-
-    let mut lengths = vec![0u8; literal_count + distance_count];
-    let mut at = 0usize;
-    while at < lengths.len() {
-        let symbol = code_table.decode(bits)?;
-        match symbol {
-            0..=15 => {
-                lengths[at] = symbol as u8;
-                at += 1;
-            }
-            16 => {
-                let Some(&previous) = at.checked_sub(1).and_then(|index| lengths.get(index)) else {
-                    return Err(ServersDatError::InvalidHuffman(
-                        "a repeat has no previous code length",
-                    ));
-                };
-                let repeat = 3 + bits.bits(2)? as usize;
-                if at + repeat > lengths.len() {
-                    return Err(ServersDatError::InvalidDeflate(
-                        "a code length repeat runs past the table",
-                    ));
-                }
-                for slot in &mut lengths[at..at + repeat] {
-                    *slot = previous;
-                }
-                at += repeat;
-            }
-            17 => {
-                let repeat = 3 + bits.bits(3)? as usize;
-                if at + repeat > lengths.len() {
-                    return Err(ServersDatError::InvalidDeflate(
-                        "a zero repeat runs past the table",
-                    ));
-                }
-                at += repeat;
-            }
-            18 => {
-                let repeat = 11 + bits.bits(7)? as usize;
-                if at + repeat > lengths.len() {
-                    return Err(ServersDatError::InvalidDeflate(
-                        "a long zero repeat runs past the table",
-                    ));
-                }
-                at += repeat;
-            }
-            _ => {
-                return Err(ServersDatError::InvalidHuffman(
-                    "a repeat symbol is above 18",
-                ));
-            }
-        }
-    }
-
-    let literals = Huffman::new(&lengths[..literal_count])?;
-    let distance_lengths = &lengths[literal_count..];
-    let distances = if distance_lengths.iter().all(|length| *length == 0) {
-        None
-    } else {
-        Some(Huffman::new(distance_lengths)?)
-    };
-    Ok((literals, distances))
-}
-
-fn compressed_block(
-    bits: &mut Bits<'_>,
-    out: &mut Vec<u8>,
-    literals: &Huffman,
-    distances: Option<&Huffman>,
-) -> Result<(), ServersDatError> {
-    loop {
-        let symbol = literals.decode(bits)?;
-        match symbol {
-            0..=255 => {
-                if out.len() >= MAX_DECOMPRESSED_BYTES {
-                    return Err(ServersDatError::DecompressedTooLarge {
-                        limit: MAX_DECOMPRESSED_BYTES,
-                    });
-                }
-                out.push(symbol as u8);
-            }
-            256 => return Ok(()),
-            257..=285 => {
-                let index = usize::from(symbol - 257);
-                let length =
-                    usize::from(LENGTH_BASE[index]) + bits.bits(LENGTH_EXTRA[index])? as usize;
-                let Some(distances) = distances else {
-                    return Err(ServersDatError::InvalidDeflate(
-                        "a match uses a missing distance code",
-                    ));
-                };
-                let distance_symbol = distances.decode(bits)? as usize;
-                if distance_symbol >= DISTANCE_BASE.len() {
-                    return Err(ServersDatError::InvalidDeflate(
-                        "a match uses an invalid distance code",
-                    ));
-                }
-                let distance = usize::from(DISTANCE_BASE[distance_symbol])
-                    + bits.bits(DISTANCE_EXTRA[distance_symbol])? as usize;
-                if distance > out.len() {
-                    return Err(ServersDatError::InvalidDeflate(
-                        "a match points before the start of the output",
-                    ));
-                }
-                if out.len() + length > MAX_DECOMPRESSED_BYTES {
-                    return Err(ServersDatError::DecompressedTooLarge {
-                        limit: MAX_DECOMPRESSED_BYTES,
-                    });
-                }
-                let start = out.len() - distance;
-                for offset in 0..length {
-                    let byte = out[start + offset];
-                    out.push(byte);
-                }
-            }
-            _ => {
-                return Err(ServersDatError::InvalidDeflate(
-                    "a literal code is above 285",
-                ));
-            }
-        }
-    }
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in bytes {
-        crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
-
-const CRC_TABLE: [u32; 256] = build_crc_table();
-
-const fn build_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut index = 0;
-    while index < 256 {
-        let mut value = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            value = if value & 1 == 1 {
-                0xedb8_8320 ^ (value >> 1)
-            } else {
-                value >> 1
-            };
-            bit += 1;
-        }
-        table[index] = value;
-        index += 1;
-    }
-    table
-}
-
 // --- NBT ------------------------------------------------------------------
 
 const TAG_BYTE: u8 = 1;
@@ -1104,6 +755,7 @@ mod tests {
     use super::*;
     use crate::targets::{TargetAction, TargetKey};
     use crate::{change, set_server_address, ProfileAction, VanillaVersion};
+    use std::io::Write;
     use std::path::{Path, PathBuf};
 
     fn create(root: &Path, name: &str) -> Uuid {
@@ -1161,7 +813,7 @@ mod tests {
         }
     }
 
-    // --- synthetic fixtures: no committed binaries, no new dependencies ---
+    // --- synthetic fixtures: no committed binaries ---
 
     #[derive(Default)]
     struct NbtWriter {
@@ -1241,6 +893,12 @@ mod tests {
         writer.bytes
     }
 
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum()
+    }
+
     fn deflate_stored(payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         if payload.is_empty() {
@@ -1258,6 +916,8 @@ mod tests {
         out
     }
 
+    /// A member whose payload is stored rather than compressed, so every
+    /// byte of the container is under the test's control.
     fn gzip_wrap(deflate: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
         out.extend_from_slice(deflate);
@@ -1270,103 +930,17 @@ mod tests {
         gzip_wrap(&deflate_stored(payload), payload)
     }
 
-    #[derive(Default)]
-    struct BitWriter {
-        bytes: Vec<u8>,
-        bit: usize,
+    /// What a compressor really writes: deflate blocks with Huffman codes.
+    fn compressed_dat(payload: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
     }
 
-    impl BitWriter {
-        fn bit(&mut self, set: bool) {
-            if self.bit.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            if set {
-                let last = self.bytes.len() - 1;
-                self.bytes[last] |= 1 << (self.bit % 8);
-            }
-            self.bit += 1;
-        }
-        /// Data fields are little-endian bit sequences.
-        fn bits(&mut self, value: u32, count: u8) {
-            for index in 0..count {
-                self.bit((value >> index) & 1 == 1);
-            }
-        }
-        /// Huffman codes are stored most-significant bit first.
-        fn code(&mut self, value: u32, count: u8) {
-            for index in (0..count).rev() {
-                self.bit((value >> index) & 1 == 1);
-            }
-        }
+    /// A valid list holding one server, for reuse across container tests.
+    fn one_server_nbt() -> Vec<u8> {
+        servers_nbt(&[("Alpha", "alpha.example.net")])
     }
-
-    fn crc32_repeat(byte: u8, count: usize) -> u32 {
-        let mut crc = 0xffff_ffffu32;
-        for _ in 0..count {
-            crc = CRC_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
-        }
-        !crc
-    }
-
-    /// A real compressed bomb: one literal then repeated 258-byte back
-    /// references, so the source stays small while the output exceeds the cap.
-    fn gzip_bomb(minimum: usize) -> Vec<u8> {
-        let mut writer = BitWriter::default();
-        writer.bits(1, 1); // final block
-        writer.bits(1, 2); // fixed Huffman
-        writer.code(0x30 + u32::from(b'A'), 8);
-        let mut produced = 1usize;
-        while produced <= minimum {
-            writer.code(0xc5, 8); // length 258 (no extra bits)
-            writer.code(0, 5); // distance 1 (no extra bits)
-            produced += 258;
-        }
-        writer.code(0, 7); // end of block
-        let deflate = writer.bytes;
-        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
-        out.extend_from_slice(&deflate);
-        out.extend_from_slice(&crc32_repeat(b'A', produced).to_le_bytes());
-        out.extend_from_slice(&(produced as u32).to_le_bytes());
-        out
-    }
-
-    /// A dynamic-Huffman block with exactly two one-bit literal codes: `a` and
-    /// end-of-block, plus an empty distance table.
-    fn dynamic_dat() -> Vec<u8> {
-        let mut writer = BitWriter::default();
-        writer.bits(1, 1); // final block
-        writer.bits(2, 2); // dynamic Huffman
-        writer.bits(0, 5); // HLIT = 257 - 257
-        writer.bits(0, 5); // HDIST = 1 - 1
-        writer.bits(18 - 4, 4);
-        const ORDER: [usize; 19] = [
-            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-        ];
-        for &symbol in ORDER.iter().take(18) {
-            let length = match symbol {
-                18 => 1,
-                0 => 2,
-                1 => 2,
-                _ => 0,
-            };
-            writer.bits(length, 3);
-        }
-        // Code-length codes: symbol 18 -> 0, symbol 0 -> 10, symbol 1 -> 11.
-        writer.code(0, 1);
-        writer.bits(97 - 11, 7); // 97 zeros
-        writer.code(0b11, 2); // length 1 at index 97 ('a')
-        writer.code(0, 1);
-        writer.bits(127, 7); // 138 zeros
-        writer.code(0, 1);
-        writer.bits(9, 7); // 20 more zeros, 158 in total
-        writer.code(0b11, 2); // length 1 at index 256 (end of block)
-        writer.code(0b10, 2); // the single distance code has length 0
-        writer.code(0, 1); // 'a'
-        writer.code(1, 1); // end of block
-        gzip_wrap(&writer.bytes, b"a")
-    }
-
     // --- import behaviour --------------------------------------------------
 
     #[test]
@@ -1502,7 +1076,8 @@ mod tests {
     #[test]
     fn gzip_bomb_is_rejected_without_allocating_it() {
         let fixture = fixture();
-        let bytes = gzip_bomb(MAX_DECOMPRESSED_BYTES + 1);
+        // Highly compressible, as a real bomb is, so the source stays small.
+        let bytes = compressed_dat(&vec![b'A'; MAX_DECOMPRESSED_BYTES + 1]);
         assert!(
             bytes.len() < 1024 * 1024,
             "the bomb fixture should be far smaller than its output"
@@ -1519,38 +1094,170 @@ mod tests {
     }
 
     #[test]
-    fn malformed_files_are_refused() {
-        let fixture = fixture();
-        let good = fixture_dat(&servers_nbt(&[("Alpha", "alpha.example.net")]));
-        let directory = fixture._temp.path();
+    fn output_exactly_at_the_byte_limit_is_not_oversized() {
+        // Padding inside the decompressed document reaches the NBT reader,
+        // which proves the whole payload survived the output budget.
+        let mut payload = servers_nbt(&[("Alpha", "alpha.example.net")]);
+        payload.resize(MAX_DECOMPRESSED_BYTES, 0);
+        let directory = tempfile::tempdir().unwrap();
+        let source = write_source(directory.path(), &compressed_dat(&payload));
+        let error = read_saved_servers(&source).unwrap_err();
+        assert_eq!(error, ServersDatError::TrailingBytes);
+    }
 
-        let mut truncated_gzip = good.clone();
-        truncated_gzip.truncate(good.len() - 3);
-        let mut truncated_stream = good.clone();
-        truncated_stream.truncate(good.len() / 2);
-        let mut trailing = good.clone();
-        trailing.push(0);
+    // --- gzip container -----------------------------------------------------
+
+    fn refuse(bytes: &[u8]) -> ServersDatError {
+        let directory = tempfile::tempdir().unwrap();
+        let source = write_source(directory.path(), bytes);
+        read_saved_servers(&source).expect_err("a malformed file should be refused")
+    }
+
+    #[test]
+    fn a_single_member_with_compressed_blocks_is_imported() {
+        let fixture = fixture();
+        let payload = servers_nbt(&[("Alpha", "alpha.example.net"), ("Beta", "beta.example.net")]);
+        let source = write_source(fixture._temp.path(), &compressed_dat(&payload));
+
+        let summary = import_saved_servers(&fixture.root, fixture.instance, &source).unwrap();
+        assert_eq!(summary.imported, 2);
+        let snapshot = instance_targets(&fixture.root, fixture.instance).unwrap();
+        assert_eq!(snapshot.destinations[1].name, "Beta");
+    }
+
+    #[test]
+    fn optional_header_fields_are_skipped_like_before() {
+        let mut bytes = vec![
+            0x1f,
+            0x8b,
+            8,
+            0x04 | 0x08 | 0x10 | 0x02,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0xff,
+        ];
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(b"abc");
+        bytes.extend_from_slice(b"servers.dat\0");
+        // Longer than flate2 allows; the length has never been Carbon's concern.
+        bytes.extend_from_slice(&vec![b'x'; 70_000]);
+        bytes.push(0);
+        bytes.extend_from_slice(&[0xde, 0xad]); // header checksum, wrong on purpose
+        let payload = one_server_nbt();
+        bytes.extend_from_slice(&deflate_stored(&payload));
+        bytes.extend_from_slice(&crc32(&payload).to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        assert_eq!(decompress(bytes.clone()).unwrap(), payload);
+    }
+
+    #[test]
+    fn anything_after_the_single_member_is_refused() {
+        let good = compressed_dat(&one_server_nbt());
+        let mut second_member = good.clone();
+        second_member.extend_from_slice(&good);
+        let mut garbage = good.clone();
+        garbage.extend_from_slice(b"not a server list");
+        let mut padding = good.clone();
+        padding.extend_from_slice(&[0; 512]);
+        for bytes in [second_member, garbage, padding] {
+            assert_eq!(refuse(&bytes), ServersDatError::TrailingBytes);
+        }
+    }
+
+    #[test]
+    fn every_truncation_is_refused_as_truncated() {
+        for bytes in [
+            fixture_dat(&one_server_nbt()),
+            compressed_dat(&one_server_nbt()),
+        ] {
+            for cut in 0..bytes.len() {
+                assert_eq!(
+                    refuse(&bytes[..cut]),
+                    ServersDatError::Truncated,
+                    "cut to {cut} of {} bytes",
+                    bytes.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_members_are_refused_with_their_reason() {
+        let good = fixture_dat(&one_server_nbt());
+        let mut cases: Vec<(&str, Vec<u8>, ServersDatError)> = Vec::new();
+
         let mut bad_crc = good.clone();
-        let crc_position = good.len() - 8;
-        bad_crc[crc_position] ^= 0xff;
+        let crc = good.len() - 8;
+        bad_crc[crc] ^= 0xff;
+        cases.push(("checksum", bad_crc, ServersDatError::BadChecksum));
+
+        let mut bad_size = good.clone();
+        bad_size[good.len() - 1] ^= 0x01;
+        cases.push((
+            "size in the trailer",
+            bad_size,
+            ServersDatError::BadChecksum,
+        ));
+
+        let mut bad_stored_length = good.clone();
+        bad_stored_length[13] ^= 0xff; // the complement of the stored length
+        cases.push((
+            "stored block length",
+            bad_stored_length,
+            ServersDatError::InvalidDeflate("the deflate stream cannot be decoded"),
+        ));
+
+        let mut reserved_block = good.clone();
+        reserved_block[10] = 0x07; // final block of the reserved type
+        cases.push((
+            "reserved block type",
+            reserved_block,
+            ServersDatError::InvalidDeflate("the deflate stream cannot be decoded"),
+        ));
+
+        let mut bad_method = good.clone();
+        bad_method[2] = 9;
+        cases.push((
+            "compression method",
+            bad_method,
+            ServersDatError::UnsupportedGzip("the compression method is not deflate"),
+        ));
+
+        let mut reserved_flag = good.clone();
+        reserved_flag[3] = 0x20;
+        cases.push((
+            "reserved header flag",
+            reserved_flag,
+            ServersDatError::UnsupportedGzip("reserved header flags are set"),
+        ));
+
+        cases.push((
+            "a zip file",
+            b"PK\x03\x04not-a-server-list".to_vec(),
+            ServersDatError::NotGzip,
+        ));
+        cases.push((
+            "an uncompressed list",
+            one_server_nbt(),
+            ServersDatError::NotGzip,
+        ));
+
+        for (label, bytes, expected) in cases {
+            assert_eq!(refuse(&bytes), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn malformed_documents_are_refused() {
+        let fixture = fixture();
+        let directory = fixture._temp.path();
 
         type Case<'a> = (&'a str, Vec<u8>, fn(&ServersDatError) -> bool);
         let cases: Vec<Case> = vec![
-            ("truncated trailer", truncated_gzip, |error| {
-                matches!(error, ServersDatError::Truncated)
-            }),
-            ("truncated stream", truncated_stream, |error| {
-                matches!(
-                    error,
-                    ServersDatError::Truncated | ServersDatError::BadChecksum
-                )
-            }),
-            ("trailing gzip bytes", trailing, |error| {
-                matches!(error, ServersDatError::TrailingBytes)
-            }),
-            ("checksum", bad_crc, |error| {
-                matches!(error, ServersDatError::BadChecksum)
-            }),
             (
                 "wrong list element type",
                 fixture_dat(&servers_nbt_with(
@@ -1639,23 +1346,6 @@ mod tests {
         fs::write(&path, vec![0u8; MAX_SOURCE_BYTES as usize + 1]).unwrap();
         let error = read_saved_servers(&path).unwrap_err();
         assert!(matches!(error, ServersDatError::SourceTooLarge { .. }));
-    }
-
-    #[test]
-    fn dynamic_huffman_block_is_read() {
-        // The block inflates to the literal `a`, so seeing that byte as the
-        // root tag proves the dynamic Huffman tables were decoded correctly.
-        let directory = tempfile::tempdir().unwrap();
-        let source = write_source(directory.path(), &dynamic_dat());
-        let error = read_saved_servers(&source).unwrap_err();
-        assert!(matches!(
-            &error,
-            ServersDatError::UnexpectedTag {
-                expected: TAG_COMPOUND,
-                found: b'a',
-                ..
-            }
-        ));
     }
 
     #[test]
