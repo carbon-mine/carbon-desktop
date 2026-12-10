@@ -1,0 +1,1406 @@
+case,path,source_frame,mf_pts_100ns,mean_abs_error,correlation,passed
+original-intel,MF CPU luma,0,333333,0.0,1.0,1
+original-intel,MF CPU luma,1,500000,0.0,1.0,1
+original-intel,MF CPU luma,2,666666,0.0,1.0,1
+original-intel,MF CPU luma,3,833332,0.0,1.0,1
+original-intel,MF CPU luma,4,999999,0.0,1.0,1
+original-intel,MF CPU luma,5,1166666,0.0,1.0,1
+original-intel,MF CPU luma,6,1333333,0.0,1.0,1
+original-intel,MF CPU luma,7,1499999,0.0,1.0,1
+original-intel,MF CPU luma,8,1666666,0.0,1.0,1
+original-intel,MF CPU luma,9,1833333,0.0,1.0,1
+original-intel,MF CPU luma,10,1999999,0.0,1.0,1
+original-intel,MF CPU luma,11,2166666,0.0,1.0,1
+original-intel,MF CPU luma,12,2333333,0.0,1.0,1
+original-intel,MF CPU luma,13,2499999,0.0,1.0,1
+original-intel,MF CPU luma,14,2666666,0.0,1.0,1
+original-intel,MF CPU luma,15,2833332,0.0,1.0,1
+original-intel,MF CPU luma,16,2999999,0.0,1.0,1
+original-intel,MF CPU luma,17,3166666,0.0,1.0,1
+original-intel,MF CPU luma,18,3333332,0.0,1.0,1
+original-intel,MF CPU luma,19,3500000,0.0,1.0,1
+original-intel,MF CPU luma,20,3666666,0.0,1.0,1
+original-intel,MF CPU luma,21,3833332,0.0,1.0,1
+original-intel,MF CPU luma,22,3999999,0.0,1.0,1
+original-intel,MF CPU luma,23,4166666,0.0,1.0,1
+original-intel,MF CPU luma,24,4333333,0.0,1.0,1
+original-intel,MF CPU luma,25,4499999,0.0,1.0,1
+original-intel,MF CPU luma,26,4666666,0.0,1.0,1
+original-intel,MF CPU luma,27,4833333,0.0,1.0,1
+original-intel,MF CPU luma,28,4999999,0.0,1.0,1
+original-intel,MF CPU luma,29,5166666,0.0,1.0,1
+original-intel,MF CPU luma,30,5333333,0.0,1.0,1
+original-intel,MF CPU luma,31,5499999,0.0,1.0,1
+original-intel,MF CPU luma,32,5666666,0.0,1.0,1
+original-intel,MF CPU luma,33,5833333,0.0,1.0,1
+original-intel,MF CPU luma,34,5999999,0.0,1.0,1
+original-intel,MF CPU luma,35,6166666,0.0,1.0,1
+original-intel,MF CPU luma,36,6333333,0.0,1.0,1
+original-intel,MF CPU luma,37,6499999,0.0,1.0,1
+original-intel,MF CPU luma,38,6666666,0.0,1.0,1
+original-intel,MF CPU luma,39,6833333,0.0,1.0,1
+original-intel,MF CPU luma,40,6999999,0.0,1.0,1
+original-intel,MF CPU luma,41,7166666,0.0,1.0,1
+original-intel,MF CPU luma,42,7333333,0.0,1.0,1
+original-intel,MF CPU luma,43,7499999,0.0,1.0,1
+original-intel,MF CPU luma,44,7666666,0.0,1.0,1
+original-intel,MF CPU luma,45,7833333,0.0,1.0,1
+original-intel,MF CPU luma,46,7999999,0.0,1.0,1
+original-intel,MF CPU luma,47,8166666,0.0,1.0,1
+original-intel,MF CPU luma,48,8333333,0.0,1.0,1
+original-intel,MF CPU luma,49,8499999,0.0,1.0,1
+original-intel,MF CPU luma,50,8666666,0.0,1.0,1
+original-intel,MF CPU luma,51,8833333,0.0,1.0,1
+original-intel,MF CPU luma,52,8999999,0.0,1.0,1
+original-intel,MF CPU luma,53,9166666,0.0,1.0,1
+original-intel,MF CPU luma,54,9333333,0.0,1.0,1
+original-intel,MF CPU luma,55,9499999,0.0,1.0,1
+original-intel,MF CPU luma,56,9666666,0.0,1.0,1
+original-intel,MF CPU luma,57,9833333,0.0,1.0,1
+original-intel,MF CPU luma,58,9999999,0.0,1.0,1
+original-intel,MF CPU luma,59,10166666,0.0,1.0,1
+original-intel,MF CPU luma,60,10333333,0.0,1.0,1
+original-intel,MF CPU luma,61,10499999,0.0,1.0,1
+original-intel,MF CPU luma,62,10666666,0.0,1.0,1
+original-intel,MF CPU luma,63,10833333,0.0,1.0,1
+original-intel,MF CPU luma,64,10999999,0.0,1.0,1
+original-intel,MF CPU luma,65,11166666,0.0,1.0,1
+original-intel,MF CPU luma,66,11333333,0.0,1.0,1
+original-intel,MF CPU luma,67,11499999,0.0,1.0,1
+original-intel,MF CPU luma,68,11666666,0.0,1.0,1
+original-intel,MF CPU luma,69,11833333,0.0,1.0,1
+original-intel,MF CPU luma,70,12000000,0.0,1.0,1
+original-intel,MF CPU luma,71,12166666,0.0,1.0,1
+original-intel,MF CPU luma,72,12333332,0.0,1.0,1
+original-intel,MF CPU luma,73,12499999,0.0,1.0,1
+original-intel,MF CPU luma,74,12666666,0.0,1.0,1
+original-intel,MF CPU luma,75,12833333,0.0,1.0,1
+original-intel,MF CPU luma,76,12999999,0.0,1.0,1
+original-intel,MF CPU luma,77,13166666,0.0,1.0,1
+original-intel,MF CPU luma,78,13333333,0.0,1.0,1
+original-intel,MF CPU luma,79,13499999,0.0,1.0,1
+original-intel,MF CPU luma,80,13666666,0.0,1.0,1
+original-intel,MF CPU luma,81,13833333,0.0,1.0,1
+original-intel,MF CPU luma,82,14000000,0.0,1.0,1
+original-intel,MF CPU luma,83,14166666,0.0,1.0,1
+original-intel,MF CPU luma,84,14333332,0.0,1.0,1
+original-intel,MF CPU luma,85,14499999,0.0,1.0,1
+original-intel,MF CPU luma,86,14666666,0.0,1.0,1
+original-intel,MF CPU luma,87,14833333,0.0,1.0,1
+original-intel,MF CPU luma,88,14999999,0.0,1.0,1
+original-intel,MF CPU luma,89,15166666,0.0,1.0,1
+original-intel,MF CPU luma,90,15333333,0.0,1.0,1
+original-intel,MF CPU luma,91,15499999,0.0,1.0,1
+original-intel,MF CPU luma,92,15666666,0.0,1.0,1
+original-intel,MF CPU luma,93,15833333,0.0,1.0,1
+original-intel,MF CPU luma,94,16000000,0.0,1.0,1
+original-intel,MF CPU luma,95,16166666,0.0,1.0,1
+original-intel,MF CPU luma,96,16333332,0.0,1.0,1
+original-intel,MF CPU luma,97,16499999,0.0,1.0,1
+original-intel,MF CPU luma,98,16666666,0.0,1.0,1
+original-intel,MF CPU luma,99,16833333,0.0,1.0,1
+original-intel,MF CPU luma,100,16999999,0.0,1.0,1
+original-intel,MF CPU luma,101,17166666,0.0,1.0,1
+original-intel,MF CPU luma,102,17333333,0.0,1.0,1
+original-intel,MF CPU luma,103,17499999,0.0,1.0,1
+original-intel,MF CPU luma,104,17666666,0.0,1.0,1
+original-intel,MF CPU luma,105,17833333,0.0,1.0,1
+original-intel,MF CPU luma,106,18000000,0.0,1.0,1
+original-intel,MF CPU luma,107,18166666,0.0,1.0,1
+original-intel,MF CPU luma,108,18333332,0.0,1.0,1
+original-intel,MF CPU luma,109,18499999,0.0,1.0,1
+original-intel,MF CPU luma,110,18666666,0.0,1.0,1
+original-intel,MF CPU luma,111,18833333,0.0,1.0,1
+original-intel,MF CPU luma,112,18999999,0.0,1.0,1
+original-intel,MF CPU luma,113,19166666,0.0,1.0,1
+original-intel,MF CPU luma,114,19333333,0.0,1.0,1
+original-intel,MF CPU luma,115,19499999,0.0,1.0,1
+original-intel,MF CPU luma,116,19666666,0.0,1.0,1
+original-intel,MF CPU luma,117,19833333,0.0,1.0,1
+original-intel,MF CPU luma,118,20000000,0.0,1.0,1
+original-intel,MF CPU luma,119,20166666,0.0,1.0,1
+original-intel,MF CPU luma,120,20333332,0.0,1.0,1
+original-intel,MF CPU luma,121,20499999,0.0,1.0,1
+original-intel,MF CPU luma,122,20666666,0.0,1.0,1
+original-intel,MF CPU luma,123,20833333,0.0,1.0,1
+original-intel,MF CPU luma,124,20999999,0.0,1.0,1
+original-intel,MF CPU luma,125,21166666,0.0,1.0,1
+original-intel,MF CPU luma,126,21333333,0.0,1.0,1
+original-intel,MF CPU luma,127,21499999,0.0,1.0,1
+original-intel,MF CPU luma,128,21666666,0.0,1.0,1
+original-intel,MF CPU luma,129,21833333,0.0,1.0,1
+original-intel,MF CPU luma,130,21999999,0.0,1.0,1
+original-intel,MF CPU luma,131,22166666,0.0,1.0,1
+original-intel,MF CPU luma,132,22333333,0.0,1.0,1
+original-intel,MF CPU luma,133,22499999,0.0,1.0,1
+original-intel,MF CPU luma,134,22666666,0.0,1.0,1
+original-intel,MF CPU luma,135,22833333,0.0,1.0,1
+original-intel,MF CPU luma,136,22999999,0.0,1.0,1
+original-intel,MF CPU luma,137,23166666,0.0,1.0,1
+original-intel,MF CPU luma,138,23333333,0.0,1.0,1
+original-intel,MF CPU luma,139,23500000,0.0,1.0,1
+original-intel,MF CPU luma,140,23666666,0.0,1.0,1
+original-intel,MF CPU luma,141,23833332,0.0,1.0,1
+original-intel,MF CPU luma,142,23999999,0.0,1.0,1
+original-intel,MF CPU luma,143,24166666,0.0,1.0,1
+original-intel,MF CPU luma,144,24333333,0.0,1.0,1
+original-intel,MF CPU luma,145,24499999,0.0,1.0,1
+original-intel,MF CPU luma,146,24666666,0.0,1.0,1
+original-intel,MF CPU luma,147,24833333,0.0,1.0,1
+original-intel,MF CPU luma,148,24999999,0.0,1.0,1
+original-intel,MF CPU luma,149,25166666,0.0,1.0,1
+original-intel,MF CPU luma,150,25333333,0.0,1.0,1
+original-intel,MF CPU luma,151,25500000,0.0,1.0,1
+original-intel,MF CPU luma,152,25666666,0.0,1.0,1
+original-intel,MF CPU luma,153,25833332,0.0,1.0,1
+original-intel,MF CPU luma,154,25999999,0.0,1.0,1
+original-intel,MF CPU luma,155,26166666,0.0,1.0,1
+original-intel,MF CPU luma,156,26333333,0.0,1.0,1
+original-intel,MF CPU luma,157,26499999,0.0,1.0,1
+original-intel,MF CPU luma,158,26666666,0.0,1.0,1
+original-intel,MF CPU luma,159,26833333,0.0,1.0,1
+original-intel,MF CPU luma,160,26999999,0.0,1.0,1
+original-intel,MF CPU luma,161,27166666,0.0,1.0,1
+original-intel,MF CPU luma,162,27333333,0.0,1.0,1
+original-intel,MF CPU luma,163,27500000,0.0,1.0,1
+original-intel,MF CPU luma,164,27666666,0.0,1.0,1
+original-intel,MF CPU luma,165,27833332,0.0,1.0,1
+original-intel,MF CPU luma,166,27999999,0.0,1.0,1
+original-intel,MF CPU luma,167,28166666,0.0,1.0,1
+original-intel,MF CPU luma,168,28333333,0.0,1.0,1
+original-intel,MF CPU luma,169,28499999,0.0,1.0,1
+original-intel,MF CPU luma,170,28666666,0.0,1.0,1
+original-intel,MF CPU luma,171,28833333,0.0,1.0,1
+original-intel,MF CPU luma,172,28999999,0.0,1.0,1
+original-intel,MF CPU luma,173,29166666,0.0,1.0,1
+original-intel,MF CPU luma,174,29333333,0.0,1.0,1
+original-intel,MF CPU luma,175,29500000,0.0,1.0,1
+original-intel,MF CPU luma,176,29666666,0.0,1.0,1
+original-intel,MF CPU luma,177,29833332,0.0,1.0,1
+original-intel,MF CPU luma,178,29999999,0.0,1.0,1
+original-intel,MF CPU luma,179,30166666,0.0,1.0,1
+original-intel,MF CPU luma,180,30333333,0.0,1.0,1
+original-intel,MF CPU luma,181,30499999,0.0,1.0,1
+original-intel,MF CPU luma,182,30666666,0.0,1.0,1
+original-intel,MF CPU luma,183,30833333,0.0,1.0,1
+original-intel,MF CPU luma,184,30999999,0.0,1.0,1
+original-intel,cold,0,333333,92.927,-0.216685,0
+original-intel,cold,1,500000,92.9041,-0.216251,0
+original-intel,cold,2,666666,92.9106,-0.216412,0
+original-intel,cold,3,833332,92.8935,-0.216432,0
+original-intel,cold,4,999999,92.9286,-0.21698,0
+original-intel,cold,5,1166666,92.8925,-0.216938,0
+original-intel,cold,6,1333333,92.9191,-0.21683,0
+original-intel,cold,7,1499999,92.9191,-0.216666,0
+original-intel,cold,8,1666666,92.9203,-0.216842,0
+original-intel,cold,9,1833333,92.8812,-0.217644,0
+original-intel,cold,10,1999999,92.892,-0.21758,0
+original-intel,cold,11,2166666,92.8877,-0.217342,0
+original-intel,cold,12,2333333,92.9079,-0.216797,0
+original-intel,cold,13,2499999,92.8982,-0.216948,0
+original-intel,cold,14,2666666,92.8878,-0.217447,0
+original-intel,cold,15,2833332,92.8942,-0.216671,0
+original-intel,cold,16,2999999,92.888,-0.216675,0
+original-intel,cold,17,3166666,92.8687,-0.217112,0
+original-intel,cold,18,3333332,92.8837,-0.216346,0
+original-intel,cold,19,3500000,92.8822,-0.216264,0
+original-intel,cold,20,3666666,92.8812,-0.216263,0
+original-intel,cold,21,3833332,92.8696,-0.215679,0
+original-intel,cold,22,3999999,92.8849,-0.216324,0
+original-intel,cold,23,4166666,92.8441,-0.215359,0
+original-intel,cold,24,4333333,92.8726,-0.215522,0
+original-intel,cold,25,4499999,92.8324,-0.216145,0
+original-intel,cold,26,4666666,92.8582,-0.216056,0
+original-intel,cold,27,4833333,92.8488,-0.216146,0
+original-intel,cold,28,4999999,92.8347,-0.215899,0
+original-intel,cold,29,5166666,92.7977,-0.21602,0
+original-intel,cold,30,5333333,92.813,-0.215776,0
+original-intel,cold,31,5499999,92.8025,-0.216063,0
+original-intel,cold,32,5666666,92.7815,-0.216017,0
+original-intel,cold,33,5833333,92.7729,-0.215635,0
+original-intel,cold,34,5999999,92.7632,-0.215769,0
+original-intel,cold,35,6166666,92.7552,-0.215566,0
+original-intel,cold,36,6333333,92.7429,-0.215761,0
+original-intel,cold,37,6499999,92.7261,-0.215448,0
+original-intel,cold,38,6666666,92.712,-0.215304,0
+original-intel,cold,39,6833333,92.6992,-0.215318,0
+original-intel,cold,40,6999999,92.6794,-0.215322,0
+original-intel,cold,41,7166666,92.6678,-0.214758,0
+original-intel,cold,42,7333333,92.6576,-0.214479,0
+original-intel,cold,43,7499999,92.641,-0.214352,0
+original-intel,cold,44,7666666,92.6209,-0.21403,0
+original-intel,cold,45,7833333,92.6007,-0.213768,0
+original-intel,cold,46,7999999,92.5957,-0.213367,0
+original-intel,cold,47,8166666,92.5757,-0.213205,0
+original-intel,cold,48,8333333,92.5594,-0.213053,0
+original-intel,cold,49,8499999,92.5345,-0.212613,0
+original-intel,cold,50,8666666,92.5057,-0.211569,0
+original-intel,cold,51,8833333,92.4928,-0.211577,0
+original-intel,cold,52,8999999,92.4765,-0.210758,0
+original-intel,cold,53,9166666,92.4679,-0.209953,0
+original-intel,cold,54,9333333,92.3786,-0.211158,0
+original-intel,cold,55,9499999,92.3982,-0.2105,0
+original-intel,cold,56,9666666,92.3837,-0.211333,0
+original-intel,cold,57,9833333,92.4278,-0.210387,0
+original-intel,cold,58,9999999,92.4133,-0.209508,0
+original-intel,cold,59,10166666,92.3237,-0.2101,0
+original-intel,cold,60,10333333,92.3228,-0.209702,0
+original-intel,cold,61,10499999,92.3136,-0.209659,0
+original-intel,cold,62,10666666,92.3614,-0.209141,0
+original-intel,cold,63,10833333,92.3055,-0.210718,0
+original-intel,cold,64,10999999,92.2977,-0.209865,0
+original-intel,cold,65,11166666,92.2992,-0.210406,0
+original-intel,cold,66,11333333,92.3364,-0.20877,0
+original-intel,cold,67,11499999,92.324,-0.208651,0
+original-intel,cold,68,11666666,92.2972,-0.207065,0
+original-intel,cold,69,11833333,92.2787,-0.206151,0
+original-intel,cold,70,12000000,92.1914,-0.207793,0
+original-intel,cold,71,12166666,92.1992,-0.207409,0
+original-intel,cold,72,12333332,92.1897,-0.207859,0
+original-intel,cold,73,12499999,92.2249,-0.206602,0
+original-intel,cold,74,12666666,92.1634,-0.206968,0
+original-intel,cold,75,12833333,92.1489,-0.20598,0
+original-intel,cold,76,12999999,92.1319,-0.20588,0
+original-intel,cold,77,13166666,92.1959,-0.204923,0
+original-intel,cold,78,13333333,92.1289,-0.204973,0
+original-intel,cold,79,13499999,92.117,-0.205342,0
+original-intel,cold,80,13666666,92.1173,-0.205201,0
+original-intel,cold,81,13833333,92.1555,-0.204472,0
+original-intel,cold,82,14000000,92.0936,-0.205868,0
+original-intel,cold,83,14166666,92.0857,-0.204784,0
+original-intel,cold,84,14333332,92.0862,-0.205138,0
+original-intel,cold,85,14499999,92.1354,-0.203629,0
+original-intel,cold,86,14666666,92.067,-0.204765,0
+original-intel,cold,87,14833333,92.039,-0.204532,0
+original-intel,cold,88,14999999,92.0347,-0.20517,0
+original-intel,cold,89,15166666,92.0774,-0.204228,0
+original-intel,cold,90,15333333,92.0134,-0.204312,0
+original-intel,cold,91,15499999,91.9947,-0.204632,0
+original-intel,cold,92,15666666,91.981,-0.204008,0
+original-intel,cold,93,15833333,92.0315,-0.203447,0
+original-intel,cold,94,16000000,91.9718,-0.205053,0
+original-intel,cold,95,16166666,91.9622,-0.204622,0
+original-intel,cold,96,16333332,91.9499,-0.205693,0
+original-intel,cold,97,16499999,91.988,-0.204268,0
+original-intel,cold,98,16666666,91.9168,-0.204843,0
+original-intel,cold,99,16833333,91.9064,-0.203772,0
+original-intel,cold,100,16999999,91.9036,-0.20422,0
+original-intel,cold,101,17166666,91.9585,-0.20302,0
+original-intel,cold,102,17333333,91.8963,-0.20399,0
+original-intel,cold,103,17499999,91.8969,-0.20412,0
+original-intel,cold,104,17666666,91.8778,-0.203845,0
+original-intel,cold,105,17833333,91.9225,-0.203015,0
+original-intel,cold,106,18000000,91.8473,-0.203061,0
+original-intel,cold,107,18166666,91.8333,-0.203048,0
+original-intel,cold,108,18333332,91.8315,-0.202113,0
+original-intel,cold,109,18499999,91.8734,-0.200854,0
+original-intel,cold,110,18666666,91.799,-0.202707,0
+original-intel,cold,111,18833333,91.8016,-0.202262,0
+original-intel,cold,112,18999999,91.7985,-0.202538,0
+original-intel,cold,113,19166666,91.8287,-0.201118,0
+original-intel,cold,114,19333333,91.7496,-0.20186,0
+original-intel,cold,115,19499999,91.7291,-0.200483,0
+original-intel,cold,116,19666666,91.7131,-0.200103,0
+original-intel,cold,117,19833333,91.7474,-0.198485,0
+original-intel,cold,118,20000000,91.6706,-0.200115,0
+original-intel,cold,119,20166666,91.6765,-0.200365,0
+original-intel,cold,120,20333332,91.6474,-0.199949,0
+original-intel,cold,121,20499999,91.6893,-0.198753,0
+original-intel,cold,122,20666666,91.6339,-0.200176,0
+original-intel,cold,123,20833333,91.621,-0.199186,0
+original-intel,cold,124,20999999,91.6157,-0.198551,0
+original-intel,cold,125,21166666,91.6425,-0.196326,0
+original-intel,cold,126,21333333,91.5757,-0.197693,0
+original-intel,cold,127,21499999,91.5712,-0.197055,0
+original-intel,cold,128,21666666,91.5737,-0.197101,0
+original-intel,cold,129,21833333,91.6285,-0.195677,0
+original-intel,cold,130,21999999,3.4065,0.997735,1
+original-intel,cold,131,22166666,3.3847,0.997786,1
+original-intel,cold,132,22333333,3.3741,0.997817,1
+original-intel,cold,133,22499999,3.36,0.997854,1
+original-intel,cold,134,22666666,3.3593,0.997845,1
+original-intel,cold,135,22833333,3.334,0.997907,1
+original-intel,cold,136,22999999,3.3364,0.997903,1
+original-intel,cold,137,23166666,3.3183,0.997939,1
+original-intel,cold,138,23333333,3.3274,0.997915,1
+original-intel,cold,139,23500000,3.3081,0.997965,1
+original-intel,cold,140,23666666,3.3041,0.99797,1
+original-intel,cold,141,23833332,3.2927,0.997988,1
+original-intel,cold,142,23999999,3.309,0.997954,1
+original-intel,cold,143,24166666,3.2864,0.997999,1
+original-intel,cold,144,24333333,3.2894,0.997983,1
+original-intel,cold,145,24499999,3.2666,0.998026,1
+original-intel,cold,146,24666666,3.2791,0.998001,1
+original-intel,cold,147,24833333,3.2611,0.998037,1
+original-intel,cold,148,24999999,3.2646,0.998039,1
+original-intel,cold,149,25166666,3.2628,0.998055,1
+original-intel,cold,150,25333333,3.2656,0.998035,1
+original-intel,cold,151,25500000,3.2702,0.998056,1
+original-intel,cold,152,25666666,3.2711,0.99805,1
+original-intel,cold,153,25833332,3.2698,0.998044,1
+original-intel,cold,154,25999999,3.2929,0.99801,1
+original-intel,cold,155,26166666,3.2798,0.99803,1
+original-intel,cold,156,26333333,3.2986,0.998,1
+original-intel,cold,157,26499999,3.295,0.998,1
+original-intel,cold,158,26666666,3.3104,0.997967,1
+original-intel,cold,159,26833333,3.2885,0.997989,1
+original-intel,cold,160,26999999,3.3008,0.997977,1
+original-intel,cold,161,27166666,3.2916,0.997997,1
+original-intel,cold,162,27333333,3.2996,0.997977,1
+original-intel,cold,163,27500000,3.2685,0.998031,1
+original-intel,cold,164,27666666,3.2764,0.998015,1
+original-intel,cold,165,27833332,3.2631,0.998036,1
+original-intel,cold,166,27999999,3.269,0.998009,1
+original-intel,cold,167,28166666,3.2622,0.998033,1
+original-intel,cold,168,28333333,3.2596,0.99803,1
+original-intel,cold,169,28499999,3.2677,0.998025,1
+original-intel,cold,170,28666666,3.2708,0.998007,1
+original-intel,cold,171,28833333,3.2592,0.998042,1
+original-intel,cold,172,28999999,3.263,0.998041,1
+original-intel,cold,173,29166666,3.2557,0.998045,1
+original-intel,cold,174,29333333,3.2686,0.99802,1
+original-intel,cold,175,29500000,3.254,0.998057,1
+original-intel,cold,176,29666666,3.2657,0.998037,1
+original-intel,cold,177,29833332,3.2633,0.998048,1
+original-intel,cold,178,29999999,3.2723,0.998018,1
+original-intel,cold,179,30166666,3.2499,0.998062,1
+original-intel,cold,180,30333333,3.2425,0.998084,1
+original-intel,cold,181,30499999,3.237,0.998086,1
+original-intel,cold,182,30666666,3.246,0.998068,1
+original-intel,cold,183,30833333,3.251,0.998076,1
+original-intel,cold,184,30999999,3.2512,0.998068,1
+original-intel,reopened,0,333333,92.927,-0.216685,0
+original-intel,reopened,1,500000,92.9041,-0.216251,0
+original-intel,reopened,2,666666,92.9106,-0.216412,0
+original-intel,reopened,3,833332,92.8935,-0.216432,0
+original-intel,reopened,4,999999,92.9286,-0.21698,0
+original-intel,reopened,5,1166666,92.8925,-0.216938,0
+original-intel,reopened,6,1333333,92.9191,-0.21683,0
+original-intel,reopened,7,1499999,92.9191,-0.216666,0
+original-intel,reopened,8,1666666,92.9203,-0.216842,0
+original-intel,reopened,9,1833333,92.8812,-0.217644,0
+original-intel,reopened,10,1999999,92.892,-0.21758,0
+original-intel,reopened,11,2166666,92.8877,-0.217342,0
+original-intel,reopened,12,2333333,92.9079,-0.216797,0
+original-intel,reopened,13,2499999,92.8982,-0.216948,0
+original-intel,reopened,14,2666666,92.8878,-0.217447,0
+original-intel,reopened,15,2833332,92.8942,-0.216671,0
+original-intel,reopened,16,2999999,92.888,-0.216675,0
+original-intel,reopened,17,3166666,92.8687,-0.217112,0
+original-intel,reopened,18,3333332,92.8837,-0.216346,0
+original-intel,reopened,19,3500000,92.8822,-0.216264,0
+original-intel,reopened,20,3666666,92.8812,-0.216263,0
+original-intel,reopened,21,3833332,92.8696,-0.215679,0
+original-intel,reopened,22,3999999,92.8849,-0.216324,0
+original-intel,reopened,23,4166666,92.8441,-0.215359,0
+original-intel,reopened,24,4333333,92.8726,-0.215522,0
+original-intel,reopened,25,4499999,92.8324,-0.216145,0
+original-intel,reopened,26,4666666,92.8582,-0.216056,0
+original-intel,reopened,27,4833333,92.8488,-0.216146,0
+original-intel,reopened,28,4999999,92.8347,-0.215899,0
+original-intel,reopened,29,5166666,92.7977,-0.21602,0
+original-intel,reopened,30,5333333,92.813,-0.215776,0
+original-intel,reopened,31,5499999,92.8025,-0.216063,0
+original-intel,reopened,32,5666666,92.7815,-0.216017,0
+original-intel,reopened,33,5833333,92.7729,-0.215635,0
+original-intel,reopened,34,5999999,92.7632,-0.215769,0
+original-intel,reopened,35,6166666,92.7552,-0.215566,0
+original-intel,reopened,36,6333333,92.7429,-0.215761,0
+original-intel,reopened,37,6499999,92.7261,-0.215448,0
+original-intel,reopened,38,6666666,92.712,-0.215304,0
+original-intel,reopened,39,6833333,92.6992,-0.215318,0
+original-intel,reopened,40,6999999,92.6794,-0.215322,0
+original-intel,reopened,41,7166666,92.6678,-0.214758,0
+original-intel,reopened,42,7333333,92.6576,-0.214479,0
+original-intel,reopened,43,7499999,92.641,-0.214352,0
+original-intel,reopened,44,7666666,92.6209,-0.21403,0
+original-intel,reopened,45,7833333,92.6007,-0.213768,0
+original-intel,reopened,46,7999999,92.5957,-0.213367,0
+original-intel,reopened,47,8166666,92.5757,-0.213205,0
+original-intel,reopened,48,8333333,92.5594,-0.213053,0
+original-intel,reopened,49,8499999,92.5345,-0.212613,0
+original-intel,reopened,50,8666666,92.5057,-0.211569,0
+original-intel,reopened,51,8833333,92.4928,-0.211577,0
+original-intel,reopened,52,8999999,92.4765,-0.210758,0
+original-intel,reopened,53,9166666,92.4679,-0.209953,0
+original-intel,reopened,54,9333333,92.3786,-0.211158,0
+original-intel,reopened,55,9499999,92.3982,-0.2105,0
+original-intel,reopened,56,9666666,92.3837,-0.211333,0
+original-intel,reopened,57,9833333,92.4278,-0.210387,0
+original-intel,reopened,58,9999999,92.4133,-0.209508,0
+original-intel,reopened,59,10166666,92.3237,-0.2101,0
+original-intel,reopened,60,10333333,92.3228,-0.209702,0
+original-intel,reopened,61,10499999,92.3136,-0.209659,0
+original-intel,reopened,62,10666666,92.3614,-0.209141,0
+original-intel,reopened,63,10833333,92.3055,-0.210718,0
+original-intel,reopened,64,10999999,92.2977,-0.209865,0
+original-intel,reopened,65,11166666,92.2992,-0.210406,0
+original-intel,reopened,66,11333333,92.3364,-0.20877,0
+original-intel,reopened,67,11499999,92.324,-0.208651,0
+original-intel,reopened,68,11666666,92.2972,-0.207065,0
+original-intel,reopened,69,11833333,92.2787,-0.206151,0
+original-intel,reopened,70,12000000,92.1914,-0.207793,0
+original-intel,reopened,71,12166666,92.1992,-0.207409,0
+original-intel,reopened,72,12333332,92.1897,-0.207859,0
+original-intel,reopened,73,12499999,92.2249,-0.206602,0
+original-intel,reopened,74,12666666,92.1634,-0.206968,0
+original-intel,reopened,75,12833333,92.1489,-0.20598,0
+original-intel,reopened,76,12999999,92.1319,-0.20588,0
+original-intel,reopened,77,13166666,92.1959,-0.204923,0
+original-intel,reopened,78,13333333,92.1289,-0.204973,0
+original-intel,reopened,79,13499999,92.117,-0.205342,0
+original-intel,reopened,80,13666666,92.1173,-0.205201,0
+original-intel,reopened,81,13833333,92.1555,-0.204472,0
+original-intel,reopened,82,14000000,92.0936,-0.205868,0
+original-intel,reopened,83,14166666,92.0857,-0.204784,0
+original-intel,reopened,84,14333332,92.0862,-0.205138,0
+original-intel,reopened,85,14499999,92.1354,-0.203629,0
+original-intel,reopened,86,14666666,92.067,-0.204765,0
+original-intel,reopened,87,14833333,92.039,-0.204532,0
+original-intel,reopened,88,14999999,92.0347,-0.20517,0
+original-intel,reopened,89,15166666,92.0774,-0.204228,0
+original-intel,reopened,90,15333333,92.0134,-0.204312,0
+original-intel,reopened,91,15499999,91.9947,-0.204632,0
+original-intel,reopened,92,15666666,91.981,-0.204008,0
+original-intel,reopened,93,15833333,92.0315,-0.203447,0
+original-intel,reopened,94,16000000,91.9718,-0.205053,0
+original-intel,reopened,95,16166666,91.9622,-0.204622,0
+original-intel,reopened,96,16333332,91.9499,-0.205693,0
+original-intel,reopened,97,16499999,91.988,-0.204268,0
+original-intel,reopened,98,16666666,91.9168,-0.204843,0
+original-intel,reopened,99,16833333,91.9064,-0.203772,0
+original-intel,reopened,100,16999999,91.9036,-0.20422,0
+original-intel,reopened,101,17166666,91.9585,-0.20302,0
+original-intel,reopened,102,17333333,91.8963,-0.20399,0
+original-intel,reopened,103,17499999,91.8969,-0.20412,0
+original-intel,reopened,104,17666666,91.8778,-0.203845,0
+original-intel,reopened,105,17833333,91.9225,-0.203015,0
+original-intel,reopened,106,18000000,91.8473,-0.203061,0
+original-intel,reopened,107,18166666,91.8333,-0.203048,0
+original-intel,reopened,108,18333332,91.8315,-0.202113,0
+original-intel,reopened,109,18499999,91.8734,-0.200854,0
+original-intel,reopened,110,18666666,91.799,-0.202707,0
+original-intel,reopened,111,18833333,91.8016,-0.202262,0
+original-intel,reopened,112,18999999,91.7985,-0.202538,0
+original-intel,reopened,113,19166666,91.8287,-0.201118,0
+original-intel,reopened,114,19333333,91.7496,-0.20186,0
+original-intel,reopened,115,19499999,91.7291,-0.200483,0
+original-intel,reopened,116,19666666,91.7131,-0.200103,0
+original-intel,reopened,117,19833333,91.7474,-0.198485,0
+original-intel,reopened,118,20000000,91.6706,-0.200115,0
+original-intel,reopened,119,20166666,91.6765,-0.200365,0
+original-intel,reopened,120,20333332,91.6474,-0.199949,0
+original-intel,reopened,121,20499999,91.6893,-0.198753,0
+original-intel,reopened,122,20666666,91.6339,-0.200176,0
+original-intel,reopened,123,20833333,91.621,-0.199186,0
+original-intel,reopened,124,20999999,91.6157,-0.198551,0
+original-intel,reopened,125,21166666,91.6425,-0.196326,0
+original-intel,reopened,126,21333333,91.5757,-0.197693,0
+original-intel,reopened,127,21499999,91.5712,-0.197055,0
+original-intel,reopened,128,21666666,91.5737,-0.197101,0
+original-intel,reopened,129,21833333,91.6285,-0.195677,0
+original-intel,reopened,130,21999999,3.4065,0.997735,1
+original-intel,reopened,131,22166666,3.3847,0.997786,1
+original-intel,reopened,132,22333333,3.3741,0.997817,1
+original-intel,reopened,133,22499999,3.36,0.997854,1
+original-intel,reopened,134,22666666,3.3593,0.997845,1
+original-intel,reopened,135,22833333,3.334,0.997907,1
+original-intel,reopened,136,22999999,3.3364,0.997903,1
+original-intel,reopened,137,23166666,3.3183,0.997939,1
+original-intel,reopened,138,23333333,3.3274,0.997915,1
+original-intel,reopened,139,23500000,3.3081,0.997965,1
+original-intel,reopened,140,23666666,3.3041,0.99797,1
+original-intel,reopened,141,23833332,3.2927,0.997988,1
+original-intel,reopened,142,23999999,3.309,0.997954,1
+original-intel,reopened,143,24166666,3.2864,0.997999,1
+original-intel,reopened,144,24333333,3.2894,0.997983,1
+original-intel,reopened,145,24499999,3.2666,0.998026,1
+original-intel,reopened,146,24666666,3.2791,0.998001,1
+original-intel,reopened,147,24833333,3.2611,0.998037,1
+original-intel,reopened,148,24999999,3.2646,0.998039,1
+original-intel,reopened,149,25166666,3.2628,0.998055,1
+original-intel,reopened,150,25333333,3.2656,0.998035,1
+original-intel,reopened,151,25500000,3.2702,0.998056,1
+original-intel,reopened,152,25666666,3.2711,0.99805,1
+original-intel,reopened,153,25833332,3.2698,0.998044,1
+original-intel,reopened,154,25999999,3.2929,0.99801,1
+original-intel,reopened,155,26166666,3.2798,0.99803,1
+original-intel,reopened,156,26333333,3.2986,0.998,1
+original-intel,reopened,157,26499999,3.295,0.998,1
+original-intel,reopened,158,26666666,3.3104,0.997967,1
+original-intel,reopened,159,26833333,3.2885,0.997989,1
+original-intel,reopened,160,26999999,3.3008,0.997977,1
+original-intel,reopened,161,27166666,3.2916,0.997997,1
+original-intel,reopened,162,27333333,3.2996,0.997977,1
+original-intel,reopened,163,27500000,3.2685,0.998031,1
+original-intel,reopened,164,27666666,3.2764,0.998015,1
+original-intel,reopened,165,27833332,3.2631,0.998036,1
+original-intel,reopened,166,27999999,3.269,0.998009,1
+original-intel,reopened,167,28166666,3.2622,0.998033,1
+original-intel,reopened,168,28333333,3.2596,0.99803,1
+original-intel,reopened,169,28499999,3.2677,0.998025,1
+original-intel,reopened,170,28666666,3.2708,0.998007,1
+original-intel,reopened,171,28833333,3.2592,0.998042,1
+original-intel,reopened,172,28999999,3.263,0.998041,1
+original-intel,reopened,173,29166666,3.2557,0.998045,1
+original-intel,reopened,174,29333333,3.2686,0.99802,1
+original-intel,reopened,175,29500000,3.254,0.998057,1
+original-intel,reopened,176,29666666,3.2657,0.998037,1
+original-intel,reopened,177,29833332,3.2633,0.998048,1
+original-intel,reopened,178,29999999,3.2723,0.998018,1
+original-intel,reopened,179,30166666,3.2499,0.998062,1
+original-intel,reopened,180,30333333,3.2425,0.998084,1
+original-intel,reopened,181,30499999,3.237,0.998086,1
+original-intel,reopened,182,30666666,3.246,0.998068,1
+original-intel,reopened,183,30833333,3.251,0.998076,1
+original-intel,reopened,184,30999999,3.2512,0.998068,1
+original-nvidia,cold,0,333333,4.6903,0.994086,1
+original-nvidia,cold,1,500000,4.6946,0.994079,1
+original-nvidia,cold,2,666666,4.6933,0.994081,1
+original-nvidia,cold,3,833332,4.6962,0.994072,1
+original-nvidia,cold,4,999999,4.6871,0.994091,1
+original-nvidia,cold,5,1166666,4.695,0.994072,1
+original-nvidia,cold,6,1333333,4.6896,0.994088,1
+original-nvidia,cold,7,1499999,4.6838,0.99409,1
+original-nvidia,cold,8,1666666,4.6803,0.994109,1
+original-nvidia,cold,9,1833333,4.6839,0.994102,1
+original-nvidia,cold,10,1999999,4.679,0.994118,1
+original-nvidia,cold,11,2166666,4.6811,0.994117,1
+original-nvidia,cold,12,2333333,4.6713,0.994143,1
+original-nvidia,cold,13,2499999,4.6639,0.994152,1
+original-nvidia,cold,14,2666666,4.6632,0.994152,1
+original-nvidia,cold,15,2833332,4.6572,0.994163,1
+original-nvidia,cold,16,2999999,4.658,0.994172,1
+original-nvidia,cold,17,3166666,4.6513,0.994176,1
+original-nvidia,cold,18,3333332,4.6463,0.994196,1
+original-nvidia,cold,19,3500000,4.6456,0.994197,1
+original-nvidia,cold,20,3666666,4.6444,0.994196,1
+original-nvidia,cold,21,3833332,4.6405,0.99422,1
+original-nvidia,cold,22,3999999,4.6443,0.994205,1
+original-nvidia,cold,23,4166666,4.6215,0.994278,1
+original-nvidia,cold,24,4333333,4.623,0.994269,1
+original-nvidia,cold,25,4499999,4.5993,0.994347,1
+original-nvidia,cold,26,4666666,4.6001,0.994334,1
+original-nvidia,cold,27,4833333,4.5919,0.994365,1
+original-nvidia,cold,28,4999999,4.5841,0.994382,1
+original-nvidia,cold,29,5166666,4.5524,0.994471,1
+original-nvidia,cold,30,5333333,4.557,0.994478,1
+original-nvidia,cold,31,5499999,4.5486,0.994503,1
+original-nvidia,cold,32,5666666,4.5424,0.994525,1
+original-nvidia,cold,33,5833333,4.5293,0.994566,1
+original-nvidia,cold,34,5999999,4.5181,0.9946,1
+original-nvidia,cold,35,6166666,4.5082,0.994627,1
+original-nvidia,cold,36,6333333,4.4964,0.994669,1
+original-nvidia,cold,37,6499999,4.4949,0.994682,1
+original-nvidia,cold,38,6666666,4.4849,0.994702,1
+original-nvidia,cold,39,6833333,4.4889,0.994706,1
+original-nvidia,cold,40,6999999,4.4824,0.994721,1
+original-nvidia,cold,41,7166666,4.4694,0.994764,1
+original-nvidia,cold,42,7333333,4.4592,0.994794,1
+original-nvidia,cold,43,7499999,4.4545,0.994815,1
+original-nvidia,cold,44,7666666,4.4468,0.994831,1
+original-nvidia,cold,45,7833333,4.4341,0.99487,1
+original-nvidia,cold,46,7999999,4.435,0.99488,1
+original-nvidia,cold,47,8166666,4.4316,0.994893,1
+original-nvidia,cold,48,8333333,4.4283,0.994909,1
+original-nvidia,cold,49,8499999,4.4258,0.994919,1
+original-nvidia,cold,50,8666666,4.4216,0.994939,1
+original-nvidia,cold,51,8833333,4.4105,0.994976,1
+original-nvidia,cold,52,8999999,4.4111,0.99498,1
+original-nvidia,cold,53,9166666,4.4097,0.995012,1
+original-nvidia,cold,54,9333333,4.3907,0.995053,1
+original-nvidia,cold,55,9499999,4.3798,0.995097,1
+original-nvidia,cold,56,9666666,4.3769,0.995098,1
+original-nvidia,cold,57,9833333,4.3792,0.995111,1
+original-nvidia,cold,58,9999999,4.3766,0.995124,1
+original-nvidia,cold,59,10166666,4.3604,0.995167,1
+original-nvidia,cold,60,10333333,4.3524,0.995195,1
+original-nvidia,cold,61,10499999,4.3567,0.995199,1
+original-nvidia,cold,62,10666666,4.3587,0.99519,1
+original-nvidia,cold,63,10833333,4.3468,0.995226,1
+original-nvidia,cold,64,10999999,4.3482,0.995243,1
+original-nvidia,cold,65,11166666,4.3393,0.995265,1
+original-nvidia,cold,66,11333333,4.3407,0.995279,1
+original-nvidia,cold,67,11499999,4.3475,0.995268,1
+original-nvidia,cold,68,11666666,4.349,0.995267,1
+original-nvidia,cold,69,11833333,4.3384,0.99529,1
+original-nvidia,cold,70,12000000,4.326,0.995301,1
+original-nvidia,cold,71,12166666,4.3193,0.995321,1
+original-nvidia,cold,72,12333332,4.3122,0.995327,1
+original-nvidia,cold,73,12499999,4.3187,0.995323,1
+original-nvidia,cold,74,12666666,4.3067,0.995351,1
+original-nvidia,cold,75,12833333,4.306,0.995348,1
+original-nvidia,cold,76,12999999,4.2989,0.995355,1
+original-nvidia,cold,77,13166666,4.3004,0.995359,1
+original-nvidia,cold,78,13333333,4.2989,0.995359,1
+original-nvidia,cold,79,13499999,4.285,0.995375,1
+original-nvidia,cold,80,13666666,4.2842,0.995367,1
+original-nvidia,cold,81,13833333,4.2922,0.995346,1
+original-nvidia,cold,82,14000000,4.2816,0.995371,1
+original-nvidia,cold,83,14166666,4.2739,0.9954,1
+original-nvidia,cold,84,14333332,4.2784,0.995396,1
+original-nvidia,cold,85,14499999,4.2804,0.995398,1
+original-nvidia,cold,86,14666666,4.2718,0.995415,1
+original-nvidia,cold,87,14833333,4.2641,0.995429,1
+original-nvidia,cold,88,14999999,4.2599,0.995441,1
+original-nvidia,cold,89,15166666,4.2709,0.995427,1
+original-nvidia,cold,90,15333333,4.2502,0.995461,1
+original-nvidia,cold,91,15499999,4.2348,0.9955,1
+original-nvidia,cold,92,15666666,4.2418,0.995497,1
+original-nvidia,cold,93,15833333,4.2433,0.995502,1
+original-nvidia,cold,94,16000000,4.2472,0.9955,1
+original-nvidia,cold,95,16166666,4.2358,0.99553,1
+original-nvidia,cold,96,16333332,4.2366,0.995522,1
+original-nvidia,cold,97,16499999,4.2424,0.995518,1
+original-nvidia,cold,98,16666666,4.2248,0.995555,1
+original-nvidia,cold,99,16833333,4.2254,0.995577,1
+original-nvidia,cold,100,16999999,4.2191,0.9956,1
+original-nvidia,cold,101,17166666,4.2299,0.9956,1
+original-nvidia,cold,102,17333333,4.2243,0.99559,1
+original-nvidia,cold,103,17499999,4.2223,0.995614,1
+original-nvidia,cold,104,17666666,4.2295,0.995582,1
+original-nvidia,cold,105,17833333,4.2377,0.995575,1
+original-nvidia,cold,106,18000000,4.2203,0.995596,1
+original-nvidia,cold,107,18166666,4.2202,0.9956,1
+original-nvidia,cold,108,18333332,4.226,0.995599,1
+original-nvidia,cold,109,18499999,4.2489,0.995578,1
+original-nvidia,cold,110,18666666,4.2516,0.995574,1
+original-nvidia,cold,111,18833333,4.2592,0.995569,1
+original-nvidia,cold,112,18999999,4.2639,0.995553,1
+original-nvidia,cold,113,19166666,4.275,0.995533,1
+original-nvidia,cold,114,19333333,4.2582,0.995562,1
+original-nvidia,cold,115,19499999,4.2676,0.995542,1
+original-nvidia,cold,116,19666666,4.2741,0.995536,1
+original-nvidia,cold,117,19833333,4.2813,0.995534,1
+original-nvidia,cold,118,20000000,4.2821,0.995544,1
+original-nvidia,cold,119,20166666,4.2819,0.995542,1
+original-nvidia,cold,120,20333332,4.2819,0.995533,1
+original-nvidia,cold,121,20499999,4.2977,0.995505,1
+original-nvidia,cold,122,20666666,4.2765,0.995529,1
+original-nvidia,cold,123,20833333,4.2716,0.995555,1
+original-nvidia,cold,124,20999999,4.2693,0.995552,1
+original-nvidia,cold,125,21166666,4.2598,0.995553,1
+original-nvidia,cold,126,21333333,4.2508,0.995581,1
+original-nvidia,cold,127,21499999,4.2621,0.995572,1
+original-nvidia,cold,128,21666666,4.2516,0.995577,1
+original-nvidia,cold,129,21833333,4.2693,0.995558,1
+original-nvidia,cold,130,21999999,4.3774,0.994959,1
+original-nvidia,cold,131,22166666,4.3454,0.99503,1
+original-nvidia,cold,132,22333333,4.3269,0.995125,1
+original-nvidia,cold,133,22499999,4.3216,0.995154,1
+original-nvidia,cold,134,22666666,4.3068,0.995196,1
+original-nvidia,cold,135,22833333,4.29,0.995271,1
+original-nvidia,cold,136,22999999,4.2918,0.995297,1
+original-nvidia,cold,137,23166666,4.2787,0.995333,1
+original-nvidia,cold,138,23333333,4.2834,0.99535,1
+original-nvidia,cold,139,23500000,4.271,0.995395,1
+original-nvidia,cold,140,23666666,4.2539,0.995433,1
+original-nvidia,cold,141,23833332,4.2562,0.995446,1
+original-nvidia,cold,142,23999999,4.2738,0.995434,1
+original-nvidia,cold,143,24166666,4.2472,0.995493,1
+original-nvidia,cold,144,24333333,4.2575,0.995478,1
+original-nvidia,cold,145,24499999,4.2361,0.995534,1
+original-nvidia,cold,146,24666666,4.245,0.995516,1
+original-nvidia,cold,147,24833333,4.22,0.995568,1
+original-nvidia,cold,148,24999999,4.2097,0.995605,1
+original-nvidia,cold,149,25166666,4.2097,0.995617,1
+original-nvidia,cold,150,25333333,4.2101,0.995614,1
+original-nvidia,cold,151,25500000,4.2008,0.995648,1
+original-nvidia,cold,152,25666666,4.2049,0.995649,1
+original-nvidia,cold,153,25833332,4.2113,0.995623,1
+original-nvidia,cold,154,25999999,4.2252,0.995599,1
+original-nvidia,cold,155,26166666,4.2109,0.995625,1
+original-nvidia,cold,156,26333333,4.2235,0.995597,1
+original-nvidia,cold,157,26499999,4.2238,0.995581,1
+original-nvidia,cold,158,26666666,4.2403,0.995548,1
+original-nvidia,cold,159,26833333,4.2269,0.995564,1
+original-nvidia,cold,160,26999999,4.2396,0.995535,1
+original-nvidia,cold,161,27166666,4.2361,0.995552,1
+original-nvidia,cold,162,27333333,4.2436,0.995539,1
+original-nvidia,cold,163,27500000,4.2135,0.995596,1
+original-nvidia,cold,164,27666666,4.2197,0.995598,1
+original-nvidia,cold,165,27833332,4.2131,0.995612,1
+original-nvidia,cold,166,27999999,4.2148,0.995595,1
+original-nvidia,cold,167,28166666,4.211,0.995601,1
+original-nvidia,cold,168,28333333,4.2202,0.995586,1
+original-nvidia,cold,169,28499999,4.2184,0.995582,1
+original-nvidia,cold,170,28666666,4.2253,0.995574,1
+original-nvidia,cold,171,28833333,4.2094,0.995609,1
+original-nvidia,cold,172,28999999,4.2039,0.995639,1
+original-nvidia,cold,173,29166666,4.1982,0.995639,1
+original-nvidia,cold,174,29333333,4.2138,0.99562,1
+original-nvidia,cold,175,29500000,4.2085,0.995654,1
+original-nvidia,cold,176,29666666,4.2144,0.995648,1
+original-nvidia,cold,177,29833332,4.2098,0.995651,1
+original-nvidia,cold,178,29999999,4.2247,0.995619,1
+original-nvidia,cold,179,30166666,4.2046,0.995669,1
+original-nvidia,cold,180,30333333,4.1837,0.995728,1
+original-nvidia,cold,181,30499999,4.1797,0.995721,1
+original-nvidia,cold,182,30666666,4.1951,0.995708,1
+original-nvidia,cold,183,30833333,4.2,0.995698,1
+original-nvidia,cold,184,30999999,4.1936,0.995702,1
+original-nvidia,reopened,0,333333,4.6903,0.994086,1
+original-nvidia,reopened,1,500000,4.6946,0.994079,1
+original-nvidia,reopened,2,666666,4.6933,0.994081,1
+original-nvidia,reopened,3,833332,4.6962,0.994072,1
+original-nvidia,reopened,4,999999,4.6871,0.994091,1
+original-nvidia,reopened,5,1166666,4.695,0.994072,1
+original-nvidia,reopened,6,1333333,4.6896,0.994088,1
+original-nvidia,reopened,7,1499999,4.6838,0.99409,1
+original-nvidia,reopened,8,1666666,4.6803,0.994109,1
+original-nvidia,reopened,9,1833333,4.6839,0.994102,1
+original-nvidia,reopened,10,1999999,4.679,0.994118,1
+original-nvidia,reopened,11,2166666,4.6811,0.994117,1
+original-nvidia,reopened,12,2333333,4.6713,0.994143,1
+original-nvidia,reopened,13,2499999,4.6639,0.994152,1
+original-nvidia,reopened,14,2666666,4.6632,0.994152,1
+original-nvidia,reopened,15,2833332,4.6572,0.994163,1
+original-nvidia,reopened,16,2999999,4.658,0.994172,1
+original-nvidia,reopened,17,3166666,4.6513,0.994176,1
+original-nvidia,reopened,18,3333332,4.6463,0.994196,1
+original-nvidia,reopened,19,3500000,4.6456,0.994197,1
+original-nvidia,reopened,20,3666666,4.6444,0.994196,1
+original-nvidia,reopened,21,3833332,4.6405,0.99422,1
+original-nvidia,reopened,22,3999999,4.6443,0.994205,1
+original-nvidia,reopened,23,4166666,4.6215,0.994278,1
+original-nvidia,reopened,24,4333333,4.623,0.994269,1
+original-nvidia,reopened,25,4499999,4.5993,0.994347,1
+original-nvidia,reopened,26,4666666,4.6001,0.994334,1
+original-nvidia,reopened,27,4833333,4.5919,0.994365,1
+original-nvidia,reopened,28,4999999,4.5841,0.994382,1
+original-nvidia,reopened,29,5166666,4.5524,0.994471,1
+original-nvidia,reopened,30,5333333,4.557,0.994478,1
+original-nvidia,reopened,31,5499999,4.5486,0.994503,1
+original-nvidia,reopened,32,5666666,4.5424,0.994525,1
+original-nvidia,reopened,33,5833333,4.5293,0.994566,1
+original-nvidia,reopened,34,5999999,4.5181,0.9946,1
+original-nvidia,reopened,35,6166666,4.5082,0.994627,1
+original-nvidia,reopened,36,6333333,4.4964,0.994669,1
+original-nvidia,reopened,37,6499999,4.4949,0.994682,1
+original-nvidia,reopened,38,6666666,4.4849,0.994702,1
+original-nvidia,reopened,39,6833333,4.4889,0.994706,1
+original-nvidia,reopened,40,6999999,4.4824,0.994721,1
+original-nvidia,reopened,41,7166666,4.4694,0.994764,1
+original-nvidia,reopened,42,7333333,4.4592,0.994794,1
+original-nvidia,reopened,43,7499999,4.4545,0.994815,1
+original-nvidia,reopened,44,7666666,4.4468,0.994831,1
+original-nvidia,reopened,45,7833333,4.4341,0.99487,1
+original-nvidia,reopened,46,7999999,4.435,0.99488,1
+original-nvidia,reopened,47,8166666,4.4316,0.994893,1
+original-nvidia,reopened,48,8333333,4.4283,0.994909,1
+original-nvidia,reopened,49,8499999,4.4258,0.994919,1
+original-nvidia,reopened,50,8666666,4.4216,0.994939,1
+original-nvidia,reopened,51,8833333,4.4105,0.994976,1
+original-nvidia,reopened,52,8999999,4.4111,0.99498,1
+original-nvidia,reopened,53,9166666,4.4097,0.995012,1
+original-nvidia,reopened,54,9333333,4.3907,0.995053,1
+original-nvidia,reopened,55,9499999,4.3798,0.995097,1
+original-nvidia,reopened,56,9666666,4.3769,0.995098,1
+original-nvidia,reopened,57,9833333,4.3792,0.995111,1
+original-nvidia,reopened,58,9999999,4.3766,0.995124,1
+original-nvidia,reopened,59,10166666,4.3604,0.995167,1
+original-nvidia,reopened,60,10333333,4.3524,0.995195,1
+original-nvidia,reopened,61,10499999,4.3567,0.995199,1
+original-nvidia,reopened,62,10666666,4.3587,0.99519,1
+original-nvidia,reopened,63,10833333,4.3468,0.995226,1
+original-nvidia,reopened,64,10999999,4.3482,0.995243,1
+original-nvidia,reopened,65,11166666,4.3393,0.995265,1
+original-nvidia,reopened,66,11333333,4.3407,0.995279,1
+original-nvidia,reopened,67,11499999,4.3475,0.995268,1
+original-nvidia,reopened,68,11666666,4.349,0.995267,1
+original-nvidia,reopened,69,11833333,4.3384,0.99529,1
+original-nvidia,reopened,70,12000000,4.326,0.995301,1
+original-nvidia,reopened,71,12166666,4.3193,0.995321,1
+original-nvidia,reopened,72,12333332,4.3122,0.995327,1
+original-nvidia,reopened,73,12499999,4.3187,0.995323,1
+original-nvidia,reopened,74,12666666,4.3067,0.995351,1
+original-nvidia,reopened,75,12833333,4.306,0.995348,1
+original-nvidia,reopened,76,12999999,4.2989,0.995355,1
+original-nvidia,reopened,77,13166666,4.3004,0.995359,1
+original-nvidia,reopened,78,13333333,4.2989,0.995359,1
+original-nvidia,reopened,79,13499999,4.285,0.995375,1
+original-nvidia,reopened,80,13666666,4.2842,0.995367,1
+original-nvidia,reopened,81,13833333,4.2922,0.995346,1
+original-nvidia,reopened,82,14000000,4.2816,0.995371,1
+original-nvidia,reopened,83,14166666,4.2739,0.9954,1
+original-nvidia,reopened,84,14333332,4.2784,0.995396,1
+original-nvidia,reopened,85,14499999,4.2804,0.995398,1
+original-nvidia,reopened,86,14666666,4.2718,0.995415,1
+original-nvidia,reopened,87,14833333,4.2641,0.995429,1
+original-nvidia,reopened,88,14999999,4.2599,0.995441,1
+original-nvidia,reopened,89,15166666,4.2709,0.995427,1
+original-nvidia,reopened,90,15333333,4.2502,0.995461,1
+original-nvidia,reopened,91,15499999,4.2348,0.9955,1
+original-nvidia,reopened,92,15666666,4.2418,0.995497,1
+original-nvidia,reopened,93,15833333,4.2433,0.995502,1
+original-nvidia,reopened,94,16000000,4.2472,0.9955,1
+original-nvidia,reopened,95,16166666,4.2358,0.99553,1
+original-nvidia,reopened,96,16333332,4.2366,0.995522,1
+original-nvidia,reopened,97,16499999,4.2424,0.995518,1
+original-nvidia,reopened,98,16666666,4.2248,0.995555,1
+original-nvidia,reopened,99,16833333,4.2254,0.995577,1
+original-nvidia,reopened,100,16999999,4.2191,0.9956,1
+original-nvidia,reopened,101,17166666,4.2299,0.9956,1
+original-nvidia,reopened,102,17333333,4.2243,0.99559,1
+original-nvidia,reopened,103,17499999,4.2223,0.995614,1
+original-nvidia,reopened,104,17666666,4.2295,0.995582,1
+original-nvidia,reopened,105,17833333,4.2377,0.995575,1
+original-nvidia,reopened,106,18000000,4.2203,0.995596,1
+original-nvidia,reopened,107,18166666,4.2202,0.9956,1
+original-nvidia,reopened,108,18333332,4.226,0.995599,1
+original-nvidia,reopened,109,18499999,4.2489,0.995578,1
+original-nvidia,reopened,110,18666666,4.2516,0.995574,1
+original-nvidia,reopened,111,18833333,4.2592,0.995569,1
+original-nvidia,reopened,112,18999999,4.2639,0.995553,1
+original-nvidia,reopened,113,19166666,4.275,0.995533,1
+original-nvidia,reopened,114,19333333,4.2582,0.995562,1
+original-nvidia,reopened,115,19499999,4.2676,0.995542,1
+original-nvidia,reopened,116,19666666,4.2741,0.995536,1
+original-nvidia,reopened,117,19833333,4.2813,0.995534,1
+original-nvidia,reopened,118,20000000,4.2821,0.995544,1
+original-nvidia,reopened,119,20166666,4.2819,0.995542,1
+original-nvidia,reopened,120,20333332,4.2819,0.995533,1
+original-nvidia,reopened,121,20499999,4.2977,0.995505,1
+original-nvidia,reopened,122,20666666,4.2765,0.995529,1
+original-nvidia,reopened,123,20833333,4.2716,0.995555,1
+original-nvidia,reopened,124,20999999,4.2693,0.995552,1
+original-nvidia,reopened,125,21166666,4.2598,0.995553,1
+original-nvidia,reopened,126,21333333,4.2508,0.995581,1
+original-nvidia,reopened,127,21499999,4.2621,0.995572,1
+original-nvidia,reopened,128,21666666,4.2516,0.995577,1
+original-nvidia,reopened,129,21833333,4.2693,0.995558,1
+original-nvidia,reopened,130,21999999,4.3774,0.994959,1
+original-nvidia,reopened,131,22166666,4.3454,0.99503,1
+original-nvidia,reopened,132,22333333,4.3269,0.995125,1
+original-nvidia,reopened,133,22499999,4.3216,0.995154,1
+original-nvidia,reopened,134,22666666,4.3068,0.995196,1
+original-nvidia,reopened,135,22833333,4.29,0.995271,1
+original-nvidia,reopened,136,22999999,4.2918,0.995297,1
+original-nvidia,reopened,137,23166666,4.2787,0.995333,1
+original-nvidia,reopened,138,23333333,4.2834,0.99535,1
+original-nvidia,reopened,139,23500000,4.271,0.995395,1
+original-nvidia,reopened,140,23666666,4.2539,0.995433,1
+original-nvidia,reopened,141,23833332,4.2562,0.995446,1
+original-nvidia,reopened,142,23999999,4.2738,0.995434,1
+original-nvidia,reopened,143,24166666,4.2472,0.995493,1
+original-nvidia,reopened,144,24333333,4.2575,0.995478,1
+original-nvidia,reopened,145,24499999,4.2361,0.995534,1
+original-nvidia,reopened,146,24666666,4.245,0.995516,1
+original-nvidia,reopened,147,24833333,4.22,0.995568,1
+original-nvidia,reopened,148,24999999,4.2097,0.995605,1
+original-nvidia,reopened,149,25166666,4.2097,0.995617,1
+original-nvidia,reopened,150,25333333,4.2101,0.995614,1
+original-nvidia,reopened,151,25500000,4.2008,0.995648,1
+original-nvidia,reopened,152,25666666,4.2049,0.995649,1
+original-nvidia,reopened,153,25833332,4.2113,0.995623,1
+original-nvidia,reopened,154,25999999,4.2252,0.995599,1
+original-nvidia,reopened,155,26166666,4.2109,0.995625,1
+original-nvidia,reopened,156,26333333,4.2235,0.995597,1
+original-nvidia,reopened,157,26499999,4.2238,0.995581,1
+original-nvidia,reopened,158,26666666,4.2403,0.995548,1
+original-nvidia,reopened,159,26833333,4.2269,0.995564,1
+original-nvidia,reopened,160,26999999,4.2396,0.995535,1
+original-nvidia,reopened,161,27166666,4.2361,0.995552,1
+original-nvidia,reopened,162,27333333,4.2436,0.995539,1
+original-nvidia,reopened,163,27500000,4.2135,0.995596,1
+original-nvidia,reopened,164,27666666,4.2197,0.995598,1
+original-nvidia,reopened,165,27833332,4.2131,0.995612,1
+original-nvidia,reopened,166,27999999,4.2148,0.995595,1
+original-nvidia,reopened,167,28166666,4.211,0.995601,1
+original-nvidia,reopened,168,28333333,4.2202,0.995586,1
+original-nvidia,reopened,169,28499999,4.2184,0.995582,1
+original-nvidia,reopened,170,28666666,4.2253,0.995574,1
+original-nvidia,reopened,171,28833333,4.2094,0.995609,1
+original-nvidia,reopened,172,28999999,4.2039,0.995639,1
+original-nvidia,reopened,173,29166666,4.1982,0.995639,1
+original-nvidia,reopened,174,29333333,4.2138,0.99562,1
+original-nvidia,reopened,175,29500000,4.2085,0.995654,1
+original-nvidia,reopened,176,29666666,4.2144,0.995648,1
+original-nvidia,reopened,177,29833332,4.2098,0.995651,1
+original-nvidia,reopened,178,29999999,4.2247,0.995619,1
+original-nvidia,reopened,179,30166666,4.2046,0.995669,1
+original-nvidia,reopened,180,30333333,4.1837,0.995728,1
+original-nvidia,reopened,181,30499999,4.1797,0.995721,1
+original-nvidia,reopened,182,30666666,4.1951,0.995708,1
+original-nvidia,reopened,183,30833333,4.2,0.995698,1
+original-nvidia,reopened,184,30999999,4.1936,0.995702,1
+limited-intel,MF CPU luma,0,333333,0.0,1.0,1
+limited-intel,MF CPU luma,1,499999,0.0,1.0,1
+limited-intel,MF CPU luma,2,666666,0.0,1.0,1
+limited-intel,MF CPU luma,3,833333,0.0,1.0,1
+limited-intel,MF CPU luma,4,999999,0.0,1.0,1
+limited-intel,MF CPU luma,5,1166666,0.0,1.0,1
+limited-intel,MF CPU luma,6,1333333,0.0,1.0,1
+limited-intel,MF CPU luma,7,1500000,0.0,1.0,1
+limited-intel,MF CPU luma,8,1666666,0.0,1.0,1
+limited-intel,MF CPU luma,9,1833332,0.0,1.0,1
+limited-intel,MF CPU luma,10,1999999,0.0,1.0,1
+limited-intel,MF CPU luma,11,2166666,0.0,1.0,1
+limited-intel,MF CPU luma,12,2333333,0.0,1.0,1
+limited-intel,MF CPU luma,13,2499999,0.0,1.0,1
+limited-intel,MF CPU luma,14,2666666,0.0,1.0,1
+limited-intel,MF CPU luma,15,2833333,0.0,1.0,1
+limited-intel,MF CPU luma,16,2999999,0.0,1.0,1
+limited-intel,MF CPU luma,17,3166666,0.0,1.0,1
+limited-intel,MF CPU luma,18,3333333,0.0,1.0,1
+limited-intel,MF CPU luma,19,3500000,0.0,1.0,1
+limited-intel,MF CPU luma,20,3666666,0.0,1.0,1
+limited-intel,MF CPU luma,21,3833332,0.0,1.0,1
+limited-intel,MF CPU luma,22,3999999,0.0,1.0,1
+limited-intel,MF CPU luma,23,4166666,0.0,1.0,1
+limited-intel,MF CPU luma,24,4333333,0.0,1.0,1
+limited-intel,MF CPU luma,25,4499999,0.0,1.0,1
+limited-intel,MF CPU luma,26,4666666,0.0,1.0,1
+limited-intel,MF CPU luma,27,4833333,0.0,1.0,1
+limited-intel,MF CPU luma,28,4999999,0.0,1.0,1
+limited-intel,MF CPU luma,29,5166666,0.0,1.0,1
+limited-intel,MF CPU luma,30,5333333,0.0,1.0,1
+limited-intel,MF CPU luma,31,5499999,0.0,1.0,1
+limited-intel,MF CPU luma,32,5666666,0.0,1.0,1
+limited-intel,MF CPU luma,33,5833332,0.0,1.0,1
+limited-intel,MF CPU luma,34,6000000,0.0,1.0,1
+limited-intel,MF CPU luma,35,6166666,0.0,1.0,1
+limited-intel,MF CPU luma,36,6333333,0.0,1.0,1
+limited-intel,MF CPU luma,37,6499999,0.0,1.0,1
+limited-intel,MF CPU luma,38,6666666,0.0,1.0,1
+limited-intel,MF CPU luma,39,6833332,0.0,1.0,1
+limited-intel,MF CPU luma,40,7000000,0.0,1.0,1
+limited-intel,MF CPU luma,41,7166666,0.0,1.0,1
+limited-intel,MF CPU luma,42,7333333,0.0,1.0,1
+limited-intel,MF CPU luma,43,7499999,0.0,1.0,1
+limited-intel,MF CPU luma,44,7666666,0.0,1.0,1
+limited-intel,MF CPU luma,45,7833333,0.0,1.0,1
+limited-intel,MF CPU luma,46,7999999,0.0,1.0,1
+limited-intel,MF CPU luma,47,8166666,0.0,1.0,1
+limited-intel,MF CPU luma,48,8333333,0.0,1.0,1
+limited-intel,MF CPU luma,49,8499999,0.0,1.0,1
+limited-intel,MF CPU luma,50,8666666,0.0,1.0,1
+limited-intel,MF CPU luma,51,8833333,0.0,1.0,1
+limited-intel,MF CPU luma,52,8999999,0.0,1.0,1
+limited-intel,MF CPU luma,53,9166666,0.0,1.0,1
+limited-intel,MF CPU luma,54,9333333,0.0,1.0,1
+limited-intel,MF CPU luma,55,9500000,0.0,1.0,1
+limited-intel,MF CPU luma,56,9666666,0.0,1.0,1
+limited-intel,MF CPU luma,57,9833332,0.0,1.0,1
+limited-intel,MF CPU luma,58,9999999,0.0,1.0,1
+limited-intel,MF CPU luma,59,10166666,0.0,1.0,1
+limited-intel,MF CPU luma,60,10333333,0.0,1.0,1
+limited-intel,MF CPU luma,61,10499999,0.0,1.0,1
+limited-intel,MF CPU luma,62,10666666,0.0,1.0,1
+limited-intel,MF CPU luma,63,10833333,0.0,1.0,1
+limited-intel,MF CPU luma,64,10999999,0.0,1.0,1
+limited-intel,MF CPU luma,65,11166666,0.0,1.0,1
+limited-intel,MF CPU luma,66,11333333,0.0,1.0,1
+limited-intel,MF CPU luma,67,11500000,0.0,1.0,1
+limited-intel,MF CPU luma,68,11666666,0.0,1.0,1
+limited-intel,MF CPU luma,69,11833332,0.0,1.0,1
+limited-intel,MF CPU luma,70,11999999,0.0,1.0,1
+limited-intel,MF CPU luma,71,12166666,0.0,1.0,1
+limited-intel,MF CPU luma,72,12333333,0.0,1.0,1
+limited-intel,MF CPU luma,73,12499999,0.0,1.0,1
+limited-intel,MF CPU luma,74,12666666,0.0,1.0,1
+limited-intel,MF CPU luma,75,12833333,0.0,1.0,1
+limited-intel,MF CPU luma,76,12999999,0.0,1.0,1
+limited-intel,MF CPU luma,77,13166666,0.0,1.0,1
+limited-intel,MF CPU luma,78,13333333,0.0,1.0,1
+limited-intel,MF CPU luma,79,13500000,0.0,1.0,1
+limited-intel,MF CPU luma,80,13666666,0.0,1.0,1
+limited-intel,MF CPU luma,81,13833332,0.0,1.0,1
+limited-intel,MF CPU luma,82,13999999,0.0,1.0,1
+limited-intel,MF CPU luma,83,14166666,0.0,1.0,1
+limited-intel,MF CPU luma,84,14333333,0.0,1.0,1
+limited-intel,MF CPU luma,85,14499999,0.0,1.0,1
+limited-intel,MF CPU luma,86,14666666,0.0,1.0,1
+limited-intel,MF CPU luma,87,14833333,0.0,1.0,1
+limited-intel,MF CPU luma,88,14999999,0.0,1.0,1
+limited-intel,MF CPU luma,89,15166666,0.0,1.0,1
+limited-intel,MF CPU luma,90,15333333,0.0,1.0,1
+limited-intel,MF CPU luma,91,15500000,0.0,1.0,1
+limited-intel,MF CPU luma,92,15666666,0.0,1.0,1
+limited-intel,MF CPU luma,93,15833332,0.0,1.0,1
+limited-intel,MF CPU luma,94,15999999,0.0,1.0,1
+limited-intel,MF CPU luma,95,16166666,0.0,1.0,1
+limited-intel,MF CPU luma,96,16333333,0.0,1.0,1
+limited-intel,MF CPU luma,97,16499999,0.0,1.0,1
+limited-intel,MF CPU luma,98,16666666,0.0,1.0,1
+limited-intel,MF CPU luma,99,16833333,0.0,1.0,1
+limited-intel,MF CPU luma,100,16999999,0.0,1.0,1
+limited-intel,MF CPU luma,101,17166666,0.0,1.0,1
+limited-intel,MF CPU luma,102,17333333,0.0,1.0,1
+limited-intel,MF CPU luma,103,17500000,0.0,1.0,1
+limited-intel,MF CPU luma,104,17666666,0.0,1.0,1
+limited-intel,MF CPU luma,105,17833332,0.0,1.0,1
+limited-intel,MF CPU luma,106,17999999,0.0,1.0,1
+limited-intel,MF CPU luma,107,18166666,0.0,1.0,1
+limited-intel,MF CPU luma,108,18333333,0.0,1.0,1
+limited-intel,MF CPU luma,109,18499999,0.0,1.0,1
+limited-intel,MF CPU luma,110,18666666,0.0,1.0,1
+limited-intel,MF CPU luma,111,18833333,0.0,1.0,1
+limited-intel,MF CPU luma,112,18999999,0.0,1.0,1
+limited-intel,MF CPU luma,113,19166666,0.0,1.0,1
+limited-intel,MF CPU luma,114,19333333,0.0,1.0,1
+limited-intel,MF CPU luma,115,19500000,0.0,1.0,1
+limited-intel,MF CPU luma,116,19666666,0.0,1.0,1
+limited-intel,MF CPU luma,117,19833332,0.0,1.0,1
+limited-intel,MF CPU luma,118,19999999,0.0,1.0,1
+limited-intel,MF CPU luma,119,20166666,0.0,1.0,1
+limited-intel,MF CPU luma,120,20333333,0.0,1.0,1
+limited-intel,MF CPU luma,121,20500000,0.0,1.0,1
+limited-intel,MF CPU luma,122,20666666,0.0,1.0,1
+limited-intel,MF CPU luma,123,20833332,0.0,1.0,1
+limited-intel,MF CPU luma,124,20999999,0.0,1.0,1
+limited-intel,MF CPU luma,125,21166666,0.0,1.0,1
+limited-intel,MF CPU luma,126,21333333,0.0,1.0,1
+limited-intel,MF CPU luma,127,21499999,0.0,1.0,1
+limited-intel,MF CPU luma,128,21666666,0.0,1.0,1
+limited-intel,MF CPU luma,129,21833333,0.0,1.0,1
+limited-intel,MF CPU luma,130,21999999,0.0,1.0,1
+limited-intel,MF CPU luma,131,22166666,0.0,1.0,1
+limited-intel,MF CPU luma,132,22333333,0.0,1.0,1
+limited-intel,MF CPU luma,133,22500000,0.0,1.0,1
+limited-intel,MF CPU luma,134,22666666,0.0,1.0,1
+limited-intel,MF CPU luma,135,22833332,0.0,1.0,1
+limited-intel,MF CPU luma,136,22999999,0.0,1.0,1
+limited-intel,MF CPU luma,137,23166666,0.0,1.0,1
+limited-intel,MF CPU luma,138,23333333,0.0,1.0,1
+limited-intel,MF CPU luma,139,23499999,0.0,1.0,1
+limited-intel,MF CPU luma,140,23666666,0.0,1.0,1
+limited-intel,MF CPU luma,141,23833333,0.0,1.0,1
+limited-intel,MF CPU luma,142,23999999,0.0,1.0,1
+limited-intel,MF CPU luma,143,24166666,0.0,1.0,1
+limited-intel,MF CPU luma,144,24333333,0.0,1.0,1
+limited-intel,MF CPU luma,145,24500000,0.0,1.0,1
+limited-intel,MF CPU luma,146,24666666,0.0,1.0,1
+limited-intel,MF CPU luma,147,24833332,0.0,1.0,1
+limited-intel,MF CPU luma,148,24999999,0.0,1.0,1
+limited-intel,MF CPU luma,149,25166666,0.0,1.0,1
+limited-intel,MF CPU luma,150,25333333,0.0,1.0,1
+limited-intel,MF CPU luma,151,25499999,0.0,1.0,1
+limited-intel,MF CPU luma,152,25666666,0.0,1.0,1
+limited-intel,MF CPU luma,153,25833333,0.0,1.0,1
+limited-intel,MF CPU luma,154,25999999,0.0,1.0,1
+limited-intel,MF CPU luma,155,26166666,0.0,1.0,1
+limited-intel,MF CPU luma,156,26333333,0.0,1.0,1
+limited-intel,MF CPU luma,157,26500000,0.0,1.0,1
+limited-intel,MF CPU luma,158,26666666,0.0,1.0,1
+limited-intel,MF CPU luma,159,26833332,0.0,1.0,1
+limited-intel,cold,0,333333,3.4556,0.997634,1
+limited-intel,cold,1,499999,3.4564,0.997632,1
+limited-intel,cold,2,666666,3.4581,0.99763,1
+limited-intel,cold,3,833333,3.4569,0.99763,1
+limited-intel,cold,4,999999,3.4557,0.997633,1
+limited-intel,cold,5,1166666,3.4568,0.99763,1
+limited-intel,cold,6,1333333,3.4561,0.997632,1
+limited-intel,cold,7,1500000,3.4521,0.997641,1
+limited-intel,cold,8,1666666,3.4495,0.997642,1
+limited-intel,cold,9,1833332,3.4458,0.997651,1
+limited-intel,cold,10,1999999,3.4417,0.997658,1
+limited-intel,cold,11,2166666,3.4475,0.997648,1
+limited-intel,cold,12,2333333,3.4448,0.997659,1
+limited-intel,cold,13,2499999,3.4475,0.997657,1
+limited-intel,cold,14,2666666,3.4422,0.997666,1
+limited-intel,cold,15,2833333,3.4369,0.997676,1
+limited-intel,cold,16,2999999,3.4358,0.997677,1
+limited-intel,cold,17,3166666,3.4297,0.997691,1
+limited-intel,cold,18,3333333,3.4265,0.997703,1
+limited-intel,cold,19,3500000,3.4257,0.997702,1
+limited-intel,cold,20,3666666,3.4255,0.997703,1
+limited-intel,cold,21,3833332,3.423,0.997711,1
+limited-intel,cold,22,3999999,3.4227,0.997711,1
+limited-intel,cold,23,4166666,3.4093,0.99773,1
+limited-intel,cold,24,4333333,3.4117,0.997723,1
+limited-intel,cold,25,4499999,3.4023,0.997743,1
+limited-intel,cold,26,4666666,3.3925,0.99776,1
+limited-intel,cold,27,4833333,3.3848,0.997784,1
+limited-intel,cold,28,4999999,3.3807,0.997788,1
+limited-intel,cold,29,5166666,3.3759,0.997802,1
+limited-intel,cold,30,5333333,3.377,0.997803,1
+limited-intel,cold,31,5499999,3.3737,0.997813,1
+limited-intel,cold,32,5666666,3.3628,0.997827,1
+limited-intel,cold,33,5833332,3.3565,0.997843,1
+limited-intel,cold,34,6000000,3.3529,0.997848,1
+limited-intel,cold,35,6166666,3.3496,0.997857,1
+limited-intel,cold,36,6333333,3.3448,0.997869,1
+limited-intel,cold,37,6499999,3.3428,0.997877,1
+limited-intel,cold,38,6666666,3.3363,0.997886,1
+limited-intel,cold,39,6833332,3.3273,0.997897,1
+limited-intel,cold,40,7000000,3.3288,0.997893,1
+limited-intel,cold,41,7166666,3.3228,0.997903,1
+limited-intel,cold,42,7333333,3.3121,0.997924,1
+limited-intel,cold,43,7499999,3.3121,0.997927,1
+limited-intel,cold,44,7666666,3.3032,0.997935,1
+limited-intel,cold,45,7833333,3.3091,0.997928,1
+limited-intel,cold,46,7999999,3.3171,0.997917,1
+limited-intel,cold,47,8166666,3.3006,0.99795,1
+limited-intel,cold,48,8333333,3.2985,0.99795,1
+limited-intel,cold,49,8499999,3.3022,0.997948,1
+limited-intel,cold,50,8666666,3.3156,0.997923,1
+limited-intel,cold,51,8833333,3.2974,0.997949,1
+limited-intel,cold,52,8999999,3.2902,0.99796,1
+limited-intel,cold,53,9166666,3.2873,0.997969,1
+limited-intel,cold,54,9333333,3.2949,0.99795,1
+limited-intel,cold,55,9500000,3.288,0.997965,1
+limited-intel,cold,56,9666666,3.2789,0.99798,1
+limited-intel,cold,57,9833332,3.2794,0.997977,1
+limited-intel,cold,58,9999999,3.2791,0.997976,1
+limited-intel,cold,59,10166666,3.2725,0.997992,1
+limited-intel,cold,60,10333333,3.2641,0.998003,1
+limited-intel,cold,61,10499999,3.2725,0.997987,1
+limited-intel,cold,62,10666666,3.2719,0.997988,1
+limited-intel,cold,63,10833333,3.2675,0.998008,1
+limited-intel,cold,64,10999999,3.2694,0.998014,1
+limited-intel,cold,65,11166666,3.2683,0.99801,1
+limited-intel,cold,66,11333333,3.2713,0.998007,1
+limited-intel,cold,67,11500000,3.2581,0.998024,1
+limited-intel,cold,68,11666666,3.2593,0.99803,1
+limited-intel,cold,69,11833332,3.2529,0.99803,1
+limited-intel,cold,70,11999999,3.2626,0.998009,1
+limited-intel,cold,71,12166666,3.2498,0.998032,1
+limited-intel,cold,72,12333333,3.2424,0.998043,1
+limited-intel,cold,73,12499999,3.2453,0.998035,1
+limited-intel,cold,74,12666666,3.2541,0.998019,1
+limited-intel,cold,75,12833333,3.2322,0.998047,1
+limited-intel,cold,76,12999999,3.2325,0.99804,1
+limited-intel,cold,77,13166666,3.2336,0.998031,1
+limited-intel,cold,78,13333333,3.2392,0.99802,1
+limited-intel,cold,79,13500000,3.2275,0.998042,1
+limited-intel,cold,80,13666666,3.2305,0.998039,1
+limited-intel,cold,81,13833332,3.2278,0.998035,1
+limited-intel,cold,82,13999999,3.2392,0.99802,1
+limited-intel,cold,83,14166666,3.2223,0.998054,1
+limited-intel,cold,84,14333333,3.2347,0.998044,1
+limited-intel,cold,85,14499999,3.2292,0.998049,1
+limited-intel,cold,86,14666666,3.2339,0.998033,1
+limited-intel,cold,87,14833333,3.2198,0.99807,1
+limited-intel,cold,88,14999999,3.2142,0.998085,1
+limited-intel,cold,89,15166666,3.2168,0.998081,1
+limited-intel,cold,90,15333333,3.2183,0.998074,1
+limited-intel,cold,91,15500000,3.203,0.998102,1
+limited-intel,cold,92,15666666,3.203,0.998114,1
+limited-intel,cold,93,15833332,3.2033,0.998118,1
+limited-intel,cold,94,15999999,3.2091,0.998101,1
+limited-intel,cold,95,16166666,3.1942,0.99813,1
+limited-intel,cold,96,16333333,3.1994,0.998125,1
+limited-intel,cold,97,16499999,3.1957,0.998126,1
+limited-intel,cold,98,16666666,3.2011,0.998113,1
+limited-intel,cold,99,16833333,3.184,0.998154,1
+limited-intel,cold,100,16999999,3.1903,0.998142,1
+limited-intel,cold,101,17166666,3.1944,0.998144,1
+limited-intel,cold,102,17333333,3.2104,0.998117,1
+limited-intel,cold,103,17500000,3.1996,0.998145,1
+limited-intel,cold,104,17666666,3.2071,0.998134,1
+limited-intel,cold,105,17833332,3.2075,0.998122,1
+limited-intel,cold,106,17999999,3.2215,0.998099,1
+limited-intel,cold,107,18166666,3.213,0.998122,1
+limited-intel,cold,108,18333333,3.2143,0.998115,1
+limited-intel,cold,109,18499999,3.2233,0.998112,1
+limited-intel,cold,110,18666666,3.2372,0.998082,1
+limited-intel,cold,111,18833333,3.2204,0.998112,1
+limited-intel,cold,112,18999999,3.2275,0.998094,1
+limited-intel,cold,113,19166666,3.2275,0.99809,1
+limited-intel,cold,114,19333333,3.241,0.99807,1
+limited-intel,cold,115,19500000,3.2305,0.998093,1
+limited-intel,cold,116,19666666,3.2371,0.99808,1
+limited-intel,cold,117,19833332,3.2454,0.998077,1
+limited-intel,cold,118,19999999,3.2629,0.998038,1
+limited-intel,cold,119,20166666,3.2568,0.998053,1
+limited-intel,cold,120,20333333,3.2561,0.998047,1
+limited-intel,cold,121,20500000,3.245,0.998065,1
+limited-intel,cold,122,20666666,3.2383,0.998078,1
+limited-intel,cold,123,20833332,3.238,0.99808,1
+limited-intel,cold,124,20999999,3.2449,0.998051,1
+limited-intel,cold,125,21166666,3.2231,0.998096,1
+limited-intel,cold,126,21333333,3.2257,0.9981,1
+limited-intel,cold,127,21499999,3.2167,0.998113,1
+limited-intel,cold,128,21666666,3.2324,0.998075,1
+limited-intel,cold,129,21833333,3.233,0.998083,1
+limited-intel,cold,130,21999999,3.3216,0.997907,1
+limited-intel,cold,131,22166666,3.3191,0.997905,1
+limited-intel,cold,132,22333333,3.3398,0.997859,1
+limited-intel,cold,133,22500000,3.3142,0.997918,1
+limited-intel,cold,134,22666666,3.2983,0.997943,1
+limited-intel,cold,135,22833332,3.2912,0.997969,1
+limited-intel,cold,136,22999999,3.3069,0.997938,1
+limited-intel,cold,137,23166666,3.2862,0.997989,1
+limited-intel,cold,138,23333333,3.2869,0.997994,1
+limited-intel,cold,139,23499999,3.2837,0.997998,1
+limited-intel,cold,140,23666666,3.2993,0.997972,1
+limited-intel,cold,141,23833333,3.2681,0.998021,1
+limited-intel,cold,142,23999999,3.2736,0.998019,1
+limited-intel,cold,143,24166666,3.2661,0.998031,1
+limited-intel,cold,144,24333333,3.2712,0.998014,1
+limited-intel,cold,145,24500000,3.2446,0.998057,1
+limited-intel,cold,146,24666666,3.25,0.998049,1
+limited-intel,cold,147,24833332,3.2404,0.998076,1
+limited-intel,cold,148,24999999,3.2551,0.998049,1
+limited-intel,cold,149,25166666,3.2369,0.998082,1
+limited-intel,cold,150,25333333,3.2484,0.998075,1
+limited-intel,cold,151,25499999,3.2384,0.998087,1
+limited-intel,cold,152,25666666,3.2567,0.998067,1
+limited-intel,cold,153,25833333,3.2446,0.998086,1
+limited-intel,cold,154,25999999,3.2623,0.998055,1
+limited-intel,cold,155,26166666,3.2659,0.998061,1
+limited-intel,cold,156,26333333,3.2836,0.998014,1
+limited-intel,cold,157,26500000,3.2651,0.998036,1
+limited-intel,cold,158,26666666,3.2772,0.998023,1
+limited-intel,cold,159,26833332,3.2735,0.998026,1
+limited-intel,reopened,0,333333,3.4556,0.997634,1
+limited-intel,reopened,1,499999,3.4564,0.997632,1
+limited-intel,reopened,2,666666,3.4581,0.99763,1
+limited-intel,reopened,3,833333,3.4569,0.99763,1
+limited-intel,reopened,4,999999,3.4557,0.997633,1
+limited-intel,reopened,5,1166666,3.4568,0.99763,1
+limited-intel,reopened,6,1333333,3.4561,0.997632,1
+limited-intel,reopened,7,1500000,3.4521,0.997641,1
+limited-intel,reopened,8,1666666,3.4495,0.997642,1
+limited-intel,reopened,9,1833332,3.4458,0.997651,1
+limited-intel,reopened,10,1999999,3.4417,0.997658,1
+limited-intel,reopened,11,2166666,3.4475,0.997648,1
+limited-intel,reopened,12,2333333,3.4448,0.997659,1
+limited-intel,reopened,13,2499999,3.4475,0.997657,1
+limited-intel,reopened,14,2666666,3.4422,0.997666,1
+limited-intel,reopened,15,2833333,3.4369,0.997676,1
+limited-intel,reopened,16,2999999,3.4358,0.997677,1
+limited-intel,reopened,17,3166666,3.4297,0.997691,1
+limited-intel,reopened,18,3333333,3.4265,0.997703,1
+limited-intel,reopened,19,3500000,3.4257,0.997702,1
+limited-intel,reopened,20,3666666,3.4255,0.997703,1
+limited-intel,reopened,21,3833332,3.423,0.997711,1
+limited-intel,reopened,22,3999999,3.4227,0.997711,1
+limited-intel,reopened,23,4166666,3.4093,0.99773,1
+limited-intel,reopened,24,4333333,3.4117,0.997723,1
+limited-intel,reopened,25,4499999,3.4023,0.997743,1
+limited-intel,reopened,26,4666666,3.3925,0.99776,1
+limited-intel,reopened,27,4833333,3.3848,0.997784,1
+limited-intel,reopened,28,4999999,3.3807,0.997788,1
+limited-intel,reopened,29,5166666,3.3759,0.997802,1
+limited-intel,reopened,30,5333333,3.377,0.997803,1
+limited-intel,reopened,31,5499999,3.3737,0.997813,1
+limited-intel,reopened,32,5666666,3.3628,0.997827,1
+limited-intel,reopened,33,5833332,3.3565,0.997843,1
+limited-intel,reopened,34,6000000,3.3529,0.997848,1
+limited-intel,reopened,35,6166666,3.3496,0.997857,1
+limited-intel,reopened,36,6333333,3.3448,0.997869,1
+limited-intel,reopened,37,6499999,3.3428,0.997877,1
+limited-intel,reopened,38,6666666,3.3363,0.997886,1
+limited-intel,reopened,39,6833332,3.3273,0.997897,1
+limited-intel,reopened,40,7000000,3.3288,0.997893,1
+limited-intel,reopened,41,7166666,3.3228,0.997903,1
+limited-intel,reopened,42,7333333,3.3121,0.997924,1
+limited-intel,reopened,43,7499999,3.3121,0.997927,1
+limited-intel,reopened,44,7666666,3.3032,0.997935,1
+limited-intel,reopened,45,7833333,3.3091,0.997928,1
+limited-intel,reopened,46,7999999,3.3171,0.997917,1
+limited-intel,reopened,47,8166666,3.3006,0.99795,1
+limited-intel,reopened,48,8333333,3.2985,0.99795,1
+limited-intel,reopened,49,8499999,3.3022,0.997948,1
+limited-intel,reopened,50,8666666,3.3156,0.997923,1
+limited-intel,reopened,51,8833333,3.2974,0.997949,1
+limited-intel,reopened,52,8999999,3.2902,0.99796,1
+limited-intel,reopened,53,9166666,3.2873,0.997969,1
+limited-intel,reopened,54,9333333,3.2949,0.99795,1
+limited-intel,reopened,55,9500000,3.288,0.997965,1
+limited-intel,reopened,56,9666666,3.2789,0.99798,1
+limited-intel,reopened,57,9833332,3.2794,0.997977,1
+limited-intel,reopened,58,9999999,3.2791,0.997976,1
+limited-intel,reopened,59,10166666,3.2725,0.997992,1
+limited-intel,reopened,60,10333333,3.2641,0.998003,1
+limited-intel,reopened,61,10499999,3.2725,0.997987,1
+limited-intel,reopened,62,10666666,3.2719,0.997988,1
+limited-intel,reopened,63,10833333,3.2675,0.998008,1
+limited-intel,reopened,64,10999999,3.2694,0.998014,1
+limited-intel,reopened,65,11166666,3.2683,0.99801,1
+limited-intel,reopened,66,11333333,3.2713,0.998007,1
+limited-intel,reopened,67,11500000,3.2581,0.998024,1
+limited-intel,reopened,68,11666666,3.2593,0.99803,1
+limited-intel,reopened,69,11833332,3.2529,0.99803,1
+limited-intel,reopened,70,11999999,3.2626,0.998009,1
+limited-intel,reopened,71,12166666,3.2498,0.998032,1
+limited-intel,reopened,72,12333333,3.2424,0.998043,1
+limited-intel,reopened,73,12499999,3.2453,0.998035,1
+limited-intel,reopened,74,12666666,3.2541,0.998019,1
+limited-intel,reopened,75,12833333,3.2322,0.998047,1
+limited-intel,reopened,76,12999999,3.2325,0.99804,1
+limited-intel,reopened,77,13166666,3.2336,0.998031,1
+limited-intel,reopened,78,13333333,3.2392,0.99802,1
+limited-intel,reopened,79,13500000,3.2275,0.998042,1
+limited-intel,reopened,80,13666666,3.2305,0.998039,1
+limited-intel,reopened,81,13833332,3.2278,0.998035,1
+limited-intel,reopened,82,13999999,3.2392,0.99802,1
+limited-intel,reopened,83,14166666,3.2223,0.998054,1
+limited-intel,reopened,84,14333333,3.2347,0.998044,1
+limited-intel,reopened,85,14499999,3.2292,0.998049,1
+limited-intel,reopened,86,14666666,3.2339,0.998033,1
+limited-intel,reopened,87,14833333,3.2198,0.99807,1
+limited-intel,reopened,88,14999999,3.2142,0.998085,1
+limited-intel,reopened,89,15166666,3.2168,0.998081,1
+limited-intel,reopened,90,15333333,3.2183,0.998074,1
+limited-intel,reopened,91,15500000,3.203,0.998102,1
+limited-intel,reopened,92,15666666,3.203,0.998114,1
+limited-intel,reopened,93,15833332,3.2033,0.998118,1
+limited-intel,reopened,94,15999999,3.2091,0.998101,1
+limited-intel,reopened,95,16166666,3.1942,0.99813,1
+limited-intel,reopened,96,16333333,3.1994,0.998125,1
+limited-intel,reopened,97,16499999,3.1957,0.998126,1
+limited-intel,reopened,98,16666666,3.2011,0.998113,1
+limited-intel,reopened,99,16833333,3.184,0.998154,1
+limited-intel,reopened,100,16999999,3.1903,0.998142,1
+limited-intel,reopened,101,17166666,3.1944,0.998144,1
+limited-intel,reopened,102,17333333,3.2104,0.998117,1
+limited-intel,reopened,103,17500000,3.1996,0.998145,1
+limited-intel,reopened,104,17666666,3.2071,0.998134,1
+limited-intel,reopened,105,17833332,3.2075,0.998122,1
+limited-intel,reopened,106,17999999,3.2215,0.998099,1
+limited-intel,reopened,107,18166666,3.213,0.998122,1
+limited-intel,reopened,108,18333333,3.2143,0.998115,1
+limited-intel,reopened,109,18499999,3.2233,0.998112,1
+limited-intel,reopened,110,18666666,3.2372,0.998082,1
+limited-intel,reopened,111,18833333,3.2204,0.998112,1
+limited-intel,reopened,112,18999999,3.2275,0.998094,1
+limited-intel,reopened,113,19166666,3.2275,0.99809,1
+limited-intel,reopened,114,19333333,3.241,0.99807,1
+limited-intel,reopened,115,19500000,3.2305,0.998093,1
+limited-intel,reopened,116,19666666,3.2371,0.99808,1
+limited-intel,reopened,117,19833332,3.2454,0.998077,1
+limited-intel,reopened,118,19999999,3.2629,0.998038,1
+limited-intel,reopened,119,20166666,3.2568,0.998053,1
+limited-intel,reopened,120,20333333,3.2561,0.998047,1
+limited-intel,reopened,121,20500000,3.245,0.998065,1
+limited-intel,reopened,122,20666666,3.2383,0.998078,1
+limited-intel,reopened,123,20833332,3.238,0.99808,1
+limited-intel,reopened,124,20999999,3.2449,0.998051,1
+limited-intel,reopened,125,21166666,3.2231,0.998096,1
+limited-intel,reopened,126,21333333,3.2257,0.9981,1
+limited-intel,reopened,127,21499999,3.2167,0.998113,1
+limited-intel,reopened,128,21666666,3.2324,0.998075,1
+limited-intel,reopened,129,21833333,3.233,0.998083,1
+limited-intel,reopened,130,21999999,3.3216,0.997907,1
+limited-intel,reopened,131,22166666,3.3191,0.997905,1
+limited-intel,reopened,132,22333333,3.3398,0.997859,1
+limited-intel,reopened,133,22500000,3.3142,0.997918,1
+limited-intel,reopened,134,22666666,3.2983,0.997943,1
+limited-intel,reopened,135,22833332,3.2912,0.997969,1
+limited-intel,reopened,136,22999999,3.3069,0.997938,1
+limited-intel,reopened,137,23166666,3.2862,0.997989,1
+limited-intel,reopened,138,23333333,3.2869,0.997994,1
+limited-intel,reopened,139,23499999,3.2837,0.997998,1
+limited-intel,reopened,140,23666666,3.2993,0.997972,1
+limited-intel,reopened,141,23833333,3.2681,0.998021,1
+limited-intel,reopened,142,23999999,3.2736,0.998019,1
+limited-intel,reopened,143,24166666,3.2661,0.998031,1
+limited-intel,reopened,144,24333333,3.2712,0.998014,1
+limited-intel,reopened,145,24500000,3.2446,0.998057,1
+limited-intel,reopened,146,24666666,3.25,0.998049,1
+limited-intel,reopened,147,24833332,3.2404,0.998076,1
+limited-intel,reopened,148,24999999,3.2551,0.998049,1
+limited-intel,reopened,149,25166666,3.2369,0.998082,1
+limited-intel,reopened,150,25333333,3.2484,0.998075,1
+limited-intel,reopened,151,25499999,3.2384,0.998087,1
+limited-intel,reopened,152,25666666,3.2567,0.998067,1
+limited-intel,reopened,153,25833333,3.2446,0.998086,1
+limited-intel,reopened,154,25999999,3.2623,0.998055,1
+limited-intel,reopened,155,26166666,3.2659,0.998061,1
+limited-intel,reopened,156,26333333,3.2836,0.998014,1
+limited-intel,reopened,157,26500000,3.2651,0.998036,1
+limited-intel,reopened,158,26666666,3.2772,0.998023,1
+limited-intel,reopened,159,26833332,3.2735,0.998026,1
