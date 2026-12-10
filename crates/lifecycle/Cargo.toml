@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 cap-fs-ext = "=4.0.3"
 cap-std = "=4.0.3"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

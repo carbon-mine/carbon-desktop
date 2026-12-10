@@ -14,8 +14,8 @@ pub mod world_backup;
 pub mod world_preview;
 pub use carbon_compat::{LoaderFamily, LoaderSpec};
 pub use content::{
-    content_inventory, ContentCategory, ContentEntry, ContentEntryKind, ContentFolder,
-    ContentFolderState, ContentInventory, ContentRootState,
+    content_inventory, world_data_packs, ContentCategory, ContentEntry, ContentEntryKind,
+    ContentFolder, ContentFolderState, ContentInventory, ContentRootState,
 };
 pub use folder::open_game_folder;
 pub use folders::{
