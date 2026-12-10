@@ -6,6 +6,7 @@ pub mod icons;
 mod library;
 mod media;
 mod server;
+mod servers_dat;
 mod storage;
 mod targets;
 pub mod validation;
@@ -29,6 +30,7 @@ pub use media::{screenshot_inventory, MediaEntry, MediaInventory, MediaKind};
 pub use server::{
     server_profile, set_server_address, ServerAddress, ServerBindingUpdate, ServerJoinReadiness,
 };
+pub use servers_dat::{import_saved_servers, ServerImport};
 pub use targets::{
     change_instance_targets, instance_targets, validate_target_label, InstanceTargets, LocalWorld,
     SavedDestination, TargetAction, TargetKey,

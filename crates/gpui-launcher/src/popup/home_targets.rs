@@ -44,6 +44,7 @@ pub struct HomeSnapshot {
     selected: Option<Uuid>,
     targets: TargetsSnapshot,
     issue: Option<String>,
+    picker_open: bool,
 }
 
 impl HomeSnapshot {
@@ -78,6 +79,7 @@ impl HomeSnapshot {
                 .filter(|id| launcher.profiles.iter().any(|profile| profile.id == *id)),
             targets,
             issue: launcher.profile_issue.clone(),
+            picker_open: launcher.picker_open,
         }
     }
 }
@@ -131,9 +133,11 @@ pub(super) struct HomeTargets {
     snapshot: HomeSnapshot,
     pub(super) scroll: ScrollHandle,
     close_focus: FocusHandle,
+    import_focus: FocusHandle,
     instance_focus: HashMap<Uuid, FocusHandle>,
     target_focus: HashMap<String, FocusHandle>,
     message: Option<String>,
+    busy: bool,
     committed: bool,
     _changes: Option<Subscription>,
 }
@@ -149,9 +153,11 @@ impl HomeTargets {
             snapshot,
             scroll: ScrollHandle::new(),
             close_focus: cx.focus_handle().tab_stop(true),
+            import_focus: cx.focus_handle().tab_stop(true),
             instance_focus: HashMap::new(),
             target_focus: HashMap::new(),
             message: None,
+            busy: false,
             committed: false,
             _changes: None,
         };
@@ -382,6 +388,144 @@ impl Popup {
         .detach();
     }
 
+    /// Opt-in import of a vanilla `servers.dat` into the selected ordinary
+    /// instance. The picker opens first; parsing and the single-row CAS run on
+    /// the background executor so a large or hostile file cannot stall the UI.
+    fn import_servers(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .home
+            .as_ref()
+            .is_some_and(|home| home.busy || home.committed)
+        {
+            return;
+        }
+        let started = self.owner.update(cx, |launcher, cx| {
+            if launcher.picker_open {
+                return Err("A file picker is already open.".to_owned());
+            }
+            if launcher.personal != Some(id)
+                || launcher
+                    .selected_profile()
+                    .is_none_or(|profile| profile.server_address.is_some())
+            {
+                return Err(
+                    "The active instance changed. Choose an ordinary instance again.".to_owned(),
+                );
+            }
+            if !matches!(launcher.targets.get(&id), Some(TargetsState::Ready(_))) {
+                return Err("Destinations are still loading. Try again in a moment.".to_owned());
+            }
+            launcher.picker_open = true;
+            cx.notify();
+            Ok(())
+        });
+        match started {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.home_error(error, cx);
+                return;
+            }
+            Err(_) => {
+                self.home_error("The launcher is unavailable.".into(), cx);
+                return;
+            }
+        }
+        if let Some(home) = &mut self.home {
+            home.busy = true;
+            home.message = None;
+        }
+        cx.notify();
+        const TITLE: &str = "Import saved servers";
+        #[cfg(target_os = "linux")]
+        let selection = {
+            let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(TITLE.into()),
+            });
+            async move {
+                match receiver.await {
+                    Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
+                    Ok(Err(error)) => Err(format!("The file picker could not open. {error}")),
+                    Err(_) => Err("The file picker was interrupted.".to_owned()),
+                }
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let selection = {
+            let dialog = crate::parent_file_dialog(
+                rfd::AsyncFileDialog::new()
+                    .set_title(TITLE)
+                    .add_filter("Minecraft servers", &["dat"]),
+                window,
+            );
+            async move { Ok::<_, String>(dialog.pick_file().await.map(|file| file.path().to_owned())) }
+        };
+        cx.spawn_in(window, async move |popup, cx| {
+            let selected = selection.await;
+            let _ = popup.update_in(cx, move |this, window, cx| {
+                let _ = this.owner.update(cx, |launcher, cx| {
+                    launcher.picker_open = false;
+                    cx.notify();
+                });
+                match selected {
+                    Ok(Some(source)) => this.run_import(id, source, window, cx),
+                    Ok(None) => {
+                        if let Some(home) = &mut this.home {
+                            home.busy = false;
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        if let Some(home) = &mut this.home {
+                            home.busy = false;
+                        }
+                        this.home_error(error, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_import(
+        &mut self,
+        id: Uuid,
+        source: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.root_path.clone();
+        let work = cx.background_executor().spawn(async move {
+            carbon_profiles::import_saved_servers(&root, id, &source).and_then(|summary| {
+                carbon_profiles::instance_targets(&root, id).map(|targets| (summary, targets))
+            })
+        });
+        cx.spawn_in(window, async move |popup, cx| {
+            let outcome = work.await;
+            let _ = popup.update_in(cx, |this, _window, cx| {
+                if let Some(home) = &mut this.home {
+                    home.busy = false;
+                }
+                match outcome {
+                    Ok((summary, targets)) => {
+                        let _ = this.owner.update(cx, |launcher, cx| {
+                            launcher.targets.insert(id, TargetsState::Ready(targets));
+                            cx.notify();
+                        });
+                        if let Some(home) = &mut this.home {
+                            home.message = Some(summary.message());
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => this.home_error(error, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     fn home_error(&mut self, message: String, cx: &mut Context<Self>) {
         if let Some(home) = &mut self.home {
             home.message = Some(message);
@@ -567,6 +711,12 @@ impl Popup {
                     }
                     section = section.child(servers);
                 }
+                let disabled = !import_enabled(false, dialog.busy, snapshot.picker_open);
+                section = section.child(
+                    div()
+                        .pt_2()
+                        .child(self.home_import_control(active.id, disabled, dialog, cx)),
+                );
             }
         }
         content.child(section)
@@ -767,6 +917,65 @@ impl Popup {
             .with_focus(focus)
     }
 
+    fn home_import_control(
+        &self,
+        instance: Uuid,
+        disabled: bool,
+        dialog: &HomeTargets,
+        cx: &Context<Self>,
+    ) -> accessibility::Semantic {
+        let p = self.palette;
+        let id = SharedString::from("home-import-servers");
+        let focus = dialog.import_focus.clone();
+        let weak = cx.weak_entity();
+        let button = div()
+            .id(id.clone())
+            .track_focus(&focus)
+            .h(px(32.))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(p.stroke)
+            .bg(p.layer)
+            .text_color(if disabled { p.muted.into() } else { p.ink() })
+            .when(!disabled, |button| {
+                button.hover(|style| style.bg(p.selected))
+            })
+            .focus(|style| style.border_color(p.accent))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !disabled {
+                    this.import_servers(instance, window, cx);
+                }
+            }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if !disabled && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.import_servers(instance, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child("Import servers…");
+        self.accessibility
+            .button(
+                button,
+                id.into(),
+                "Import saved servers from a Minecraft servers file",
+                Role::Button,
+                disabled,
+                None,
+                move |window, cx| {
+                    if !disabled {
+                        let _ =
+                            weak.update(cx, |this, cx| this.import_servers(instance, window, cx));
+                    }
+                },
+            )
+            .with_focus(focus)
+    }
+
     pub(super) fn home_close_control(
         &self,
         dialog: &HomeTargets,
@@ -853,6 +1062,12 @@ impl Popup {
             Role::Label,
         )
     }
+}
+
+/// The import action is offered only for an ordinary instance with no picker
+/// or import already running. Bound instances never render it at all.
+fn import_enabled(bound: bool, busy: bool, dialog_open: bool) -> bool {
+    !bound && !busy && !dialog_open
 }
 
 fn home_mark(p: Palette, icon: Icon) -> gpui::Div {
@@ -942,5 +1157,13 @@ mod tests {
         assert_eq!(displayed.servers[299].1, "Destination 299");
         assert_eq!(displayed.selected, Some(TargetKey::Server(last.id)));
         assert!(target_present(&targets, &TargetKey::Server(last.id)));
+    }
+
+    #[test]
+    fn importing_needs_an_ordinary_instance_and_an_idle_dialog() {
+        assert!(import_enabled(false, false, false));
+        assert!(!import_enabled(true, false, false));
+        assert!(!import_enabled(false, true, false));
+        assert!(!import_enabled(false, false, true));
     }
 }

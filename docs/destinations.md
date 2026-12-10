@@ -14,6 +14,14 @@ A dedicated server-bound instance never uses this list. It keeps one address wit
 
 Opening the chooser, selecting a destination, editing it, removing it or copying its address are review actions only. They start no process, send no server request, look up no DNS name and record no visit. The only transformation applied to an address is normalization.
 
+## Importing a vanilla `servers.dat` (opt-in)
+
+The Home switcher offers **Import servers…** for the selected ordinary instance. It opens a file picker restricted to `.dat`, reads the chosen vanilla `servers.dat` and offers each entry as a saved destination with a fresh stable UUID, the entry name as the label and the entry address normalized by the same parser. Nothing is imported automatically and no Minecraft installation is scanned or modified.
+
+The file is untrusted local input and is read by a bounded reader in [`crates/profiles/src/servers_dat.rs`](../crates/profiles/src/servers_dat.rs): gzip and NBT are decoded by hand with an 8 MiB source cap, an 8 MiB decompressed cap enforced while inflating, at most 4096 entries, a 64-byte name cap, a 255-byte address cap and a small nesting limit. Truncation, trailing bytes, unknown tags, a wrong list element type, bad UTF-8 and oversized compression are all refused with a typed message. Icons are skipped by length and never decoded.
+
+The import is refuse-entire. If the merged list would exceed the existing bound, if any address fails validation, or if the file fails to parse, the whole import is refused with present, incoming and limit counts in the message, and `targets-<id>.json` is left byte-identical. Entries whose normalized address already exists for that instance are skipped and reported, not treated as an error. Changes are published once through the existing single-row compare-and-swap under the profile lock, so every existing row, label and selection survives untouched. A bound instance never shows the action.
+
 ## Address normalization
 
 An address is parsed once and stored in normalized text. A DNS name is lowercased, an IPv4 address is canonicalized, and an IPv6 address is kept inside brackets with an optional port. A port must be 1 to 65535. Input is limited to 260 ASCII characters. Numeric-only host labels are refused rather than guessed as an address. The parser never resolves a name and never contacts the destination. The exact stored text is what the launcher displays and copies, and it is not evidence that the destination exists, is online or accepts this client. The parser is in [`crates/profiles/src/server.rs`](../crates/profiles/src/server.rs).
@@ -93,7 +101,7 @@ The following are recorded as out of scope rather than deferred implicitly:
 
 ## Verification scope
 
-Implemented and covered by the existing profiles tests: destination create, edit and remove by UUID, two entries with the same name, selection clearing when the selected destination is removed, revision conflicts, restart-equivalent reads, independent clone and import inventories, destination changes during an incomplete save scan, and the bound-instance refusal. Address normalization and rejection are covered separately. The 64-entry cap is enforced, but it has no dedicated limit test.
+Implemented and covered by the existing profiles tests: destination create, edit and remove by UUID, two entries with the same name, selection clearing when the selected destination is removed, revision conflicts, restart-equivalent reads, independent clone and import inventories, destination changes during an incomplete save scan, and the bound-instance refusal. Address normalization and rejection are covered separately. The 64-entry cap is enforced and has dedicated refuse-entire limit and dedupe tests in the import slice.
 
 The launch planner tests cover the denial of a manifest group that requires Quick Play and assert that `--quickPlayMultiplayer` is absent from the planned vector.
 
