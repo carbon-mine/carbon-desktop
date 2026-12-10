@@ -51,7 +51,8 @@ and the backed-up `tree/`. It belongs outside logs and support exports.
    a marker during recovery.
 4. Perform the bounded copy through the returned handle. For a clone, verify
    the complete staged `game/`, use the clone completion marker, claim a fresh
-   destination, then publish the profile and Java selection. For a backup, copy
+   destination, publish the copied Java selection, then publish the profile
+   index as the commit point. For a backup, copy
    and verify `tree/`, commit `manifest.json` last, then re-read and verify the
    published tree. The reservation marker can exist before the first game file
    is copied.
@@ -70,6 +71,37 @@ and the backed-up `tree/`. It belongs outside logs and support exports.
 | Complete marker, before or during copy | Matching, possibly empty or partial payload | Check completeness under the operation's own contract. Preserve unexpected contents. |
 | Clone completion marker or backup manifest published | Matching reservation may also exist | Revalidate the specific commit and its payload. Never infer a playable clone or restorable backup from the reservation. |
 | Namespace or synchronization error | Publication or durability may be uncertain | Keep the intent, re-open and inspect. Recovery performs no automatic deletion in this slice. |
+
+## Archive and removal integration
+
+The following steps remain design work for their owning APIs. The stage
+reservation helper does not move, edit or delete an existing instance.
+
+- **Archive and unarchive.** Publish only the versioned archive sidecar. The
+  UUID, instance tree, Java choice and folder references survive the round trip.
+  Default lists and world-library queries need the same locked snapshot.
+- **Admission.** Use the order in [the revised lifecycle
+  plan](https://carbonpanel.atlassian.net/browse/CDESK-31?focusedCommentId=14481):
+  library lifecycle guard, instance view lease, sample/run fence, then profile
+  index lock. A reader that discovers unfinished mutation under the index lock
+  must release it and re-open in this order. Re-read the selected UUID and
+  submitted edit snapshot. Unresolved run evidence or missing writer coverage
+  blocks mutation. Qualification must also order multiple instance leases for
+  cross-instance operations.
+- **Keep files.** Detach only the selected registration. Every private tree and
+  shared object survives each interruption. The proposed Keep operation has no
+  deletion journal. Its multi-file sidecar cleanup still needs a crash test:
+  the service must preserve a still-indexed profile's preferences, recover an
+  interrupted detach and never reinterpret an orphan as removal consent.
+- **Delete instance data.** Record exact consent for the selected UUID under
+  the lease and durably publish the generated tombstone name before moving
+  the instance tree. An interrupted move with the profile still indexed
+  requires restoration from its proven tombstone. After index commit, only a
+  proven tombstone is eligible for bounded cleanup. Two trees, a tombstone
+  without its intent, a mismatched UUID or incomplete traversal leaves the
+  bytes and journal in place. A failed sidecar or cleanup write must remain
+  visible for retry. Assert sibling, folder, shared object and backup canaries
+  across each fault point.
 
 ## Trust and qualification
 
