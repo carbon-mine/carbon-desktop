@@ -123,8 +123,8 @@ fn absent_and_explicitly_empty_dependencies_stay_distinct_for_callers() {
         &request(),
         carbon_compat::ContentKind::ResourcePack,
         &runtime,
-        carbon_compat::WorldSelection::Unselected,
-        carbon_compat::ShaderCapability::Missing,
+        carbon_compat::content_target::WorldSelection::Unselected,
+        carbon_compat::content_target::ShaderCapability::Missing,
     )
     .unwrap();
     assert!(extra.is_compatible());
