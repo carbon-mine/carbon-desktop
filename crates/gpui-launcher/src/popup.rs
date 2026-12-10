@@ -405,7 +405,7 @@ impl Popup {
             }
             Kind::Targets(id, snapshot) => {
                 focus.focus(window);
-                targets = Some(TargetDialog::new(id, snapshot));
+                targets = Some(TargetDialog::new(id, snapshot, window, cx));
                 (None, None, None, None)
             }
             Kind::HomeTargets(snapshot) => {
@@ -1797,5 +1797,89 @@ mod tests {
             carbon_profiles::library_mode(dir.path()).expect("read mode"),
             LibraryMode::Worlds
         );
+    }
+
+    #[test]
+    fn destination_search_matches_exact_case_insensitive_and_address_queries() {
+        use targets::destination_matches;
+
+        // Exact name.
+        assert!(destination_matches(
+            "Lantern Bay",
+            "play.example.org",
+            "lantern bay"
+        ));
+        // Case-insensitive name substring, on either side.
+        assert!(destination_matches(
+            "Lantern Bay",
+            "play.example.org",
+            "bay"
+        ));
+        assert!(destination_matches(
+            "LANTERN BAY",
+            "play.example.org",
+            "bay"
+        ));
+        // Address substring, including the port.
+        assert!(destination_matches(
+            "Lantern Bay",
+            "play.example.org:25565",
+            "example.org"
+        ));
+        assert!(destination_matches(
+            "Lantern Bay",
+            "play.example.org:25565",
+            "25565"
+        ));
+        // Non-matching needles.
+        assert!(!destination_matches(
+            "Lantern Bay",
+            "play.example.org",
+            "skylands"
+        ));
+        assert!(!destination_matches(
+            "Lantern Bay",
+            "play.example.org",
+            "25566"
+        ));
+    }
+
+    #[test]
+    fn destination_search_with_an_empty_query_matches_every_destination() {
+        use targets::destination_matches;
+
+        assert!(destination_matches("Lantern Bay", "play.example.org", ""));
+        assert!(destination_matches("", "", ""));
+    }
+
+    #[test]
+    fn destination_search_matches_unicode_names_case_insensitively() {
+        use targets::destination_matches;
+
+        assert!(destination_matches(
+            "Ümlaut Bay",
+            "play.example.org",
+            "ümlaut"
+        ));
+        assert!(destination_matches(
+            "ÜMLAUT BAY",
+            "play.example.org",
+            "ümlaut"
+        ));
+        assert!(destination_matches(
+            "ランタン湾",
+            "play.example.org",
+            "ランタン"
+        ));
+        assert!(!destination_matches(
+            "Ümlaut Bay",
+            "play.example.org",
+            "üiber"
+        ));
+        assert!(!destination_matches(
+            "ランタン湾",
+            "play.example.org",
+            "みなと"
+        ));
     }
 }
