@@ -31,12 +31,12 @@ use std::{
 };
 use uuid::Uuid;
 
-const GENERATION_LIMIT: usize = 1024;
-const RECEIPT_LIMIT: usize = 1024;
+pub(super) const GENERATION_LIMIT: usize = 1024;
+pub(super) const RECEIPT_LIMIT: usize = 1024;
 const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
-const TOTAL_MANIFEST_LIMIT: u64 = 64 * 1024 * 1024;
-const REFERENCE_LIMIT: usize = 65_536;
-/// Writer schema maximum: 32,768 asset paths + 2,048 libraries × 2 paths +
+pub(super) const TOTAL_MANIFEST_LIMIT: u64 = 64 * 1024 * 1024;
+pub(super) const REFERENCE_LIMIT: usize = 65_536;
+/// Writer schema maximum: 32,768 asset paths + 2,048 libraries Ã— 2 paths +
 /// client/index/log. Repeated paths may share one object digest.
 pub(super) const PLAN_PATH_LIMIT: usize = MAX_UNIQUE_OBJECTS + 2 * MAX_LIBRARIES + 3;
 
@@ -465,22 +465,22 @@ fn scan_objects(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct GenerationManifest {
+pub(super) struct GenerationManifest {
     format: u32,
-    version: String,
-    metadata_sha1: String,
+    pub(super) version: String,
+    pub(super) metadata_sha1: String,
     platform: String,
-    client_sha1: String,
+    pub(super) client_sha1: String,
     #[serde(deserialize_with = "bounded_paths")]
     classpath: Vec<String>,
     #[serde(deserialize_with = "bounded_paths")]
     native_archives: Vec<String>,
     #[serde(deserialize_with = "bounded_object_map")]
-    paths: BTreeMap<String, String>,
+    pub(super) paths: BTreeMap<String, String>,
 }
 
 impl GenerationManifest {
-    fn valid(&self, platform: &str, pin: &str) -> bool {
+    pub(super) fn valid(&self, platform: &str, pin: &str) -> bool {
         self.format == 1
             && supported_label(&self.platform)
             && self.platform == platform
@@ -568,7 +568,7 @@ fn bounded_object_map<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(BoundedMap)
 }
 
-fn valid_receipt(receipt: &Receipt, profile_id: Uuid) -> bool {
+pub(super) fn valid_receipt(receipt: &Receipt, profile_id: Uuid) -> bool {
     receipt.format == 1
         && receipt.profile_id == profile_id
         && safe_version(&receipt.version)
@@ -630,7 +630,7 @@ fn count_receipt(receipts: &mut StoreReceiptCounts, status: ReceiptStatus) {
     }
 }
 
-fn generation_parts(name: &str) -> Option<(&str, &str)> {
+pub(super) fn generation_parts(name: &str) -> Option<(&str, &str)> {
     let stem = name.strip_suffix(".json")?;
     let (platform, pin) = stem.rsplit_once('-')?;
     (supported_label(platform) && valid_digest(pin)).then_some((platform, pin))
@@ -662,7 +662,7 @@ fn valid_manifest_path(path: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DirStatus {
+pub(super) enum DirStatus {
     Present,
     Absent,
     Unavailable,
@@ -678,7 +678,7 @@ impl From<DirStatus> for SectionState {
     }
 }
 
-fn dir_status(path: &Path) -> DirStatus {
+pub(super) fn dir_status(path: &Path) -> DirStatus {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() && cache::ordinary(&meta) => DirStatus::Present,
         Ok(_) => DirStatus::Unavailable,
@@ -687,7 +687,7 @@ fn dir_status(path: &Path) -> DirStatus {
     }
 }
 
-fn ordinary_file_status(path: &Path) -> DirStatus {
+pub(super) fn ordinary_file_status(path: &Path) -> DirStatus {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && cache::ordinary(&meta) => DirStatus::Present,
         Ok(_) => DirStatus::Unavailable,
@@ -696,13 +696,13 @@ fn ordinary_file_status(path: &Path) -> DirStatus {
     }
 }
 
-struct Listing {
-    status: DirStatus,
-    names: Vec<OsString>,
-    truncated: bool,
+pub(super) struct Listing {
+    pub(super) status: DirStatus,
+    pub(super) names: Vec<OsString>,
+    pub(super) truncated: bool,
 }
 
-fn section_listing(path: &Path, root_status: DirStatus, limit: usize) -> Listing {
+pub(super) fn section_listing(path: &Path, root_status: DirStatus, limit: usize) -> Listing {
     if root_status == DirStatus::Present {
         list_directory(path, limit)
     } else {
@@ -714,7 +714,7 @@ fn section_listing(path: &Path, root_status: DirStatus, limit: usize) -> Listing
     }
 }
 
-fn list_directory(path: &Path, limit: usize) -> Listing {
+pub(super) fn list_directory(path: &Path, limit: usize) -> Listing {
     let status = dir_status(path);
     if status != DirStatus::Present {
         return Listing {
@@ -758,7 +758,7 @@ fn list_directory(path: &Path, limit: usize) -> Listing {
     }
 }
 
-enum BoundedRead {
+pub(super) enum BoundedRead {
     Cancelled,
     Absent,
     Unavailable,
@@ -767,11 +767,15 @@ enum BoundedRead {
     Bytes(Vec<u8>),
 }
 
-fn read_manifest(path: &Path, budget: &mut u64, cancelled: &dyn Fn() -> bool) -> BoundedRead {
+pub(super) fn read_manifest(
+    path: &Path,
+    budget: &mut u64,
+    cancelled: &dyn Fn() -> bool,
+) -> BoundedRead {
     read_bounded(path, MANIFEST_LIMIT, Some(budget), cancelled)
 }
 
-fn read_receipt(path: &Path, cancelled: &dyn Fn() -> bool) -> BoundedRead {
+pub(super) fn read_receipt(path: &Path, cancelled: &dyn Fn() -> bool) -> BoundedRead {
     read_bounded(path, RECEIPT_BYTES, None, cancelled)
 }
 

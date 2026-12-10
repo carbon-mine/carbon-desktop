@@ -3,7 +3,7 @@ use crate::{provider, valid_digest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
-const MAX_OBJECT: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_OBJECT: u64 = 256 * 1024 * 1024;
 const MAX_TOTAL: u64 = 16 * 1024 * 1024 * 1024;
 pub(super) const INDEX_LIMIT: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_UNIQUE_OBJECTS: usize = 32_768;

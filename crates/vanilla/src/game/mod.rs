@@ -2,6 +2,7 @@ pub mod launch;
 #[cfg(all(test, target_arch = "x86_64", any(windows, target_os = "linux")))]
 mod measure;
 mod plan;
+mod reclaim;
 mod report;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,11 @@ pub(crate) use plan::UnsupportedReason;
 #[cfg(test)]
 use plan::INDEX_LIMIT;
 use plan::{Object, Plan, Platform};
+pub use reclaim::{
+    reclaim_report, ObjectCounts, ObjectEntry, ObjectStatus, ProtectedRoot, ProtectedRootStatus,
+    ReclaimBuckets, ReclaimReport, ReclaimState, RootCounts, RootReclaim,
+    RECLAIM_REPORT_SCHEMA_VERSION,
+};
 pub use report::{
     game_file_store_summary, GameFileStoreState, GameFileStoreSummary, StoreGenerationCounts,
     StoreObjectCounts, StoreReceiptCounts,
