@@ -934,8 +934,9 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
     assert!(!has_game_install(root, f.profile).unwrap());
     let interrupted = object.with_file_name(format!(".{}.game-part", selected.sha1));
     fs::write(&interrupted, b"interrupted download").unwrap();
-    lock_phase("reuse");
-    let prepared = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let phase = lock_phase("reuse");
+    let prepared = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o))
+        .unwrap_or_else(|error| panic!("err={error}, {}", lock_context(phase)));
     assert!(!interrupted.exists());
     assert!(prepared.reused_bytes > 0);
     let saved = fs::read(store.receipt(f.profile)).unwrap();
@@ -943,8 +944,9 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
     lock_phase("damaged-activation");
     assert!(prepare_with(root, &store, &plan, true, |_| true, |_| panic!()).is_err());
     assert_eq!(fs::read(store.receipt(f.profile)).unwrap(), saved);
-    lock_phase("repair");
-    let repaired = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let phase = lock_phase("repair");
+    let repaired = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o))
+        .unwrap_or_else(|error| panic!("err={error}, {}", lock_context(phase)));
     assert_eq!(repaired.fetched_bytes, selected.size);
     let phase = lock_phase("changed-version");
     let err = prepare_with(
