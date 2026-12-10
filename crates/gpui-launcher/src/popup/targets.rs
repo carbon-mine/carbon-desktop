@@ -9,6 +9,10 @@ use std::collections::HashMap;
 pub(super) struct TargetDialog {
     instance: Uuid,
     snapshot: InstanceTargets,
+    /// Session-only filter over saved destinations. The query lives in this
+    /// input rather than in the snapshot or storage, so it survives snapshot
+    /// refreshes and never reaches disk.
+    search: Entity<InputState>,
     form: Option<TargetForm>,
     message: Option<&'static str>,
 }
@@ -25,10 +29,23 @@ enum EditKind {
 }
 
 impl TargetDialog {
-    pub(super) fn new(instance: Uuid, snapshot: InstanceTargets) -> Self {
+    pub(super) fn new(
+        instance: Uuid,
+        snapshot: InstanceTargets,
+        window: &mut Window,
+        cx: &mut Context<Popup>,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search destinations"));
+        cx.subscribe_in(&search, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             instance,
             snapshot,
+            search,
             form: None,
             message: None,
         }
@@ -312,6 +329,15 @@ impl Popup {
         }
 
         let revision = dialog.snapshot.revision;
+        let query = dialog.search.read(cx).value();
+        let needle = query.trim().to_lowercase();
+        let filter_active = !needle.is_empty();
+        let shown = dialog
+            .snapshot
+            .destinations
+            .iter()
+            .filter(|server| destination_matches(&server.name, server.address.as_str(), &needle))
+            .count();
         let list = || div().flex().flex_col().gap_2();
         let world_list = list()
             .children(dialog.snapshot.worlds.iter().filter_map(|world| {
@@ -428,6 +454,9 @@ impl Popup {
                     .destinations
                     .iter()
                     .enumerate()
+                    .filter(|(_, server)| {
+                        destination_matches(&server.name, server.address.as_str(), &needle)
+                    })
                     .map(|(index, server)| {
                         let id = server.id;
                         let expected = server.address.clone();
@@ -519,9 +548,37 @@ impl Popup {
             div().font_semibold().pt_2().child("Local saves"), "worlds-heading", "Local saves", Role::Heading,
         ))
         .child(world_list)
+        .child(self.accessibility.input(
+            Input::new(&dialog.search).small().bordered(true),
+            "Search destinations",
+            Role::SearchInput,
+            &dialog.search,
+            false,
+            cx,
+        ))
         .child(self.accessibility.text(
             div().font_semibold().pt_2().child("Saved destinations"), "destinations-heading", "Saved destinations", Role::Heading,
         ))
+        .when(filter_active && !dialog.snapshot.destinations.is_empty(), |col| {
+            let col = if shown == 0 {
+                col.child(self.accessibility.text(
+                    div().text_sm().text_color(p.muted)
+                        .child(format!("No saved destinations match '{}'.", query.trim())),
+                    "destinations-no-match",
+                    format!("No saved destinations match '{}'.", query.trim()),
+                    Role::Status,
+                ))
+            } else {
+                col
+            };
+            col.child(self.accessibility.text(
+                div().text_sm().text_color(p.muted)
+                    .child(format!("Showing {shown} of {}.", dialog.snapshot.destinations.len())),
+                "destinations-filter-count",
+                format!("Showing {shown} of {}", dialog.snapshot.destinations.len()),
+                Role::Status,
+            ))
+        })
         .child(server_list)
     }
 
@@ -671,4 +728,14 @@ fn option_name(name: &str, detail: Option<&str>) -> String {
         Some(detail) => format!("{name}\n{detail}"),
         None => name.to_owned(),
     }
+}
+
+/// Case-insensitive substring match over a saved destination's name and
+/// address against a pre-lowercased search needle. An empty needle matches
+/// everything, so clearing the search restores the full persisted order.
+pub(super) fn destination_matches(name: &str, address: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    name.to_lowercase().contains(needle) || address.to_lowercase().contains(needle)
 }
