@@ -6,7 +6,10 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+cap-fs-ext = "=4.0.3"
+cap-std = "=4.0.3"
 carbon-profile-bootstrap = { path = "../profile-bootstrap" }
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

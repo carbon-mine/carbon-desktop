@@ -2,6 +2,7 @@
 use super::*;
 use crate::layout::{CONTEXT_WIDTH, LayoutStage, layout_stage, main_column_width};
 use accesskit::Role;
+use carbon_content::ContentState as ModState;
 use carbon_profiles::{
     ContentCategory, ContentFolder, ContentFolderState, ContentRootState, FolderMember,
     MemberResolution,
@@ -20,7 +21,7 @@ use library_folders::{
     FolderKey, FolderRequest, GroupedLibrary, LibraryItem, RecoveryRef, Section, reorder_target,
     scope_label,
 };
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 use theme::{
     Palette, Partition, compact_action, label as control_label, partition, partition_strip,
 };
@@ -31,6 +32,20 @@ pub(super) fn col() -> gpui::Div {
 pub(super) fn row() -> gpui::Div {
     div().flex().items_center()
 }
+fn mod_inventory_status(state: ModState, enabled: bool) -> Cow<'static, str> {
+    let recorded = if enabled { "Enabled" } else { "Disabled" };
+    let issue = match state {
+        ModState::Ready => return Cow::Borrowed(recorded),
+        ModState::Untracked => return Cow::Borrowed("Untracked file"),
+        ModState::Missing => "Missing file",
+        ModState::Damaged => "Size changed",
+        ModState::NameConflict => "Name conflict",
+        ModState::UnsupportedKind => "Unsupported type",
+        ModState::Interrupted => "Change interrupted",
+    };
+    Cow::Owned(format!("{recorded}, {issue}"))
+}
+
 /// Keep detail content mounted while softening only its first paint. The
 /// wrapper adds no id, focus handle or hit area, so selection, scroll and
 /// accessibility nodes are unchanged.
@@ -2625,31 +2640,43 @@ impl Launcher {
                 "Content",
                 Role::Heading,
             ))
-            .child(div().text_sm().text_color(p.muted).child(
-                "Read-only inventory of top-level resource packs and shader packs in this instance's game folder. Carbon does not open pack archives.",
-            ));
+            .when_some(
+                self.selected_world()
+                    .filter(|_| self.library_mode == LibraryMode::Worlds),
+                |panel, world| panel.child(self.world_pack_section(world, p, cx)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child("Read-only inventory of local mods, resource packs and shader packs."),
+            );
         match self.content.as_ref() {
-            Some(ContentState::Ready { inventory, .. }) => {
-                if inventory.game_root == ContentRootState::Missing {
-                    panel = panel.child(
-                        self.content_status(
+            Some(ContentState::Ready { scan, .. }) => {
+                panel = panel.child(self.mods_inventory(&scan.mods, p));
+                match &scan.packs {
+                    Ok(inventory) => {
+                        if inventory.game_root == ContentRootState::Missing {
+                            panel = panel.child(self.content_status(
                             "content-root",
                             "This instance has no game folder yet, so there is no content to list."
                                 .to_owned(),
                             p,
-                        ),
-                    );
+                            ));
+                        }
+                        for folder in &inventory.folders {
+                            panel = panel.child(self.content_folder(folder, p));
+                        }
+                    }
+                    Err(_) => {
+                        panel = panel.child(self.content_status(
+                            "content-error",
+                            "Resource packs and shader packs could not be read. Refresh content to try again."
+                                .to_owned(),
+                            p,
+                        ));
+                    }
                 }
-                for folder in &inventory.folders {
-                    panel = panel.child(self.content_folder(folder, p));
-                }
-            }
-            Some(ContentState::Error { .. }) => {
-                panel = panel.child(self.content_status(
-                    "content-error",
-                    "Content could not be read. Refresh content to try again.".to_owned(),
-                    p,
-                ));
             }
             Some(ContentState::Loading { .. }) | None => {
                 panel = panel.child(self.content_status(
@@ -2672,6 +2699,59 @@ impl Launcher {
             .into_any_element()
     }
 
+    fn world_pack_section(
+        &self,
+        world: &LibraryWorld,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let current = self
+            .world_packs
+            .as_ref()
+            .filter(|read| read.world == world.id);
+        let label = format!("Data packs for {}", world.display_name);
+        let section = col()
+            .gap_2()
+            .child(self.accessibility.text(
+                div().font_semibold().child(label.clone()),
+                "world-packs-heading",
+                label,
+                Role::Heading,
+            ))
+            .child(command_row(p).child(self.command(
+                p,
+                "read-world-packs",
+                if current.is_none() {
+                    "Inspect data packs"
+                } else {
+                    "Refresh data packs"
+                },
+                false,
+                self.popup.is_some() || current.is_some_and(|read| read.result.is_none()),
+                cx,
+                |this, _, cx| this.read_world_packs(cx),
+            )));
+        match current.map(|read| &read.result) {
+            None => section,
+            Some(None) => section.child(self.content_status(
+                "world-packs-loading",
+                "Reading local data packs…".into(),
+                p,
+            )),
+            Some(Some(Err(message))) => {
+                section.child(self.content_status("world-packs-error", message.clone(), p))
+            }
+            Some(Some(Ok(folder))) => section
+                .child(self.content_status(
+                    "world-packs-activation",
+                    "Minecraft manages activation for this world.".into(),
+                    p,
+                ))
+                .child(self.content_folder(folder, p)),
+        }
+        .into_any_element()
+    }
+
     fn content_status(&self, id: impl Into<String>, text: String, p: Palette) -> AnyElement {
         self.accessibility
             .text(
@@ -2683,10 +2763,150 @@ impl Launcher {
             .into_any_element()
     }
 
+    fn mods_inventory(
+        &self,
+        result: &Result<carbon_content::ContentSnapshot, carbon_content::ContentError>,
+        p: Palette,
+    ) -> gpui::Div {
+        use carbon_content::{ContentError, NoteReason};
+
+        const MAX_VISIBLE_ROWS: usize = 256;
+
+        let mut section = col().gap_1().py_2().child(self.accessibility.text(
+            div().font_semibold().child("Mods"),
+            "content-mods-heading",
+            "Mods",
+            Role::Heading,
+        ));
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let message = match error {
+                    ContentError::Busy => {
+                        "Mods are in use. Refresh content when the instance is idle."
+                    }
+                    ContentError::IndexInvalid | ContentError::IndexOversized => {
+                        "The managed mod index could not be read."
+                    }
+                    ContentError::LimitExceeded => {
+                        "The mod inventory exceeds the supported scan limit."
+                    }
+                    _ => "The mod inventory could not be read. Refresh content to try again.",
+                };
+                return section.child(self.content_status(
+                    "content-mods-error",
+                    message.to_owned(),
+                    p,
+                ));
+            }
+        };
+        let count = snapshot.entries.len() + snapshot.untracked.len();
+        if count == 0 {
+            let message = if snapshot.instance_present {
+                "No mods listed."
+            } else {
+                "This instance has no prepared content directory yet."
+            };
+            section =
+                section.child(self.content_status("content-mods-empty", message.to_owned(), p));
+        }
+        let tracked = snapshot.entries.iter().map(|entry| {
+            (
+                entry.filename.as_str(),
+                mod_inventory_status(entry.state, entry.enabled),
+            )
+        });
+        let untracked = snapshot
+            .untracked
+            .iter()
+            .map(|entry| (entry.filename.as_str(), Cow::Borrowed("Untracked file")));
+        for (index, (name, status)) in tracked.chain(untracked).take(MAX_VISIBLE_ROWS).enumerate() {
+            let label = name
+                .chars()
+                .take(120)
+                .map(|character| match character {
+                    c if c.is_control()
+                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+                    {
+                        '�'
+                    }
+                    c => c,
+                })
+                .collect::<String>();
+            section = section.child(self.inventory_row(
+                format!("content-mods-{index}"),
+                &label,
+                &status,
+                p,
+            ));
+        }
+        let mut notes = snapshot
+            .notes
+            .iter()
+            .filter(|note| {
+                !matches!(
+                    note.reason,
+                    NoteReason::InstanceMissing | NoteReason::IndexMissing
+                )
+            })
+            .map(|note| note.message())
+            .collect::<Vec<_>>();
+        notes.sort_unstable();
+        notes.dedup();
+        for (index, note) in notes.into_iter().enumerate() {
+            section = section.child(self.content_status(
+                format!("content-mods-note-{index}"),
+                note.to_owned(),
+                p,
+            ));
+        }
+        if count > MAX_VISIBLE_ROWS {
+            section = section.child(self.content_status(
+                "content-mods-omitted",
+                format!("Showing {MAX_VISIBLE_ROWS} of {count} entries."),
+                p,
+            ));
+        }
+        section
+    }
+
+    fn inventory_row(&self, id: String, name: &str, status: &str, p: Palette) -> AnyElement {
+        self.accessibility
+            .text(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(p.stroke)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(name.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(status.to_owned()),
+                    ),
+                id,
+                format!("{name}, {status}"),
+                Role::Label,
+            )
+            .into_any_element()
+    }
+
     fn content_folder(&self, folder: &ContentFolder, p: Palette) -> AnyElement {
         let key = match folder.category {
             ContentCategory::ResourcePacks => "resource-packs",
             ContentCategory::ShaderPacks => "shader-packs",
+            ContentCategory::DataPacks => "world-data-packs",
         };
         let summary = match folder.state {
             ContentFolderState::Missing => "Not present".to_owned(),
@@ -2717,7 +2937,7 @@ impl Launcher {
             ContentFolderState::Missing => {
                 section = section.child(self.content_status(
                     format!("content-{key}-missing"),
-                    "This folder is not in the instance's game folder. Carbon did not create it."
+                    if folder.category == ContentCategory::DataPacks { "This world has no data-pack folder." } else { "This folder is not in the instance's game folder. Carbon did not create it." }
                         .to_owned(),
                     p,
                 ));
@@ -2750,29 +2970,12 @@ impl Launcher {
                     carbon_profiles::ContentEntryKind::Zip => "ZIP archive",
                     carbon_profiles::ContentEntryKind::File => "File",
                 };
-                section = section.child(
-                    self.accessibility.text(
-                        row()
-                            .w_full()
-                            .min_w_0()
-                            .gap_3()
-                            .py_1()
-                            .border_t_1()
-                            .border_color(p.stroke)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .child(entry.name.clone()),
-                            )
-                            .child(div().flex_none().text_xs().text_color(p.muted).child(kind)),
-                        format!("content-{key}-{index}"),
-                        format!("{}, {kind}", entry.name),
-                        Role::Label,
-                    ),
-                );
+                section = section.child(self.inventory_row(
+                    format!("content-{key}-{index}"),
+                    &entry.name,
+                    kind,
+                    p,
+                ));
             }
             if folder.omitted {
                 section = section.child(self.content_status(
@@ -4035,6 +4238,32 @@ mod tests {
     use super::*;
     use carbon_profiles::{ServerAddress, VanillaVersion};
     use std::collections::HashSet;
+
+    #[test]
+    fn mod_inventory_reports_recorded_state_alongside_reconciliation() {
+        for (state, issue) in [
+            (ModState::Missing, "Missing file"),
+            (ModState::Damaged, "Size changed"),
+            (ModState::NameConflict, "Name conflict"),
+            (ModState::UnsupportedKind, "Unsupported type"),
+            (ModState::Interrupted, "Change interrupted"),
+        ] {
+            assert_eq!(
+                mod_inventory_status(state, true),
+                format!("Enabled, {issue}")
+            );
+            assert_eq!(
+                mod_inventory_status(state, false),
+                format!("Disabled, {issue}")
+            );
+        }
+        assert_eq!(mod_inventory_status(ModState::Ready, true), "Enabled");
+        assert_eq!(mod_inventory_status(ModState::Ready, false), "Disabled");
+        assert_eq!(
+            mod_inventory_status(ModState::Untracked, false),
+            "Untracked file"
+        );
+    }
 
     fn summary(state: GameFileStoreState) -> GameFileStoreSummary {
         GameFileStoreSummary {

@@ -91,6 +91,40 @@ fn row<'a>(snapshot: &'a ContentSnapshot, name: &str) -> &'a crate::ContentRow {
 }
 
 #[test]
+fn inspection_scan_limit_does_not_reject_a_committed_install() {
+    let tree = tree();
+    let mods = mods(&tree);
+    for index in 0..MAX_ENTRIES {
+        File::create(mods.join(format!("sample-{index}.jar"))).unwrap();
+    }
+    assert_eq!(
+        inspect(&tree.root, tree.id).unwrap().untracked.len(),
+        MAX_ENTRIES
+    );
+
+    let source = tree.root.join("over-limit.jar");
+    fs::write(&source, b"abc").unwrap();
+    let installed = add_local(&tree.root, tree.id, 0, &source);
+
+    assert_eq!(fs::read(mods.join("over-limit.jar")).unwrap(), b"abc");
+    assert_eq!(
+        store::read_index(&tree.instance)
+            .unwrap()
+            .unwrap()
+            .generation(),
+        1
+    );
+    let committed = installed.expect("an install at the inspection boundary must report success");
+    assert_eq!(committed.generation, 1);
+    assert_eq!(row(&committed, "over-limit.jar").state, ContentState::Ready);
+    assert_eq!(committed.untracked.len(), MAX_ENTRIES);
+    assert!(matches!(
+        inspect(&tree.root, tree.id),
+        Err(ContentError::LimitExceeded)
+    ));
+}
+
+#[test]
 fn index_round_trips_local_and_provider_sources() {
     let provider = json!({
         "filename": "Sodium.jar",
