@@ -18,6 +18,7 @@
 //! refused rather than manufactured.
 
 pub mod reservation;
+pub mod world_writer;
 
 use std::{
     fs::{self, File, Metadata, OpenOptions, TryLockError},
