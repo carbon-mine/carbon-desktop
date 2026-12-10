@@ -71,7 +71,7 @@ Before Carbon can claim Forge or NeoForge support, every applicable gate below m
 
 ## Verification
 
-This is a contract/documentation slice. There is no shipped Forge/NeoForge runtime behavior to verify in this change.
+This is a contract/documentation slice. The metadata half of gate 1 is now implemented in [`crates/setup/src/forge_family_plan.rs`](../../crates/setup/src/forge_family_plan.rs): `ForgeInstallProfile::parse` and `ForgeVersionDescriptor::parse` read pinned libraries, processors with outputs, and `data` entries against a caller-supplied host allowlist, `ForgeFileIdentity::verify` checks the pinned length first and then streams SHA-1 and SHA-512, and `plan_install` turns a parsed profile plus already-verified artifact identities into an ordered, deterministic `InstallPlan` without fetching, writing, or executing anything. Refusals are typed `ForgePlanError` variants — for example `UnsupportedSchema`, `DuplicateCoordinate`, `UnsafePath`, `HostNotAllowed`, `UnsupportedField`, `MissingArtifact`, `ConflictingArtifact`, `SizeConflict`, `DigestConflict`, `ShortFile`, `LengthMismatch`, and `PartialRead` — so unhonoured metadata is named rather than defaulted. Forge and NeoForge launch is still refused on every user-visible path, and gates 2-6 (processor isolation, launch integration, native evidence, release gates, honest status) remain unimplemented.
 
 Current code anchors for the refusal contract:
 

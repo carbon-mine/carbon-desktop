@@ -1,0 +1,13 @@
+{
+  "id": "1.21.1-forge-47.2.0",
+  "inheritsFrom": "1.21.1",
+  "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+  "libraries": [
+    {
+      "name": "net.minecraftforge:fmlloader:1.21.1-47.2.0",
+      "url": "https://maven.minecraftforge.net/net/minecraftforge/fmlloader/1.21.1-47.2.0/fmlloader-1.21.1-47.2.0.jar",
+      "sha1": "4444444444444444444444444444444444444444",
+      "size": 8192
+    }
+  ]
+}

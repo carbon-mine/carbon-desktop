@@ -1,0 +1,33 @@
+{
+  "spec": 1,
+  "profile": "NeoForge",
+  "version": "neoforge-21.1.1",
+  "minecraft": "1.21.1",
+  "json": "/version.json",
+  "path": "/neoforge-21.1.1-installer.jar",
+  "libraries": [
+    {
+      "name": "net.neoforged:neoforge:21.1.1:universal",
+      "url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.1/neoforge-21.1.1-universal.jar",
+      "sha1": "3333333333333333333333333333333333333333",
+      "size": 4096
+    }
+  ],
+  "processors": [
+    {
+      "jar": "net.neoforged:installertools:1.4.2",
+      "classpath": ["net.neoforged:installertools:1.4.2"],
+      "args": ["--task", "MCP_DATA", "--input", "[jar]"],
+      "outputs": {
+        "{output}": "data/mappings.tsrg"
+      },
+      "sides": ["client"]
+    }
+  ],
+  "data": {
+    "MCP_DATA": {
+      "client": "data/client.lzma",
+      "server": "data/server.lzma"
+    }
+  }
+}
