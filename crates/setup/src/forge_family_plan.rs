@@ -132,7 +132,11 @@ pub enum ForgePlanError {
         declared: String,
         verified: String,
     },
-    /// Two distinct coordinates derive the same plan destination with different pins.
+    /// Two plan entries derive the same destination with different content pins.
+    ///
+    /// A plan entry is a library step or one processor output. `coordinate` and
+    /// `other` name the two entries: a canonical coordinate for a library, and
+    /// `processor {jar} output {key}` for a processor output.
     DestinationCollision {
         path: String,
         coordinate: String,
@@ -295,7 +299,7 @@ impl fmt::Display for ForgePlanError {
                 other,
             } => write!(
                 formatter,
-                "coordinates {coordinate} and {other} both derive destination {path} with different pins"
+                "plan entries {coordinate} and {other} both derive destination {path} with different pins"
             ),
         }
     }
@@ -1250,8 +1254,9 @@ fn quote_arg(argument: &str) -> String {
 /// 2. `MissingArtifact`, then `UnexpectedArtifact`.
 /// 3. `SizeConflict`, then `DigestConflict`, then `OriginConflict` within one
 ///    coordinate, and the lowest conflicting coordinate across the profile.
-/// 4. `DestinationCollision`, when two coordinates derive one destination path
-///    with different pins; the lower coordinate is named first.
+/// 4. `DestinationCollision`, when two plan entries derive one destination path
+///    with different content pins. Libraries and processor outputs share one
+///    destination namespace, and the lowest destination path is named first.
 ///
 /// No network, no execution, no creation and no writes. `staging_root` must
 /// already exist as an absolute directory.
@@ -1402,34 +1407,6 @@ pub fn plan_install(
             .then_with(|| left.path.cmp(&right.path))
     });
 
-    // Two coordinate keys can derive one destination path (they differ only in
-    // which characters were read as the extension). Demanding two different
-    // files at one path is not a plan, so refuse unless the pins fully agree;
-    // agreeing pins are the same artifact under two keys and stay as two steps.
-    let mut destinations: BTreeMap<String, &PlannedLibrary> = BTreeMap::new();
-    for library in &libraries {
-        match destinations.get(&library.path) {
-            Some(existing) if !same_planned_bytes(existing, library) => {
-                let first = existing.coordinate.canonical();
-                let second = library.coordinate.canonical();
-                let (coordinate, other) = if first <= second {
-                    (first, second)
-                } else {
-                    (second, first)
-                };
-                return Err(ForgePlanError::DestinationCollision {
-                    path: library.path.clone(),
-                    coordinate,
-                    other,
-                });
-            }
-            Some(_) => {}
-            None => {
-                destinations.insert(library.path.clone(), library);
-            }
-        }
-    }
-
     processors.sort_by(|left, right| {
         left.jar
             .canonical()
@@ -1437,6 +1414,9 @@ pub fn plan_install(
             .then_with(|| left.args.cmp(&right.args))
             .then_with(|| left.outputs.cmp(&right.outputs))
     });
+
+    check_destinations(&libraries, &processors)?;
+
     let mut data = profile.data.clone();
     data.sort();
 
@@ -1458,13 +1438,110 @@ fn identities_conflict(left: &ForgeFileIdentity, right: &ForgeFileIdentity) -> b
         || left.sha512() != right.sha512()
 }
 
-/// Whether two planned libraries name the same pinned bytes. Two coordinate
-/// keys that derive one destination are interchangeable only then.
-fn same_planned_bytes(left: &PlannedLibrary, right: &PlannedLibrary) -> bool {
-    left.origin == right.origin
-        && left.size == right.size
-        && left.sha1 == right.sha1
-        && left.sha512 == right.sha512
+/// Refuse any destination that two plan entries would write with different bytes.
+///
+/// Every path the plan would write is one namespace: library destinations and
+/// processor outputs both land inside the caller's staging root. Two entries
+/// that pin the same bytes at one path are one file under two steps and stay;
+/// anything else is refused.
+///
+/// Library steps are interchangeable only when origin, byte length, SHA-1 and
+/// SHA-512 all agree. A processor output has no digest of its own, so its pin is
+/// the whole producing step: two processor outputs share bytes only when the
+/// jar, its digests, the classpath, the arguments and the output key all agree.
+/// A library and a processor output can never agree, because the processor's
+/// bytes are not pinned at all.
+///
+/// Paths are scanned in sorted order and entries at one path in sorted-label
+/// order, so the reported pair never depends on input order.
+fn check_destinations(
+    libraries: &[PlannedLibrary],
+    processors: &[PlannedProcessor],
+) -> Result<(), ForgePlanError> {
+    let mut destinations: BTreeMap<String, Vec<(String, DestinationPin)>> = BTreeMap::new();
+    for library in libraries {
+        destinations.entry(library.path.clone()).or_default().push((
+            library.coordinate.canonical(),
+            DestinationPin::library(library),
+        ));
+    }
+    for processor in processors {
+        for (key, path) in &processor.outputs {
+            destinations.entry(path.clone()).or_default().push((
+                format!("processor {} output {key}", processor.jar.canonical()),
+                DestinationPin::processor_output(processor, key),
+            ));
+        }
+    }
+
+    for (path, claims) in &mut destinations {
+        claims.sort();
+        let Some((first, first_pin)) = claims.first() else {
+            continue;
+        };
+        if let Some((other, _)) = claims.iter().skip(1).find(|(_, pin)| pin != first_pin) {
+            return Err(ForgePlanError::DestinationCollision {
+                path: path.clone(),
+                coordinate: first.clone(),
+                other: other.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The bytes one plan entry would put at a destination, as far as the plan can
+/// prove them.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum DestinationPin {
+    /// A library's bytes are pinned by its origin, length and both digests.
+    Library {
+        origin: String,
+        size: u64,
+        sha1: String,
+        sha512: String,
+    },
+    /// A processor output is pinned by every input that decides it.
+    Processor {
+        jar: String,
+        jar_sha1: String,
+        jar_sha512: String,
+        classpath: Vec<(String, String, String)>,
+        args: Vec<String>,
+        output: String,
+    },
+}
+
+impl DestinationPin {
+    fn library(library: &PlannedLibrary) -> Self {
+        Self::Library {
+            origin: library.origin.as_str().to_owned(),
+            size: library.size,
+            sha1: library.sha1.as_str().to_owned(),
+            sha512: library.sha512.as_str().to_owned(),
+        }
+    }
+
+    fn processor_output(processor: &PlannedProcessor, key: &str) -> Self {
+        Self::Processor {
+            jar: processor.jar.canonical(),
+            jar_sha1: processor.jar_sha1.as_str().to_owned(),
+            jar_sha512: processor.jar_sha512.as_str().to_owned(),
+            classpath: processor
+                .classpath
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.coordinate.canonical(),
+                        entry.sha1.as_str().to_owned(),
+                        entry.sha512.as_str().to_owned(),
+                    )
+                })
+                .collect(),
+            args: processor.args.clone(),
+            output: key.to_owned(),
+        }
+    }
 }
 
 fn parse_libraries(
@@ -3075,6 +3152,147 @@ mod tests {
         let plan = plan_install(&agreeing, &artifacts, staging.path()).unwrap();
         assert_eq!(plan.libraries().len(), 2);
         assert_eq!(plan.libraries()[0].path(), plan.libraries()[1].path());
+    }
+
+    #[test]
+    fn a_processor_output_at_a_library_destination_is_refused() {
+        // A processor output carries no digest of its own, so no pin can ever
+        // agree with a library's pin: both entries would write one path with
+        // bytes the plan cannot show to be equal.
+        let library_bytes = bytes_of("shared-library\n", 64);
+        let tools_bytes = bytes_of("tools\n", 32);
+        let library_sha1 = hex::encode(Sha1::digest(&library_bytes));
+        let document = format!(
+            r#"{{
+  "spec": 1,
+  "profile": "forge",
+  "version": "1-forge",
+  "minecraft": "1.0",
+  "json": "/version.json",
+  "libraries": [
+    {{"name": "com.example:mods:1.0", "url": "https://maven.example.invalid/com/example/mods/1.0/mods-1.0.jar", "sha1": "{library_sha1}", "size": 64}}
+  ],
+  "processors": [
+    {{"jar": "com.example:tools:1.0", "classpath": [], "args": ["--task", "pack"], "outputs": {{"packed": "com/example/mods/1.0/mods-1.0.jar"}}}}
+  ],
+  "data": {{}}
+}}"#
+        );
+        let profile = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            document.as_bytes(),
+            &hosts(&["maven.example.invalid"]),
+        )
+        .unwrap();
+        let artifacts = vec![
+            artifact(
+                "com.example:mods:1.0",
+                "https://maven.example.invalid/com/example/mods/1.0/mods-1.0.jar",
+                &library_bytes,
+            ),
+            artifact(
+                "com.example:tools:1.0",
+                "https://maven.example.invalid/tools-1.0.jar",
+                &tools_bytes,
+            ),
+        ];
+        let staging = tempfile::tempdir().unwrap();
+
+        let error = plan_install(&profile, &artifacts, staging.path()).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("com/example/mods/1.0/mods-1.0.jar")
+                && text.contains("com.example:mods:1.0")
+                && text.contains("processor com.example:tools:1.0 output packed"),
+            "{text}"
+        );
+        assert_eq!(
+            error,
+            ForgePlanError::DestinationCollision {
+                path: "com/example/mods/1.0/mods-1.0.jar".to_owned(),
+                coordinate: "com.example:mods:1.0".to_owned(),
+                other: "processor com.example:tools:1.0 output packed".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn two_processor_outputs_at_one_destination_are_refused() {
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:alpha:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}},{"jar":"com.example:beta:1.0","classpath":[],"args":["--task","b"],"outputs":{"k":"data/shared.bin"}}],"data":{}}"#;
+        let profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![
+            artifact(
+                "com.example:alpha:1.0",
+                "https://maven.example.invalid/alpha-1.0.jar",
+                &bytes_of("alpha\n", 48),
+            ),
+            artifact(
+                "com.example:beta:1.0",
+                "https://maven.example.invalid/beta-1.0.jar",
+                &bytes_of("beta\n", 48),
+            ),
+        ];
+        let staging = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::DestinationCollision {
+                path: "data/shared.bin".to_owned(),
+                coordinate: "processor com.example:alpha:1.0 output k".to_owned(),
+                other: "processor com.example:beta:1.0 output k".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn two_output_keys_of_one_processor_at_one_destination_are_refused() {
+        // Two keys are two derivations: the arguments that produce one need not
+        // produce the other, so sharing a path is refused even within one step.
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"first":"data/shared.bin","second":"data/shared.bin"}}],"data":{}}"#;
+        let profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        let staging = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::DestinationCollision {
+                path: "data/shared.bin".to_owned(),
+                coordinate: "processor com.example:tools:1.0 output first".to_owned(),
+                other: "processor com.example:tools:1.0 output second".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn identical_processor_derivations_at_one_destination_are_deduped() {
+        // The same step declared twice derives the same bytes, so it stays as
+        // two steps the way agreeing library pins do.
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}},{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}}],"data":{}}"#;
+        let profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        let staging = tempfile::tempdir().unwrap();
+
+        let plan = plan_install(&profile, &artifacts, staging.path()).unwrap();
+        assert_eq!(plan.processors().len(), 2);
+        assert_eq!(
+            plan.processors()[0].outputs(),
+            &[("k".to_owned(), "data/shared.bin".to_owned())]
+        );
+        assert_eq!(
+            plan.processors()[0].outputs(),
+            plan.processors()[1].outputs()
+        );
     }
 
     #[test]
