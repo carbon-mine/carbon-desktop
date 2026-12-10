@@ -1,0 +1,43 @@
+{
+  "spec": 1,
+  "profile": "forge",
+  "version": "1.21.1-forge-47.2.0",
+  "minecraft": "1.21.1",
+  "json": "/version.json",
+  "path": "/forge-1.21.1-47.2.0-universal.jar",
+  "libraries": [
+    {
+      "name": "net.minecraftforge:forge:1.21.1-47.2.0:universal",
+      "url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.1-47.2.0/forge-1.21.1-47.2.0-universal.jar",
+      "sha1": "db2be71fdd006a6e9cbab1493ca1e935f9ce6588",
+      "size": 1024
+    },
+    {
+      "name": "net.minecraftforge:coremods:5.2.3",
+      "url": "https://maven.minecraftforge.net/net/minecraftforge/coremods/5.2.3/coremods-5.2.3.jar",
+      "sha1": "c65aa3079cf0214571984a7a3ace4e142c701529",
+      "size": 2048
+    }
+  ],
+  "processors": [
+    {
+      "jar": "net.minecraftforge:installertools:1.4.2",
+      "classpath": ["net.minecraftforge:installertools:1.4.2"],
+      "args": ["--task", "MCP_DATA", "--input", "[jar]", "--output", "{output}"],
+      "outputs": {
+        "{output}": "data/mappings.tsrg"
+      },
+      "sides": ["client"]
+    }
+  ],
+  "data": {
+    "MC_JAR": {
+      "client": "[net.minecraft:client:1.21.1]",
+      "server": "[net.minecraft:server:1.21.1]"
+    },
+    "MCP_DATA": {
+      "client": "data/client.lzma",
+      "server": "data/server.lzma"
+    }
+  }
+}

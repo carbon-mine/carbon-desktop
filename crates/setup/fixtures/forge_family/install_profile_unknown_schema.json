@@ -1,0 +1,10 @@
+{
+  "spec": 2,
+  "profile": "forge",
+  "version": "1.21.1-forge-47.2.0",
+  "minecraft": "1.21.1",
+  "json": "/version.json",
+  "libraries": [],
+  "processors": [],
+  "data": {}
+}

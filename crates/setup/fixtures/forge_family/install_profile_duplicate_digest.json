@@ -1,0 +1,23 @@
+{
+  "spec": 1,
+  "profile": "forge",
+  "version": "1.21.1-forge-47.2.0",
+  "minecraft": "1.21.1",
+  "json": "/version.json",
+  "libraries": [
+    {
+      "name": "net.minecraftforge:coremods:5.2.3",
+      "url": "https://maven.minecraftforge.net/net/minecraftforge/coremods/5.2.3/coremods-5.2.3.jar",
+      "sha1": "2222222222222222222222222222222222222222",
+      "size": 2048
+    },
+    {
+      "name": "net.minecraftforge:coremods:5.2.3",
+      "url": "https://maven.minecraftforge.net/net/minecraftforge/coremods/5.2.3/coremods-5.2.3.jar",
+      "sha1": "5555555555555555555555555555555555555555",
+      "size": 2048
+    }
+  ],
+  "processors": [],
+  "data": {}
+}
