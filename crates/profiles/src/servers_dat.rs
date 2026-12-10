@@ -9,10 +9,9 @@
 //! allocation, and decompression stops at a fixed output budget. A file that
 //! cannot be read completely is refused as a whole.
 //!
-//! Import policy: addresses already saved for the instance are skipped and
-//! counted, and an import that would grow the destination list past the
-//! documented 64-entry bound is refused entirely rather than applied in part.
-//! A half-imported server list is worse to explain than a refused one.
+//! Already-saved addresses are skipped and counted. The per-file row budget
+//! limits parsing; the profile service checks the merged preference byte budget
+//! before publishing the import in a single transaction.
 
 use crate::targets::{change_instance_targets, instance_targets, TargetAction};
 use crate::{validate_target_label, SavedDestination, ServerAddress};
@@ -190,7 +189,7 @@ impl ServerImport {
 /// destinations, once, through the existing single-row compare-and-swap.
 ///
 /// A bound instance, an unreadable or malformed file, an unusable address, or a
-/// merged list over the 64-entry bound refuses the entire import before
+/// merged preference document over its byte budget refuses the entire import before
 /// publishing, so the existing preference document is left untouched.
 pub fn import_saved_servers(
     root: &Path,
@@ -1008,69 +1007,69 @@ mod tests {
     }
 
     #[test]
-    fn merged_list_over_limit_refuses_entire_import() {
+    fn import_row_budget_applies_per_file_across_restarts() {
         let fixture = fixture();
-        let mut revision = None;
-        for index in 0..63 {
-            revision = change_instance_targets(
-                &fixture.root,
-                fixture.instance,
-                revision,
-                add(
-                    &format!("Saved {index:02}"),
-                    &format!("saved{index}.example.net"),
-                ),
-            )
-            .unwrap()
-            .revision;
-        }
-        let before = fs::read(preferences(&fixture.root, fixture.instance)).unwrap();
-        let payload = servers_nbt(&[
-            ("Incoming one", "incoming-one.example.net"),
-            ("Incoming two", "incoming-two.example.net"),
-        ]);
-        let source = write_source(fixture._temp.path(), &fixture_dat(&payload));
+        let root = &fixture.root;
+        let instance = fixture.instance;
+        let first =
+            change_instance_targets(root, instance, None, add("First", "first.example.net"))
+                .unwrap();
+        let selected = TargetKey::Server(first.destinations[0].id);
+        change_instance_targets(
+            root,
+            instance,
+            first.revision,
+            TargetAction::Select(Some(selected.clone())),
+        )
+        .unwrap();
 
-        let error = import_saved_servers(&fixture.root, fixture.instance, &source).unwrap_err();
-        assert!(error.contains("63 saved servers"), "{error}");
-        assert!(error.contains("adds 2"), "{error}");
-        assert!(error.contains("limit is 64"), "{error}");
-        assert!(error.contains("Nothing was imported"), "{error}");
-        let after = fs::read(preferences(&fixture.root, fixture.instance)).unwrap();
-        assert_eq!(before, after, "a refused import must not publish anything");
-        let snapshot = instance_targets(&fixture.root, fixture.instance).unwrap();
-        assert_eq!(snapshot.destinations.len(), 63);
-    }
+        let addresses: Vec<_> = (0..=MAX_SERVERS)
+            .map(|index| format!("server-{index}.example.net"))
+            .collect();
+        let rows: Vec<_> = addresses
+            .iter()
+            .map(|address| ("Test server", address.as_str()))
+            .collect();
+        let source = write_source(
+            fixture._temp.path(),
+            &fixture_dat(&servers_nbt(&rows[..MAX_SERVERS])),
+        );
+        assert_eq!(
+            import_saved_servers(root, instance, &source)
+                .unwrap()
+                .imported,
+            MAX_SERVERS
+        );
+        let reloaded = instance_targets(root, instance).unwrap();
+        assert_eq!(reloaded.destinations.len(), MAX_SERVERS + 1);
+        assert_eq!(reloaded.destinations[0], first.destinations[0]);
+        assert_eq!(reloaded.selected, Some(selected.clone()));
 
-    #[test]
-    fn exact_bound_is_allowed_and_the_next_server_refuses() {
-        let fixture = fixture();
-        let mut revision = None;
-        for index in 0..62 {
-            revision = change_instance_targets(
-                &fixture.root,
-                fixture.instance,
-                revision,
-                add(
-                    &format!("Saved {index:02}"),
-                    &format!("saved{index}.example.net"),
-                ),
-            )
-            .unwrap()
-            .revision;
-        }
-        let payload = servers_nbt(&[("One", "one.example.net"), ("Two", "two.example.net")]);
-        let source = write_source(fixture._temp.path(), &fixture_dat(&payload));
-        let summary = import_saved_servers(&fixture.root, fixture.instance, &source).unwrap();
-        assert_eq!(summary.imported, 2);
-        let snapshot = instance_targets(&fixture.root, fixture.instance).unwrap();
-        assert_eq!(snapshot.destinations.len(), 64);
+        write_source(
+            fixture._temp.path(),
+            &fixture_dat(&servers_nbt(&rows[MAX_SERVERS - 1..])),
+        );
+        let more = import_saved_servers(root, instance, &source).unwrap();
+        assert_eq!((more.imported, more.skipped), (1, 1));
+        let final_list = instance_targets(root, instance).unwrap();
+        assert_eq!(
+            final_list.destinations[..reloaded.destinations.len()],
+            reloaded.destinations
+        );
+        assert_eq!(
+            final_list.destinations.last().unwrap().address.as_str(),
+            addresses[MAX_SERVERS]
+        );
+        assert_eq!(final_list.selected, Some(selected));
 
-        let more = servers_nbt(&[("Three", "three.example.net")]);
-        let source = write_source(fixture._temp.path(), &fixture_dat(&more));
-        let error = import_saved_servers(&fixture.root, fixture.instance, &source).unwrap_err();
-        assert!(error.contains("64 saved servers"), "{error}");
-        assert!(error.contains("adds 1"), "{error}");
+        let path = preferences(root, instance);
+        let before = fs::read(&path).unwrap();
+        write_source(fixture._temp.path(), &fixture_dat(&servers_nbt(&rows)));
+        assert!(
+            matches!(read_saved_servers(&source), Err(ServersDatError::TooManyServers { count, limit }) if count == MAX_SERVERS + 1 && limit == MAX_SERVERS)
+        );
+        assert!(import_saved_servers(root, instance, &source).is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 
     #[test]

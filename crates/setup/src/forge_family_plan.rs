@@ -132,12 +132,28 @@ pub enum ForgePlanError {
         declared: String,
         verified: String,
     },
-    /// Two distinct coordinates derive the same plan destination with different pins.
+    /// Two plan entries claim one destination the plan cannot prove is one file.
+    ///
+    /// Destinations are compared on a portable key, so case aliases and
+    /// file/directory prefixes collide as well as identical paths. `path` is the
+    /// lowest literal declared path at the lowest keyed destination.
+    ///
+    /// A plan entry is a library step or one processor output. `coordinate` and
+    /// `other` name the two entries: a canonical coordinate for a library, and
+    /// `processor {jar} output {key}` for a processor output.
     DestinationCollision {
         path: String,
         coordinate: String,
         other: String,
     },
+    /// A destination component is not ASCII.
+    ///
+    /// This planning slice compares destinations by lowercased components only,
+    /// so it cannot prove that two canonically equivalent Unicode spellings name
+    /// different files on every filesystem. Until real installer qualification
+    /// verifies filesystem equivalence, such a destination is refused rather than
+    /// planned under a key that may alias.
+    NonPortableDestination { path: String },
 }
 
 impl fmt::Display for ForgePlanError {
@@ -295,7 +311,11 @@ impl fmt::Display for ForgePlanError {
                 other,
             } => write!(
                 formatter,
-                "coordinates {coordinate} and {other} both derive destination {path} with different pins"
+                "plan entries {coordinate} and {other} both claim destination {path}, which the plan cannot prove is one verified file"
+            ),
+            Self::NonPortableDestination { path } => write!(
+                formatter,
+                "destination {path} has a non-ASCII component, which this plan cannot key portably"
             ),
         }
     }
@@ -1250,8 +1270,15 @@ fn quote_arg(argument: &str) -> String {
 /// 2. `MissingArtifact`, then `UnexpectedArtifact`.
 /// 3. `SizeConflict`, then `DigestConflict`, then `OriginConflict` within one
 ///    coordinate, and the lowest conflicting coordinate across the profile.
-/// 4. `DestinationCollision`, when two coordinates derive one destination path
-///    with different pins; the lower coordinate is named first.
+/// 4. `NonPortableDestination`, when a destination has a non-ASCII component
+///    this slice cannot key portably.
+/// 5. `DestinationCollision`, when two plan entries claim one portable
+///    destination: equal keyed path components, or one keyed path being a
+///    proper component-prefix of the other. Libraries and processor outputs
+///    share one destination namespace. A key is only allowed when every claim
+///    is a library with the same full verified identity; any processor output
+///    at a shared key is refused. The lowest keyed destination is named first,
+///    with its lowest literal declared path.
 ///
 /// No network, no execution, no creation and no writes. `staging_root` must
 /// already exist as an absolute directory.
@@ -1402,34 +1429,6 @@ pub fn plan_install(
             .then_with(|| left.path.cmp(&right.path))
     });
 
-    // Two coordinate keys can derive one destination path (they differ only in
-    // which characters were read as the extension). Demanding two different
-    // files at one path is not a plan, so refuse unless the pins fully agree;
-    // agreeing pins are the same artifact under two keys and stay as two steps.
-    let mut destinations: BTreeMap<String, &PlannedLibrary> = BTreeMap::new();
-    for library in &libraries {
-        match destinations.get(&library.path) {
-            Some(existing) if !same_planned_bytes(existing, library) => {
-                let first = existing.coordinate.canonical();
-                let second = library.coordinate.canonical();
-                let (coordinate, other) = if first <= second {
-                    (first, second)
-                } else {
-                    (second, first)
-                };
-                return Err(ForgePlanError::DestinationCollision {
-                    path: library.path.clone(),
-                    coordinate,
-                    other,
-                });
-            }
-            Some(_) => {}
-            None => {
-                destinations.insert(library.path.clone(), library);
-            }
-        }
-    }
-
     processors.sort_by(|left, right| {
         left.jar
             .canonical()
@@ -1437,6 +1436,9 @@ pub fn plan_install(
             .then_with(|| left.args.cmp(&right.args))
             .then_with(|| left.outputs.cmp(&right.outputs))
     });
+
+    check_destinations(&libraries, &processors)?;
+
     let mut data = profile.data.clone();
     data.sort();
 
@@ -1458,13 +1460,232 @@ fn identities_conflict(left: &ForgeFileIdentity, right: &ForgeFileIdentity) -> b
         || left.sha512() != right.sha512()
 }
 
-/// Whether two planned libraries name the same pinned bytes. Two coordinate
-/// keys that derive one destination are interchangeable only then.
-fn same_planned_bytes(left: &PlannedLibrary, right: &PlannedLibrary) -> bool {
-    left.origin == right.origin
-        && left.size == right.size
-        && left.sha1 == right.sha1
-        && left.sha512 == right.sha512
+/// Refuse any destination the plan cannot prove is one verified file.
+///
+/// Every path the plan would write is one namespace: library destinations and
+/// processor outputs both land inside the caller's staging root. Paths are
+/// compared on a portable key, not as literal strings: each path is revalidated
+/// with [`checked_relative_path`], split on `/`, and every component is
+/// Unicode-lowercased. Two entries collide when their keyed component sequences
+/// are equal, or when one keyed sequence is a proper component-prefix of the
+/// other. The prefix case is a file/directory collision: one entry writes `a/b`
+/// while another needs `a/b` to be a directory for `a/b/c`. Comparing components
+/// rather than raw strings keeps `ab` and `abc` distinct.
+///
+/// A library step is proven by origin, byte length, SHA-1 and SHA-512. Two
+/// library steps at one key are one artifact only when all four agree, and then
+/// both stay as steps. A processor output has no digest of its own: its bytes
+/// are not independently verified, so equal jars, classpaths and arguments are
+/// not proof of equal bytes. A key claimed by more than one processor output, or
+/// by a processor output and a library, is therefore refused. A later qualified
+/// rewrite contract can bind intermediate and final output identity and order
+/// after authentic metadata verification.
+///
+/// Keys are scanned in sorted order. Claims at one key are ordered by their
+/// coordinate or output label, then raw arguments, so their selection never
+/// depends on input order. The reported path is the lowest literal declared
+/// path at the lowest keyed destination.
+fn check_destinations(
+    libraries: &[PlannedLibrary],
+    processors: &[PlannedProcessor],
+) -> Result<(), ForgePlanError> {
+    let mut destinations: BTreeMap<Vec<String>, Vec<DestinationClaim<'_>>> = BTreeMap::new();
+    for library in libraries {
+        destinations
+            .entry(destination_key("path", &library.path)?)
+            .or_default()
+            .push(DestinationClaim {
+                label: library.coordinate.canonical(),
+                args: &[],
+                path: library.path.clone(),
+                pin: Some(DestinationPin::library(library)),
+            });
+    }
+    for processor in processors {
+        let jar = processor.jar.canonical();
+        for (key, path) in &processor.outputs {
+            destinations
+                .entry(destination_key("outputs", path)?)
+                .or_default()
+                .push(DestinationClaim {
+                    label: format!("processor {jar} output {key}"),
+                    args: &processor.args,
+                    path: path.clone(),
+                    // A processor output has no independently verified bytes.
+                    pin: None,
+                });
+        }
+    }
+    for claims in destinations.values_mut() {
+        claims.sort_by(|left, right| {
+            left.cmp_label(right)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+    }
+
+    let mut entries = destinations.iter().peekable();
+    while let Some((key, claims)) = entries.next() {
+        if claims.len() > 1 && !claims_are_one_library(claims) {
+            let (first, disagreement) = first_disagreement(claims);
+            let (coordinate, other) = ordered_labels(first, disagreement);
+            return Err(ForgePlanError::DestinationCollision {
+                path: lowest_path(claims),
+                coordinate,
+                other,
+            });
+        }
+        // All extensions of a component sequence sort immediately after it, so
+        // the next key is the only candidate for a proper prefix of this one.
+        if let Some(next) = entries.peek() {
+            let (longer_key, longer_claims) = (next.0.as_slice(), next.1.as_slice());
+            if longer_key.len() > key.len() && longer_key.starts_with(key.as_slice()) {
+                let shallow = lowest_claim(claims);
+                let deep = lowest_claim(longer_claims);
+                let (coordinate, other) = ordered_labels(shallow, deep);
+                return Err(ForgePlanError::DestinationCollision {
+                    path: lowest_path(claims),
+                    coordinate,
+                    other,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A portable destination key: validated `/`-separated components, lowercased.
+///
+/// The path is revalidated here rather than trusted. Parsing already refuses
+/// unsafe paths, but the plan's destination namespace must not depend on some
+/// other site having done so.
+///
+/// Components must be ASCII. Lowercasing alone does not make canonically
+/// equivalent Unicode spellings one key, and this slice cannot verify how a
+/// given filesystem normalises them, so a non-ASCII destination is refused
+/// instead of planned under a key that may alias. Real filesystem equivalence
+/// belongs to installer qualification, not to this planning gate.
+fn destination_key(field: &'static str, path: &str) -> Result<Vec<String>, ForgePlanError> {
+    checked_relative_path(field, path)?;
+    if !path.is_ascii() {
+        return Err(ForgePlanError::NonPortableDestination {
+            path: path.to_owned(),
+        });
+    }
+    Ok(path.split('/').map(str::to_lowercase).collect())
+}
+
+/// One entry that would write at a destination.
+struct DestinationClaim<'a> {
+    label: String,
+    /// The arguments distinguish derivations with the same jar and output key.
+    /// Borrow them so only the two reported claims need full diagnostic labels.
+    args: &'a [String],
+    path: String,
+    /// Library bytes are proven; a processor output has no proven pin.
+    pin: Option<DestinationPin>,
+}
+
+impl DestinationClaim<'_> {
+    fn cmp_label(&self, other: &Self) -> std::cmp::Ordering {
+        self.label
+            .cmp(&other.label)
+            .then_with(|| self.args.cmp(other.args))
+    }
+
+    fn diagnostic_label(&self) -> String {
+        if self.args.is_empty() {
+            self.label.clone()
+        } else {
+            format!("{} args {:?}", self.label, self.args)
+        }
+    }
+}
+
+/// Whether every claim is a library step, all pinning the same bytes.
+fn claims_are_one_library(claims: &[DestinationClaim<'_>]) -> bool {
+    let Some(first) = claims.first() else {
+        return true;
+    };
+    let Some(first_pin) = first.pin.as_ref() else {
+        return false;
+    };
+    claims
+        .iter()
+        .all(|claim| claim.pin.as_ref() == Some(first_pin))
+}
+
+/// The sorted first claim and the first claim whose proof disagrees with it.
+fn first_disagreement<'a, 'args>(
+    claims: &'a [DestinationClaim<'args>],
+) -> (&'a DestinationClaim<'args>, &'a DestinationClaim<'args>) {
+    let first = &claims[0];
+    let other = claims[1..]
+        .iter()
+        .find(|claim| {
+            !first
+                .pin
+                .as_ref()
+                .zip(claim.pin.as_ref())
+                .is_some_and(|(left, right)| left == right)
+        })
+        .unwrap_or(&claims[1]);
+    (first, other)
+}
+
+/// The two entry labels in sorted order, so the message is order-independent.
+fn ordered_labels(left: &DestinationClaim<'_>, right: &DestinationClaim<'_>) -> (String, String) {
+    let left = left.diagnostic_label();
+    let right = right.diagnostic_label();
+    if left <= right {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
+/// The claim with the lowest literal path at one key, then the lowest label.
+fn lowest_claim<'a, 'args>(claims: &'a [DestinationClaim<'args>]) -> &'a DestinationClaim<'args> {
+    claims
+        .iter()
+        .min_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then_with(|| left.cmp_label(right))
+        })
+        .expect("destination keys are only created with at least one claim")
+}
+
+/// The lowest literal declared path at one keyed destination.
+fn lowest_path(claims: &[DestinationClaim<'_>]) -> String {
+    lowest_claim(claims).path.clone()
+}
+
+/// The bytes one library step would put at a destination, as far as the plan
+/// can prove them.
+///
+/// Only library steps have a proven pin. Processor outputs are deliberately
+/// absent: their bytes are not independently verified, so equality between
+/// producing steps is not evidence of equal content.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DestinationPin {
+    /// A library's bytes are pinned by its origin, length and both digests.
+    Library {
+        origin: String,
+        size: u64,
+        sha1: String,
+        sha512: String,
+    },
+}
+
+impl DestinationPin {
+    fn library(library: &PlannedLibrary) -> Self {
+        Self::Library {
+            origin: library.origin.as_str().to_owned(),
+            size: library.size,
+            sha1: library.sha1.as_str().to_owned(),
+            sha512: library.sha512.as_str().to_owned(),
+        }
+    }
 }
 
 fn parse_libraries(
@@ -2118,6 +2339,28 @@ mod tests {
             .verify(std::fs::File::open(&path).unwrap())
             .unwrap();
         VerifiedArtifact::new(MavenCoordinate::parse(coordinate).unwrap(), proof)
+    }
+
+    /// A planned library with a real digest pin, for destination-key tests that
+    /// exercise the checker directly where parsing cannot build the shape.
+    fn planned_library(coordinate: &str, path: &str, origin: &str, bytes: &[u8]) -> PlannedLibrary {
+        PlannedLibrary {
+            coordinate: MavenCoordinate::parse(coordinate).unwrap(),
+            origin: FileOrigin::https(origin).unwrap(),
+            path: path.to_owned(),
+            size: bytes.len() as u64,
+            sha1: Sha1Digest::parse(&hex::encode(Sha1::digest(bytes))).unwrap(),
+            sha512: Sha512Digest::parse(&hex::encode(Sha512::digest(bytes))).unwrap(),
+        }
+    }
+
+    fn staging_names(path: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     fn forge_artifacts() -> Vec<VerifiedArtifact> {
@@ -3078,6 +3321,411 @@ mod tests {
     }
 
     #[test]
+    fn case_alias_destinations_are_refused_in_either_declaration_order() {
+        fn alias_document(uppercase_first: bool, upper_sha1: &str, lower_sha1: &str) -> String {
+            let upper = format!(
+                r#"{{"name": "LiB:mod:1.0", "url": "https://maven.example.invalid/LiB/mod/1.0/mod-1.0.jar", "sha1": "{upper_sha1}", "size": 64}}"#
+            );
+            let lower = format!(
+                r#"{{"name": "lib:mod:1.0", "url": "https://maven.example.invalid/lib/mod/1.0/mod-1.0.jar", "sha1": "{lower_sha1}", "size": 64}}"#
+            );
+            let libraries = if uppercase_first {
+                format!("{upper},{lower}")
+            } else {
+                format!("{lower},{upper}")
+            };
+            format!(
+                r#"{{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[{libraries}],"processors":[],"data":{{}}}}"#
+            )
+        }
+
+        let upper_bytes = bytes_of("upper\n", 64);
+        let lower_bytes = bytes_of("lower\n", 64);
+        let sha1 = |bytes: &[u8]| hex::encode(Sha1::digest(bytes));
+        let hosts = hosts(&["maven.example.invalid"]);
+        let staging = tempfile::tempdir().unwrap();
+        let expected = || ForgePlanError::DestinationCollision {
+            path: "LiB/mod/1.0/mod-1.0.jar".to_owned(),
+            coordinate: "LiB:mod:1.0".to_owned(),
+            other: "lib:mod:1.0".to_owned(),
+        };
+
+        for uppercase_first in [true, false] {
+            let profile = ForgeInstallProfile::parse(
+                LoaderFamily::Forge,
+                alias_document(uppercase_first, &sha1(&upper_bytes), &sha1(&lower_bytes))
+                    .as_bytes(),
+                &hosts,
+            )
+            .unwrap();
+            let artifacts = vec![
+                artifact(
+                    "LiB:mod:1.0",
+                    "https://maven.example.invalid/LiB/mod/1.0/mod-1.0.jar",
+                    &upper_bytes,
+                ),
+                artifact(
+                    "lib:mod:1.0",
+                    "https://maven.example.invalid/lib/mod/1.0/mod-1.0.jar",
+                    &lower_bytes,
+                ),
+            ];
+            assert_eq!(
+                plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+                expected(),
+                "uppercase first = {uppercase_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn component_prefixes_are_refused_in_either_order_and_siblings_are_allowed() {
+        fn prefix_document(first_output: &str, second_output: &str) -> String {
+            format!(
+                r#"{{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{{"jar":"com.example:alpha:1.0","classpath":[],"args":[],"outputs":{{"k":"{first_output}"}}}},{{"jar":"com.example:beta:1.0","classpath":[],"args":[],"outputs":{{"k":"{second_output}"}}}}],"data":{{}}}}"#
+            )
+        }
+
+        let artifacts = vec![
+            artifact(
+                "com.example:alpha:1.0",
+                "https://maven.example.invalid/alpha-1.0.jar",
+                &bytes_of("alpha\n", 48),
+            ),
+            artifact(
+                "com.example:beta:1.0",
+                "https://maven.example.invalid/beta-1.0.jar",
+                &bytes_of("beta\n", 48),
+            ),
+        ];
+        let staging = tempfile::tempdir().unwrap();
+        let expected = || ForgePlanError::DestinationCollision {
+            path: "lib/x".to_owned(),
+            coordinate: "processor com.example:alpha:1.0 output k".to_owned(),
+            other: "processor com.example:beta:1.0 output k".to_owned(),
+        };
+
+        for (first, second) in [("lib/x", "lib/x/y.jar"), ("lib/x/y.jar", "lib/x")] {
+            let profile = ForgeInstallProfile::parse(
+                LoaderFamily::Forge,
+                prefix_document(first, second).as_bytes(),
+                &hosts(&[]),
+            )
+            .unwrap();
+            assert_eq!(
+                plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+                expected(),
+                "{first} declared before {second}"
+            );
+        }
+
+        // Components, not raw strings: `ab` is not a prefix of `abc`.
+        let profile = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            prefix_document("ab", "abc").as_bytes(),
+            &hosts(&[]),
+        )
+        .unwrap();
+        let plan = plan_install(&profile, &artifacts, staging.path()).unwrap();
+        assert_eq!(plan.processors().len(), 2);
+    }
+
+    #[test]
+    fn a_processor_output_above_a_library_destination_is_refused() {
+        let library_bytes = bytes_of("library\n", 64);
+        let library_sha1 = hex::encode(Sha1::digest(&library_bytes));
+        let document = format!(
+            r#"{{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[{{"name":"com.example:mods:1.0","url":"https://maven.example.invalid/com/example/mods/1.0/mods-1.0.jar","sha1":"{library_sha1}","size":64}}],"processors":[{{"jar":"com.example:tools:1.0","classpath":[],"args":[],"outputs":{{"k":"com/example/mods/1.0"}}}}],"data":{{}}}}"#
+        );
+        let profile = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            document.as_bytes(),
+            &hosts(&["maven.example.invalid"]),
+        )
+        .unwrap();
+        let artifacts = vec![
+            artifact(
+                "com.example:mods:1.0",
+                "https://maven.example.invalid/com/example/mods/1.0/mods-1.0.jar",
+                &library_bytes,
+            ),
+            artifact(
+                "com.example:tools:1.0",
+                "https://maven.example.invalid/tools-1.0.jar",
+                &bytes_of("tools\n", 32),
+            ),
+        ];
+        let staging = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::DestinationCollision {
+                path: "com/example/mods/1.0".to_owned(),
+                coordinate: "com.example:mods:1.0".to_owned(),
+                other: "processor com.example:tools:1.0 output k".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn agreeing_library_aliases_at_one_destination_stay_allowed() {
+        // The parser cannot build this shape today: a declared origin must end
+        // with its own spelling. The checker's contract is still pin equality,
+        // so a later verified writer that yields one identity for two
+        // alias-spelled paths must keep both steps.
+        let bytes = bytes_of("alias\n", 64);
+        let origin = "https://maven.example.invalid/repo/mod-1.0.jar";
+        let upper = planned_library("LiB:mod:1.0", "LiB/mod/1.0/mod-1.0.jar", origin, &bytes);
+        let lower = planned_library("lib:mod:1.0", "lib/mod/1.0/mod-1.0.jar", origin, &bytes);
+        assert_eq!(
+            check_destinations(&[upper.clone(), lower.clone()], &[]),
+            Ok(())
+        );
+        assert_eq!(check_destinations(&[lower, upper], &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_processor_output_at_a_library_destination_is_refused() {
+        // A processor output carries no digest of its own, so no pin can ever
+        // agree with a library's pin: both entries would write one path with
+        // bytes the plan cannot show to be equal.
+        let library_bytes = bytes_of("shared-library\n", 64);
+        let tools_bytes = bytes_of("tools\n", 32);
+        let library_sha1 = hex::encode(Sha1::digest(&library_bytes));
+        let document = format!(
+            r#"{{
+  "spec": 1,
+  "profile": "forge",
+  "version": "1-forge",
+  "minecraft": "1.0",
+  "json": "/version.json",
+  "libraries": [
+    {{"name": "com.example:mods:1.0", "url": "https://maven.example.invalid/com/example/mods/1.0/mods-1.0.jar", "sha1": "{library_sha1}", "size": 64}}
+  ],
+  "processors": [
+    {{"jar": "com.example:tools:1.0", "classpath": [], "args": ["--task", "pack"], "outputs": {{"packed": "com/example/mods/1.0/mods-1.0.jar"}}}}
+  ],
+  "data": {{}}
+}}"#
+        );
+        let profile = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            document.as_bytes(),
+            &hosts(&["maven.example.invalid"]),
+        )
+        .unwrap();
+        let artifacts = vec![
+            artifact(
+                "com.example:mods:1.0",
+                "https://maven.example.invalid/com/example/mods/1.0/mods-1.0.jar",
+                &library_bytes,
+            ),
+            artifact(
+                "com.example:tools:1.0",
+                "https://maven.example.invalid/tools-1.0.jar",
+                &tools_bytes,
+            ),
+        ];
+        let staging = tempfile::tempdir().unwrap();
+
+        let error = plan_install(&profile, &artifacts, staging.path()).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("com/example/mods/1.0/mods-1.0.jar")
+                && text.contains("com.example:mods:1.0")
+                && text.contains(
+                    "processor com.example:tools:1.0 output packed args [\"--task\", \"pack\"]"
+                ),
+            "{text}"
+        );
+        assert_eq!(
+            error,
+            ForgePlanError::DestinationCollision {
+                path: "com/example/mods/1.0/mods-1.0.jar".to_owned(),
+                coordinate: "com.example:mods:1.0".to_owned(),
+                other: "processor com.example:tools:1.0 output packed args [\"--task\", \"pack\"]"
+                    .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn two_processor_outputs_at_one_destination_are_refused() {
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:alpha:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}},{"jar":"com.example:beta:1.0","classpath":[],"args":["--task","b"],"outputs":{"k":"data/shared.bin"}}],"data":{}}"#;
+        let profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![
+            artifact(
+                "com.example:alpha:1.0",
+                "https://maven.example.invalid/alpha-1.0.jar",
+                &bytes_of("alpha\n", 48),
+            ),
+            artifact(
+                "com.example:beta:1.0",
+                "https://maven.example.invalid/beta-1.0.jar",
+                &bytes_of("beta\n", 48),
+            ),
+        ];
+        let staging = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::DestinationCollision {
+                path: "data/shared.bin".to_owned(),
+                coordinate: "processor com.example:alpha:1.0 output k args [\"--task\", \"a\"]"
+                    .to_owned(),
+                other: "processor com.example:beta:1.0 output k args [\"--task\", \"b\"]"
+                    .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn two_output_keys_of_one_processor_at_one_destination_are_refused() {
+        // Two keys are two derivations: the arguments that produce one need not
+        // produce the other, so sharing a path is refused even within one step.
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"first":"data/shared.bin","second":"data/shared.bin"}}],"data":{}}"#;
+        let profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        let staging = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::DestinationCollision {
+                path: "data/shared.bin".to_owned(),
+                coordinate: "processor com.example:tools:1.0 output first args [\"--task\", \"a\"]"
+                    .to_owned(),
+                other: "processor com.example:tools:1.0 output second args [\"--task\", \"a\"]"
+                    .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn one_jar_and_key_with_different_args_are_refused_and_named_apart() {
+        // Sharing the jar and the output key is not enough: the arguments decide
+        // what the step writes, so the pair is refused and both entries are
+        // named distinctly enough to be found.
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}},{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","b"],"outputs":{"k":"data/shared.bin"}}],"data":{}}"#;
+        let mut profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        let staging = tempfile::tempdir().unwrap();
+
+        let err = plan_install(&profile, &artifacts, staging.path()).unwrap_err();
+        profile.processors.reverse();
+        assert_eq!(
+            plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+            err
+        );
+        let ForgePlanError::DestinationCollision {
+            path,
+            coordinate,
+            other,
+        } = &err
+        else {
+            panic!("expected a collision, got {err:?}");
+        };
+        assert_eq!(path, "data/shared.bin");
+        assert!(
+            coordinate.contains("args [\"--task\", \"a\"]"),
+            "first entry = {coordinate}"
+        );
+        assert!(
+            other.contains("args [\"--task\", \"b\"]"),
+            "second entry = {other}"
+        );
+        assert_ne!(coordinate, other);
+    }
+
+    #[test]
+    fn identical_processor_writers_at_one_destination_are_refused() {
+        // Equal jars, classpaths and arguments are not proof of equal bytes: a
+        // processor output is not independently verified, so two writers are
+        // refused even when every declared input agrees.
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}},{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}}],"data":{}}"#;
+        let profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        let staging = tempfile::tempdir().unwrap();
+
+        assert_eq!(
+            plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::DestinationCollision {
+                path: "data/shared.bin".to_owned(),
+                coordinate: "processor com.example:tools:1.0 output k args [\"--task\", \"a\"]"
+                    .to_owned(),
+                other: "processor com.example:tools:1.0 output k args [\"--task\", \"a\"]"
+                    .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn non_ascii_destination_components_are_refused() {
+        // Keying by lowercased components cannot prove that canonically
+        // equivalent Unicode spellings are one file on every filesystem, so a
+        // non-ASCII destination is refused before anything else can alias it.
+        let staging = tempfile::tempdir().unwrap();
+
+        let processor_document = r#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":[],"outputs":{"k":"data/café.bin"}}],"data":{}}"#;
+        let processor_profile = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            processor_document.as_bytes(),
+            &hosts(&[]),
+        )
+        .unwrap();
+        let processor_artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        assert_eq!(
+            plan_install(&processor_profile, &processor_artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::NonPortableDestination {
+                path: "data/café.bin".to_owned(),
+            }
+        );
+
+        // A library's derived repository path is keyed the same way.
+        let library_bytes = bytes_of("cafe\n", 64);
+        let library_document = format!(
+            r#"{{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[{{"name":"com.example:café:1.0","url":"https://maven.example.invalid/com/example/café/1.0/café-1.0.jar","sha1":"{}","size":64}}],"processors":[],"data":{{}}}}"#,
+            hex::encode(Sha1::digest(&library_bytes))
+        );
+        let library_profile = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            library_document.as_bytes(),
+            &hosts(&["maven.example.invalid"]),
+        )
+        .unwrap();
+        let library_artifacts = vec![artifact(
+            "com.example:café:1.0",
+            "https://maven.example.invalid/com/example/café/1.0/café-1.0.jar",
+            &library_bytes,
+        )];
+        assert_eq!(
+            plan_install(&library_profile, &library_artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::NonPortableDestination {
+                path: "com/example/café/1.0/café-1.0.jar".to_owned(),
+            }
+        );
+    }
+
+    #[test]
     fn a_present_but_non_string_path_is_a_field_error() {
         let document = MINIMAL.replace("\"size\": 1024", "\"size\": 1024,\n      \"path\": false");
         assert_ne!(document, MINIMAL, "fixture library shape changed");
@@ -3204,24 +3852,37 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("keep.txt"), b"keep").unwrap();
         std::fs::create_dir(tmp.path().join("keep-dir")).unwrap();
-        let before: Vec<String> = {
-            let mut names: Vec<String> = std::fs::read_dir(tmp.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        };
+        let before = staging_names(tmp.path());
         plan_install(&minimal_profile(), &forge_artifacts(), tmp.path()).unwrap();
-        let after: Vec<String> = {
-            let mut names: Vec<String> = std::fs::read_dir(tmp.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        };
-        assert_eq!(before, after, "planning must not write into staging");
+        assert_eq!(
+            before,
+            staging_names(tmp.path()),
+            "planning must not write into staging"
+        );
+    }
+
+    #[test]
+    fn a_refused_plan_leaves_the_staging_root_untouched() {
+        // The canary must survive a document rejected *after* the staging root
+        // check: refusing must neither clean nor populate staging.
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":[],"outputs":{"k":"data/shared.bin"}},{"jar":"com.example:tools:1.0","classpath":[],"args":[],"outputs":{"k":"data/shared.bin"}}],"data":{}}"#;
+        let profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(staging.path().join("keep.txt"), b"keep").unwrap();
+        std::fs::create_dir(staging.path().join("keep-dir")).unwrap();
+        let before = staging_names(staging.path());
+        assert!(plan_install(&profile, &artifacts, staging.path()).is_err());
+        assert_eq!(
+            before,
+            staging_names(staging.path()),
+            "a refused plan must not write into staging"
+        );
     }
 
     #[test]

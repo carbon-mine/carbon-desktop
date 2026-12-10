@@ -1,5 +1,6 @@
 use crate::{
-    model::ContentIndex, store, ContentEntry, ContentError, ContentSource, MAX_FILE_BYTES,
+    model::ContentIndex, store, ContentEntry, ContentError, ContentSource, MAX_ENTRIES,
+    MAX_FILE_BYTES,
 };
 use carbon_compat::{is_safe_path_component, ContentKind, Sha1Digest, Sha512Digest};
 use std::{
@@ -154,7 +155,9 @@ pub fn inspect(root: &Path, profile_id: Uuid) -> Result<ContentSnapshot, Content
     };
     let _lease = store::shared_lease(&instance)?;
     let index = store::read_index(&instance)?;
-    snapshot(&instance, profile_id, index.as_ref())
+    // Missing game storage is empty. Refuse links before reaching game/mods.
+    ordinary_directory(&instance.join("game"))?;
+    snapshot_with_scan_limit(&instance, profile_id, index.as_ref(), Some(MAX_ENTRIES))
 }
 
 /// Re-digest one file and compare it with its record when one exists.
@@ -220,8 +223,22 @@ pub(crate) fn snapshot(
     profile_id: Uuid,
     index: Option<&ContentIndex>,
 ) -> Result<ContentSnapshot, ContentError> {
-    let mods = Listing::read(&instance.join("game").join("mods"), "game/mods")?;
-    let disabled = Listing::read(&instance.join("content-disabled"), "content-disabled")?;
+    snapshot_with_scan_limit(instance, profile_id, index, None)
+}
+
+fn snapshot_with_scan_limit(
+    instance: &Path,
+    profile_id: Uuid,
+    index: Option<&ContentIndex>,
+    scan_limit: Option<usize>,
+) -> Result<ContentSnapshot, ContentError> {
+    let mods =
+        Listing::read_with_limit(&instance.join("game").join("mods"), "game/mods", scan_limit)?;
+    let disabled = Listing::read_with_limit(
+        &instance.join("content-disabled"),
+        "content-disabled",
+        scan_limit,
+    )?;
     let index_present = index.is_some();
     let empty = ContentIndex::empty();
     let index = index.unwrap_or(&empty);
@@ -383,7 +400,18 @@ pub(crate) fn reconcile(instance: &Path, index: &ContentIndex) -> Result<(), Con
     Ok(())
 }
 
-/// Bounded directory listing used by inspection and reconciliation.
+fn ordinary_directory(path: &Path) -> Result<bool, ContentError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && store::ordinary(&meta) => Ok(true),
+        Ok(_) => Err(store::invalid(
+            "content location is not an ordinary directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(ContentError::Io(error)),
+    }
+}
+
+/// Directory listing used by inspection and reconciliation.
 pub(crate) struct Listing {
     /// Exact name to size for ordinary regular files.
     pub(crate) exact: BTreeMap<String, u64>,
@@ -394,22 +422,26 @@ pub(crate) struct Listing {
 
 impl Listing {
     pub(crate) fn read(dir: &Path, subject: &str) -> Result<Self, ContentError> {
+        Self::read_with_limit(dir, subject, None)
+    }
+
+    fn read_with_limit(
+        dir: &Path,
+        subject: &str,
+        scan_limit: Option<usize>,
+    ) -> Result<Self, ContentError> {
         let mut listing = Self {
             exact: BTreeMap::new(),
             lower: BTreeMap::new(),
             notes: Vec::new(),
         };
-        let meta = match fs::symlink_metadata(dir) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(listing),
-            Err(error) => return Err(ContentError::Io(error)),
-        };
-        if !meta.is_dir() || !store::ordinary(&meta) {
-            return Err(store::invalid(
-                "content location is not an ordinary directory",
-            ));
+        if !ordinary_directory(dir)? {
+            return Ok(listing);
         }
-        for item in fs::read_dir(dir).map_err(ContentError::Io)? {
+        for (index, item) in fs::read_dir(dir).map_err(ContentError::Io)?.enumerate() {
+            if scan_limit.is_some_and(|limit| index == limit) {
+                return Err(ContentError::LimitExceeded);
+            }
             let item = item.map_err(ContentError::Io)?;
             let name = match item.file_name().into_string() {
                 Ok(name) => name,

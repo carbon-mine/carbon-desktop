@@ -390,13 +390,6 @@ impl Preferences {
                 }
             }
             TargetAction::ImportDestinations(rows) => {
-                let present = self.destinations.len();
-                if present + rows.len() > MAX_WORLD_LABELS {
-                    return Err(format!(
-                        "This instance has {present} saved servers and the file adds {}; the limit is {MAX_WORLD_LABELS}. Nothing was imported.",
-                        rows.len()
-                    ));
-                }
                 let mut ids = HashSet::new();
                 for row in &rows {
                     if row.id.get_version() != Some(Version::Random) || !ids.insert(row.id) {
@@ -887,6 +880,42 @@ mod bounds_tests {
             encode_preferences(&too_large).unwrap_err(),
             "Saved launch targets are larger than the 4 MiB instance metadata limit. Remove destinations or labels before retrying."
         );
+    }
+
+    #[test]
+    fn over_budget_bulk_import_preserves_the_previous_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let id = create(&root, "Import budget");
+        let mut saved = Preferences {
+            revision: Some(Uuid::new_v4()),
+            ..Preferences::default()
+        };
+        // Each fixture row has the same encoded size and a fresh UUID.
+        let row_bytes = serde_json::to_vec(&saved_destination("Existing"))
+            .unwrap()
+            .len()
+            + 1;
+        let empty_bytes = encode_preferences(&saved).unwrap().len();
+        let count = (MAX_PREFERENCE_BYTES as usize - empty_bytes) / row_bytes;
+        saved.destinations = (0..count).map(|_| saved_destination("Existing")).collect();
+        write_preferences(&root, id, &saved);
+        let path = preference_path(&root, id);
+        let before = fs::read(&path).unwrap();
+        assert!(before.len() as u64 <= MAX_PREFERENCE_BYTES);
+
+        let error = change_instance_targets(
+            &root,
+            id,
+            saved.revision,
+            TargetAction::ImportDestinations(vec![
+                saved_destination("Incoming one"),
+                saved_destination("Incoming two"),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(error, preference_too_large());
+        assert_eq!(fs::read(path).unwrap(), before);
     }
 
     #[test]

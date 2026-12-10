@@ -484,26 +484,17 @@ struct TaskContext {
 /// Read-only content inventory for one selected personal profile. The request
 /// token and profile identity are checked before a background result is shown.
 enum ContentState {
-    Loading {
-        profile: Uuid,
-        request: Uuid,
-    },
-    Ready {
-        profile: Uuid,
-        inventory: ContentInventory,
-    },
-    Error {
-        profile: Uuid,
-    },
+    Loading { profile: Uuid, request: Uuid },
+    Ready { profile: Uuid, scan: ContentScan },
+}
+
+struct ContentScan {
+    packs: Result<ContentInventory, String>,
+    mods: Result<carbon_content::ContentSnapshot, carbon_content::ContentError>,
 }
 
 impl ContentState {
-    fn complete(
-        &mut self,
-        profile: Uuid,
-        request: Uuid,
-        result: Result<ContentInventory, String>,
-    ) -> bool {
+    fn complete(&mut self, profile: Uuid, request: Uuid, scan: ContentScan) -> bool {
         if !matches!(
             self,
             Self::Loading {
@@ -513,10 +504,7 @@ impl ContentState {
         ) {
             return false;
         }
-        *self = match result {
-            Ok(inventory) => Self::Ready { profile, inventory },
-            Err(_) => Self::Error { profile },
-        };
+        *self = Self::Ready { profile, scan };
         true
     }
 }
@@ -1764,11 +1752,7 @@ impl Launcher {
     fn load_content(&mut self, id: Uuid, cx: &mut Context<Self>) {
         match &self.content {
             Some(ContentState::Loading { profile, .. }) if *profile == id => return,
-            Some(ContentState::Ready { profile, .. } | ContentState::Error { profile })
-                if *profile == id =>
-            {
-                return;
-            }
+            Some(ContentState::Ready { profile, .. }) if *profile == id => return,
             _ => {}
         }
         let request = Uuid::new_v4();
@@ -1777,9 +1761,14 @@ impl Launcher {
             request,
         });
         let path = self.root.path.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { carbon_profiles::content_inventory(&path, id) });
+        let work = cx.background_executor().spawn(async move {
+            let packs = carbon_profiles::content_inventory(&path, id);
+            let mods = match &packs {
+                Ok(_) => carbon_content::inspect(&path, id),
+                Err(_) => Err(carbon_content::ContentError::NoInstance),
+            };
+            ContentScan { packs, mods }
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -3609,19 +3598,28 @@ mod tests {
         let obsolete = Uuid::new_v4();
         let current = Uuid::new_v4();
         let request = Uuid::new_v4();
-        let inventory = ContentInventory {
-            game_root: carbon_profiles::ContentRootState::Missing,
-            folders: Vec::new(),
+        let scan = || ContentScan {
+            packs: Ok(ContentInventory {
+                game_root: carbon_profiles::ContentRootState::Missing,
+                folders: Vec::new(),
+            }),
+            mods: Err(carbon_content::ContentError::Busy),
         };
         let mut entry = ContentState::Loading {
             profile: current,
             request,
         };
-        assert!(!entry.complete(obsolete, request, Err("old profile".into())));
-        assert!(!entry.complete(current, Uuid::new_v4(), Err("old request".into())));
-        assert!(entry.complete(current, request, Ok(inventory)));
-        assert!(!entry.complete(current, request, Err("late read".into())));
-        assert!(matches!(entry, ContentState::Ready { profile, .. } if profile == current));
+        assert!(!entry.complete(obsolete, request, scan()));
+        assert!(!entry.complete(current, Uuid::new_v4(), scan()));
+        assert!(entry.complete(current, request, scan()));
+        assert!(!entry.complete(current, request, scan()));
+        assert!(matches!(
+            entry,
+            ContentState::Ready { profile, scan }
+                if profile == current
+                    && scan.packs.is_ok()
+                    && matches!(scan.mods, Err(carbon_content::ContentError::Busy))
+        ));
     }
 
     #[test]
