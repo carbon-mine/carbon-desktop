@@ -91,7 +91,7 @@ fn row<'a>(snapshot: &'a ContentSnapshot, name: &str) -> &'a crate::ContentRow {
 }
 
 #[test]
-fn inspect_refuses_an_inventory_that_exceeds_the_scan_limit() {
+fn inspection_scan_limit_does_not_reject_a_committed_install() {
     let tree = tree();
     let mods = mods(&tree);
     for index in 0..MAX_ENTRIES {
@@ -102,7 +102,22 @@ fn inspect_refuses_an_inventory_that_exceeds_the_scan_limit() {
         MAX_ENTRIES
     );
 
-    File::create(mods.join("over-limit.jar")).unwrap();
+    let source = tree.root.join("over-limit.jar");
+    fs::write(&source, b"abc").unwrap();
+    let installed = add_local(&tree.root, tree.id, 0, &source);
+
+    assert_eq!(fs::read(mods.join("over-limit.jar")).unwrap(), b"abc");
+    assert_eq!(
+        store::read_index(&tree.instance)
+            .unwrap()
+            .unwrap()
+            .generation(),
+        1
+    );
+    let committed = installed.expect("an install at the inspection boundary must report success");
+    assert_eq!(committed.generation, 1);
+    assert_eq!(row(&committed, "over-limit.jar").state, ContentState::Ready);
+    assert_eq!(committed.untracked.len(), MAX_ENTRIES);
     assert!(matches!(
         inspect(&tree.root, tree.id),
         Err(ContentError::LimitExceeded)
