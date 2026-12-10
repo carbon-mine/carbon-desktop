@@ -1,5 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
+use futures::{StreamExt, channel::mpsc};
 use gpui::{prelude::*, *};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::{Mutex, OnceLock};
+
+static WAKE: OnceLock<Mutex<mpsc::Sender<()>>> = OnceLock::new();
+extern "C" fn wake_view() {
+    if let Some(sender) = WAKE.get() {
+        if let Ok(mut sender) = sender.lock() {
+            let _ = sender.try_send(());
+        }
+    }
+}
 use std::{
     os::windows::ffi::OsStrExt,
     time::{Duration, Instant},
@@ -12,7 +24,11 @@ unsafe extern "C" {
         freeze_at: i64,
         loop_trial: bool,
         hold_landmarks: bool,
+        asynchronous: bool,
+        wake: extern "C" fn(),
     );
+    fn carbon_research_show_frames() -> bool;
+    fn carbon_research_watch_window(hwnd: isize) -> bool;
     fn carbon_research_finish();
 }
 
@@ -25,7 +41,7 @@ impl Render for Study {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.started.elapsed() >= self.duration {
             cx.quit();
-        } else {
+        } else if unsafe { carbon_research_show_frames() } {
             window.request_animation_frame();
         }
         div()
@@ -81,7 +97,8 @@ fn main() {
         "expected an absolute local file"
     );
     let mode = args.next().expect("surface or readback");
-    assert!(mode == "surface" || mode == "readback");
+    assert!(mode == "surface" || mode == "readback" || mode == "async");
+    let asynchronous = mode == "async";
     let duration = args
         .next()
         .and_then(|v| v.to_str()?.parse::<u64>().ok())
@@ -105,8 +122,12 @@ fn main() {
             freeze_at,
             loop_trial,
             hold_landmarks,
+            asynchronous,
+            wake_view,
         );
     }
+    let (sender, mut receiver) = mpsc::channel(1);
+    WAKE.set(Mutex::new(sender)).expect("install window wake");
     Application::new().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1024.), px(608.)), cx);
         cx.open_window(
@@ -118,11 +139,34 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.activate_window();
-                cx.new(|_| Study {
-                    started: Instant::now(),
-                    duration: Duration::from_secs(duration),
+                if asynchronous {
+                    let handle =
+                        HasWindowHandle::window_handle(window).expect("native GPUI window");
+                    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                        panic!("Windows required")
+                    };
+                    assert!(
+                        unsafe { carbon_research_watch_window(handle.hwnd.get()) },
+                        "watch native window"
+                    );
+                }
+                cx.new(move |cx: &mut Context<Study>| {
+                    if asynchronous {
+                        cx.spawn(async move |this, cx| {
+                            while receiver.next().await.is_some() {
+                                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    Study {
+                        started: Instant::now(),
+                        duration: Duration::from_secs(duration),
+                    }
                 })
             },
         )

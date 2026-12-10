@@ -3,6 +3,8 @@
 
 CDESK-66 · 10 December 2026 · Optional H.264 package · Windows x64
 
+The [queued playback decision and native review viewer](windows-gpu-scenery-async.md) follow up on the synchronous rewind measured here.
+
 **The complete candidate fixed the Intel opening and restarted on the correct image.** Two independent encodes produced the same 24-second file. Intel and NVIDIA decoded all 1,440 frames identically to the software decoder. In native Intel GPUI the image after wrapping matched the initial image pixel for pixel. Two costs remain for the product decision: the candidate adds **30.91 MiB** to the package, and a synchronous rewind took as long as **52.82 ms** between ready frames.
 
 ![Native-pixel crops of the last and restarted Tuscany pictures from the same GPUI window. A third panel amplifies per-channel differences twelve times, revealing mostly fine surface detail.](windows-gpu-scenery-loop.png)

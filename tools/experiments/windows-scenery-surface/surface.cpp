@@ -344,6 +344,13 @@ struct Experiment {
         last_ready = ready;
       }
     }
+    if (blit(context, target, readback ? uploaded.Get() : converted.Get(),
+             bounds, clip))
+      ++paints;
+  }
+  static bool blit(ID3D11DeviceContext *context, ID3D11Texture2D *target,
+                   ID3D11Texture2D *source, const int *bounds,
+                   const int *clip) {
     D3D11_TEXTURE2D_DESC back{};
     target->GetDesc(&back);
     const int l = std::max({0, bounds[0], clip[0]}),
@@ -351,24 +358,29 @@ struct Experiment {
     const int r = std::min({(int)back.Width, bounds[2], clip[2]});
     const int b = std::min({(int)back.Height, bounds[3], clip[3]});
     if (r <= l || b <= t)
-      return;
+      return false;
     D3D11_BOX box{(UINT)(l - bounds[0]), (UINT)(t - bounds[1]), 0,
                   (UINT)(r - bounds[0]), (UINT)(b - bounds[1]), 1};
     ComPtr<ID3D11RenderTargetView> rtv;
     context->OMGetRenderTargets(1, &rtv, nullptr);
     context->OMSetRenderTargets(0, nullptr, nullptr);
-    context->CopySubresourceRegion(target, 0, l, t, 0,
-                                   readback ? uploaded.Get() : converted.Get(),
-                                   0, &box);
+    context->CopySubresourceRegion(target, 0, l, t, 0, source, 0, &box);
     ID3D11RenderTargetView *restore = rtv.Get();
     context->OMSetRenderTargets(1, &restore, nullptr);
-    ++paints;
+    return true;
   }
 };
+#include "async_scheduler.h"
+static std::unique_ptr<AsyncScheduler> scheduler;
 static std::unique_ptr<Experiment> trial;
 extern "C" void carbon_research_init(const wchar_t *file, bool readback,
                                      LONGLONG freeze_at, bool loop_trial,
-                                     bool hold_landmarks) {
+                                     bool hold_landmarks, bool asynchronous,
+                                     void (*wake)()) {
+  if (asynchronous) {
+    scheduler = std::make_unique<AsyncScheduler>(file, hold_landmarks, wake);
+    return;
+  }
   media = std::make_unique<MediaThread>();
   trial = std::make_unique<Experiment>();
   trial->path = file;
@@ -381,6 +393,15 @@ extern "C" HRESULT carbon_research_surface(ID3D11Device *device,
                                            ID3D11DeviceContext *context,
                                            ID3D11Texture2D *target,
                                            const int *bounds, const int *clip) {
+  if (scheduler) {
+    try {
+      return scheduler->paint(device, context, target, bounds, clip);
+    } catch (const Failure &error) {
+      std::fprintf(stderr, "surface_error=%08lx operation=%s\n",
+                   (unsigned long)error.hr, error.operation);
+      return error.hr;
+    }
+  }
   if (!trial)
     return E_UNEXPECTED;
   if (FAILED(trial->failure))
@@ -395,7 +416,17 @@ extern "C" HRESULT carbon_research_surface(ID3D11Device *device,
     return err.hr;
   }
 }
+extern "C" bool carbon_research_show_frames() {
+  return !scheduler || scheduler->active();
+}
+extern "C" bool carbon_research_watch_window(HWND window) {
+  return !scheduler || scheduler->watch(window);
+}
 extern "C" void carbon_research_finish() {
+  if (scheduler) {
+    scheduler.reset();
+    return;
+  }
   if (!trial)
     return;
   std::fprintf(stderr,
