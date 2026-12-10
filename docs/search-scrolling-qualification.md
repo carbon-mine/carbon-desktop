@@ -2,13 +2,9 @@
 
 # Search and scrolling qualification
 
-This document defines the procedure for qualifying GPUI launcher search and
-scrolling responsiveness while long-running work is active. It is a CDESK-63
-Slice 4 procedure document, not evidence that sustained-load qualification is
-complete. The GPUI parity matrix tracks that gap in
-[`docs/gpui-parity.md`](gpui-parity.md): progress visuals alone are not
-evidence; qualification needs first-key, scroll, cancel, and progress
-responsiveness measurements under active work.
+This procedure measures GPUI launcher search and scrolling while work is
+active. CDESK-63 tracks coverage and host results. The
+[GPUI parity matrix](gpui-parity.md) tracks sustained-load qualification.
 
 ## Scope
 
@@ -27,11 +23,12 @@ hardware performance outside the named measurement setup.
 Record the measurement boundary for every number. Do not mix boundaries in one
 claim.
 
-| Boundary | What it measures | Not evidence of |
-| --- | --- | --- |
-| App/input-to-visible-feedback time | Time from an injected or physical input reaching the GPUI app to the first visible state change caused by that input, such as search value/filter update, selected row reveal, or progress text change. | UIA round-trip time, OS compositor present time, or end-user perceived latency on another machine. |
-| Frame/present boundary | A frame callback or presented-frame observation used only when the harness can prove it corresponds to the visible update being qualified. `request_animation_frame` in `view.rs` and `progress::Meter` is a render scheduling signal, not a display-present timestamp. | Input latency, UIA traversal cost, or Svelte renderer microbenchmarks. |
-| UIA enumeration round-trip | Time for an external UI Automation client to traverse or query nodes, including provider/cross-process overhead. The CDESK-63 measurement comments record this as a separate boundary from app responsiveness. | GPUI search/filter latency, scroll latency, or frame time. |
+| Boundary | Recorded observation |
+| --- | --- |
+| App-side marker | Search runs from the first nonempty query change through the app render that consumes it. Selection measures the app action handler. Progress measures the meter-update callback. Cancel runs from the app request through completion handling. |
+| Scroll spacing | The app samples offset changes during render. Within a burst, the marker records the interval between two changes. The wheel sequence starts after a settling interval, and the resulting spacing depends in part on posted event cadence. |
+| Post-action UIA observation | An external provider poll after the action block has returned. It stops when the expected UIA state is found. For progress, this includes waiting for the bar and its first observed value change. |
+| Display presentation | Requires a separate correlation of input and display presentation. The harness measures no compositor or display-present timestamps. |
 
 CDESK-63 comment 12989 records the currently cited UIA figures: 19.9 ms median
 idle UIA round-trip (17.9–40.8 ms) and a 225–327 ms UIA round-trip band while a
@@ -70,20 +67,25 @@ pwsh -File scripts/check-gpui-uia.ps1 -Executable <carbon-desktop-gpui.exe> -Evi
 # Seed, run idle and active interaction samples, and write
 # responsiveness.csv plus summary.md under the ignored evidence directory.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\check-gpui-responsiveness.ps1 `
-  -Executable <carbon-desktop-gpui.exe> -EvidenceDirectory <evidence-dir>
+  -Executable <carbon-desktop-gpui.exe> -EvidenceDirectory <evidence-dir> `
+  -BuildCommit <40-character-binary-source-commit> -BuildProfile debug
 ```
 
-The responsiveness harness seeds its own disposable `large` fixture, launches
-with `--fixture-activity`, sets `CARBON_RESPONSIVENESS=1`, and writes one CSV
-row per sample. It requires an executable built with the CDESK-63 S1
-`CARBON_INTERACTION <phase> <milliseconds>` markers; the harness fails with an
-explicit message when the markers are absent. Run it from an interactive
-desktop session: the search path uses physical key injection and refuses to
-continue when the disposable window cannot reach the foreground. Keep its
-output directory outside Git. The app-marker column and the UIA observation
-columns are separate boundaries: the marker is app-side elapsed time, while
-`uia_action_ms` and `uia_observed_ms` include injected input and UIA provider
-discovery.
+The harness seeds a fresh synthetic `large` fixture per run and selects
+Instances mode inside that disposable root. It launches with
+`--fixture-activity` and `CARBON_RESPONSIVENESS=1`. The app must emit
+`CARBON_INTERACTION <phase> <milliseconds>` markers. Run on an interactive
+Windows desktop so the disposable window can receive physical search input.
+The summary records the executable SHA-256 and the optional supplied build
+commit and build profile separately from the harness checkout.
+
+In `responsiveness.csv`, `app_marker_ms` is the app's whole-millisecond
+marker value. `uia_action_ms` measures the action block, including its
+input injection, UIA calls and any intentional action delays.
+`uia_observed_ms` starts after that block and ends when the provider first
+exposes the expected result. Before each wheel sequence or fallback, the
+harness waits 1.1 s and checks the leading visible row stayed settled.
+Each scroll sample records whether it used the wheel or `ScrollIntoView`.
 
 The default run is 3 rounds x 6 samples, so every phase needs at least 18
 app-side samples. Its pass criteria are p95 <= 50 ms for `search-idle`, <= 100
@@ -119,10 +121,10 @@ sustained-load search/scroll responsiveness.
    updates, and whether cancellation was requested.
 5. **Measure first-key search responsiveness.** With work active, focus search
    (`Find an instance` / `Find a world`) and inject or type a query that changes
-   the filtered library. Measure from first key/input dispatch to visible search
-   value and filtered result update. Record whether focus moved, whether the
-   query was set through UIA ValuePattern or keyboard input, and the resulting
-   selected/filtered row count.
+   the filtered library. Record the app first-query marker and the separate
+   post-action UIA observation of the value and filtered result. Record
+   whether focus moved, whether the query used UIA ValuePattern or keyboard
+   input, and the resulting selected or filtered row count.
 6. **Measure scrolling under load.** While the same work remains active, scroll
    the library through the supported paths being qualified: mouse wheel,
    keyboard/focus reveal, and assistive-technology ScrollIntoView where
@@ -130,10 +132,10 @@ sustained-load search/scroll responsiveness.
    not treat a passed wheel test as proof that UIA scrolling works, or vice
    versa.
 7. **Measure cancel/progress responsiveness.** If the task is cancellable,
-   request cancel during the run and record time to visible cancel
-   acknowledgment and terminal state. Keep progress updates and cancel state
-   separate from search/scroll measurements unless the run is explicitly
-   measuring combined interaction.
+   request cancel during the run and record app completion plus the separate
+   post-action UIA observation of the restored Start command. Keep progress
+   updates and cancellation separate from search and scroll measurements
+   unless the run measures combined interaction.
 8. **Capture evidence.** Save raw logs, UIA tree dumps when relevant, screen
    captures or frame traces, and the exact command lines. Keep evidence outside
    Git. Report the boundary, sample count, percentile or raw samples, and any
