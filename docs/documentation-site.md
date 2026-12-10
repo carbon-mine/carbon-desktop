@@ -81,9 +81,7 @@ because a clean pull-request clone may not contain the reviewed pin. The
 publication path is strict: `publish` runs `check_site.py --check-source
 --require-on-main`, builds from `git archive <pin>` with `--deployment-sha`, and
 fails closed unless the pin is reachable from `origin/main`, the published trees
-match the captured tip, and every commit between them is pin-only. The pin in
-this branch is not reachable from `main`; the S9 pin-only pull request must land
-before the first publication.
+match the captured tip, and the range meets the publication rules below.
 
 ## Where the banner pin comes from
 
@@ -96,8 +94,8 @@ marker and no pin link.
 
 ## Re-pin procedure
 
-Re-pin after any change to `docs-site/` or `design-system/`, and before the first
-deployment of a new pipeline.
+Re-pin when the captured tip differs from the pin in `docs-site/` or
+`design-system/`, or after a change to the publication toolchain.
 
 1. Review the site against a green `main` commit. The pin may name the latest
    reviewed `main` commit even when that commit changed no published inputs.
@@ -111,12 +109,17 @@ deployment of a new pipeline.
 5. Verify the two revisions separately:
    - the banner and `docs/source.json` `revision` name the reviewed content pin;
    - `manifest.json` `commit` and `docs/source.json` `deployment_revision` name
-     the pin-only merge tip.
+     the captured main tip.
 
-Do not require all four to name one SHA. They coincide only when no pin-only
-merge follows the reviewed commit. The deploy gate checks both the published
-trees (`git diff --quiet <pin> <tip> -- docs-site design-system`) and the whole
-`<pin>..<tip>` commit range, so only pin-only commits may follow the pin.
+Product changes and ordinary documentation edits can publish with the existing
+content pin. The builder and assembly checker compare the final published
+trees (`git diff --quiet <pin> <tip> -- docs-site design-system`), so a fully
+reverted content edit can publish too. They inspect each intervening commit
+for changes to the tools run from the captured checkout. Changes to
+`.github/workflows/docs-site.yml` or to `build_site.py`, `check_site.py`,
+`assemble_pages.py`, `generate_social_cards.py` or `verify_published_site.py`
+under `scripts/` require a re-pin. An intervening contract change must update
+only `channel.commit` to an earlier reachable commit in a pin-only change.
 
 ## One-time migration drain
 
@@ -149,7 +152,7 @@ automatic `workflow_run` path:
   manifest `commit` equals that SHA;
 - that SHA is the tip of `main`;
 - a successful `Desktop CI` push run for the same SHA predates the capture;
-- the contract pin is reachable and only pin-only commits follow it.
+- the contract pin is reachable and the captured range passes the publication rules above.
 
 A dispatch without `screenshot_run_id` runs the preview verification instead.
 Automatic recovery is not self-dispatch: the workflow does not dispatch itself.
@@ -185,7 +188,8 @@ performed on the published site. Do not mark them green from a local build.
 | Symptom | Meaning | Recovery |
 | --- | --- | --- |
 | `SEED_VERIFY_FAILED` | `design-system/inherited/**` drifted from `source-lock.json` | Restore the seeded files or update the lock in a reviewed design-system change, then rebuild |
-| `REPIN_REQUIRED` / `BUILD_TREE_MISMATCH` | A published input changed after the pin | Re-pin to the reviewed commit and re-run from that commit |
+| `REPIN_REQUIRED` | The published source trees have changed since the pin | Re-pin to the reviewed main commit |
+| `BUILD_TREE_MISMATCH` / `ASSEMBLE_TREE_MISMATCH` | The source trees differ, the range contains a toolchain or invalid contract change, or Git could not verify the range | Inspect the named change or Git error and re-pin once reviewed |
 | `PIN_NOT_ON_MAIN` | The contract pin is not reachable from `origin/main` (the pre-re-pin state) | Land the pin-only re-pin pull request, then re-run publication |
 | `ASSEMBLE_*` / `CAPTURE_*` | The capture artifact is incomplete, misnamed or changed schema | Re-run `README screenshots` for the same commit, then dispatch publication with the new run id |
 | `README screenshots run is 'push'/'success'` | A bare main push captured but is not a Desktop CI `workflow_run` capture | Expected and skipped; the next successful Desktop CI capture publishes |

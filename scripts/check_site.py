@@ -1689,36 +1689,9 @@ def check_assemble(root: Any, *, git: Any = None) -> Report:
         and _git_resolves(git, revision)
         and _git_resolves(git, deployment)
     ):
-        if not git.diff_quiet(revision, deployment, ("docs-site", "design-system")):
-            errors.append(
-                Finding(
-                    "ASSEMBLE_TREE_MISMATCH",
-                    "pin-only lag is not proved: the docs-site/design-system trees differ "
-                    f"between {revision} and {deployment}",
-                )
-            )
-        else:
-            commits: list[str] = []
-            if hasattr(git, "commits_between"):
-                commits = list(git.commits_between(revision, deployment))
-            elif hasattr(git, "range_commits"):
-                commits = list(git.range_commits(revision, deployment))
-            if commits:
-                checker_fn: Callable[[str], bool] | None = None
-                if hasattr(git, "is_pin_only_commit"):
-                    checker_fn = git.is_pin_only_commit
-                elif isinstance(git, build_site.GitRunner):
-                    checker_fn = lambda sha: build_site.is_pin_only_commit(git, sha)  # noqa: E731
-                if checker_fn is not None:
-                    offending = [sha for sha in commits if not checker_fn(sha)]
-                    if offending:
-                        errors.append(
-                            Finding(
-                                "ASSEMBLE_TREE_MISMATCH",
-                                f"commit {offending[0]} between {revision} and {deployment} "
-                                "is not pin-only",
-                            )
-                        )
+        reason = build_site.publication_range_error(git, revision, deployment)
+        if reason:
+            errors.append(Finding("ASSEMBLE_TREE_MISMATCH", reason))
     return Report(errors)
 
 
@@ -2408,6 +2381,9 @@ def make_fake_git(*, tip=PIN, on_main=True, diff_paths=(), files_at_pin=None, ar
                 for path in changed
                 for prefix in paths
             )
+
+        def commits_between(self, a, b):
+            return []
 
         def ls_tree(self, commit, path):
             return path in (files_at_pin if files_at_pin is not None else pin_tree_files())
@@ -3711,46 +3687,39 @@ class TestAssembleRoot(CheckerTestCase):
         self.assertClean(checker.check_tree(fx.root, mode="assemble"))
 
 
-class TestPinOnlyRange(CheckerTestCase):
-    """A17: identical trees are not sufficient; the commit range must be pin-only."""
-
-    @staticmethod
-    def _range_git(*offending):
-        bad = set(offending)
-
-        class G:
-            def rev_parse(self, ref):
-                return PIN
-
-            def is_ancestor(self, commit, ref="origin/main"):
-                return True
-
-            def diff_quiet(self, a, b, paths):
-                return True
-
-            def commits_between(self, a, b):
-                return ["c" * 40, "d" * 40]
-
-            def is_pin_only_commit(self, sha):
-                return sha not in bad
-
-        return G()
-
-    def _assemble(self):
+class TestPublicationRange(CheckerTestCase):
+    def test_assembled_capture_uses_shared_publication_rule(self):
         fx = Fixture(self.root, revision=PIN, deployment=TIP)
         fx.assemble = True
-        return fx.build()
+        fx.build()
+        git = make_fake_git()
+        git.commits_between = lambda a, b: [TIP]
+        git.show = lambda ref, path: json.dumps(contract(**{
+            "channel.commit": PIN if ref == TIP else "e" * 40
+        }))
+        for paths, reason in [
+            (["README.md", "crates/setup/src/lib.rs"], None),
+            (["docs-site/reverted-page.mdx"], None),
+            (["docs/site-source.json"], None),
+            (["docs/site-source.json", "README.md"], "not pin-only"),
+            *[([tool], "publication tool") for tool in sorted(build_site.PUBLICATION_TOOLCHAIN)],
+        ]:
+            with self.subTest(paths=paths):
+                git.commit_paths = lambda sha: paths
+                report = checker.check_assemble(fx.root, git=git)
+                if reason:
+                    self.assertFinds(report, "ASSEMBLE_TREE_MISMATCH", reason)
+                else:
+                    self.assertClean(report)
 
-    def test_all_pin_only_range_is_accepted(self):
-        fx = self._assemble()
-        self.assertClean(checker.check_tree(fx.root, mode="assemble", git=self._range_git()))
-
-    def test_non_pin_only_intervening_commit_fails_despite_identical_trees(self):
-        fx = self._assemble()
-        report = checker.check_tree(
-            fx.root, mode="assemble", git=self._range_git("d" * 40)
-        )
-        self.assertFinds(report, "ASSEMBLE_TREE_MISMATCH", "pin-only")
+        git.commit_paths = lambda sha: ["docs/site-source.json"]
+        for target in ["invalid", PIN]:
+            with self.subTest(invalid_pin=target):
+                git.show = lambda ref, path: json.dumps(contract(**{
+                    "channel.commit": target if ref == TIP else PIN
+                }))
+                report = checker.check_assemble(fx.root, git=git)
+                self.assertFinds(report, "ASSEMBLE_TREE_MISMATCH", "not pin-only")
 
 
 class TestPreviewHashMode(CheckerTestCase):
@@ -3847,6 +3816,24 @@ class TestDiffGateIsolatedRepo(unittest.TestCase):
         path = self.repo / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
+
+    def test_reverted_content_can_publish_but_reverted_toolchain_needs_review(self):
+        git = build_site.GitRunner(self.repo)
+        for path, expected_after_revert in [
+            ("docs-site/temporary.mdx", None),
+            ("scripts/assemble_pages.py", "changed publication tool"),
+        ]:
+            with self.subTest(path=path):
+                self._write(path, "fixture")
+                self._git("add", path)
+                self._git("commit", "-q", "-m", "change input")
+                self.assertIsNotNone(build_site.publication_range_error(git, self.pin, "HEAD"))
+                self._git("revert", "--no-edit", "HEAD")
+                reason = build_site.publication_range_error(git, self.pin, "HEAD")
+                if expected_after_revert:
+                    self.assertIn(expected_after_revert, reason)
+                else:
+                    self.assertIsNone(reason)
 
     def test_uncommitted_edit_does_not_move_the_diff_gate_or_the_export(self):
         self._write(
