@@ -33,7 +33,7 @@ pub use view::{
 
 pub(super) const RECEIPT_BYTES: u64 = 4096;
 
-/// Test-only diagnostics for the shared preparation lock on Linux.
+/// Test-only diagnostics for game preparation and private-view locks on Linux.
 ///
 /// The user-facing lock message is the same in every build. A Linux witness that cannot tell a
 /// held lock from an operating system error records the original [`std::fs::TryLockError`]
