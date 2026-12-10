@@ -13,6 +13,31 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+/// Name the phase the witness is in, so a Linux lock failure reports where it happened.
+#[cfg(target_os = "linux")]
+fn lock_phase(phase: &'static str) -> &'static str {
+    super::lock_diagnostics::set_phase(phase);
+    phase
+}
+
+/// Name the phase the witness is in, so a Linux lock failure reports where it happened.
+#[cfg(target_os = "windows")]
+fn lock_phase(phase: &'static str) -> &'static str {
+    phase
+}
+
+/// The phase and outcome of the most recent preparation lock attempt.
+#[cfg(target_os = "linux")]
+fn lock_context(_phase: &str) -> String {
+    super::lock_diagnostics::last()
+}
+
+/// The phase and outcome of the most recent preparation lock attempt.
+#[cfg(target_os = "windows")]
+fn lock_context(phase: &str) -> String {
+    format!("phase={phase} lock=not-instrumented")
+}
+
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha1::digest(bytes))
 }
@@ -853,11 +878,14 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
     let f = Fixture::new();
     let root = f.temp.path();
     let (store, plan) = f.store_plan();
+    let mut phase = lock_phase("missing-metadata");
+    let error = prepare_with(root, &store, &plan, true, |_| true, |_| panic!()).unwrap_err();
     assert!(
-        prepare_with(root, &store, &plan, true, |_| true, |_| panic!())
-            .unwrap_err()
-            .contains("online")
+        error.contains("online"),
+        "err={error}, {}",
+        lock_context(phase)
     );
+    phase = lock_phase("cancelled");
     let error = prepare_with(
         root,
         &store,
@@ -867,7 +895,11 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
         |o| f.fetch(o),
     )
     .unwrap_err();
-    assert!(error.contains("cancelled"));
+    assert!(
+        error.contains("cancelled"),
+        "err={error}, {}",
+        lock_context(phase)
+    );
     assert!(!has_game_install(root, f.profile).unwrap());
     let selected = plan
         .objects
@@ -877,7 +909,8 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
     let object = store.object(selected, &plan.client_sha1).unwrap();
     // Ensure the next acquisition exercises the bad response, even if cancellation got this far.
     fs::write(&object, b"damaged").unwrap();
-    assert!(prepare_with(
+    phase = lock_phase("damaged-object");
+    let error = prepare_with(
         root,
         &store,
         &plan,
@@ -889,23 +922,31 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
             } else {
                 f.fetch(o)
             }
-        }
+        },
     )
-    .unwrap_err()
-    .contains("SHA-1"));
+    .unwrap_err();
+    assert!(
+        error.contains("SHA-1"),
+        "err={error}, {}",
+        lock_context(phase)
+    );
     assert_eq!(fs::read(&object).unwrap(), b"damaged");
     assert!(!has_game_install(root, f.profile).unwrap());
     let interrupted = object.with_file_name(format!(".{}.game-part", selected.sha1));
     fs::write(&interrupted, b"interrupted download").unwrap();
+    lock_phase("reuse");
     let prepared = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
     assert!(!interrupted.exists());
     assert!(prepared.reused_bytes > 0);
     let saved = fs::read(store.receipt(f.profile)).unwrap();
     fs::write(&object, vec![b'!'; selected.size as usize]).unwrap();
+    lock_phase("damaged-activation");
     assert!(prepare_with(root, &store, &plan, true, |_| true, |_| panic!()).is_err());
     assert_eq!(fs::read(store.receipt(f.profile)).unwrap(), saved);
+    lock_phase("repair");
     let repaired = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
     assert_eq!(repaired.fetched_bytes, selected.size);
+    let phase = lock_phase("changed-version");
     let err = prepare_with(
         root,
         &store,
@@ -922,7 +963,11 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
         |_| panic!(),
     )
     .unwrap_err();
-    assert!(err.contains("changed"));
+    assert!(
+        err.contains("changed"),
+        "err={err}, {}",
+        lock_context(phase)
+    );
     assert!(!has_game_install(root, f.profile).unwrap());
     assert_eq!(fs::read(store.receipt(f.profile)).unwrap(), saved);
 }
