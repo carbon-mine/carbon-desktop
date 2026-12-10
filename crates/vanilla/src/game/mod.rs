@@ -50,8 +50,12 @@ mod lock_diagnostics {
     }
 
     /// Name the phase the current witness is in.
+    ///
+    /// The previous outcome is cleared so a phase that fails before it reaches the lock cannot
+    /// report the record left by an earlier phase.
     pub(super) fn set_phase(phase: &'static str) {
         PHASE.with(|current| current.set(phase));
+        OUTCOME.with(|current| current.borrow_mut().clear());
     }
 
     /// Describe the original lock failure instead of discarding it.
