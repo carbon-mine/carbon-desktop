@@ -927,6 +927,50 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
     assert_eq!(fs::read(store.receipt(f.profile)).unwrap(), saved);
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn cancelled_game_file_preparation_publishes_nothing_and_retry_reuses_content() {
+    let f = Fixture::new();
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let total = plan.summary.total_bytes;
+    // Fill the object store once, then cancel a clone's public preparation. The clone has no
+    // activation of its own and every object it needs is already verified in the cache.
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let clone = carbon_profiles::change(
+        root,
+        ProfileAction::Clone {
+            id: f.profile,
+            name: "Cancelled".into(),
+        },
+    )
+    .unwrap()
+    .last()
+    .unwrap()
+    .id;
+    assert!(!has_game_install(root, clone).unwrap());
+    assert!(!has_instance_view(root, clone).unwrap());
+
+    let mut calls = 0;
+    let error = prepare_game_files(root, clone, true, |_| {
+        calls += 1;
+        false
+    })
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(
+        error,
+        "Game file preparation was cancelled. Verified content can be reused on retry."
+    );
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(!has_game_install(root, clone).unwrap());
+    assert!(!has_instance_view(root, clone).unwrap());
+
+    let retried = prepare_game_files(root, clone, true, |_| true).unwrap();
+    assert_eq!((retried.fetched_bytes, retried.reused_bytes), (0, total));
+    assert!(has_game_install(root, clone).unwrap());
+}
+
 // Resolver fixtures remain independent of native installation support.
 fn fixture_platform() -> Platform {
     Platform::current().unwrap_or(Platform::fixture())
