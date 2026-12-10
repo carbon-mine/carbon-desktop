@@ -251,6 +251,72 @@ fn creates_edits_and_clones_without_sharing_settings_or_using_names_as_paths() {
 }
 
 #[test]
+fn metadata_clone_leaves_personal_and_shared_files_in_their_original_locations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (profiles, save) = existing_player_files(root);
+    let original = &profiles[0];
+    let instances = root.join("instances-v1");
+    let instance = instances.join(original.id.to_string());
+    let canaries = [
+        (save, b"world bytes".as_slice()),
+        (
+            instance.join("game/options.txt"),
+            b"options bytes".as_slice(),
+        ),
+        (
+            instance.join("game/resourcepacks/sample.zip"),
+            b"pack bytes".as_slice(),
+        ),
+        (
+            instance.join("content/version.json"),
+            b"prepared bytes".as_slice(),
+        ),
+        (
+            root.join("game-files-v1/objects/object"),
+            b"shared bytes".as_slice(),
+        ),
+    ];
+    for (path, bytes) in &canaries {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    select_java(root, original.id, original.version, JavaChoice::Managed).unwrap();
+
+    let mut reopened = change_if_current(
+        root,
+        ProfileAction::Clone {
+            id: original.id,
+            name: "Independent copy".into(),
+        },
+        Some(original),
+    )
+    .unwrap();
+    let clone = reopened.pop().unwrap();
+    assert_eq!(reopened, profiles);
+    assert_ne!(clone.id, original.id);
+    assert_eq!(clone.name, "Independent copy");
+    assert_eq!(clone.version, original.version);
+    assert_eq!(clone.memory_mib, original.memory_mib);
+    assert_eq!(clone.window_width, original.window_width);
+    assert_eq!(clone.window_height, original.window_height);
+    assert_eq!(
+        java_choice(root, clone.id).unwrap().1,
+        Some(JavaChoice::Managed)
+    );
+    assert!(!instances.join(clone.id.to_string()).exists());
+    assert_eq!(
+        fs::read_dir(root.join("game-files-v1/objects"))
+            .unwrap()
+            .count(),
+        1
+    );
+    for (path, bytes) in &canaries {
+        assert_eq!(fs::read(path).unwrap(), *bytes);
+    }
+}
+
+#[test]
 fn invalid_fields_names_options_and_unknown_ids_preserve_the_last_index() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
