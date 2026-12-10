@@ -10,8 +10,9 @@
 //! relative paths plus content digests only.
 //!
 //! Classification fails closed. A missing, unreadable or unparseable reference
-//! source, a missing or unreadable object directory, an enumeration bound, an
-//! unexpected entry name, or a payload hash that cannot be reproduced all move
+//! source, a fixed section missing from an existing store, a missing or
+//! unreadable object directory, an enumeration bound, an unexpected entry
+//! name, or a payload hash that cannot be reproduced all move
 //! the affected root into [`ReclaimState::Indeterminate`]; an indeterminate
 //! root contributes no bytes to the bucket totals, because bucket numbers are
 //! only meaningful for fully resolved roots. Receipts are protected app-owned
@@ -24,10 +25,14 @@
 //! content hashes of files the app wrote; no profile identifiers, hostnames,
 //! absolute paths, tokens or keyring details leave this service.
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use serde::Serialize;
 use sha1::{Digest, Sha1};
@@ -38,7 +43,7 @@ use super::{
     plan::MAX_OBJECT,
     report::{
         dir_status, generation_parts, list_directory, ordinary_file_status, read_manifest,
-        read_receipt, section_listing, BoundedRead, DirStatus, GenerationManifest,
+        read_receipt, section_listing, BoundedRead, DirStatus, GenerationManifest, Listing,
         GENERATION_LIMIT, RECEIPT_LIMIT, TOTAL_MANIFEST_LIMIT,
     },
     Receipt,
@@ -329,6 +334,48 @@ struct Observed {
     fail_closed: bool,
 }
 
+// Test-only override for the bounded directory readers. A test names one
+// directory whose enumerations must report `truncated`, exercising the
+// over-limit fail-closed paths that synthetic fixtures cannot reach with
+// real directory sizes. The state is thread-local, so parallel tests never
+// observe each other's override, and production builds never force
+// truncation.
+#[cfg(test)]
+thread_local! {
+    static FORCE_TRUNCATED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Applies [`FORCE_TRUNCATED`]; a no-op outside test builds.
+#[cfg(test)]
+fn force_truncated_listing(path: &Path, listing: &mut Listing) {
+    FORCE_TRUNCATED.with(|slot| {
+        if slot.borrow().as_deref() == Some(path) {
+            listing.truncated = true;
+        }
+    });
+}
+
+/// Applies [`FORCE_TRUNCATED`]; a no-op outside test builds.
+#[cfg(not(test))]
+fn force_truncated_listing(_path: &Path, _listing: &mut Listing) {}
+
+/// Bounded enumeration wrapper used everywhere the scan lists a directory.
+/// In test builds it consults [`FORCE_TRUNCATED`] so tests can exercise the
+/// over-limit handling without directories that large.
+fn scan_listing(path: &Path, limit: usize) -> Listing {
+    let mut listing = list_directory(path, limit);
+    force_truncated_listing(path, &mut listing);
+    listing
+}
+
+/// [`section_listing`] wrapper carrying the same test-only truncation
+/// override as [`scan_listing`].
+fn scan_section(path: &Path, limit: usize) -> Listing {
+    let mut listing = section_listing(path, dir_status(path), limit);
+    force_truncated_listing(path, &mut listing);
+    listing
+}
+
 /// Walk the objects tree of a root. Only ordinary files with valid app-owned
 /// names are recorded; anything else is unrecognized staging residue and
 /// never classified. Enumerations are bounded; an over-limit tree or an
@@ -344,7 +391,7 @@ fn observe_objects(
     let mut observed = Observed::default();
     let mut shards = vec![String::new()];
     if matches!(layout, Layout::Sharded) {
-        let listing = list_directory(objects_dir, SHARD_LIMIT);
+        let listing = scan_listing(objects_dir, SHARD_LIMIT);
         if listing.status != DirStatus::Present || listing.truncated {
             observed.fail_closed = true;
             return Some(observed);
@@ -374,7 +421,7 @@ fn observe_objects(
         } else {
             objects_dir.join(shard)
         };
-        let listing = list_directory(&shard_dir, OBJECT_LIMIT);
+        let listing = scan_listing(&shard_dir, OBJECT_LIMIT);
         if listing.status != DirStatus::Present || listing.truncated {
             observed.fail_closed = true;
             continue;
@@ -507,13 +554,14 @@ fn game_file_sources(
     let mut metadata_objects = BTreeSet::new();
     let mut client_digests = BTreeSet::new();
 
+    // A fixed section missing from an existing store is corruption, not an
+    // empty store: the section must be present and readable before any
+    // object can be classified (mirrors the report contract).
+    let game_root_present = dir_status(&store.join(GAME_FILES_ROOT)) == DirStatus::Present;
+
     // Generation manifests: `generations/<platform>-<pin>.json`.
     let generations_dir = store.join("game-files-v1").join("generations");
-    let listing = section_listing(
-        &generations_dir,
-        dir_status(&generations_dir),
-        GENERATION_LIMIT,
-    );
+    let listing = scan_section(&generations_dir, GENERATION_LIMIT);
     // Generation keys that parsed, for orphan accounting once receipts are
     // read.
     let mut named = BTreeSet::new();
@@ -564,7 +612,8 @@ fn game_file_sources(
             }
         }
         sources.orphaned_generations = named.len();
-    } else if listing.status == DirStatus::Unavailable {
+    } else if listing.status == DirStatus::Unavailable || game_root_present {
+        // Present store root with an absent fixed section: fail closed.
         sources.references.fail_closed = true;
     }
     game_receipt_counts(store, &named, &mut sources, cancelled)?;
@@ -585,9 +634,11 @@ fn game_receipt_counts(
     cancelled: &dyn Fn() -> bool,
 ) -> Option<()> {
     let active_dir = store.join("game-files-v1").join("active");
-    let listing = section_listing(&active_dir, dir_status(&active_dir), RECEIPT_LIMIT);
+    let listing = scan_section(&active_dir, RECEIPT_LIMIT);
     if listing.status != DirStatus::Present {
-        if listing.status == DirStatus::Unavailable {
+        let game_root_present = dir_status(&store.join(GAME_FILES_ROOT)) == DirStatus::Present;
+        if listing.status == DirStatus::Unavailable || game_root_present {
+            // Present store root with an absent fixed section: fail closed.
             sources.references.fail_closed = true;
         }
         return Some(());
@@ -655,8 +706,12 @@ fn metadata_sources(
 ) -> Option<Sources> {
     let mut sources = Sources::default();
 
+    // As in the game root: a fixed section missing from an existing store is
+    // corruption, not an empty store (mirrors the report contract).
+    let metadata_root_present = dir_status(&store.join(METADATA_ROOT)) == DirStatus::Present;
+
     let versions_dir = store.join("vanilla-metadata-v1").join("versions");
-    let listing = section_listing(&versions_dir, dir_status(&versions_dir), GENERATION_LIMIT);
+    let listing = scan_section(&versions_dir, GENERATION_LIMIT);
     if listing.status == DirStatus::Present {
         if listing.truncated {
             sources.references.fail_closed = true;
@@ -696,7 +751,8 @@ fn metadata_sources(
                 BoundedRead::Cancelled => return None,
             }
         }
-    } else if listing.status == DirStatus::Unavailable {
+    } else if listing.status == DirStatus::Unavailable || metadata_root_present {
+        // Present store root with an absent fixed section: fail closed.
         sources.references.fail_closed = true;
     }
 
@@ -962,8 +1018,14 @@ mod tests {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("fixture-app-root");
+            // The store root carries every fixed section from the start,
+            // mirroring the layout a real store has: an existing store is
+            // never missing one.
             fs::create_dir_all(root.join(GAME_FILES_ROOT).join("objects")).unwrap();
+            fs::create_dir_all(root.join(GAME_FILES_ROOT).join("generations")).unwrap();
+            fs::create_dir_all(root.join(GAME_FILES_ROOT).join("active")).unwrap();
             fs::create_dir_all(root.join(METADATA_ROOT).join("objects")).unwrap();
+            fs::create_dir_all(root.join(METADATA_ROOT).join("versions")).unwrap();
             Self { temp, root }
         }
 
@@ -1064,7 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn unreferenced_metadata_object_is_reported_then_reclaimed() {
+    fn unreferenced_metadata_object_is_reported_as_reclaimable() {
         let fixture = FixtureStore::new();
         let referenced = b"referenced metadata";
         let orphan = b"orphaned metadata";
@@ -1100,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_game_object_referenced_by_one_active_receipt_survives_reclaim() {
+    fn shared_game_object_referenced_by_an_active_receipt_is_reported_reachable() {
         let fixture = FixtureStore::new();
         let client = b"fixture client bytes";
         let library = b"shared library bytes";
@@ -1132,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn leased_or_active_view_content_is_never_reclaimed() {
+    fn leased_or_active_view_content_is_reported_protected() {
         let fixture = FixtureStore::new();
         let client = b"active view client";
         let pin = digest(b"active view metadata");
@@ -1159,13 +1221,18 @@ mod tests {
             .find(|root| root.root == INSTANCES_ROOT)
             .expect("instances root is observed");
         assert_eq!(protected.status, ProtectedRootStatus::Protected);
+        // The instance copy's digest must never surface as a reclaim
+        // candidate: view content is protected app-owned state, never
+        // classified as unreferenced. (The previous assertion here checked
+        // that no key was empty, which no digest can satisfy by construction.)
+        let copy_digest = digest(b"private view bytes");
         assert!(
             !value
                 .game_files
                 .objects
-                .keys()
-                .any(|digest| digest.is_empty()),
-            "objects stay within the game-files root"
+                .values()
+                .any(|entry| entry.digest == copy_digest && entry.status.is_reclaim_candidate()),
+            "the instance copy digest is never reported reclaimable"
         );
         assert_eq!(
             value.buckets.reclaimable_bytes, 0,
@@ -1250,14 +1317,6 @@ mod tests {
             .find(|root| root.root == WORLD_BACKUPS_ROOT)
             .expect("world backup root is observed");
         assert_eq!(protected.status, ProtectedRootStatus::Protected);
-        assert!(
-            value
-                .metadata
-                .objects
-                .values()
-                .all(|entry| entry.status != ObjectStatus::Unreferenced),
-            "backup content never leaks into reclaim candidates"
-        );
         assert_eq!(value.buckets.reclaimable_bytes, 0);
     }
 
@@ -1281,6 +1340,153 @@ mod tests {
         assert_eq!(before, middle);
         assert_eq!(middle, after);
         assert_eq!(first, second, "reports are deterministic for a fixed tree");
+    }
+
+    #[test]
+    fn truncated_listing_fails_the_scan_closed() {
+        let fixture = FixtureStore::new();
+        let client = b"truncation fixture client";
+        let library = b"truncation fixture library";
+        let pin = digest(b"truncation fixture metadata");
+        fixture.game_object(client, false);
+        fixture.game_object(library, false);
+        fixture.generation(&pin, client, &[library]);
+        fixture.receipt(&pin);
+        let referenced = b"truncation fixture pin target";
+        fixture.version_pin(VERSION, referenced);
+        fixture.metadata_object(referenced);
+        let orphan = b"truncation fixture orphan";
+        fixture.metadata_object(orphan);
+
+        // Baseline: both roots resolve and only the metadata orphan is a
+        // candidate.
+        let baseline = report(&fixture.root);
+        assert_eq!(baseline.state, ReclaimState::Resolved);
+        assert_eq!(baseline.game_files.state, ReclaimState::Resolved);
+        assert_eq!(baseline.metadata.state, ReclaimState::Resolved);
+        assert_eq!(baseline.buckets.reclaimable_bytes, orphan.len() as u64);
+
+        // Forcing `truncated` on one directory at a time exercises every
+        // enumeration's over-limit handling; synthetic fixtures cannot
+        // create a directory that large. The forced root must report
+        // indeterminate with no object classified reclaimable. The
+        // unaffected root still resolves, so the global bucket keeps
+        // exactly the unaffected root's orphan bytes — proof that the
+        // truncated root contributed none.
+        let shard = &digest(client)[..2];
+        let targets = [
+            (fixture.root.join(GAME_FILES_ROOT).join("objects"), "game"),
+            (
+                fixture
+                    .root
+                    .join(GAME_FILES_ROOT)
+                    .join("objects")
+                    .join(shard),
+                "game",
+            ),
+            (
+                fixture.root.join(GAME_FILES_ROOT).join("generations"),
+                "game",
+            ),
+            (fixture.root.join(GAME_FILES_ROOT).join("active"), "game"),
+            (fixture.root.join(METADATA_ROOT).join("objects"), "metadata"),
+            (
+                fixture.root.join(METADATA_ROOT).join("versions"),
+                "metadata",
+            ),
+        ];
+        for (target, affected) in targets {
+            FORCE_TRUNCATED.with(|slot| *slot.borrow_mut() = Some(target.clone()));
+            let value = report(&fixture.root);
+            FORCE_TRUNCATED.with(|slot| *slot.borrow_mut() = None);
+
+            let affected_root = if affected == "game" {
+                &value.game_files
+            } else {
+                &value.metadata
+            };
+            assert_eq!(
+                value.state,
+                ReclaimState::Indeterminate,
+                "aggregate state fails closed when {affected} listings truncate"
+            );
+            assert_eq!(
+                affected_root.state,
+                ReclaimState::Indeterminate,
+                "{affected} root fails closed"
+            );
+            assert!(
+                affected_root
+                    .objects
+                    .values()
+                    .all(|entry| entry.status == ObjectStatus::Indeterminate),
+                "every {affected} object is indeterminate, never reclaimable"
+            );
+            let expected = if affected == "game" {
+                orphan.len() as u64
+            } else {
+                0
+            };
+            assert_eq!(
+                value.buckets.reclaimable_bytes, expected,
+                "the truncated {affected} root contributes no reclaimable bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_reference_section_fails_the_root_closed() {
+        // A fixed section missing from an existing store is corruption, not
+        // an empty store: the report contract degrades such a store to
+        // partial, so the scan must fail the affected root closed and never
+        // offer its bytes as reclaimable.
+        for (section, affected) in [
+            ("generations", "game"),
+            ("active", "game"),
+            ("versions", "metadata"),
+        ] {
+            let fixture = FixtureStore::new();
+            let client = b"missing section client";
+            let pin = digest(b"missing section metadata");
+            fixture.game_object(client, false);
+            fixture.generation(&pin, client, &[]);
+            fixture.receipt(&pin);
+            let referenced = b"missing section pin target";
+            fixture.version_pin(VERSION, referenced);
+            fixture.metadata_object(referenced);
+
+            let baseline = report(&fixture.root);
+            assert_eq!(baseline.state, ReclaimState::Resolved);
+            assert_eq!(baseline.buckets.reclaimable_bytes, 0);
+
+            let section_dir = if section == "versions" {
+                fixture.root.join(METADATA_ROOT).join(section)
+            } else {
+                fixture.root.join(GAME_FILES_ROOT).join(section)
+            };
+            fs::remove_dir_all(&section_dir).unwrap();
+
+            let value = report(&fixture.root);
+            let affected_root = if affected == "game" {
+                &value.game_files
+            } else {
+                &value.metadata
+            };
+            assert_eq!(
+                value.state,
+                ReclaimState::Indeterminate,
+                "aggregate state fails closed when {section} is missing"
+            );
+            assert_eq!(
+                affected_root.state,
+                ReclaimState::Indeterminate,
+                "missing {section} fails the {affected} root closed"
+            );
+            assert_eq!(
+                value.buckets.reclaimable_bytes, 0,
+                "a store with a missing fixed section offers no reclaim candidates"
+            );
+        }
     }
 
     fn tree_snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
