@@ -9,13 +9,13 @@
     {
       "name": "net.minecraftforge:forge:1.21.1-47.2.0:universal",
       "url": "https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.1-47.2.0/forge-1.21.1-47.2.0-universal.jar",
-      "sha1": "1111111111111111111111111111111111111111",
+      "sha1": "db2be71fdd006a6e9cbab1493ca1e935f9ce6588",
       "size": 1024
     },
     {
       "name": "net.minecraftforge:coremods:5.2.3",
       "url": "https://maven.minecraftforge.net/net/minecraftforge/coremods/5.2.3/coremods-5.2.3.jar",
-      "sha1": "2222222222222222222222222222222222222222",
+      "sha1": "c65aa3079cf0214571984a7a3ace4e142c701529",
       "size": 2048
     }
   ],

@@ -131,6 +131,12 @@ pub enum ForgePlanError {
         declared: String,
         verified: String,
     },
+    /// Two distinct coordinates derive the same plan destination with different pins.
+    DestinationCollision {
+        path: String,
+        coordinate: String,
+        other: String,
+    },
 }
 
 impl fmt::Display for ForgePlanError {
@@ -281,6 +287,14 @@ impl fmt::Display for ForgePlanError {
             } => write!(
                 formatter,
                 "artifact {coordinate} came from {verified}, not its declared {declared}"
+            ),
+            Self::DestinationCollision {
+                path,
+                coordinate,
+                other,
+            } => write!(
+                formatter,
+                "coordinates {coordinate} and {other} both derive destination {path} with different pins"
             ),
         }
     }
@@ -465,7 +479,14 @@ impl MavenCoordinate {
                 if extension.is_empty() || !coordinate_part(extension) {
                     return Err(invalid());
                 }
-                (body, Some(extension.to_owned()))
+                // `jar` is the implicit default extension: `g:a:1@jar` and
+                // `g:a:1` denote one Maven path, so they must also share one
+                // canonical key. Any other extension stays explicit.
+                if extension == "jar" {
+                    (body, None)
+                } else {
+                    (body, Some(extension.to_owned()))
+                }
             }
             None => (value, None),
         };
@@ -848,7 +869,7 @@ impl ForgeInstallProfile {
         let tokens: BTreeSet<&str> = data.iter().map(|entry| entry.token.as_str()).collect();
         let libraries = parse_libraries(member(entries, "libraries")?, hosts)?;
         let processors = parse_processors(member(entries, "processors")?, &tokens)?;
-        check_duplicate_coordinates(&libraries, &processors)?;
+        check_duplicate_coordinates(&libraries)?;
 
         Ok(Self {
             family,
@@ -931,12 +952,14 @@ impl ForgeVersionDescriptor {
             &["id", "inheritsFrom", "mainClass", "libraries"],
             "version_descriptor",
         )?;
+        let libraries = parse_libraries(member(entries, "libraries")?, hosts)?;
+        check_duplicate_coordinates(&libraries)?;
         Ok(Self {
             family,
             id: string_member(entries, "id")?.to_owned(),
             inherits_from: string_member(entries, "inheritsFrom")?.to_owned(),
             main_class: string_member(entries, "mainClass")?.to_owned(),
-            libraries: parse_libraries(member(entries, "libraries")?, hosts)?,
+            libraries,
         })
     }
 
@@ -962,6 +985,11 @@ impl ForgeVersionDescriptor {
 }
 
 /// One artifact a caller has already verified against its own pin.
+///
+/// The only constructor consumes the [`VerifiedForgeFile`] token that
+/// [`ForgeFileIdentity::verify`] returns, so an artifact cannot enter a plan
+/// unless its bytes were read and matched both pinned digests. A pin alone is
+/// not proof.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedArtifact {
     coordinate: MavenCoordinate,
@@ -969,10 +997,10 @@ pub struct VerifiedArtifact {
 }
 
 impl VerifiedArtifact {
-    pub fn new(coordinate: MavenCoordinate, identity: ForgeFileIdentity) -> Self {
+    pub fn new(coordinate: MavenCoordinate, proof: VerifiedForgeFile) -> Self {
         Self {
             coordinate,
-            identity,
+            identity: proof.identity,
         }
     }
 
@@ -1125,7 +1153,8 @@ impl InstallPlan {
     /// A stable textual rendering of every plan step.
     ///
     /// It is the determinism surface: two plans over the same input must render
-    /// byte-identical lines.
+    /// byte-identical lines. A processor step renders its ordered argument list,
+    /// so two invocations that differ only in their arguments cannot collide.
     pub fn audit_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(format!(
@@ -1154,12 +1183,14 @@ impl InstallPlan {
                 .iter()
                 .map(|(key, path)| format!("{key}={path}"))
                 .collect();
+            let args: Vec<String> = processor.args.iter().map(|arg| quote_arg(arg)).collect();
             lines.push(format!(
-                "processor {} sha1={} sha512={} classpath={} outputs={}",
+                "processor {} sha1={} sha512={} classpath={} args={} outputs={}",
                 processor.jar.canonical(),
                 processor.jar_sha1.as_str(),
                 processor.jar_sha512.as_str(),
                 classpath.join(","),
+                args.join(","),
                 outputs.join(";")
             ));
         }
@@ -1170,13 +1201,46 @@ impl InstallPlan {
     }
 }
 
+/// Render one processor argument so that argument boundaries survive in a
+/// single audit line.
+///
+/// Each argument is quoted, with `\` and `"` escaped and control characters
+/// written as `\u{...}`. Quoting is what preserves boundaries: `["a b"]` and
+/// `["a", "b"]` render differently, and the escaped separator cannot be forged
+/// from argument text.
+fn quote_arg(argument: &str) -> String {
+    let mut text = String::with_capacity(argument.len() + 2);
+    text.push('"');
+    for character in argument.chars() {
+        match character {
+            '\\' => text.push_str("\\\\"),
+            '"' => text.push_str("\\\""),
+            control if control.is_control() => {
+                text.push_str(&format!("\\u{{{:x}}}", control as u32));
+            }
+            other => text.push(other),
+        }
+    }
+    text.push('"');
+    text
+}
+
 /// Build the ordered plan for one parsed profile and its verified artifacts.
 ///
 /// Every declared library, processor jar and processor classpath entry must have
-/// exactly one verified identity. Missing, conflicting, conflicting-with-declared
-/// and undeclared artifacts are typed errors, reported deterministically: the
-/// lowest canonical coordinate wins. Ordering is by canonical coordinate, with
-/// the declared path as the tie-break, then the processor arguments.
+/// exactly one verified identity. Ordering is by canonical coordinate, with the
+/// declared path as the tie-break, then the processor arguments.
+///
+/// Refusal precedence is fixed so the reported error never depends on input
+/// order. Within each class the lowest canonical coordinate wins:
+///
+/// 1. `ConflictingArtifact`, when one coordinate carries two different full
+///    identities (origin, length, SHA-1 and SHA-512).
+/// 2. `MissingArtifact`, then `UnexpectedArtifact`.
+/// 3. `SizeConflict`, then `DigestConflict`, then `OriginConflict` within one
+///    coordinate, and the lowest conflicting coordinate across the profile.
+/// 4. `DestinationCollision`, when two coordinates derive one destination path
+///    with different pins; the lower coordinate is named first.
 ///
 /// No network, no execution, no creation and no writes. `staging_root` must
 /// already exist as an absolute directory.
@@ -1204,22 +1268,25 @@ pub fn plan_install(
         }
     }
 
-    // Verified set: one identity per coordinate.
+    // Verified set: one identity per coordinate. Coordinates that carry more
+    // than one full identity are collected and reported by the lowest key, so a
+    // pair of conflicting coordinates names the same one in either order.
     let mut verified: BTreeMap<String, &ForgeFileIdentity> = BTreeMap::new();
+    let mut conflicting: BTreeSet<String> = BTreeSet::new();
     for artifact in artifacts {
         let coordinate = artifact.coordinate.canonical();
         match verified.get(&coordinate) {
-            Some(existing)
-                if existing.size() != artifact.identity.size()
-                    || existing.sha1() != artifact.identity.sha1() =>
-            {
-                return Err(ForgePlanError::ConflictingArtifact { coordinate });
+            Some(existing) if identities_conflict(existing, &artifact.identity) => {
+                conflicting.insert(coordinate);
             }
             Some(_) => {}
             None => {
                 verified.insert(coordinate, &artifact.identity);
             }
         }
+    }
+    if let Some(coordinate) = conflicting.into_iter().next() {
+        return Err(ForgePlanError::ConflictingArtifact { coordinate });
     }
 
     if let Some((coordinate, _)) = required
@@ -1240,38 +1307,49 @@ pub fn plan_install(
     }
 
     let mut libraries = Vec::with_capacity(profile.libraries.len());
+    // Declared-pin conflicts are keyed by canonical coordinate so the lowest
+    // one is reported regardless of the order the document lists them in.
+    let mut pin_conflicts: BTreeMap<String, ForgePlanError> = BTreeMap::new();
     for library in &profile.libraries {
         let coordinate = library.coordinate.canonical();
         let identity = verified[&coordinate];
         if identity.size() != library.size {
-            return Err(ForgePlanError::SizeConflict {
-                coordinate,
-                declared: library.size,
-                verified: identity.size(),
+            pin_conflicts
+                .entry(coordinate)
+                .or_insert(ForgePlanError::SizeConflict {
+                    coordinate: library.coordinate.canonical(),
+                    declared: library.size,
+                    verified: identity.size(),
+                });
+        } else if identity.sha1() != &library.sha1 {
+            pin_conflicts
+                .entry(coordinate)
+                .or_insert(ForgePlanError::DigestConflict {
+                    coordinate: library.coordinate.canonical(),
+                    declared: library.sha1.as_str().to_owned(),
+                    verified: identity.sha1().as_str().to_owned(),
+                });
+        } else if identity.origin() != &library.origin {
+            pin_conflicts
+                .entry(coordinate)
+                .or_insert(ForgePlanError::OriginConflict {
+                    coordinate: library.coordinate.canonical(),
+                    declared: library.origin.as_str().to_owned(),
+                    verified: identity.origin().as_str().to_owned(),
+                });
+        } else {
+            libraries.push(PlannedLibrary {
+                coordinate: library.coordinate.clone(),
+                origin: identity.origin().clone(),
+                path: library.path.clone(),
+                size: library.size,
+                sha1: library.sha1.clone(),
+                sha512: identity.sha512().clone(),
             });
         }
-        if identity.sha1() != &library.sha1 {
-            return Err(ForgePlanError::DigestConflict {
-                coordinate,
-                declared: library.sha1.as_str().to_owned(),
-                verified: identity.sha1().as_str().to_owned(),
-            });
-        }
-        if identity.origin() != &library.origin {
-            return Err(ForgePlanError::OriginConflict {
-                coordinate,
-                declared: library.origin.as_str().to_owned(),
-                verified: identity.origin().as_str().to_owned(),
-            });
-        }
-        libraries.push(PlannedLibrary {
-            coordinate: library.coordinate.clone(),
-            origin: identity.origin().clone(),
-            path: library.path.clone(),
-            size: library.size,
-            sha1: library.sha1.clone(),
-            sha512: identity.sha512().clone(),
-        });
+    }
+    if let Some((_, conflict)) = pin_conflicts.into_iter().next() {
+        return Err(conflict);
     }
 
     let mut processors = Vec::new();
@@ -1312,6 +1390,35 @@ pub fn plan_install(
             .cmp(&right.coordinate.canonical())
             .then_with(|| left.path.cmp(&right.path))
     });
+
+    // Two coordinate keys can derive one destination path (they differ only in
+    // which characters were read as the extension). Demanding two different
+    // files at one path is not a plan, so refuse unless the pins fully agree;
+    // agreeing pins are the same artifact under two keys and stay as two steps.
+    let mut destinations: BTreeMap<String, &PlannedLibrary> = BTreeMap::new();
+    for library in &libraries {
+        match destinations.get(&library.path) {
+            Some(existing) if !same_planned_bytes(existing, library) => {
+                let first = existing.coordinate.canonical();
+                let second = library.coordinate.canonical();
+                let (coordinate, other) = if first <= second {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                return Err(ForgePlanError::DestinationCollision {
+                    path: library.path.clone(),
+                    coordinate,
+                    other,
+                });
+            }
+            Some(_) => {}
+            None => {
+                destinations.insert(library.path.clone(), library);
+            }
+        }
+    }
+
     processors.sort_by(|left, right| {
         left.jar
             .canonical()
@@ -1331,6 +1438,24 @@ pub fn plan_install(
     })
 }
 
+/// Whether two verified identities pin different bytes: origin, byte length,
+/// SHA-1 and SHA-512 must all agree for the two records to be one artifact.
+fn identities_conflict(left: &ForgeFileIdentity, right: &ForgeFileIdentity) -> bool {
+    left.origin() != right.origin()
+        || left.size() != right.size()
+        || left.sha1() != right.sha1()
+        || left.sha512() != right.sha512()
+}
+
+/// Whether two planned libraries name the same pinned bytes. Two coordinate
+/// keys that derive one destination are interchangeable only then.
+fn same_planned_bytes(left: &PlannedLibrary, right: &PlannedLibrary) -> bool {
+    left.origin == right.origin
+        && left.size == right.size
+        && left.sha1 == right.sha1
+        && left.sha512 == right.sha512
+}
+
 fn parse_libraries(
     value: &json::Value,
     hosts: &AllowedHosts<'_>,
@@ -1347,7 +1472,7 @@ fn parse_libraries(
         let url = string_member(members, "url")?;
         let sha1 = string_member(members, "sha1")?;
         let size = uint_member(members, "size")?;
-        let path = optional_string_member(members, "path");
+        let path = optional_string_member(members, "path")?;
         libraries.push(LibraryEntry::pinned(
             coordinate, url, size, sha1, path, hosts,
         )?);
@@ -1485,13 +1610,13 @@ fn data_token(token: &str) -> bool {
         })
 }
 
-fn check_duplicate_coordinates(
-    libraries: &[LibraryEntry],
-    _processors: &[ProcessorEntry],
-) -> Result<(), ForgePlanError> {
+fn check_duplicate_coordinates(libraries: &[LibraryEntry]) -> Result<(), ForgePlanError> {
     // A coordinate declared twice is refused even when both declarations agree:
     // two steps for one artifact would make the plan ambiguous about which
-    // declared path and pin apply.
+    // declared path and pin apply. A processor jar or classpath entry may repeat
+    // a library, but it cannot contradict it: the entry is that same library's
+    // own pin, so there is nothing further to compare once the library list is
+    // unambiguous.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for library in libraries {
         let coordinate = library.coordinate.canonical();
@@ -1499,9 +1624,6 @@ fn check_duplicate_coordinates(
             return Err(ForgePlanError::DuplicateCoordinate { coordinate });
         }
     }
-    // A processor jar or classpath entry may repeat a library, but it cannot
-    // contradict it: the entry is that same library's own pin, so there is
-    // nothing further to compare once the library list is unambiguous.
     Ok(())
 }
 
@@ -1538,17 +1660,16 @@ fn string_member<'a>(
     as_string(member(entries, key)?, key)
 }
 
+/// Read an optional string member: absent means `None`, but a present member of
+/// any other JSON kind is a field error rather than an absent member.
 fn optional_string_member<'a>(
     entries: &'a [(String, json::Value)],
     key: &'static str,
-) -> Option<&'a str> {
-    entries
-        .iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, value)| match value {
-            json::Value::String(text) => Some(text.as_str()),
-            _ => None,
-        })
+) -> Result<Option<&'a str>, ForgePlanError> {
+    match entries.iter().find(|(name, _)| name == key) {
+        Some((_, value)) => as_string(value, key).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn uint_member(
@@ -1924,14 +2045,39 @@ mod tests {
     const NEOFORGE_UNIVERSAL_URL: &str = "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.1/neoforge-21.1.1-universal.jar";
     const NEOFORGE_INSTALLERTOOLS: &str = "net.neoforged:installertools:1.4.2";
 
-    const SHA1_A: &str = "1111111111111111111111111111111111111111";
-    const SHA1_B: &str = "2222222222222222222222222222222222222222";
-    const SHA1_C: &str = "6666666666666666666666666666666666666666";
-    const SHA1_D: &str = "7777777777777777777777777777777777777777";
+    // Digests of the synthetic fixture bytes below. The fixture JSON files pin
+    // these exact values, and every plan-level test verifies the same bytes on
+    // disk, so a plan never runs against an unverified pin.
+    const SHA1_A: &str = "db2be71fdd006a6e9cbab1493ca1e935f9ce6588";
+    const SHA1_B: &str = "c65aa3079cf0214571984a7a3ace4e142c701529";
+    const SHA1_C: &str = "1a90f66d9b299cd93dac6eca7b97e533eec6760a";
+    const SHA1_D: &str = "4d54c169f8242f8398efbdb74d264b37420ed368";
+    const NEO_SHA1: &str = "11233cfabb6c5cd204f365fb72f75a014a25561c";
+    const NEO_TOOLS_SHA1: &str = "f6fe6542033f7cbf65be4a24aece8cbdcc620950";
+    // A syntactically valid SHA-512 used only where a pin is checked against a
+    // reader but never against fixture bytes.
     const SHA512_STUB: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    const FORGE_PHRASE: &str = "net.minecraftforge:forge:1.21.1-47.2.0:universal\n";
+    const COREMODS_PHRASE: &str = "net.minecraftforge:coremods:5.2.3\n";
+    const COREMODS_OTHER_PHRASE: &str = "net.minecraftforge:coremods:5.2.3:other\n";
+    const TOOLS_PHRASE: &str = "net.minecraftforge:installertools:1.4.2\n";
+    const NEO_PHRASE: &str = "net.neoforged:neoforge:21.1.1:universal\n";
+    const NEO_TOOLS_PHRASE: &str = "net.neoforged:installertools:1.4.2\n";
 
     fn hosts(hosts: &'static [&'static str]) -> AllowedHosts<'static> {
         AllowedHosts::new(hosts).unwrap()
+    }
+
+    /// Deterministic bytes of a given length: the phrase repeated cyclically.
+    fn bytes_of(phrase: &str, size: usize) -> Vec<u8> {
+        let seed = phrase.as_bytes();
+        let mut bytes = Vec::with_capacity(size);
+        while bytes.len() < size {
+            let take = (size - bytes.len()).min(seed.len());
+            bytes.extend_from_slice(&seed[..take]);
+        }
+        bytes
     }
 
     fn identity(origin: &str, sha1: &str, size: u64) -> ForgeFileIdentity {
@@ -1944,18 +2090,38 @@ mod tests {
         .unwrap()
     }
 
-    fn artifact(coordinate: &str, origin: &str, sha1: &str, size: u64) -> VerifiedArtifact {
-        VerifiedArtifact::new(
-            MavenCoordinate::parse(coordinate).unwrap(),
-            identity(origin, sha1, size),
+    /// Pin bytes, write them to disk and verify them, so the returned artifact
+    /// carries a real proof token rather than a fabricated identity.
+    fn artifact(coordinate: &str, origin: &str, bytes: &[u8]) -> VerifiedArtifact {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact.bin");
+        std::fs::write(&path, bytes).unwrap();
+        let identity = ForgeFileIdentity::pinned(
+            FileOrigin::https(origin).unwrap(),
+            bytes.len() as u64,
+            Sha1Digest::parse(&hex::encode(Sha1::digest(bytes))).unwrap(),
+            Sha512Digest::parse(&hex::encode(Sha512::digest(bytes))).unwrap(),
         )
+        .unwrap();
+        let proof = identity
+            .verify(std::fs::File::open(&path).unwrap())
+            .unwrap();
+        VerifiedArtifact::new(MavenCoordinate::parse(coordinate).unwrap(), proof)
     }
 
     fn forge_artifacts() -> Vec<VerifiedArtifact> {
         vec![
-            artifact(FORGE_UNIVERSAL, FORGE_UNIVERSAL_URL, SHA1_A, 1024),
-            artifact(COREMODS, COREMODS_URL, SHA1_B, 2048),
-            artifact(INSTALLERTOOLS, INSTALLERTOOLS_URL, SHA1_C, 512),
+            artifact(
+                FORGE_UNIVERSAL,
+                FORGE_UNIVERSAL_URL,
+                &bytes_of(FORGE_PHRASE, 1024),
+            ),
+            artifact(COREMODS, COREMODS_URL, &bytes_of(COREMODS_PHRASE, 2048)),
+            artifact(
+                INSTALLERTOOLS,
+                INSTALLERTOOLS_URL,
+                &bytes_of(TOOLS_PHRASE, 512),
+            ),
         ]
     }
 
@@ -2127,7 +2293,11 @@ mod tests {
     fn conflicting_verified_identities_are_refused() {
         let profile = minimal_profile();
         let mut artifacts = forge_artifacts();
-        artifacts.push(artifact(COREMODS, COREMODS_URL, SHA1_D, 2048));
+        artifacts.push(artifact(
+            COREMODS,
+            COREMODS_URL,
+            &bytes_of(COREMODS_OTHER_PHRASE, 2048),
+        ));
         let tmp = tempfile::tempdir().unwrap();
 
         assert_eq!(
@@ -2144,7 +2314,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
 
         let mut wrong_size = forge_artifacts();
-        wrong_size[1] = artifact(COREMODS, COREMODS_URL, SHA1_B, 2049);
+        wrong_size[1] = artifact(COREMODS, COREMODS_URL, &bytes_of(COREMODS_PHRASE, 2049));
         assert_eq!(
             plan_install(&profile, &wrong_size, tmp.path()).unwrap_err(),
             ForgePlanError::SizeConflict {
@@ -2155,7 +2325,11 @@ mod tests {
         );
 
         let mut wrong_digest = forge_artifacts();
-        wrong_digest[1] = artifact(COREMODS, COREMODS_URL, SHA1_D, 2048);
+        wrong_digest[1] = artifact(
+            COREMODS,
+            COREMODS_URL,
+            &bytes_of(COREMODS_OTHER_PHRASE, 2048),
+        );
         assert_eq!(
             plan_install(&profile, &wrong_digest, tmp.path()).unwrap_err(),
             ForgePlanError::DigestConflict {
@@ -2169,8 +2343,7 @@ mod tests {
         wrong_origin[1] = artifact(
             COREMODS,
             "https://maven.minecraftforge.net/other/coremods-5.2.3.jar",
-            SHA1_B,
-            2048,
+            &bytes_of(COREMODS_PHRASE, 2048),
         );
         assert_eq!(
             plan_install(&profile, &wrong_origin, tmp.path()).unwrap_err(),
@@ -2185,8 +2358,7 @@ mod tests {
         extra.push(artifact(
             "net.minecraftforge:unlisted:1.0",
             "https://maven.minecraftforge.net/net/minecraftforge/unlisted/1.0/unlisted-1.0.jar",
-            SHA1_D,
-            16,
+            &bytes_of("net.minecraftforge:unlisted:1.0\n", 16),
         ));
         assert_eq!(
             plan_install(&profile, &extra, tmp.path()).unwrap_err(),
@@ -2458,20 +2630,20 @@ mod tests {
             artifact(
                 NEOFORGE_UNIVERSAL,
                 NEOFORGE_UNIVERSAL_URL,
-                "3333333333333333333333333333333333333333",
-                4096,
+                &bytes_of(NEO_PHRASE, 4096),
             ),
             artifact(
                 NEOFORGE_INSTALLERTOOLS,
                 "https://maven.neoforged.net/releases/net/neoforged/installertools/1.4.2/installertools-1.4.2.jar",
-                "8888888888888888888888888888888888888888",
-                512,
+                &bytes_of(NEO_TOOLS_PHRASE, 512),
             ),
         ];
         let plan = plan_install(&profile, &artifacts, tmp.path()).unwrap();
         assert_eq!(plan.family(), LoaderFamily::NeoForge);
         assert_eq!(plan.libraries().len(), 1);
+        assert_eq!(plan.libraries()[0].sha1().as_str(), NEO_SHA1);
         assert_eq!(plan.processors().len(), 1);
+        assert_eq!(plan.processors()[0].jar_sha1().as_str(), NEO_TOOLS_SHA1);
         assert_eq!(plan.data().len(), 1);
 
         // A Forge host list does not admit NeoForge artifacts and vice versa.
@@ -2522,9 +2694,355 @@ mod tests {
     }
 
     #[test]
+    fn jar_extension_is_normalized_to_the_implicit_default() {
+        let implicit = MavenCoordinate::parse("g:a:1").unwrap();
+        let explicit = MavenCoordinate::parse("g:a:1@jar").unwrap();
+        assert_eq!(implicit, explicit);
+        assert_eq!(explicit.canonical(), "g:a:1");
+        assert_eq!(explicit.path(), "g/a/1/a-1.jar");
+
+        let pom = MavenCoordinate::parse("g:a:1@pom").unwrap();
+        assert_eq!(pom.canonical(), "g:a:1@pom");
+        assert_eq!(pom.path(), "g/a/1/a-1.pom");
+        assert_ne!(pom, implicit);
+    }
+
+    #[test]
+    fn explicit_jar_extension_matches_the_implicit_library_key() {
+        let profile = minimal_profile();
+        let mut artifacts = forge_artifacts();
+        artifacts[1] = artifact(
+            &format!("{COREMODS}@jar"),
+            COREMODS_URL,
+            &bytes_of(COREMODS_PHRASE, 2048),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = plan_install(&profile, &artifacts, tmp.path()).unwrap();
+        assert_eq!(plan.libraries().len(), 2);
+    }
+
+    #[test]
+    fn version_descriptor_refuses_a_duplicate_coordinate() {
+        // Two entries for one canonical coordinate with incompatible pins: the
+        // descriptor parser refuses it, exactly like the install profile parser.
+        let document = r#"{
+  "id": "1.21.1-forge-47.2.0",
+  "inheritsFrom": "1.21.1",
+  "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+  "libraries": [
+    {"name": "net.minecraftforge:fmlloader:1.21.1-47.2.0", "url": "https://maven.minecraftforge.net/net/minecraftforge/fmlloader/1.21.1-47.2.0/fmlloader-1.21.1-47.2.0.jar", "sha1": "4444444444444444444444444444444444444444", "size": 8192},
+    {"name": "net.minecraftforge:fmlloader:1.21.1-47.2.0@jar", "url": "https://maven.minecraftforge.net/net/minecraftforge/fmlloader/1.21.1-47.2.0/fmlloader-1.21.1-47.2.0.jar", "sha1": "5555555555555555555555555555555555555555", "size": 8192}
+  ]
+}"#;
+        assert_eq!(
+            ForgeVersionDescriptor::parse(
+                LoaderFamily::Forge,
+                document.as_bytes(),
+                &hosts(FORGE_HOSTS)
+            )
+            .unwrap_err(),
+            ForgePlanError::DuplicateCoordinate {
+                coordinate: "net.minecraftforge:fmlloader:1.21.1-47.2.0".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_verified_artifact_requires_pin_matching_bytes() {
+        // The only way to obtain a proof token is verifying bytes that match the
+        // pin, so a fixture artifact cannot be manufactured from a pin alone.
+        let pin = ForgeFileIdentity::pinned(
+            FileOrigin::https("https://maven.minecraftforge.net/g/a/1/a-1.jar").unwrap(),
+            16,
+            Sha1Digest::parse(SHA1_A).unwrap(),
+            Sha512Digest::parse(SHA512_STUB).unwrap(),
+        )
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a-1.jar");
+        std::fs::write(&path, bytes_of(COREMODS_PHRASE, 16)).unwrap();
+        assert_eq!(
+            pin.verify(std::fs::File::open(&path).unwrap()).unwrap_err(),
+            ForgePlanError::Sha1Mismatch
+        );
+    }
+
+    #[test]
+    fn processor_arguments_are_rendered_in_the_audit_lines() {
+        fn processor_line(args: &str) -> String {
+            let document = MINIMAL.replace(
+                "\"--task\", \"MCP_DATA\", \"--input\", \"[jar]\", \"--output\", \"{output}\"",
+                args,
+            );
+            assert_ne!(document, MINIMAL, "fixture argument list changed");
+            let profile = ForgeInstallProfile::parse(
+                LoaderFamily::Forge,
+                document.as_bytes(),
+                &hosts(FORGE_HOSTS),
+            )
+            .unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            plan_install(&profile, &forge_artifacts(), tmp.path())
+                .unwrap()
+                .audit_lines()
+                .into_iter()
+                .find(|line| line.starts_with("processor "))
+                .unwrap()
+        }
+
+        // One argument containing a space and two arguments around it must not
+        // render identically.
+        let single = processor_line("\"a b\"");
+        let split = processor_line("\"a\", \"b\"");
+        assert_ne!(single, split);
+        assert!(single.contains("args=\"a b\""), "{single}");
+        assert!(split.contains("args=\"a\",\"b\""), "{split}");
+    }
+
+    #[test]
+    fn identity_conflict_compares_the_full_pin() {
+        let base = identity("https://example.invalid/a.jar", SHA1_A, 8);
+        assert!(!identities_conflict(&base, &base.clone()));
+        assert!(identities_conflict(
+            &base,
+            &identity("https://example.invalid/b.jar", SHA1_A, 8)
+        ));
+        assert!(identities_conflict(
+            &base,
+            &identity("https://example.invalid/a.jar", SHA1_B, 8)
+        ));
+        assert!(identities_conflict(
+            &base,
+            &identity("https://example.invalid/a.jar", SHA1_A, 9)
+        ));
+
+        let other_sha512 = ForgeFileIdentity::pinned(
+            FileOrigin::https("https://example.invalid/a.jar").unwrap(),
+            8,
+            Sha1Digest::parse(SHA1_A).unwrap(),
+            Sha512Digest::parse(&"b".repeat(128)).unwrap(),
+        )
+        .unwrap();
+        assert!(identities_conflict(&base, &other_sha512));
+    }
+
+    #[test]
+    fn duplicate_artifact_conflict_is_reported_in_either_input_order() {
+        let profile = minimal_profile();
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = bytes_of(COREMODS_PHRASE, 2048);
+        let same = artifact(COREMODS, COREMODS_URL, &bytes);
+        let moved = artifact(
+            COREMODS,
+            "https://maven.minecraftforge.net/other/coremods-5.2.3.jar",
+            &bytes,
+        );
+        let expected = || ForgePlanError::ConflictingArtifact {
+            coordinate: COREMODS.to_owned(),
+        };
+
+        let mut forward = forge_artifacts();
+        forward.push(same.clone());
+        forward.push(moved.clone());
+        assert_eq!(
+            plan_install(&profile, &forward, tmp.path()).unwrap_err(),
+            expected()
+        );
+
+        let mut reverse = forge_artifacts();
+        reverse.push(moved);
+        reverse.push(same);
+        assert_eq!(
+            plan_install(&profile, &reverse, tmp.path()).unwrap_err(),
+            expected()
+        );
+    }
+
+    #[test]
+    fn declared_pin_conflicts_report_the_lowest_coordinate() {
+        let profile = minimal_profile();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // The document lists forge:universal first, but coremods sorts lower, so
+        // its conflict is the one reported in either artifact order.
+        let mut artifacts = forge_artifacts();
+        artifacts[0] = artifact(
+            FORGE_UNIVERSAL,
+            FORGE_UNIVERSAL_URL,
+            &bytes_of(FORGE_PHRASE, 1025),
+        );
+        artifacts[1] = artifact(COREMODS, COREMODS_URL, &bytes_of(COREMODS_PHRASE, 2049));
+        assert_eq!(
+            plan_install(&profile, &artifacts, tmp.path()).unwrap_err(),
+            ForgePlanError::SizeConflict {
+                coordinate: COREMODS.to_owned(),
+                declared: 2048,
+                verified: 2049,
+            }
+        );
+
+        artifacts.reverse();
+        assert_eq!(
+            plan_install(&profile, &artifacts, tmp.path()).unwrap_err(),
+            ForgePlanError::SizeConflict {
+                coordinate: COREMODS.to_owned(),
+                declared: 2048,
+                verified: 2049,
+            }
+        );
+
+        // Within one coordinate the precedence is size, then digest, then origin.
+        let mut digest_first = forge_artifacts();
+        digest_first[1] = artifact(
+            COREMODS,
+            "https://maven.minecraftforge.net/other/coremods-5.2.3.jar",
+            &bytes_of(COREMODS_OTHER_PHRASE, 2048),
+        );
+        assert_eq!(
+            plan_install(&profile, &digest_first, tmp.path()).unwrap_err(),
+            ForgePlanError::DigestConflict {
+                coordinate: COREMODS.to_owned(),
+                declared: SHA1_B.to_owned(),
+                verified: SHA1_D.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn conflicting_artifact_reports_the_lowest_coordinate_in_either_order() {
+        let profile = minimal_profile();
+        let tmp = tempfile::tempdir().unwrap();
+        let forge_bytes = bytes_of(FORGE_PHRASE, 1024);
+        let coremods_bytes = bytes_of(COREMODS_PHRASE, 2048);
+        let forge_a = artifact(FORGE_UNIVERSAL, FORGE_UNIVERSAL_URL, &forge_bytes);
+        let forge_b = artifact(
+            FORGE_UNIVERSAL,
+            "https://maven.minecraftforge.net/other/forge-universal.jar",
+            &forge_bytes,
+        );
+        let core_a = artifact(COREMODS, COREMODS_URL, &coremods_bytes);
+        let core_b = artifact(
+            COREMODS,
+            "https://maven.minecraftforge.net/other/coremods.jar",
+            &coremods_bytes,
+        );
+        let expected = || ForgePlanError::ConflictingArtifact {
+            coordinate: COREMODS.to_owned(),
+        };
+
+        let forward = forge_artifacts()
+            .into_iter()
+            .chain([
+                forge_a.clone(),
+                forge_b.clone(),
+                core_a.clone(),
+                core_b.clone(),
+            ])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plan_install(&profile, &forward, tmp.path()).unwrap_err(),
+            expected()
+        );
+
+        let reverse = forge_artifacts()
+            .into_iter()
+            .chain([core_b, core_a, forge_b, forge_a])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            plan_install(&profile, &reverse, tmp.path()).unwrap_err(),
+            expected()
+        );
+    }
+
+    #[test]
+    fn distinct_keys_with_one_destination_are_refused_unless_pins_agree() {
+        fn collision_document(first_sha1: &str, second_sha1: &str) -> String {
+            format!(
+                r#"{{
+  "spec": 1,
+  "profile": "forge",
+  "version": "1-forge",
+  "minecraft": "1.0",
+  "json": "/version.json",
+  "path": "/installer.jar",
+  "libraries": [
+    {{"name": "com.example:mods:1.0:x.y", "url": "https://maven.example.invalid/com/example/mods/1.0/mods-1.0-x.y.jar", "sha1": "{first_sha1}", "size": 64}},
+    {{"name": "com.example:mods:1.0:x@y.jar", "url": "https://maven.example.invalid/com/example/mods/1.0/mods-1.0-x.y.jar", "sha1": "{second_sha1}", "size": 64}}
+  ],
+  "processors": [],
+  "data": {{}}
+}}"#
+            )
+        }
+
+        let bytes_a = bytes_of("collision-a\n", 64);
+        let bytes_b = bytes_of("collision-b\n", 64);
+        let sha1 = |bytes: &[u8]| hex::encode(Sha1::digest(bytes));
+        let origin = "https://maven.example.invalid/com/example/mods/1.0/mods-1.0-x.y.jar";
+        let hosts = hosts(&["maven.example.invalid"]);
+        let staging = tempfile::tempdir().unwrap();
+
+        let conflicting = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            collision_document(&sha1(&bytes_a), &sha1(&bytes_b)).as_bytes(),
+            &hosts,
+        )
+        .unwrap();
+        let artifacts = vec![
+            artifact("com.example:mods:1.0:x.y", origin, &bytes_a),
+            artifact("com.example:mods:1.0:x@y.jar", origin, &bytes_b),
+        ];
+        assert_eq!(
+            plan_install(&conflicting, &artifacts, staging.path()).unwrap_err(),
+            ForgePlanError::DestinationCollision {
+                path: "com/example/mods/1.0/mods-1.0-x.y.jar".to_owned(),
+                coordinate: "com.example:mods:1.0:x.y".to_owned(),
+                other: "com.example:mods:1.0:x@y.jar".to_owned(),
+            }
+        );
+
+        // Agreeing pins are one artifact under two keys, so both steps stay.
+        let agreeing = ForgeInstallProfile::parse(
+            LoaderFamily::Forge,
+            collision_document(&sha1(&bytes_a), &sha1(&bytes_a)).as_bytes(),
+            &hosts,
+        )
+        .unwrap();
+        let artifacts = vec![
+            artifact("com.example:mods:1.0:x.y", origin, &bytes_a),
+            artifact("com.example:mods:1.0:x@y.jar", origin, &bytes_a),
+        ];
+        let plan = plan_install(&agreeing, &artifacts, staging.path()).unwrap();
+        assert_eq!(plan.libraries().len(), 2);
+        assert_eq!(plan.libraries()[0].path(), plan.libraries()[1].path());
+    }
+
+    #[test]
+    fn a_present_but_non_string_path_is_a_field_error() {
+        let document = MINIMAL.replace("\"size\": 1024", "\"size\": 1024,\n      \"path\": false");
+        assert_ne!(document, MINIMAL, "fixture library shape changed");
+        assert_eq!(
+            ForgeInstallProfile::parse(
+                LoaderFamily::Forge,
+                document.as_bytes(),
+                &hosts(FORGE_HOSTS)
+            )
+            .unwrap_err(),
+            ForgePlanError::FieldType {
+                field: "path".to_owned(),
+                expected: "string",
+            }
+        );
+    }
+
+    #[test]
     fn repeated_parses_produce_byte_identical_plan_ordering() {
         let tmp = tempfile::tempdir().unwrap();
-        let first = plan_install(&minimal_profile(), &forge_artifacts(), tmp.path()).unwrap();
+        let artifacts = forge_artifacts();
+        let forge_sha512 = artifacts[0].identity().sha512().as_str().to_owned();
+        let coremods_sha512 = artifacts[1].identity().sha512().as_str().to_owned();
+        let tools_sha512 = artifacts[2].identity().sha512().as_str().to_owned();
+        let first = plan_install(&minimal_profile(), &artifacts, tmp.path()).unwrap();
 
         let mut reordered = forge_artifacts();
         reordered.reverse();
@@ -2539,13 +3057,13 @@ mod tests {
             vec![
                 format!("plan forge staging={}", tmp.path().display()),
                 format!(
-                    "library {COREMODS} sha1={SHA1_B} sha512={SHA512_STUB} size=2048 path=net/minecraftforge/coremods/5.2.3/coremods-5.2.3.jar"
+                    "library {COREMODS} sha1={SHA1_B} sha512={coremods_sha512} size=2048 path=net/minecraftforge/coremods/5.2.3/coremods-5.2.3.jar"
                 ),
                 format!(
-                    "library {FORGE_UNIVERSAL} sha1={SHA1_A} sha512={SHA512_STUB} size=1024 path=net/minecraftforge/forge/1.21.1-47.2.0/forge-1.21.1-47.2.0-universal.jar"
+                    "library {FORGE_UNIVERSAL} sha1={SHA1_A} sha512={forge_sha512} size=1024 path=net/minecraftforge/forge/1.21.1-47.2.0/forge-1.21.1-47.2.0-universal.jar"
                 ),
                 format!(
-                    "processor {INSTALLERTOOLS} sha1={SHA1_C} sha512={SHA512_STUB} classpath=net.minecraftforge:installertools:1.4.2@{SHA1_C} outputs={{output}}=data/mappings.tsrg"
+                    "processor {INSTALLERTOOLS} sha1={SHA1_C} sha512={tools_sha512} classpath=net.minecraftforge:installertools:1.4.2@{SHA1_C} args=\"--task\",\"MCP_DATA\",\"--input\",\"[jar]\",\"--output\",\"{{output}}\" outputs={{output}}=data/mappings.tsrg"
                 ),
                 "data MCP_DATA client=data/client.lzma".to_owned(),
                 "data MC_JAR client=[net.minecraft:client:1.21.1]".to_owned(),
@@ -2560,7 +3078,8 @@ mod tests {
             plan_install(&profile, &forge_artifacts(), Path::new("relative/staging")).unwrap_err(),
             ForgePlanError::InvalidStagingRoot
         );
-        let missing = std::env::temp_dir().join("carbon-forge-family-missing-staging-root");
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("uncreated-staging-root");
         assert_eq!(
             plan_install(&profile, &forge_artifacts(), &missing).unwrap_err(),
             ForgePlanError::InvalidStagingRoot

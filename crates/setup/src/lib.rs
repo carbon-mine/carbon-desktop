@@ -8,7 +8,7 @@ use carbon_profiles::{JavaChoice, VanillaVersion};
 use carbon_vanilla::launch::{preview_launch_inputs, LaunchMode, LaunchSummary, PlanError};
 pub use forge_family_plan::{
     plan_install, AllowedHosts, DataEntry, ForgeFileIdentity, ForgeInstallProfile, ForgePlanError,
-    ForgeVersionDescriptor, InstallPlan, MavenCoordinate, VerifiedArtifact,
+    ForgeVersionDescriptor, InstallPlan, MavenCoordinate, VerifiedArtifact, VerifiedForgeFile,
 };
 pub use java::RuntimeReport;
 pub use loader_metadata::{
