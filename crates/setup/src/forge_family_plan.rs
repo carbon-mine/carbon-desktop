@@ -1452,6 +1452,11 @@ fn identities_conflict(left: &ForgeFileIdentity, right: &ForgeFileIdentity) -> b
 /// A library and a processor output can never agree, because the processor's
 /// bytes are not pinned at all.
 ///
+/// Processor labels carry the arguments, so two steps that share a jar and an
+/// output key but differ in arguments are still named apart in the refusal.
+/// Classpath order is part of the pin on purpose: a reordered classpath is a
+/// different derivation even when the entries are the same.
+///
 /// Paths are scanned in sorted order and entries at one path in sorted-label
 /// order, so the reported pair never depends on input order.
 fn check_destinations(
@@ -1468,7 +1473,7 @@ fn check_destinations(
     for processor in processors {
         for (key, path) in &processor.outputs {
             destinations.entry(path.clone()).or_default().push((
-                format!("processor {} output {key}", processor.jar.canonical()),
+                processor_label(processor, key),
                 DestinationPin::processor_output(processor, key),
             ));
         }
@@ -1488,6 +1493,20 @@ fn check_destinations(
         }
     }
     Ok(())
+}
+
+/// Name one processor output so a refusal can tell two derivations apart.
+///
+/// The arguments are part of the name because two steps may share a jar and an
+/// output key; without them the collision message would print the same entry
+/// twice.
+fn processor_label(processor: &PlannedProcessor, key: &str) -> String {
+    let jar = processor.jar.canonical();
+    if processor.args.is_empty() {
+        format!("processor {jar} output {key}")
+    } else {
+        format!("processor {jar} output {key} args {:?}", processor.args)
+    }
 }
 
 /// The bytes one plan entry would put at a destination, as far as the plan can
@@ -3203,7 +3222,9 @@ mod tests {
         assert!(
             text.contains("com/example/mods/1.0/mods-1.0.jar")
                 && text.contains("com.example:mods:1.0")
-                && text.contains("processor com.example:tools:1.0 output packed"),
+                && text.contains(
+                    "processor com.example:tools:1.0 output packed args [\"--task\", \"pack\"]"
+                ),
             "{text}"
         );
         assert_eq!(
@@ -3211,7 +3232,8 @@ mod tests {
             ForgePlanError::DestinationCollision {
                 path: "com/example/mods/1.0/mods-1.0.jar".to_owned(),
                 coordinate: "com.example:mods:1.0".to_owned(),
-                other: "processor com.example:tools:1.0 output packed".to_owned(),
+                other: "processor com.example:tools:1.0 output packed args [\"--task\", \"pack\"]"
+                    .to_owned(),
             }
         );
     }
@@ -3239,8 +3261,10 @@ mod tests {
             plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
             ForgePlanError::DestinationCollision {
                 path: "data/shared.bin".to_owned(),
-                coordinate: "processor com.example:alpha:1.0 output k".to_owned(),
-                other: "processor com.example:beta:1.0 output k".to_owned(),
+                coordinate: "processor com.example:alpha:1.0 output k args [\"--task\", \"a\"]"
+                    .to_owned(),
+                other: "processor com.example:beta:1.0 output k args [\"--task\", \"b\"]"
+                    .to_owned(),
             }
         );
     }
@@ -3263,10 +3287,48 @@ mod tests {
             plan_install(&profile, &artifacts, staging.path()).unwrap_err(),
             ForgePlanError::DestinationCollision {
                 path: "data/shared.bin".to_owned(),
-                coordinate: "processor com.example:tools:1.0 output first".to_owned(),
-                other: "processor com.example:tools:1.0 output second".to_owned(),
+                coordinate: "processor com.example:tools:1.0 output first args [\"--task\", \"a\"]"
+                    .to_owned(),
+                other: "processor com.example:tools:1.0 output second args [\"--task\", \"a\"]"
+                    .to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn one_jar_and_key_with_different_args_are_refused_and_named_apart() {
+        // Sharing the jar and the output key is not enough: the arguments decide
+        // what the step writes, so the pair is refused and both entries are
+        // named distinctly enough to be found.
+        let document = br#"{"spec":1,"profile":"forge","version":"1-forge","minecraft":"1.0","json":"/version.json","libraries":[],"processors":[{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","a"],"outputs":{"k":"data/shared.bin"}},{"jar":"com.example:tools:1.0","classpath":[],"args":["--task","b"],"outputs":{"k":"data/shared.bin"}}],"data":{}}"#;
+        let profile =
+            ForgeInstallProfile::parse(LoaderFamily::Forge, document, &hosts(&[])).unwrap();
+        let artifacts = vec![artifact(
+            "com.example:tools:1.0",
+            "https://maven.example.invalid/tools-1.0.jar",
+            &bytes_of("tools\n", 32),
+        )];
+        let staging = tempfile::tempdir().unwrap();
+
+        let err = plan_install(&profile, &artifacts, staging.path()).unwrap_err();
+        let ForgePlanError::DestinationCollision {
+            path,
+            coordinate,
+            other,
+        } = &err
+        else {
+            panic!("expected a collision, got {err:?}");
+        };
+        assert_eq!(path, "data/shared.bin");
+        assert!(
+            coordinate.contains("args [\"--task\", \"a\"]"),
+            "first entry = {coordinate}"
+        );
+        assert!(
+            other.contains("args [\"--task\", \"b\"]"),
+            "second entry = {other}"
+        );
+        assert_ne!(coordinate, other);
     }
 
     #[test]
