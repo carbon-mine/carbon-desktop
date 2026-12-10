@@ -484,26 +484,17 @@ struct TaskContext {
 /// Read-only content inventory for one selected personal profile. The request
 /// token and profile identity are checked before a background result is shown.
 enum ContentState {
-    Loading {
-        profile: Uuid,
-        request: Uuid,
-    },
-    Ready {
-        profile: Uuid,
-        inventory: ContentInventory,
-    },
-    Error {
-        profile: Uuid,
-    },
+    Loading { profile: Uuid, request: Uuid },
+    Ready { profile: Uuid, scan: ContentScan },
+}
+
+struct ContentScan {
+    packs: Result<ContentInventory, String>,
+    mods: Result<carbon_content::ContentSnapshot, carbon_content::ContentError>,
 }
 
 impl ContentState {
-    fn complete(
-        &mut self,
-        profile: Uuid,
-        request: Uuid,
-        result: Result<ContentInventory, String>,
-    ) -> bool {
+    fn complete(&mut self, profile: Uuid, request: Uuid, scan: ContentScan) -> bool {
         if !matches!(
             self,
             Self::Loading {
@@ -513,10 +504,7 @@ impl ContentState {
         ) {
             return false;
         }
-        *self = match result {
-            Ok(inventory) => Self::Ready { profile, inventory },
-            Err(_) => Self::Error { profile },
-        };
+        *self = Self::Ready { profile, scan };
         true
     }
 }
@@ -768,6 +756,27 @@ struct ScreenshotSync {
     pending: Option<(Uuid, String)>,
 }
 
+struct WorldPacksRead {
+    world: WorldId,
+    request: Uuid,
+    result: Option<Result<carbon_profiles::ContentFolder, String>>,
+}
+
+impl WorldPacksRead {
+    fn finish(
+        &mut self,
+        world: &WorldId,
+        request: Uuid,
+        result: Result<carbon_profiles::ContentFolder, String>,
+    ) -> bool {
+        if &self.world != world || self.request != request || self.result.is_some() {
+            return false;
+        }
+        self.result = Some(result);
+        true
+    }
+}
+
 struct Launcher {
     #[cfg(target_os = "linux")]
     reduced_motion: bool,
@@ -783,6 +792,7 @@ struct Launcher {
     worlds_loading: bool,
     worlds_request: Option<Uuid>,
     selected_world: Option<WorldId>,
+    world_packs: Option<WorldPacksRead>,
     folders: Option<carbon_profiles::FolderSnapshot>,
     folders_issue: Option<String>,
     folders_request: Option<Uuid>,
@@ -1012,6 +1022,7 @@ impl Launcher {
             worlds_loading: false,
             worlds_request: None,
             selected_world: None,
+            world_packs: None,
             folders: None,
             folders_issue: None,
             folders_request: None,
@@ -1169,6 +1180,7 @@ impl Launcher {
                             // Keep the identity so a background reload cannot
                             // silently replace it with another readable world
                             // and backing instance.
+                            this.world_packs = None;
                             this.message = "The selected world is no longer available. Choose another world or reload the library.".to_owned();
                         }
                         this.ensure_world_selection(cx);
@@ -1212,6 +1224,7 @@ impl Launcher {
     }
 
     fn select_world(&mut self, id: WorldId, cx: &mut Context<Self>) {
+        self.world_packs = None;
         let Some(world) = self
             .worlds
             .as_ref()
@@ -1236,6 +1249,9 @@ impl Launcher {
     }
 
     fn set_library_mode(&mut self, mode: LibraryMode, cx: &mut Context<Self>) {
+        if self.library_mode != mode {
+            self.world_packs = None;
+        }
         self.library_mode = mode;
         // A switch from the workspace or empty state is the same preference as
         // the App settings radio, so persist it and survive the next start.
@@ -1257,6 +1273,42 @@ impl Launcher {
                 "Library mode: Instances. Existing instances and saves are unchanged.".to_owned()
             }
         };
+        cx.notify();
+    }
+
+    fn read_world_packs(&mut self, cx: &mut Context<Self>) {
+        if self.review || self.library_mode != LibraryMode::Worlds || self.tab != Tab::Content {
+            return;
+        }
+        let Some(world) = self.selected_world().map(|world| world.id.clone()) else {
+            return;
+        };
+        let request = Uuid::new_v4();
+        self.world_packs = Some(WorldPacksRead {
+            world: world.clone(),
+            request,
+            result: None,
+        });
+        let root = self.root.path.clone();
+        let target = world.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { carbon_profiles::world_data_packs(&root, &target) });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            this.update(cx, |this, cx| {
+                if this.selected_world.as_ref() == Some(&world)
+                    && this
+                        .world_packs
+                        .as_mut()
+                        .is_some_and(|entry| entry.finish(&world, request, result))
+                {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1707,11 +1759,7 @@ impl Launcher {
     fn load_content(&mut self, id: Uuid, cx: &mut Context<Self>) {
         match &self.content {
             Some(ContentState::Loading { profile, .. }) if *profile == id => return,
-            Some(ContentState::Ready { profile, .. } | ContentState::Error { profile })
-                if *profile == id =>
-            {
-                return;
-            }
+            Some(ContentState::Ready { profile, .. }) if *profile == id => return,
             _ => {}
         }
         let request = Uuid::new_v4();
@@ -1720,9 +1768,14 @@ impl Launcher {
             request,
         });
         let path = self.root.path.clone();
-        let work = cx
-            .background_executor()
-            .spawn(async move { carbon_profiles::content_inventory(&path, id) });
+        let work = cx.background_executor().spawn(async move {
+            let packs = carbon_profiles::content_inventory(&path, id);
+            let mods = match &packs {
+                Ok(_) => carbon_content::inspect(&path, id),
+                Err(_) => Err(carbon_content::ContentError::NoInstance),
+            };
+            ContentScan { packs, mods }
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             this.update(cx, |this, cx| {
@@ -3496,6 +3549,33 @@ mod tests {
     }
 
     #[test]
+    fn a_data_pack_read_cannot_replace_a_newer_world_or_refresh() {
+        let instance = Uuid::new_v4();
+        let world = WorldId::new(instance, "Valley");
+        let request = Uuid::new_v4();
+        let mut read = WorldPacksRead {
+            world: world.clone(),
+            request,
+            result: None,
+        };
+        assert!(!read.finish(
+            &WorldId::new(instance, "Peaks"),
+            request,
+            Err("old world".into())
+        ));
+        assert!(!read.finish(
+            &WorldId::new(Uuid::new_v4(), "Valley"),
+            request,
+            Err("other instance".into())
+        ));
+        assert!(!read.finish(&world, Uuid::new_v4(), Err("older request".into())));
+        assert!(read.result.is_none());
+        assert!(read.finish(&world, request, Err("latest".into())));
+        assert!(!read.finish(&world, request, Err("duplicate".into())));
+        assert_eq!(read.result, Some(Err("latest".into())));
+    }
+
+    #[test]
     fn rail_keyboard_resize_clamps_and_resets() {
         assert_eq!(
             rail_width_for_key(RAIL_DEFAULT_WIDTH, "left", false),
@@ -3550,19 +3630,28 @@ mod tests {
         let obsolete = Uuid::new_v4();
         let current = Uuid::new_v4();
         let request = Uuid::new_v4();
-        let inventory = ContentInventory {
-            game_root: carbon_profiles::ContentRootState::Missing,
-            folders: Vec::new(),
+        let scan = || ContentScan {
+            packs: Ok(ContentInventory {
+                game_root: carbon_profiles::ContentRootState::Missing,
+                folders: Vec::new(),
+            }),
+            mods: Err(carbon_content::ContentError::Busy),
         };
         let mut entry = ContentState::Loading {
             profile: current,
             request,
         };
-        assert!(!entry.complete(obsolete, request, Err("old profile".into())));
-        assert!(!entry.complete(current, Uuid::new_v4(), Err("old request".into())));
-        assert!(entry.complete(current, request, Ok(inventory)));
-        assert!(!entry.complete(current, request, Err("late read".into())));
-        assert!(matches!(entry, ContentState::Ready { profile, .. } if profile == current));
+        assert!(!entry.complete(obsolete, request, scan()));
+        assert!(!entry.complete(current, Uuid::new_v4(), scan()));
+        assert!(entry.complete(current, request, scan()));
+        assert!(!entry.complete(current, request, scan()));
+        assert!(matches!(
+            entry,
+            ContentState::Ready { profile, scan }
+                if profile == current
+                    && scan.packs.is_ok()
+                    && matches!(scan.mods, Err(carbon_content::ContentError::Busy))
+        ));
     }
 
     #[test]

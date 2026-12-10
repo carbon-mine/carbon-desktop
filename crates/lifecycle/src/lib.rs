@@ -17,6 +17,9 @@
 //! it: a missing lock is a library that has not been initialized and is
 //! refused rather than manufactured.
 
+pub mod reservation;
+pub mod world_writer;
+
 use std::{
     fs::{self, File, Metadata, OpenOptions, TryLockError},
     io,
