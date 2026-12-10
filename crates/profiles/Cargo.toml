@@ -6,6 +6,8 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
 carbon-compat = { path = "../compat" }
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
