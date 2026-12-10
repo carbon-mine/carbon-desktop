@@ -462,27 +462,29 @@ impl Popup {
             );
             async move { Ok::<_, String>(dialog.pick_file().await.map(|file| file.path().to_owned())) }
         };
+        let owner = self.owner.clone();
         cx.spawn_in(window, async move |popup, cx| {
             let selected = selection.await;
-            let _ = popup.update_in(cx, move |this, window, cx| {
-                let _ = this.owner.update(cx, |launcher, cx| {
-                    launcher.picker_open = false;
+            // Clear the flag on the launcher itself: the popup may have been
+            // closed while the picker was outstanding, and a flag stranded on a
+            // dead popup would refuse every later import until restart.
+            let _ = owner.update(cx, |launcher, cx| {
+                launcher.picker_open = false;
+                cx.notify();
+            });
+            let _ = popup.update_in(cx, move |this, window, cx| match selected {
+                Ok(Some(source)) => this.run_import(id, source, window, cx),
+                Ok(None) => {
+                    if let Some(home) = &mut this.home {
+                        home.busy = false;
+                    }
                     cx.notify();
-                });
-                match selected {
-                    Ok(Some(source)) => this.run_import(id, source, window, cx),
-                    Ok(None) => {
-                        if let Some(home) = &mut this.home {
-                            home.busy = false;
-                        }
-                        cx.notify();
+                }
+                Err(error) => {
+                    if let Some(home) = &mut this.home {
+                        home.busy = false;
                     }
-                    Err(error) => {
-                        if let Some(home) = &mut this.home {
-                            home.busy = false;
-                        }
-                        this.home_error(error, cx);
-                    }
+                    this.home_error(error, cx);
                 }
             });
         })
@@ -711,7 +713,7 @@ impl Popup {
                     }
                     section = section.child(servers);
                 }
-                let disabled = !import_enabled(false, dialog.busy, snapshot.picker_open);
+                let disabled = !import_enabled(snapshot, dialog.busy);
                 section = section.child(
                     div()
                         .pt_2()
@@ -1066,8 +1068,8 @@ impl Popup {
 
 /// The import action is offered only for an ordinary instance with no picker
 /// or import already running. Bound instances never render it at all.
-fn import_enabled(bound: bool, busy: bool, dialog_open: bool) -> bool {
-    !bound && !busy && !dialog_open
+fn import_enabled(snapshot: &HomeSnapshot, busy: bool) -> bool {
+    matches!(snapshot.targets, TargetsSnapshot::Ready(_)) && !busy && !snapshot.picker_open
 }
 
 fn home_mark(p: Palette, icon: Icon) -> gpui::Div {
@@ -1161,9 +1163,21 @@ mod tests {
 
     #[test]
     fn importing_needs_an_ordinary_instance_and_an_idle_dialog() {
-        assert!(import_enabled(false, false, false));
-        assert!(!import_enabled(true, false, false));
-        assert!(!import_enabled(false, true, false));
-        assert!(!import_enabled(false, false, true));
+        let ready = HomeSnapshot {
+            targets: TargetsSnapshot::Ready(TargetList::default()),
+            ..HomeSnapshot::default()
+        };
+        let bound = HomeSnapshot {
+            targets: TargetsSnapshot::Bound,
+            ..HomeSnapshot::default()
+        };
+        let picking = HomeSnapshot {
+            picker_open: true,
+            ..ready.clone()
+        };
+        assert!(import_enabled(&ready, false));
+        assert!(!import_enabled(&bound, false));
+        assert!(!import_enabled(&ready, true));
+        assert!(!import_enabled(&picking, false));
     }
 }
