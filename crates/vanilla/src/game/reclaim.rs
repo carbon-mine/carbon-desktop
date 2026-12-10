@@ -1,8 +1,8 @@
 //! Read-only, dry-run reachability reporting over the app-owned game-file
 //! and metadata caches.
 //!
-//! [`reclaim_report`] walks the fixed roots `carbon_vanilla` owns â€”
-//! `game-files-v1` and `vanilla-metadata-v1` â€” and classifies every content
+//! [`reclaim_report`] walks the fixed roots `carbon_vanilla` owns —
+//! `game-files-v1` and `vanilla-metadata-v1` — and classifies every content
 //! object as referenced by a reachable receipt or generation, unreferenced by
 //! every such source, or indeterminate. It never repairs, deletes, locks or
 //! creates anything: the scan only opens metadata leaf files and hashes object
@@ -43,8 +43,8 @@ use super::{
     plan::MAX_OBJECT,
     report::{
         dir_status, generation_parts, list_directory, ordinary_file_status, read_manifest,
-        read_receipt, section_listing, BoundedRead, DirStatus, GenerationManifest, Listing,
-        GENERATION_LIMIT, RECEIPT_LIMIT, TOTAL_MANIFEST_LIMIT,
+        read_receipt, section_listing, valid_receipt, BoundedRead, DirStatus, GenerationManifest,
+        Listing, GENERATION_LIMIT, RECEIPT_LIMIT, TOTAL_MANIFEST_LIMIT,
     },
     Receipt,
 };
@@ -61,7 +61,9 @@ pub const RECLAIM_REPORT_SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReclaimState {
-    /// Both scanned roots resolved; the buckets cover every scanned byte.
+    /// At least one scanned root resolved and neither root is
+    /// indeterminate; a root that is not prepared does not block the
+    /// aggregate. Only resolved roots contribute bytes to the buckets.
     Resolved,
     /// The store roots exist but the scan is incomplete or unsafe to
     /// interpret; no deletion decision may be derived from this report.
@@ -369,9 +371,11 @@ fn scan_listing(path: &Path, limit: usize) -> Listing {
 }
 
 /// [`section_listing`] wrapper carrying the same test-only truncation
-/// override as [`scan_listing`].
-fn scan_section(path: &Path, limit: usize) -> Listing {
-    let mut listing = section_listing(path, dir_status(path), limit);
+/// override as [`scan_listing`]. The enclosing app-owned root's status
+/// gates the listing, so a linked or special root is never traversed and a
+/// fixed section is only enumerated when the root itself is present.
+fn scan_section(path: &Path, root_status: DirStatus, limit: usize) -> Listing {
+    let mut listing = section_listing(path, root_status, limit);
     force_truncated_listing(path, &mut listing);
     listing
 }
@@ -538,6 +542,14 @@ struct Sources {
     orphaned_generations: usize,
     versions: usize,
     damaged_pins: usize,
+    /// Metadata documents named by the generation manifests that entered
+    /// the graph. Only the game root populates it; the metadata scan
+    /// consumes it as a reference source.
+    manifest_metadata: BTreeSet<String>,
+    /// True when a generation manifest could not be inspected, or a valid
+    /// receipt named a generation outside the index: the set above may
+    /// then be missing a document. Game-only failures never set it.
+    metadata_incomplete: bool,
 }
 
 /// Reference sources for the game-files root, gathered from the generation
@@ -545,29 +557,30 @@ struct Sources {
 /// generation that is absent or no longer parses is counted as dangling and
 /// contributes no references; the generation manifests themselves are the
 /// reference source, so an orphaned manifest still protects its digests.
-/// Returns `None` only when the run was cancelled.
-fn game_file_sources(
-    store: &Path,
-    cancelled: &dyn Fn() -> bool,
-) -> Option<(Sources, BTreeSet<String>)> {
+/// The manifests' metadata documents ride along in
+/// [`Sources::manifest_metadata`], and [`Sources::metadata_incomplete`]
+/// records whether that set may be missing a document. Returns `None` only
+/// when the run was cancelled.
+fn game_file_sources(store: &Path, cancelled: &dyn Fn() -> bool) -> Option<Sources> {
     let mut sources = Sources::default();
-    let mut metadata_objects = BTreeSet::new();
     let mut client_digests = BTreeSet::new();
 
     // A fixed section missing from an existing store is corruption, not an
     // empty store: the section must be present and readable before any
     // object can be classified (mirrors the report contract).
-    let game_root_present = dir_status(&store.join(GAME_FILES_ROOT)) == DirStatus::Present;
+    let game_root_status = dir_status(&store.join(GAME_FILES_ROOT));
+    let game_root_present = game_root_status == DirStatus::Present;
 
     // Generation manifests: `generations/<platform>-<pin>.json`.
     let generations_dir = store.join("game-files-v1").join("generations");
-    let listing = scan_section(&generations_dir, GENERATION_LIMIT);
-    // Generation keys that parsed, for orphan accounting once receipts are
-    // read.
-    let mut named = BTreeSet::new();
+    let listing = scan_section(&generations_dir, game_root_status, GENERATION_LIMIT);
+    // Generation keys that parsed, with the manifest version each names,
+    // for orphan accounting once receipts are read.
+    let mut named = BTreeMap::new();
     if listing.status == DirStatus::Present {
         if listing.truncated {
             sources.references.fail_closed = true;
+            sources.metadata_incomplete = true;
         }
         let mut budget = TOTAL_MANIFEST_LIMIT;
         for name in &listing.names {
@@ -576,10 +589,12 @@ fn game_file_sources(
             }
             let Some(name) = name.to_str() else {
                 sources.references.fail_closed = true;
+                sources.metadata_incomplete = true;
                 continue;
             };
             let Some((platform, pin)) = generation_parts(name) else {
                 sources.references.fail_closed = true;
+                sources.metadata_incomplete = true;
                 continue;
             };
             match read_manifest(&generations_dir.join(name), &mut budget, cancelled) {
@@ -587,7 +602,7 @@ fn game_file_sources(
                     match serde_json::from_slice::<GenerationManifest>(&bytes) {
                         Ok(manifest) if manifest.valid(platform, pin) => {
                             sources.generations += 1;
-                            named.insert(format!("{platform}-{pin}"));
+                            named.insert(format!("{platform}-{pin}"), manifest.version.clone());
                             // The client JAR lives in `clients/`, outside both
                             // scanned roots; its digest is validated and
                             // counted, never classified.
@@ -596,48 +611,66 @@ fn game_file_sources(
                             } else {
                                 sources.references.fail_closed = true;
                             }
-                            metadata_objects.insert(manifest.metadata_sha1.clone());
+                            sources
+                                .manifest_metadata
+                                .insert(manifest.metadata_sha1.clone());
                             for digest in manifest.paths.values() {
+                                // The canonical client JAR is stored under
+                                // `clients/`, outside the scanned roots: it is
+                                // counted as a deferred client, never as a
+                                // sharded reference (mirrors the report).
+                                if digest == &manifest.client_sha1 {
+                                    continue;
+                                }
                                 sources.references.insert(digest);
                             }
                         }
-                        Ok(_) | Err(_) => sources.references.fail_closed = true,
+                        Ok(_) | Err(_) => {
+                            sources.references.fail_closed = true;
+                            sources.metadata_incomplete = true;
+                        }
                     }
                 }
                 BoundedRead::Absent
                 | BoundedRead::Unavailable
                 | BoundedRead::TooLarge
-                | BoundedRead::OverBudget => sources.references.fail_closed = true,
+                | BoundedRead::OverBudget => {
+                    sources.references.fail_closed = true;
+                    sources.metadata_incomplete = true;
+                }
                 BoundedRead::Cancelled => return None,
             }
         }
         sources.orphaned_generations = named.len();
     } else if listing.status == DirStatus::Unavailable || game_root_present {
-        // Present store root with an absent fixed section: fail closed.
+        // Present store root with an absent fixed section: fail closed. No
+        // manifest was inspected, so the metadata set is incomplete too.
         sources.references.fail_closed = true;
+        sources.metadata_incomplete = true;
     }
-    game_receipt_counts(store, &named, &mut sources, cancelled)?;
+    game_receipt_counts(store, &named, game_root_status, &mut sources, cancelled)?;
     sources.deferred_clients = client_digests.len();
-    Some((sources, metadata_objects))
+    Some(sources)
 }
 
 /// Counts active receipts and marks which named generations are reachable
 /// through them. Receipts never contribute references directly — the named
 /// generation manifest does — so this pass only refines the dangling and
-/// orphaned counts. A receipt that cannot be read or parsed is a missing
-/// reference source and fails the scan closed. Returns `None` only when the
-/// run was cancelled.
+/// orphaned counts. A receipt is only active when the manifest it names
+/// also claims the receipt's version, mirroring the report contract. A
+/// receipt that cannot be read or parsed is a missing reference source and
+/// fails the scan closed. Returns `None` only when the run was cancelled.
 fn game_receipt_counts(
     store: &Path,
-    named: &BTreeSet<String>,
+    named: &BTreeMap<String, String>,
+    root_status: DirStatus,
     sources: &mut Sources,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<()> {
     let active_dir = store.join("game-files-v1").join("active");
-    let listing = scan_section(&active_dir, RECEIPT_LIMIT);
+    let listing = scan_section(&active_dir, root_status, RECEIPT_LIMIT);
     if listing.status != DirStatus::Present {
-        let game_root_present = dir_status(&store.join(GAME_FILES_ROOT)) == DirStatus::Present;
-        if listing.status == DirStatus::Unavailable || game_root_present {
+        if listing.status == DirStatus::Unavailable || root_status == DirStatus::Present {
             // Present store root with an absent fixed section: fail closed.
             sources.references.fail_closed = true;
         }
@@ -667,22 +700,35 @@ fn game_receipt_counts(
         };
         match read_receipt(&active_dir.join(name), cancelled) {
             BoundedRead::Bytes(bytes) => match serde_json::from_slice::<Receipt>(&bytes) {
-                Ok(receipt)
-                    if receipt.format == 1
-                        && receipt.profile_id == profile_id
-                        && valid_digest(&receipt.metadata_sha1) =>
-                {
+                Ok(receipt) if valid_receipt(&receipt, profile_id) => {
                     sources.receipts += 1;
                     let key = format!("{}-{}", receipt.platform, receipt.metadata_sha1);
-                    if named.contains(&key) {
-                        reachable.insert(key);
-                    } else {
-                        // A valid receipt proves its generation is active, so
-                        // the manifest it names being unreadable or absent is
-                        // a missing reference source: the scan fails closed
-                        // instead of offering that generation's bytes.
-                        sources.references.fail_closed = true;
-                        sources.dangling_receipts += 1;
+                    match named.get(&key) {
+                        Some(version) if version == &receipt.version => {
+                            reachable.insert(key);
+                        }
+                        Some(_) => {
+                            // The manifest is present but describes another
+                            // version: the receipt's view of the generation
+                            // cannot be trusted, so the receipt is dangling
+                            // and the scan fails closed. The manifest itself
+                            // was inspected, so its metadata document is
+                            // still known.
+                            sources.references.fail_closed = true;
+                            sources.dangling_receipts += 1;
+                        }
+                        None => {
+                            // A valid receipt proves its generation is
+                            // active, so the manifest it names being
+                            // unreadable or absent is a missing reference
+                            // source: the scan fails closed instead of
+                            // offering that generation's bytes — and the
+                            // metadata document that generation names may be
+                            // hidden from this scan.
+                            sources.references.fail_closed = true;
+                            sources.dangling_receipts += 1;
+                            sources.metadata_incomplete = true;
+                        }
                     }
                 }
                 Ok(_) | Err(_) => sources.references.fail_closed = true,
@@ -703,20 +749,23 @@ fn game_receipt_counts(
 /// generation manifests name. An unreadable or unparseable pin is counted as
 /// damaged and fails the scan closed; the metadata objects named by valid
 /// manifests are referenced even when no receipt currently reaches their
-/// generation. Returns `None` only when the run was cancelled.
+/// generation. Their completeness rides with the game scan: a game-only
+/// failure that could have left a named document out of the set fails the
+/// metadata scan closed too. Returns `None` only when the run was cancelled.
 fn metadata_sources(
     store: &Path,
-    manifest_metadata: &BTreeSet<String>,
+    game_sources: &Sources,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Sources> {
     let mut sources = Sources::default();
 
     // As in the game root: a fixed section missing from an existing store is
     // corruption, not an empty store (mirrors the report contract).
-    let metadata_root_present = dir_status(&store.join(METADATA_ROOT)) == DirStatus::Present;
+    let metadata_root_status = dir_status(&store.join(METADATA_ROOT));
+    let metadata_root_present = metadata_root_status == DirStatus::Present;
 
     let versions_dir = store.join("vanilla-metadata-v1").join("versions");
-    let listing = scan_section(&versions_dir, GENERATION_LIMIT);
+    let listing = scan_section(&versions_dir, metadata_root_status, GENERATION_LIMIT);
     if listing.status == DirStatus::Present {
         if listing.truncated {
             sources.references.fail_closed = true;
@@ -735,9 +784,7 @@ fn metadata_sources(
             };
             match read_receipt(&versions_dir.join(name), cancelled) {
                 BoundedRead::Bytes(bytes) => match serde_json::from_slice::<Pin>(&bytes) {
-                    Ok(pin)
-                        if pin.id == stem && valid_digest(&pin.sha1) && !pin.kind.is_empty() =>
-                    {
+                    Ok(pin) if pin.valid_for(stem, &pin.kind) && !pin.kind.is_empty() => {
                         sources.versions += 1;
                         sources.references.insert(&pin.sha1);
                     }
@@ -761,7 +808,17 @@ fn metadata_sources(
         sources.references.fail_closed = true;
     }
 
-    for digest in manifest_metadata {
+    // The metadata documents the game generation manifests named. Their
+    // completeness rides with the game scan: a game-only failure — a
+    // truncated generation listing, an uninspectable manifest, a valid
+    // receipt naming a generation outside the index — could have left a
+    // named document out of the set, so the metadata scan fails closed
+    // rather than offering such a document's bytes as reclaimable.
+    // Failures of the game root's own objects never downgrade it.
+    if game_sources.metadata_incomplete {
+        sources.references.fail_closed = true;
+    }
+    for digest in &game_sources.manifest_metadata {
         sources.references.insert(digest);
     }
     Some(sources)
@@ -894,8 +951,11 @@ fn classify(layout: Layout, sources: &Sources, observed: Observed) -> RootReclai
 /// protected instance and world-backup roots are observed but never entered.
 /// Returns `None` only when `cancelled` becomes true.
 pub fn reclaim_report(store: &Path, cancelled: impl Fn() -> bool) -> Option<ReclaimReport> {
-    let (game_sources, metadata_objects) = game_file_sources(store, &cancelled)?;
-    let metadata_sources = metadata_sources(store, &metadata_objects, &cancelled)?;
+    if cancelled() {
+        return None;
+    }
+    let game_sources = game_file_sources(store, &cancelled)?;
+    let metadata_sources = metadata_sources(store, &game_sources, &cancelled)?;
     let game_files = scan_root(
         store,
         GAME_FILES_ROOT,
@@ -954,6 +1014,9 @@ pub fn reclaim_report(store: &Path, cancelled: impl Fn() -> bool) -> Option<Recl
         }
     }
 
+    if cancelled() {
+        return None;
+    }
     Some(ReclaimReport {
         schema_version: RECLAIM_REPORT_SCHEMA_VERSION,
         state,
@@ -1068,10 +1131,14 @@ mod tests {
         }
 
         fn receipt(&self, pin: &str) {
+            self.receipt_with_version(pin, VERSION);
+        }
+
+        fn receipt_with_version(&self, pin: &str, version: &str) {
             let raw = fixture_json(&serde_json::json!({
                 "format": 1,
                 "profileId": PROFILE_ID,
-                "version": VERSION,
+                "version": version,
                 "metadataSha1": pin,
                 "platform": PLATFORM,
             }));
@@ -1108,10 +1175,19 @@ mod tests {
 
         fn version_pin(&self, id: &str, referenced: &[u8]) {
             let sha1 = digest(referenced);
+            self.version_pin_with_url(
+                id,
+                referenced,
+                &format!("https://piston-meta.mojang.com/v1/packages/{sha1}/{id}.json"),
+            );
+        }
+
+        fn version_pin_with_url(&self, id: &str, referenced: &[u8], url: &str) {
+            let sha1 = digest(referenced);
             let raw = fixture_json(&serde_json::json!({
                 "id": id,
                 "type": "release",
-                "url": format!("https://piston-meta.mojang.com/v1/packages/{sha1}/{id}.json"),
+                "url": url,
                 "sha1": sha1,
             }));
             let name = format!("{id}.json");
@@ -1172,7 +1248,8 @@ mod tests {
         let client = b"fixture client bytes";
         let library = b"shared library bytes";
         let pin = digest(b"generation metadata document");
-        fixture.game_object(client, false);
+        // The canonical client JAR is stored under `clients/`, outside the
+        // scanned roots, so only the library is written as a sharded object.
         fixture.game_object(library, false);
         fixture.generation(&pin, client, &[library]);
         fixture.receipt(&pin);
@@ -1183,19 +1260,19 @@ mod tests {
         assert_eq!(value.game_files.counts.receipts, 1);
         assert_eq!(value.game_files.counts.orphaned_generations, 0);
         assert_eq!(value.game_files.counts.dangling_receipts, 0);
+        assert_eq!(value.game_files.counts.deferred_clients, 1);
         let library_entry = &value.game_files.objects[&digest(library)];
         assert_eq!(object_status(library_entry), ObjectStatus::Referenced);
-        let client_entry = &value.game_files.objects[&digest(client)];
-        assert_eq!(object_status(client_entry), ObjectStatus::Referenced);
+        assert!(
+            !value.game_files.objects.contains_key(&digest(client)),
+            "the client JAR lives outside the scanned roots and is never classified"
+        );
         assert_eq!(
             value.game_files.counts.objects.unreferenced, 0,
             "no game object is a reclaim candidate"
         );
         assert_eq!(value.buckets.reclaimable_bytes, 0);
-        assert_eq!(
-            value.buckets.reachable_bytes,
-            (client.len() + library.len()) as u64
-        );
+        assert_eq!(value.buckets.reachable_bytes, library.len() as u64);
     }
 
     #[test]
@@ -1221,11 +1298,193 @@ mod tests {
     }
 
     #[test]
+    fn dangling_receipt_hides_its_metadata_document() {
+        let fixture = FixtureStore::new();
+        // The generation manifest is absent, so the metadata document it
+        // names is invisible to this scan. Its bytes sit in the metadata
+        // root and must never be reported as reclaimable.
+        let document = b"dangling receipt generation manifest";
+        let pin = digest(document);
+        fixture.metadata_object(document);
+        let orphan = b"unrelated dangling receipt orphan";
+        fixture.metadata_object(orphan);
+        fixture.receipt(&pin);
+
+        let value = report(&fixture.root);
+
+        assert_eq!(value.state, ReclaimState::Indeterminate);
+        assert_eq!(value.metadata.state, ReclaimState::Indeterminate);
+        assert_eq!(
+            object_status(&value.metadata.objects[&pin]),
+            ObjectStatus::Indeterminate,
+            "the receipt-named metadata document is never a reclaim candidate"
+        );
+        assert_eq!(
+            object_status(&value.metadata.objects[&digest(orphan)]),
+            ObjectStatus::Indeterminate
+        );
+        assert_eq!(value.buckets.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn uninspectable_generation_manifest_marks_metadata_indeterminate() {
+        let fixture = FixtureStore::new();
+        // A generation manifest that exists but cannot be parsed: its named
+        // metadata document cannot enter the reference set, so the metadata
+        // scan must fail closed rather than offer that document's bytes.
+        let document = b"uninspectable generation manifest document";
+        let pin = digest(document);
+        fixture.metadata_object(document);
+        let orphan = b"unrelated uninspectable manifest orphan";
+        fixture.metadata_object(orphan);
+        let name = format!("{PLATFORM}-{pin}.json");
+        write_file(
+            &fixture
+                .root
+                .join(GAME_FILES_ROOT)
+                .join("generations")
+                .join(name),
+            b"not a generation manifest",
+        );
+
+        let value = report(&fixture.root);
+
+        assert_eq!(value.state, ReclaimState::Indeterminate);
+        assert_eq!(value.metadata.state, ReclaimState::Indeterminate);
+        assert_eq!(
+            object_status(&value.metadata.objects[&pin]),
+            ObjectStatus::Indeterminate
+        );
+        assert_eq!(
+            object_status(&value.metadata.objects[&digest(orphan)]),
+            ObjectStatus::Indeterminate
+        );
+        assert_eq!(value.buckets.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn game_only_failure_keeps_complete_metadata_references_resolved() {
+        let fixture = FixtureStore::new();
+        // A game-root failure that leaves the generation graph complete
+        // (the manifest parsed, the receipt file is garbage): the metadata
+        // root keeps resolving and its unreferenced orphan stays a
+        // diagnostic candidate.
+        let client = b"game only failure client";
+        let pin = digest(b"game only failure metadata document");
+        fixture.generation(&pin, client, &[]);
+        write_file(
+            &fixture
+                .root
+                .join(GAME_FILES_ROOT)
+                .join("active")
+                .join(format!("{PROFILE_ID}.json")),
+            b"not a receipt",
+        );
+        let orphan = b"game only failure orphan";
+        fixture.metadata_object(orphan);
+
+        let value = report(&fixture.root);
+
+        assert_eq!(value.state, ReclaimState::Indeterminate);
+        assert_eq!(value.game_files.state, ReclaimState::Indeterminate);
+        assert_eq!(value.metadata.state, ReclaimState::Resolved);
+        assert_eq!(
+            object_status(&value.metadata.objects[&pin]),
+            ObjectStatus::Referenced,
+            "the manifest-named metadata document is still referenced"
+        );
+        assert_eq!(
+            object_status(&value.metadata.objects[&digest(orphan)]),
+            ObjectStatus::Unreferenced
+        );
+        assert_eq!(
+            value.buckets.reclaimable_bytes,
+            orphan.len() as u64,
+            "a complete metadata reference set is not downgraded by game-only failures"
+        );
+    }
+
+    #[test]
+    fn receipt_version_mismatch_is_a_dangling_receipt() {
+        let fixture = FixtureStore::new();
+        let client = b"version mismatch client";
+        let library = b"version mismatch library";
+        let pin = digest(b"version mismatch metadata document");
+        fixture.game_object(library, false);
+        fixture.generation(&pin, client, &[library]);
+        // The receipt's own fields are valid, but it claims a version the
+        // named manifest does not describe: the receipt is dangling and the
+        // scan fails closed.
+        fixture.receipt_with_version(&pin, "9.9.9-mismatch");
+
+        let value = report(&fixture.root);
+
+        assert_eq!(value.state, ReclaimState::Indeterminate);
+        assert_eq!(value.game_files.state, ReclaimState::Indeterminate);
+        assert_eq!(value.game_files.counts.receipts, 1);
+        assert_eq!(value.game_files.counts.dangling_receipts, 1);
+        assert_eq!(value.game_files.counts.deferred_clients, 1);
+        assert_eq!(
+            object_status(&value.game_files.objects[&digest(library)]),
+            ObjectStatus::Indeterminate
+        );
+        assert_eq!(value.buckets.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn pin_with_unapproved_url_is_damaged() {
+        let fixture = FixtureStore::new();
+        // A pin whose URL does not match an approved mirror path: it counts
+        // as a damaged pin and fails the scan closed, never a validated
+        // version.
+        let referenced = b"unapproved url pin target";
+        fixture.version_pin_with_url(
+            VERSION,
+            referenced,
+            "https://unapproved.example/v1/packages/invalid",
+        );
+        fixture.metadata_object(referenced);
+        let orphan = b"unapproved url orphan";
+        fixture.metadata_object(orphan);
+
+        let value = report(&fixture.root);
+
+        assert_eq!(value.state, ReclaimState::Indeterminate);
+        assert_eq!(value.metadata.state, ReclaimState::Indeterminate);
+        assert_eq!(value.metadata.counts.versions, 0);
+        assert_eq!(value.metadata.counts.damaged_pins, 1);
+        assert_eq!(
+            object_status(&value.metadata.objects[&digest(referenced)]),
+            ObjectStatus::Indeterminate
+        );
+        assert_eq!(value.buckets.reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn cancelled_scan_reports_nothing() {
+        let fixture = FixtureStore::new();
+        let client = b"cancelled scan client";
+        let pin = digest(b"cancelled scan metadata document");
+        fixture.generation(&pin, client, &[]);
+        fixture.receipt(&pin);
+        fixture.metadata_object(b"cancelled scan orphan");
+
+        assert!(
+            reclaim_report(&fixture.root, || true).is_none(),
+            "a cancelled scan yields no report"
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert!(
+            reclaim_report(empty.path(), || true).is_none(),
+            "cancellation is honoured before any root is inspected"
+        );
+    }
+
+    #[test]
     fn leased_or_active_view_content_is_reported_protected() {
         let fixture = FixtureStore::new();
         let client = b"active view client";
         let pin = digest(b"active view metadata");
-        fixture.game_object(client, false);
         fixture.generation(&pin, client, &[]);
         fixture.receipt(&pin);
 
@@ -1296,9 +1555,10 @@ mod tests {
     fn damaged_but_referenced_artifact_is_reported_not_deleted() {
         let fixture = FixtureStore::new();
         let client = b"damaged artifact client";
+        let library = b"damaged artifact library";
         let pin = digest(b"damaged artifact metadata");
-        fixture.game_object(client, true);
-        fixture.generation(&pin, client, &[]);
+        fixture.game_object(library, true);
+        fixture.generation(&pin, client, &[library]);
         fixture.receipt(&pin);
 
         let before = tree_snapshot(&fixture.root);
@@ -1306,7 +1566,7 @@ mod tests {
         let after = tree_snapshot(&fixture.root);
 
         assert_eq!(before, after, "damaged artifacts are reported, not deleted");
-        let entry = &value.game_files.objects[&digest(client)];
+        let entry = &value.game_files.objects[&digest(library)];
         assert_eq!(object_status(entry), ObjectStatus::ReferencedDamaged);
         assert_eq!(value.game_files.counts.objects.referenced_damaged, 1);
         assert_eq!(entry.bytes, Some(b"corrupted fixture payload".len() as u64));
@@ -1354,7 +1614,6 @@ mod tests {
         let client = b"read-only fixture client";
         let pin = digest(b"read-only fixture metadata");
         fixture.metadata_object(orphan);
-        fixture.game_object(client, false);
         fixture.generation(&pin, client, &[]);
         fixture.receipt(&pin);
 
@@ -1375,7 +1634,6 @@ mod tests {
         let client = b"truncation fixture client";
         let library = b"truncation fixture library";
         let pin = digest(b"truncation fixture metadata");
-        fixture.game_object(client, false);
         fixture.game_object(library, false);
         fixture.generation(&pin, client, &[library]);
         fixture.receipt(&pin);
@@ -1400,7 +1658,7 @@ mod tests {
         // unaffected root still resolves, so the global bucket keeps
         // exactly the unaffected root's orphan bytes — proof that the
         // truncated root contributed none.
-        let shard = &digest(client)[..2];
+        let shard = &digest(library)[..2];
         let targets = [
             (fixture.root.join(GAME_FILES_ROOT).join("objects"), "game"),
             (
@@ -1413,7 +1671,7 @@ mod tests {
             ),
             (
                 fixture.root.join(GAME_FILES_ROOT).join("generations"),
-                "game",
+                "generations",
             ),
             (fixture.root.join(GAME_FILES_ROOT).join("active"), "game"),
             (fixture.root.join(METADATA_ROOT).join("objects"), "metadata"),
@@ -1427,10 +1685,10 @@ mod tests {
             let value = report(&fixture.root);
             FORCE_TRUNCATED.with(|slot| *slot.borrow_mut() = None);
 
-            let affected_root = if affected == "game" {
-                &value.game_files
-            } else {
+            let affected_root = if affected == "metadata" {
                 &value.metadata
+            } else {
+                &value.game_files
             };
             assert_eq!(
                 value.state,
@@ -1449,6 +1707,9 @@ mod tests {
                     .all(|entry| entry.status == ObjectStatus::Indeterminate),
                 "every {affected} object is indeterminate, never reclaimable"
             );
+            // A truncated `generations` listing can hide a named metadata
+            // document, so the metadata root fails closed too and no root
+            // resolves.
             let expected = if affected == "game" {
                 orphan.len() as u64
             } else {
@@ -1475,7 +1736,6 @@ mod tests {
             let fixture = FixtureStore::new();
             let client = b"missing section client";
             let pin = digest(b"missing section metadata");
-            fixture.game_object(client, false);
             fixture.generation(&pin, client, &[]);
             fixture.receipt(&pin);
             let referenced = b"missing section pin target";
