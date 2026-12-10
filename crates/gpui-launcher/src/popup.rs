@@ -74,6 +74,7 @@ pub(crate) enum Kind {
 }
 
 struct Form {
+    scroll: gpui::ScrollHandle,
     mode: Mode,
     original: Option<Profile>,
     name: Entity<InputState>,
@@ -365,6 +366,7 @@ impl Popup {
                 name.update(cx, |input, cx| input.focus(window, cx));
                 (
                     Some(Form {
+                        scroll: gpui::ScrollHandle::new(),
                         mode,
                         original,
                         name,
@@ -705,6 +707,9 @@ impl Popup {
                 }
             }
             Err(error) => {
+                // Reveal the validation summary on each failed submission.
+                // Keep keyboard focus in the form so the draft can be corrected.
+                form.scroll.set_offset(Default::default());
                 self.error = Some(error);
                 cx.notify();
             }
@@ -813,6 +818,24 @@ impl Render for Popup {
                     cx,
                 ))
         };
+        let mut validation = self.error.as_ref().map(|error| {
+            let reason = validation_reason(
+                error,
+                self.pack.is_some(),
+                self.settings.is_some(),
+                self.server.is_some() || self.targets.is_some(),
+            );
+            self.accessibility.text(
+                div()
+                    .bg(p.layer)
+                    .p_2()
+                    .text_color(p.warning)
+                    .child(reason.clone()),
+                "validation",
+                reason,
+                Role::Alert,
+            )
+        });
         let mut content = div()
             .flex()
             .flex_col()
@@ -829,7 +852,10 @@ impl Render for Popup {
             .p_5()
             .gap_3();
         if let Some(form) = &self.form {
-            content = content.child(row("Instance name", &form.name));
+            content = content
+                .track_scroll(&form.scroll)
+                .children(validation.take())
+                .child(row("Instance name", &form.name));
             if form.mode == Mode::Clone {
                 content = content
                     .child("Copy this instance’s preferences. Game data and saves stay separate.");
@@ -1026,26 +1052,7 @@ impl Render for Popup {
         if let Some(dialog) = &self.actions {
             content = content.child(self.actions_content(dialog, cx));
         }
-        if let Some(error) = &self.error {
-            let reason = validation_reason(
-                error,
-                self.pack.is_some(),
-                self.settings.is_some(),
-                self.server.is_some() || self.targets.is_some(),
-            );
-            content = content.child(
-                self.accessibility.text(
-                    div()
-                        .bg(self.palette.layer)
-                        .p_2()
-                        .text_color(self.palette.warning)
-                        .child(reason.clone()),
-                    "validation",
-                    reason,
-                    Role::Alert,
-                ),
-            );
-        }
+        content = content.children(validation);
         let (dismiss, treatment) = if self.notice.is_some() {
             ("OK", Partition::Primary)
         } else if let Some(account) = &self.account {
