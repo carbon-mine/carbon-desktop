@@ -375,6 +375,13 @@ impl Accounts {
         self.owner.0.state().view()
     }
 
+    /// Test-only witness for the commit phase between `Core::commit` and
+    /// `State::finish`. Deliberately absent from the serialized `AccountView`.
+    #[cfg(test)]
+    pub fn commit_in_progress(&self) -> bool {
+        self.owner.0.state().committing
+    }
+
     fn start(root: Option<&Path>, compiled: Option<Uuid>) -> Self {
         let root = root.map(Path::to_path_buf);
         let custom = root.as_deref().and_then(client::load);
