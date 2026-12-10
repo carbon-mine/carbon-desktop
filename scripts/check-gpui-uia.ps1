@@ -342,6 +342,21 @@ try {
     Wait-Value { Named-Control $main 'Review instance 099' } 'UIA selection did not update the instance detail.' > $null
     $selected = $filtered.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
     if (!$selected) { throw 'The selected profile state was not exposed.' }
+    foreach ($detail in @('Installation details', 'Minecraft: 24w14a', 'Game files: Awaiting installation')) {
+        Wait-Value { Named-Control $main $detail } "Missing installation detail '$detail'." > $null
+    }
+    Select-Control (Wait-Value { Named-Control $main 'Settings' } 'Missing instance Settings tab.')
+    foreach ($detail in @(
+        'Instance settings',
+        'Minecraft version: 24w14a',
+        'Maximum memory: 2048 MiB',
+        ('Starting window: 1280 {0} 720' -f [char]0x00D7),
+        'Files'
+    )) {
+        Wait-Value { Named-Control $main $detail } "Missing instance setting '$detail'." > $null
+    }
+    Select-Control (Wait-Value { Named-Control $main 'Overview' } 'Missing Overview tab.')
+    'PASS Selected instance exposes installation details and the configured version, memory and window size.'
     $new = Wait-Value {
         $action = Named-Control $main 'New instance'
         if (!$action) { $action = Named-Control $main '+  New instance' }
