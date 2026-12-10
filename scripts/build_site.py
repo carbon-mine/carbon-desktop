@@ -63,6 +63,14 @@ from typing import Any, Callable, Iterable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTRACT_REPO_PATH = "docs/site-source.json"
+PUBLICATION_TOOLCHAIN = frozenset({
+    ".github/workflows/docs-site.yml",
+    "scripts/assemble_pages.py",
+    "scripts/build_site.py",
+    "scripts/check_site.py",
+    "scripts/generate_social_cards.py",
+    "scripts/verify_published_site.py",
+})
 DEFAULT_BUILD_ROOT = REPO_ROOT / ".site-build"
 DEFAULT_ASSEMBLE_ROOT = DEFAULT_BUILD_ROOT / "pages"
 
@@ -419,16 +427,16 @@ class GitRunner:
             return EPOCH_LASTMOD
         return datetime.fromtimestamp(stamp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def commits_between(self, a: str, b: str) -> list[str]:
+    def commits_between(self, a: str, b: str) -> list[str] | None:
         proc = self._run(["rev-list", f"{a}..{b}"])
         if proc.returncode != 0:
-            return []
+            return None
         return [line for line in (proc.stdout or "").splitlines() if line]
 
-    def commit_paths(self, sha: str) -> list[str]:
-        proc = self._run(["diff", "--name-only", f"{sha}^", sha])
+    def commit_paths(self, sha: str) -> list[str] | None:
+        proc = self._run(["diff", "--name-only", "--no-renames", f"{sha}^", sha])
         if proc.returncode != 0:
-            return []
+            return None
         return [line for line in (proc.stdout or "").splitlines() if line]
 
     def show(self, ref: str, path: str) -> str | None:
@@ -438,13 +446,13 @@ class GitRunner:
         return proc.stdout
 
 
-def is_pin_only_commit(git: Any, sha: str) -> bool:
+def is_pin_only_commit(git: Any, sha: str, paths: Sequence[str]) -> bool:
     """True when ``sha`` changes only ``channel.commit`` in ``docs/site-source.json``.
 
     A merge commit is judged by its net diff from the first parent. A pin-only
     commit cannot name itself: the value must differ from the parent's.
     """
-    if git.commit_paths(sha) != [CONTRACT_REPO_PATH]:
+    if list(paths) != [CONTRACT_REPO_PATH]:
         return False
     before_text = git.show(f"{sha}^", CONTRACT_REPO_PATH)
     after_text = git.show(sha, CONTRACT_REPO_PATH)
@@ -461,7 +469,12 @@ def is_pin_only_commit(git: Any, sha: str) -> bool:
     after_channel = after.get("channel")
     if not isinstance(before_channel, dict) or not isinstance(after_channel, dict):
         return False
-    if before_channel.get("commit") == after_channel.get("commit"):
+    target = after_channel.get("commit")
+    if not isinstance(target, str) or not COMMIT_RE.fullmatch(target):
+        return False
+    if not git.is_ancestor(target, f"{sha}^"):
+        return False
+    if before_channel.get("commit") == target:
         return False
 
     def strip(payload: dict) -> dict:
@@ -471,6 +484,25 @@ def is_pin_only_commit(git: Any, sha: str) -> bool:
         return clone
 
     return strip(before) == strip(after)
+
+
+def publication_range_error(git: Any, pin: str, capture: str) -> str | None:
+    """Validate pinned source trees and the tools executed from the capture."""
+    if not git.diff_quiet(pin, capture, ("docs-site", "design-system")):
+        return f"published trees differ (docs-site/design-system) between {pin} and {capture}"
+    commits = git.commits_between(pin, capture)
+    if commits is None:
+        return f"could not inspect commits between {pin} and {capture}"
+    for sha in commits:
+        paths = git.commit_paths(sha)
+        if paths is None:
+            return f"could not inspect changed paths for {sha}"
+        tools = PUBLICATION_TOOLCHAIN.intersection(paths)
+        if tools:
+            return f"commit {sha} changed publication tool {min(tools)}"
+        if CONTRACT_REPO_PATH in paths and not is_pin_only_commit(git, sha, paths):
+            return f"contract change in {sha} is not pin-only"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1164,20 +1196,10 @@ def build(
     if deployment_sha:
         if mode != "publication":
             raise UsageError("--deployment-sha is only valid for a pinned publication build")
-        if not git.diff_quiet(pin, deployment_sha, ("docs-site", "design-system")):
+        reason = publication_range_error(git, pin, deployment_sha)
+        if reason:
             raise BuildError(
-                "build_site.py: BUILD_TREE_MISMATCH: published trees differ between the pin "
-                f"{pin} and the deployment tip {deployment_sha}; re-pin required",
-                code="BUILD_TREE_MISMATCH",
-            )
-        offending = [
-            sha for sha in git.commits_between(pin, deployment_sha) if not is_pin_only_commit(git, sha)
-        ]
-        if offending:
-            raise BuildError(
-                "build_site.py: BUILD_TREE_MISMATCH: commit "
-                f"{offending[0]} between the pin {pin} and the deployment tip {deployment_sha} "
-                "is not pin-only; re-pin required",
+                f"build_site.py: BUILD_TREE_MISMATCH: {reason}; re-pin required",
                 code="BUILD_TREE_MISMATCH",
             )
         deployment_revision = deployment_sha
@@ -1185,7 +1207,7 @@ def build(
     screenshots = None
     if deployment_revision:
         # The receipt names both revisions: `revision` is the reviewed content pin
-        # and `deployment_revision` is the pin-only tip the capture was taken from.
+        # and `deployment_revision` is the main tip the capture was taken from.
         screenshots = {
             "commit": deployment_revision,
             "manifest": "manifest.json",
@@ -1500,6 +1522,7 @@ class _FakeGit:
         )
         self.pin_present = pin_present
         self.archive_tree = Path(archive_tree) if archive_tree else None
+        self.changed_commits: dict[str, list[str]] = {}
         self.commit_time = commit_time
         self.calls: list[tuple] = []
 
@@ -1551,11 +1574,11 @@ class _FakeGit:
 
     def commits_between(self, a: str, b: str) -> list[str]:
         self.calls.append(("commits_between", a, b))
-        return []
+        return list(self.changed_commits)
 
     def commit_paths(self, sha: str) -> list[str]:
         self.calls.append(("commit_paths", sha))
-        return []
+        return self.changed_commits[sha]
 
     def show(self, ref: str, path: str) -> str | None:
         self.calls.append(("show", ref, path))
@@ -2116,6 +2139,7 @@ class TestPublicationBuild(_ContractTestCase):
         self.assertIn(f"<loc>{SITE_ORIGIN}{DOCS_BASE_PATH}</loc>", sitemap)
 
     def test_publication_receipt_names_both_revisions(self) -> None:
+        self.git.changed_commits[TIP] = ["README.md", "crates/vanilla/src/lib.rs"]
         pin_tree = _materialise_pin_tree(self.root / "pin")
         self.git.archive_tree = pin_tree
         self.git.files_at_pin = list(SOURCES.values())
