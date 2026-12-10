@@ -50,6 +50,10 @@ One typed failure taxonomy is shared by catalog and acquisition operations. Each
 | `Cancelled` | Cooperative cancellation | Not an error state for the library. Verified content stays reusable. |
 | `Storage` | No space, sync failure, rename failure | Terminal for this attempt with a distinct message. Previous generation intact. |
 
+### Mojang game-object downloads
+
+A 404 reports a missing game file and a 410 reports a withdrawn file. Both finish after one request. A 5xx or connection failure permits one immediate retry. These rules apply to the individual object being prepared. A locally verified copy is reused before any request, and a failed download leaves the previous file intact. The synthetic loopback tests exercise these outcomes through the acquisition path. Mojang metadata handling and cancellable rate-limit waits require separate qualification. [Object transfer and tests](../crates/vanilla/src/game/transfer.rs)
+
 ## Atomic `.part` cleanup
 
 Game-file transfer stages each object in its destination directory and publishes it only after verification.
