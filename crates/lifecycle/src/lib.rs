@@ -58,6 +58,19 @@ impl std::error::Error for LifecycleError {}
 #[derive(Debug)]
 pub struct LifecycleLock {
     _file: File,
+    #[cfg(unix)]
+    owner_process: u32,
+}
+
+#[cfg(unix)]
+impl Drop for LifecycleLock {
+    fn drop(&mut self) {
+        // A concurrently forked child can reference this open description until
+        // exec. Only the process that acquired it may end the owner's lease.
+        if self.owner_process == std::process::id() {
+            let _ = self._file.unlock();
+        }
+    }
 }
 
 /// Hold the lifecycle lock exclusively for the duration of a mutation.
@@ -103,7 +116,11 @@ fn lock(file: File, shared: bool) -> Result<LifecycleLock, LifecycleError> {
         TryLockError::WouldBlock => LifecycleError::Busy,
         TryLockError::Error(error) => LifecycleError::Io(error),
     })?;
-    Ok(LifecycleLock { _file: file })
+    Ok(LifecycleLock {
+        _file: file,
+        #[cfg(unix)]
+        owner_process: std::process::id(),
+    })
 }
 
 fn ordinary(meta: &Metadata) -> bool {
@@ -256,6 +273,34 @@ mod tests {
         drop(first);
         drop(second);
         assert!(try_exclusive(root.path()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_release_does_not_wait_for_an_inherited_open_description() {
+        let root = fixture_root();
+        let writer = try_exclusive(root.path()).unwrap();
+        let inherited = writer._file.try_clone().unwrap();
+        // A copied guard in a different process may close its descriptor but
+        // must not explicitly unlock the original process's description.
+        drop(LifecycleLock {
+            _file: inherited.try_clone().unwrap(),
+            owner_process: std::process::id().wrapping_add(1),
+        });
+        assert!(matches!(try_shared(root.path()), Err(LifecycleError::Busy)));
+        drop(writer);
+        let first = try_shared(root.path()).unwrap();
+        let second = try_shared(root.path()).unwrap();
+        let inherited_reader = first._file.try_clone().unwrap();
+        drop(first);
+        // The independent second reader still owns its own open description.
+        assert!(matches!(
+            try_exclusive(root.path()),
+            Err(LifecycleError::Busy)
+        ));
+        drop(second);
+        let _new_owner = try_exclusive(root.path()).unwrap();
+        drop((inherited, inherited_reader));
     }
 
     #[test]
