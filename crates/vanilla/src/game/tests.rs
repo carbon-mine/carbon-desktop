@@ -2582,6 +2582,25 @@ fn shared_cache_preparation_lock_refuses_private_activation_before_writing() {
     assert_eq!(view.summary().copied_bytes, view.summary().total_bytes);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn preparation_guard_releases_lock_even_if_the_open_description_is_still_referenced() {
+    let f = Fixture::with_legacy_natives(false);
+    let (store, _) = f.store_plan();
+    let guard = store.lock().unwrap();
+    // A forked child can retain a reference to this same open description until exec.
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(store
+        .lock()
+        .err()
+        .is_some_and(|error| error.contains("Another game file operation is running")));
+    drop(guard);
+
+    let reacquired = store.lock().unwrap();
+    drop(inherited);
+    drop(reacquired);
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 fn launch_admission_rechecks_selection_and_activation_before_any_runtime_use() {
