@@ -707,10 +707,8 @@ impl Popup {
                 }
             }
             Err(error) => {
-                // Reveal the validation summary on each failed submission.
-                // Keep keyboard focus in the form so the draft can be corrected.
-                form.scroll.set_offset(Default::default());
                 self.error = Some(error);
+                self.accessibility.reveal_focused_control();
                 cx.notify();
             }
         }
@@ -804,19 +802,24 @@ impl Render for Popup {
                 }
             }));
         let row = |label: &'static str, input: &Entity<InputState>| {
+            let field = self.accessibility.input(
+                Input::new(input).small().bordered(true),
+                label,
+                Role::TextInput,
+                input,
+                false,
+                cx,
+            );
+            let field = match &self.form {
+                Some(form) => field.within_scroller(&form.scroll),
+                None => field,
+            };
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().child(label))
-                .child(self.accessibility.input(
-                    Input::new(input).small().bordered(true),
-                    label,
-                    Role::TextInput,
-                    input,
-                    false,
-                    cx,
-                ))
+                .child(field)
         };
         let mut validation = self.error.as_ref().map(|error| {
             let reason = validation_reason(
@@ -854,7 +857,6 @@ impl Render for Popup {
         if let Some(form) = &self.form {
             content = content
                 .track_scroll(&form.scroll)
-                .children(validation.take())
                 .child(row("Instance name", &form.name));
             if form.mode == Mode::Clone {
                 content = content
@@ -915,6 +917,7 @@ impl Render for Popup {
                                             cx.notify();
                                         },
                                     )
+                                    .within_scroller(&form.scroll)
                                 }),
                             ))
                         },
@@ -1052,6 +1055,21 @@ impl Render for Popup {
         if let Some(dialog) = &self.actions {
             content = content.child(self.actions_content(dialog, cx));
         }
+        // Keep the error and footer in view while the player corrects a
+        // scrolled field. Long backend messages can scroll within the band.
+        let form_validation = if self.form.is_some() {
+            validation.take().map(|alert| {
+                div()
+                    .id("form-validation")
+                    .flex_none()
+                    .max_h(gpui::relative(0.35))
+                    .overflow_y_scroll()
+                    .px_5()
+                    .child(alert)
+            })
+        } else {
+            None
+        };
         content = content.children(validation);
         let (dismiss, treatment) = if self.notice.is_some() {
             ("OK", Partition::Primary)
@@ -1219,8 +1237,10 @@ impl Render for Popup {
         } else {
             bar
         };
-        self.accessibility
-            .frame(body.child(content).child(bar), false)
+        self.accessibility.frame(
+            body.child(content).children(form_validation).child(bar),
+            false,
+        )
     }
 }
 

@@ -373,15 +373,34 @@ try {
         $size = $modal.Current.BoundingRectangle
         $size.Width -lt $originalSize.Width -and $size.Height -lt $originalSize.Height
     } 'The Create window did not reach a compact size.' > $null
+    $heightField = Named-Control $modal 'Window height'
+    $validHeight = Read-Value $heightField
+    $heightField.SetFocus()
+    Wait-Value { $heightField.Current.HasKeyboardFocus -and $heightField.Current.BoundingRectangle.Height -gt 0 } 'Window height did not scroll into view.' > $null
+    $fieldHeight = $heightField.Current.BoundingRectangle.Height
+    Set-Value $heightField 'invalid'
+    Wait-Value { (Read-Value $heightField) -eq 'invalid' } 'The invalid height did not reach the form.' > $null
+    [GpuiTestWindows]::PressInWindow([IntPtr]::new($modal.Current.NativeWindowHandle), 0x0D)
+    Wait-Value {
+        $errorNode = Named-Control $modal 'Could not save this instance. Window height needs a whole number.'
+        if (!$errorNode) { return $false }
+        $field = $heightField.Current.BoundingRectangle
+        $alert = $errorNode.Current.BoundingRectangle
+        $heightField.Current.HasKeyboardFocus -and $field.Height -ge $fieldHeight -and
+            $alert.Height -ge $save.Current.BoundingRectangle.Height -and
+            $field.Bottom -le $alert.Top -and $alert.Bottom -le $save.Current.BoundingRectangle.Top
+    } 'Keyboard validation hid the focused height field or its error.' > $null
+    Set-Value $heightField $validHeight
+    Wait-Value { (Read-Value $heightField) -eq $validHeight } 'Could not correct the rejected height.' > $null
     Invoke-Control $save
     Wait-Value {
         $nodes = $modal.FindAll($scope::Descendants, $everything)
         for ($i = 0; $i -lt $nodes.Count; $i++) {
             $node = $nodes.Item($i).Current
-            if ($node.Name -notlike 'Could not save this instance*') { continue }
+            if ($node.Name -ne 'Could not save this instance. Use a profile name of 1 to 80 characters.') { continue }
             $alert = $node.BoundingRectangle
             $client = $modal.Current.BoundingRectangle
-            if (!$alert.IsEmpty -and $alert.Height -gt 0 -and $client.Contains($alert) -and
+            if (!$alert.IsEmpty -and $alert.Height -ge $save.Current.BoundingRectangle.Height -and $client.Contains($alert) -and
                 $alert.Bottom -le $save.Current.BoundingRectangle.Top) { $true; break }
         }
     } 'A rejected Create did not show the validation message above its compact footer.' > $null
