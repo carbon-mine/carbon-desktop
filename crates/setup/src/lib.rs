@@ -163,9 +163,13 @@ pub fn select_java_home(
                 "The selected folder declares Java {selected_major}. Choose a Java {major} folder for this operating system and CPU."
             ));
         }
-        let architecture = actual.architecture.as_deref().unwrap_or("unknown");
+        let architecture = actual
+            .architecture
+            .as_deref()
+            .filter(|architecture| !architecture.is_empty())
+            .unwrap_or("unknown");
         return Err(format!(
-            "The selected folder does not match this operating system or CPU. It declares architecture {architecture}. Choose Java {major} for {} ({}).",
+            "The selected folder does not match this operating system or CPU. Reported architecture: {architecture}. Choose Java {major} for {} ({}).",
             std::env::consts::OS,
             std::env::consts::ARCH,
         ));
@@ -668,6 +672,7 @@ mod setup_invariants {
                 other_arch,
                 "does not match this operating system or CPU",
             ),
+            (25, "", "Reported architecture: unknown."),
         ] {
             fs::write(
                 home.join("release"),
