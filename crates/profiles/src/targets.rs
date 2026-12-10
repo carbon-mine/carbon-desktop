@@ -10,13 +10,21 @@ use std::{
 };
 use uuid::{Uuid, Version};
 
-const MAX_DESTINATIONS: usize = 64;
 const MAX_WORLD_LABELS: usize = 64;
 const MAX_WORLD_ENTRIES: usize = 4096;
-const MAX_PREFERENCE_BYTES: u64 = 256 * 1024;
+// Destinations have no product-count cap; the whole preference document stays
+// within the bounded personal-metadata ceiling so one atomic rename can publish it.
+const MAX_PREFERENCE_BYTES: u64 = storage::MAX_INDEX_BYTES;
 const SCAN_INCOMPLETE: &str =
     "Some local saves could not be checked safely. Refresh before choosing a local save.";
 const SCAN_OVER_LIMIT: &str = "This instance has too many save directory entries to list safely.";
+
+fn preference_too_large() -> String {
+    format!(
+        "Saved launch targets are larger than the {} MiB instance metadata limit. Remove destinations or labels before retrying.",
+        MAX_PREFERENCE_BYTES / (1024 * 1024)
+    )
+}
 
 /// A save directory under this instance's game/saves, or an independent launcher destination.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -254,14 +262,13 @@ fn read_preferences(path: &Path) -> Result<Preferences, String> {
         .read_to_end(&mut bytes)
         .map_err(|_| INVALID)?;
     if bytes.len() as u64 > MAX_PREFERENCE_BYTES {
-        return Err(INVALID.into());
+        return Err(preference_too_large());
     }
     let saved: Preferences = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     let mut ids = HashSet::new();
     if saved
         .revision
         .is_none_or(|id| id.get_version() != Some(Version::Random))
-        || saved.destinations.len() > MAX_DESTINATIONS
         || saved.world_labels.len() > MAX_WORLD_LABELS
         || saved.world_labels.iter().any(|(directory, label)| {
             !valid_label(directory, 255)
@@ -277,6 +284,14 @@ fn read_preferences(path: &Path) -> Result<Preferences, String> {
         return Err(INVALID.into());
     }
     Ok(saved)
+}
+
+fn encode_preferences(saved: &Preferences) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(saved).map_err(|_| "Could not encode launch targets.")?;
+    if bytes.len() as u64 > MAX_PREFERENCE_BYTES {
+        return Err(preference_too_large());
+    }
+    Ok(bytes)
 }
 
 impl Preferences {
@@ -364,9 +379,6 @@ impl Preferences {
                     destination.name = name.to_owned();
                     destination.address = address;
                 } else {
-                    if self.destinations.len() >= MAX_DESTINATIONS {
-                        return Err("This instance already has 64 saved destinations.".into());
-                    }
                     self.destinations.push(SavedDestination {
                         id: Uuid::new_v4(),
                         name: name.to_owned(),
@@ -504,7 +516,7 @@ pub fn change_instance_targets(
         return Ok(saved.snapshot(scan));
     }
     saved.revision = Some(Uuid::new_v4());
-    let bytes = serde_json::to_vec(&saved).map_err(|_| "Could not encode launch targets.")?;
+    let bytes = encode_preferences(&saved)?;
     storage::publish(
         &directory,
         &index_name,
@@ -593,62 +605,110 @@ mod bounds_tests {
     }
 
     #[test]
-    fn saved_destination_cap_is_sixty_four_for_writes_and_reads() {
+    fn saved_destinations_scale_past_the_former_cap() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let id = create(&root, "Destination limit");
-        let mut targets = instance_targets(&root, id).unwrap();
-        for index in 0..MAX_DESTINATIONS {
-            targets = change_instance_targets(
-                &root,
-                id,
-                targets.revision,
-                add(
-                    &format!("Server {index:02}"),
-                    &format!("server-{index}.example.net"),
-                ),
-            )
-            .unwrap();
-        }
-        assert_eq!(targets.destinations.len(), MAX_DESTINATIONS);
-        let full_revision = targets.revision;
-        let path = preference_path(&root, id);
-        let before = fs::read(&path).unwrap();
+        let id = create(&root, "Destination scale");
+        let destinations = (0..300)
+            .map(|index| SavedDestination {
+                id: Uuid::new_v4(),
+                name: "Shared name".to_owned(),
+                address: ServerAddress::parse(&format!("server-{index}.example.net")).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let ids = destinations
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>();
+        let selected = TargetKey::Server(ids[150]);
+        let saved = Preferences {
+            revision: Some(Uuid::new_v4()),
+            selected: Some(selected.clone()),
+            destinations,
+            ..Preferences::default()
+        };
+        write_preferences(&root, id, &saved);
 
-        let error = change_instance_targets(
+        let loaded = instance_targets(&root, id).unwrap();
+        assert_eq!(loaded.destinations.len(), 300);
+        assert_eq!(loaded.selected, Some(selected.clone()));
+        assert_eq!(
+            loaded
+                .destinations
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert!(loaded
+            .destinations
+            .iter()
+            .all(|entry| entry.name == "Shared name"));
+
+        let added = change_instance_targets(
             &root,
             id,
-            full_revision,
-            add("Server 65", "server-64.example.net"),
-        )
-        .unwrap_err();
-        assert_eq!(error, "This instance already has 64 saved destinations.");
-        assert_eq!(fs::read(&path).unwrap(), before);
-        let reloaded = instance_targets(&root, id).unwrap();
-        assert_eq!(reloaded.revision, full_revision);
-        assert_eq!(reloaded.destinations.len(), MAX_DESTINATIONS);
-
-        // Removing exactly one entry returns exactly one slot.
-        let removed = change_instance_targets(
-            &root,
-            id,
-            full_revision,
-            TargetAction::RemoveDestination(reloaded.destinations[0].id),
+            loaded.revision,
+            add("Shared name", "server-300.example.net"),
         )
         .unwrap();
-        assert_eq!(removed.destinations.len(), MAX_DESTINATIONS - 1);
-        let replaced = change_instance_targets(
-            &root,
-            id,
-            removed.revision,
-            add("Replacement", "replacement.example.net"),
-        )
-        .unwrap();
-        assert_eq!(replaced.destinations.len(), MAX_DESTINATIONS);
+        assert_eq!(added.destinations.len(), 301);
+        assert_eq!(&added.destinations[..300], &loaded.destinations[..]);
+        assert_eq!(added.selected, Some(selected));
+        assert_ne!(added.revision, loaded.revision);
     }
 
     #[test]
-    fn saved_destination_preferences_reject_out_of_bounds_files() {
+    fn saved_destination_preferences_support_lists_past_the_former_size_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let id = create(&root, "Destination size");
+        let destinations = (0..3000)
+            .map(|index| SavedDestination {
+                id: Uuid::new_v4(),
+                name: "Bulk destination".to_owned(),
+                address: ServerAddress::parse(&format!("bulk-{index}.example.net")).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let selected = TargetKey::Server(destinations[2500].id);
+        let saved = Preferences {
+            revision: Some(Uuid::new_v4()),
+            selected: Some(selected.clone()),
+            destinations,
+            ..Preferences::default()
+        };
+        write_preferences(&root, id, &saved);
+
+        let path = preference_path(&root, id);
+        let former_limit = 256 * 1024;
+        assert!(fs::read(&path).unwrap().len() > former_limit);
+        let loaded = instance_targets(&root, id).unwrap();
+        assert_eq!(loaded.destinations.len(), 3000);
+        assert_eq!(loaded.selected, Some(selected.clone()));
+        assert_eq!(
+            loaded.destinations[0].address,
+            ServerAddress::parse("bulk-0.example.net").unwrap()
+        );
+        assert_eq!(
+            loaded.destinations[2999].address,
+            ServerAddress::parse("bulk-2999.example.net").unwrap()
+        );
+
+        let added = change_instance_targets(
+            &root,
+            id,
+            loaded.revision,
+            add("Bulk destination", "bulk-3000.example.net"),
+        )
+        .unwrap();
+        assert_eq!(added.destinations.len(), 3001);
+        assert_eq!(&added.destinations[..3000], &loaded.destinations[..]);
+        assert_eq!(added.selected, Some(selected));
+        assert!(fs::read(&path).unwrap().len() > former_limit);
+    }
+
+    #[test]
+    fn saved_destination_preferences_reject_invalid_files() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let id = create(&root, "Preference bounds");
@@ -658,16 +718,14 @@ mod bounds_tests {
                 .collect::<Vec<_>>()
         };
 
-        let at_limit = Preferences {
+        // A former product-cap boundary is now an ordinary accepted list.
+        let accepted = Preferences {
             revision: Some(Uuid::new_v4()),
-            destinations: destinations(MAX_DESTINATIONS),
+            destinations: destinations(65),
             ..Preferences::default()
         };
-        write_preferences(&root, id, &at_limit);
-        assert_eq!(
-            instance_targets(&root, id).unwrap().destinations.len(),
-            MAX_DESTINATIONS
-        );
+        write_preferences(&root, id, &accepted);
+        assert_eq!(instance_targets(&root, id).unwrap().destinations.len(), 65);
 
         // Every negative fixture carries a valid random revision and valid
         // unrelated fields, so only the named guard can reject it.
@@ -675,15 +733,6 @@ mod bounds_tests {
             revision: Some(Uuid::new_v4()),
             ..Preferences::default()
         };
-
-        assert_preferences_refused(
-            &root,
-            id,
-            &Preferences {
-                destinations: destinations(MAX_DESTINATIONS + 1),
-                ..valid()
-            },
-        );
 
         let mut duplicate = Preferences {
             destinations: destinations(2),
@@ -794,8 +843,27 @@ mod bounds_tests {
         let mut over_limit = at_limit;
         over_limit.push(b' ');
         fs::write(&path, &over_limit).unwrap();
-        assert_eq!(instance_targets(&root, id).unwrap_err(), UNREADABLE);
+        assert_eq!(
+            instance_targets(&root, id).unwrap_err(),
+            preference_too_large()
+        );
         assert_eq!(fs::read(&path).unwrap(), over_limit);
+    }
+
+    #[test]
+    fn preference_write_capacity_error_is_descriptive() {
+        let too_large = Preferences {
+            revision: Some(Uuid::new_v4()),
+            destinations: (0..50_000)
+                .map(|index| saved_destination(&format!("Server {index}")))
+                .collect(),
+            ..Preferences::default()
+        };
+        assert!(serde_json::to_vec(&too_large).unwrap().len() as u64 > MAX_PREFERENCE_BYTES);
+        assert_eq!(
+            encode_preferences(&too_large).unwrap_err(),
+            "Saved launch targets are larger than the 4 MiB instance metadata limit. Remove destinations or labels before retrying."
+        );
     }
 
     #[test]

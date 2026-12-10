@@ -12,7 +12,7 @@ const INVALID: &str =
     "Enter a DNS name, IPv4 address, or bracketed IPv6 address. A port must be from 1 to 65535.";
 
 /// A normalized Minecraft Java destination. Parsing performs no DNS lookup.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ServerAddress(String);
 

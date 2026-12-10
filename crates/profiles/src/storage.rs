@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 const INDEX: &str = "profiles.json";
 const NEXT: &str = "profiles.next";
 const LOCK: &str = "profiles.lock";

@@ -37,7 +37,7 @@ The scan is bounded at 4,096 entries. When it cannot inspect every entry, the la
 
 **Targets…** opens an owned window. Choose a local save, choose a saved destination, or return to **No specific target**. Choosing updates only a launcher preference: it sends no server request, starts no process, and records no visit.
 
-**Label…** sets a launcher-only name of 1–80 characters. The chooser shows the directory alongside each custom label, so matching names remain distinguishable. Each instance supports up to 64 saved destinations and 64 custom save labels, and its stored preference file is limited to 256 KiB.
+**Label…** sets a launcher-only name of 1–80 characters. The chooser shows the directory alongside each custom label, so matching names remain distinguishable. Each instance supports up to 64 custom save labels, and its stored preference file is limited to 4 MiB. There is no fixed saved-destination count; the chooser scrolls the complete list, and a save that would cross the byte limit is refused with a capacity message.
 
 When Carbon can confirm that a labelled save folder is absent, **Forget label** removes only the launcher label. A partial scan leaves the stored preference and labels intact.
 
