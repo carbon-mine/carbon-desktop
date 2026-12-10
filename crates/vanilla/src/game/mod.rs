@@ -126,6 +126,19 @@ struct Store {
     dir: PathBuf,
     clients: PathBuf,
 }
+
+struct PreparationGuard(File);
+
+impl Drop for PreparationGuard {
+    fn drop(&mut self) {
+        if cfg!(target_os = "linux") {
+            // A child can retain the open description until exec. Unlock at
+            // the end of preparation even while that inherited handle exists.
+            let _ = self.0.unlock();
+        }
+    }
+}
+
 impl Store {
     fn open(root: &Path, clients: PathBuf) -> Result<Self, String> {
         let dir = root.join("game-files-v1");
@@ -143,7 +156,7 @@ impl Store {
         cache::directory(&shard)?;
         Ok(shard.join(&object.sha1))
     }
-    fn lock(&self) -> Result<File, String> {
+    fn lock(&self) -> Result<PreparationGuard, String> {
         let path = self.dir.join("prepare.lock");
         cache::regular(&path)?;
         let lock = OpenOptions::new()
@@ -160,7 +173,7 @@ impl Store {
         })?;
         #[cfg(all(test, target_os = "linux"))]
         lock_diagnostics::record("acquired");
-        Ok(lock)
+        Ok(PreparationGuard(lock))
     }
     fn generation(&self, platform: &str, pin: &str) -> PathBuf {
         self.dir
