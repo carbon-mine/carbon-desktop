@@ -748,18 +748,8 @@ impl Launcher {
         p: Palette,
         cx: &Context<Self>,
     ) -> (Vec<AnyElement>, &'static str, bool) {
-        let worlds = self.library_mode == LibraryMode::Worlds;
-        let empty_label = if worlds && self.worlds_loading {
-            "Reading local worlds…"
-        } else if worlds && query.is_empty() {
-            "No local worlds"
-        } else if worlds {
-            "No matching worlds"
-        } else if query.is_empty() {
-            "No instances"
-        } else {
-            "No matching instances"
-        };
+        let searching = !query.trim().is_empty();
+        let empty_label = library_status_label(self.library_mode, self.worlds_loading, query);
         let Some((items, grouped)) = self.grouped_library(query) else {
             return (Vec::new(), empty_label, true);
         };
@@ -801,12 +791,7 @@ impl Launcher {
             if !section.expanded {
                 continue;
             }
-            if section.members == 0 {
-                let label = if section.is_ungrouped() {
-                    empty_label
-                } else {
-                    "Empty folder"
-                };
+            if let Some((label, role)) = section_empty_row(section, searching, empty_label) {
                 entries.push(
                     self.accessibility
                         .text(
@@ -818,7 +803,7 @@ impl Launcher {
                                 .child(label),
                             format!("folder-empty-{}", folder_key_id(section.key)),
                             label,
-                            Role::Label,
+                            role,
                         )
                         .into_any_element(),
                 );
@@ -831,7 +816,7 @@ impl Launcher {
                 entries.push(self.recovery_row(section, reference, p, cx));
             }
         }
-        if !query.is_empty() && grouped.matches() == 0 {
+        if searching && grouped.matches() == 0 {
             entries.push(
                 self.accessibility
                     .text(
@@ -3963,6 +3948,43 @@ impl Render for Launcher {
     }
 }
 
+/// The Library status line for the active mode. Loading outranks a query in
+/// Worlds because the list is not ready to judge matches yet; a query outranks
+/// the empty state because it explains why nothing is listed.
+fn library_status_label(
+    library_mode: LibraryMode,
+    worlds_loading: bool,
+    query: &str,
+) -> &'static str {
+    let searching = !query.trim().is_empty();
+    match library_mode {
+        LibraryMode::Worlds if worlds_loading => "Reading local worlds…",
+        LibraryMode::Worlds if searching => "No matching worlds",
+        LibraryMode::Worlds => "No local worlds",
+        LibraryMode::Instances if searching => "No matching instances",
+        LibraryMode::Instances => "No instances",
+    }
+}
+
+/// The empty or loading row one section paints, if any. A search owns the
+/// status line: it paints one no-match status at the end instead of repeating
+/// the same message under every empty section. Only the ungrouped row is a
+/// live status; a named folder's emptiness stays a static label.
+fn section_empty_row(
+    section: &Section,
+    searching: bool,
+    empty_label: &'static str,
+) -> Option<(&'static str, Role)> {
+    if searching || !section.expanded || section.members != 0 {
+        return None;
+    }
+    Some(if section.is_ungrouped() {
+        (empty_label, Role::Status)
+    } else {
+        ("Empty folder", Role::Label)
+    })
+}
+
 fn folder_key_id(key: FolderKey) -> String {
     key.folder_id()
         .map_or_else(|| "ungrouped".to_owned(), |id| id.to_string())
@@ -4674,6 +4696,92 @@ mod tests {
         assert_ne!(
             folder_key_id(FolderKey::Ungrouped),
             folder_key_id(FolderKey::Folder(first))
+        );
+    }
+
+    #[test]
+    fn library_status_label_covers_empty_loading_and_search_states() {
+        // Loading outranks a query: matches cannot be judged before the scan ends.
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, true, ""),
+            "Reading local worlds…"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, true, "forge"),
+            "Reading local worlds…"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, false, ""),
+            "No local worlds"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, false, "survival"),
+            "No matching worlds"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, ""),
+            "No instances"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, "forge"),
+            "No matching instances"
+        );
+        // A whitespace-only query is browsing, matching the grouping rule.
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, "  "),
+            "No instances"
+        );
+    }
+
+    fn section(key: FolderKey, expanded: bool, members: usize) -> Section {
+        Section {
+            key,
+            label: "Section".to_owned(),
+            collapsed: !expanded,
+            expanded,
+            items: Vec::new(),
+            references: Vec::new(),
+            members,
+        }
+    }
+
+    #[test]
+    fn a_search_owns_the_empty_status_and_only_ungrouped_is_live() {
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        let folder = section(FolderKey::Folder(Uuid::new_v4()), true, 0);
+        assert_eq!(
+            section_empty_row(&ungrouped, false, "No instances"),
+            Some(("No instances", Role::Status))
+        );
+        assert_eq!(
+            section_empty_row(&folder, false, "No instances"),
+            Some(("Empty folder", Role::Label))
+        );
+        // One trailing search status replaces every per-section empty row.
+        assert_eq!(
+            section_empty_row(&ungrouped, true, "No matching instances"),
+            None
+        );
+        assert_eq!(
+            section_empty_row(&folder, true, "No matching instances"),
+            None
+        );
+        // A collapsed or populated section paints no empty row either way.
+        assert_eq!(
+            section_empty_row(
+                &section(FolderKey::Ungrouped, false, 0),
+                false,
+                "No instances"
+            ),
+            None
+        );
+        assert_eq!(
+            section_empty_row(
+                &section(FolderKey::Ungrouped, true, 2),
+                false,
+                "No instances"
+            ),
+            None
         );
     }
 
