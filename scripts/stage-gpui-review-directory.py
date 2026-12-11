@@ -1706,6 +1706,242 @@ class TestValidate(ReviewCase):
         self.assertEqual(caught.exception.code, "BINARY_NOT_EXECUTABLE")
 
 
+class TestPayloadContractMatrix(ReviewCase):
+    """Six-target payload contract matrix for the review directory.
+
+    Every table row is driven by ``TARGETS`` so a newly reviewed target joins
+    each group instead of silently missing coverage. Synthetic native headers
+    only; no real executable, installer, archive or packaging tool is used.
+    """
+
+    _MACHINES = {
+        ("PE", "x86_64"): 0x8664,
+        ("PE", "aarch64"): 0xAA64,
+        ("ELF", "x86_64"): 0x3E,
+        ("ELF", "aarch64"): 0xB7,
+        ("Mach-O", "x86_64"): 0x01000007,
+        ("Mach-O", "aarch64"): 0x0100000C,
+    }
+
+    def native(self, target: str) -> bytes:
+        spec = TARGETS[target]
+        machine = self._MACHINES[(spec["format"], spec["arch"])]
+        if spec["format"] == "PE":
+            return _pe(machine)
+        if spec["format"] == "ELF":
+            return _elf(machine)
+        return _macho(machine)
+
+    def test_matrix_covers_every_reviewed_target(self):
+        self.assertEqual(
+            {(spec["format"], spec["arch"]) for spec in TARGETS.values()},
+            set(self._MACHINES),
+        )
+
+    def test_positive_round_trip_per_target(self):
+        rows = 0
+        for target in TARGETS:
+            with self.subTest(target=target):
+                data = self.native(target)
+                digest = hashlib.sha256(data).hexdigest()
+                notice = self.source("LICENSE", NOTICE_BYTES)
+                report, output = self.stage(
+                    target,
+                    data,
+                    output=self.tmp / f"positive-{target}",
+                    notices=(notice,),
+                )
+                manifest = json.loads(
+                    (output / MANIFEST_NAME).read_text(encoding="utf-8")
+                )
+                self.assertEqual(manifest["target"], target)
+                self.assertEqual(manifest["source_revision"], REVISION)
+                self.assertEqual(
+                    manifest["binary"]["name"], TARGETS[target]["entry"]
+                )
+                self.assertEqual(
+                    manifest["binary"]["format"], TARGETS[target]["format"]
+                )
+                self.assertEqual(
+                    manifest["binary"]["arch"], TARGETS[target]["arch"]
+                )
+                self.assertEqual(manifest["binary"]["bytes"], len(data))
+                self.assertEqual(manifest["binary"]["sha256"], digest)
+                self.assertEqual(manifest["notices"], [{
+                    "name": "LICENSE",
+                    "bytes": len(NOTICE_BYTES),
+                    "sha256": hashlib.sha256(NOTICE_BYTES).hexdigest(),
+                }])
+                self.assertFalse(manifest["scenery"]["staged"])
+                self.assertEqual(manifest["scenery"]["entries"], 0)
+                identity = validate_review_directory(
+                    output,
+                    expect_target=target,
+                    expect_revision=REVISION,
+                    expect_sha256=digest,
+                )
+                self.assertEqual(identity, {
+                    "target": target,
+                    "revision": REVISION,
+                    "format": TARGETS[target]["format"],
+                    "arch": TARGETS[target]["arch"],
+                    "sha256": digest,
+                    "bytes": len(data),
+                    "entries": 3,
+                    "notices": 1,
+                })
+                self.assertEqual(report, identity)
+                if os.name == "posix":
+                    entry = output / TARGETS[target]["entry"]
+                    self.assertEqual(os.stat(entry).st_mode & 0o777, 0o755)
+                    self.assertEqual(
+                        os.stat(output / "LICENSE").st_mode & 0o777, 0o644
+                    )
+                    self.assertEqual(
+                        os.stat(output / MANIFEST_NAME).st_mode & 0o777, 0o644
+                    )
+                rows += 1
+        self.assertEqual(rows, len(TARGETS))
+
+    def test_cross_target_staging_refusal(self):
+        rows = 0
+        arch_refusals = 0
+        format_refusals = 0
+        for target in TARGETS:
+            for other in TARGETS:
+                if other == target:
+                    continue
+                with self.subTest(target=target, other=other):
+                    output = self.tmp / f"cross-{target}-{other}"
+                    with self.assertRaises(ReviewError) as caught:
+                        self.stage(target, self.native(other), output=output)
+                    error = caught.exception
+                    self.assertFalse(os.path.lexists(output))
+                    if TARGETS[other]["format"] == TARGETS[target]["format"]:
+                        self.assertEqual(error.code, "NATIVE_ARCH_MISMATCH")
+                        self.assertTrue(
+                            error.detail.startswith(
+                                f"{target} requires {TARGETS[target]['arch']}"
+                            ),
+                            error.detail,
+                        )
+                        arch_refusals += 1
+                    else:
+                        self.assertEqual(error.code, "NATIVE_FORMAT_MISMATCH")
+                        self.assertTrue(
+                            error.detail.startswith(
+                                f"{target} requires {TARGETS[target]['format']}"
+                            ),
+                            error.detail,
+                        )
+                        format_refusals += 1
+                    rows += 1
+        self.assertEqual(rows, len(TARGETS) * (len(TARGETS) - 1))
+        self.assertEqual(arch_refusals, len(TARGETS))
+        self.assertEqual(format_refusals, len(TARGETS) * (len(TARGETS) - 2))
+
+    def test_relabelled_container_refusal(self):
+        rows = 0
+        for target in TARGETS:
+            for other in TARGETS:
+                if other == target:
+                    continue
+                with self.subTest(target=target, other=other):
+                    output = self.tmp / f"relabel-{target}-{other}"
+                    self.stage(target, self.native(target), output=output)
+                    path = output / MANIFEST_NAME
+                    manifest = json.loads(path.read_text(encoding="utf-8"))
+                    manifest["target"] = other
+                    manifest["binary"].update({
+                        "name": TARGETS[other]["entry"],
+                        "format": TARGETS[other]["format"],
+                        "arch": TARGETS[other]["arch"],
+                    })
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    with self.assertRaises(ReviewError) as caught:
+                        validate_review_directory(output, expect_target=target)
+                    self.assertEqual(caught.exception.code, "TARGET_MISMATCH")
+                    self.assertEqual(
+                        caught.exception.detail,
+                        f"expected {target}, recorded {other}",
+                    )
+                    rows += 1
+        self.assertEqual(rows, len(TARGETS) * (len(TARGETS) - 1))
+
+    def test_scenery_smuggling_refusal(self):
+        rows = 0
+        for target in TARGETS:
+            with self.subTest(target=target):
+                _, output = self.stage(
+                    target,
+                    self.native(target),
+                    output=self.tmp / f"scenery-dir-{target}",
+                )
+                (output / "scenery").mkdir()
+                (output / "scenery" / "home.mp4").write_bytes(b"movie")
+                with self.assertRaises(ReviewError) as caught:
+                    validate_review_directory(output)
+                self.assertEqual(caught.exception.code, "UNEXPECTED_ENTRY")
+                self.assertEqual(
+                    caught.exception.detail, "entry is not a regular file: scenery"
+                )
+
+                _, output = self.stage(
+                    target,
+                    self.native(target),
+                    output=self.tmp / f"scenery-file-{target}",
+                )
+                (output / "scenery").write_bytes(b"not a directory")
+                with self.assertRaises(ReviewError) as caught:
+                    validate_review_directory(output)
+                self.assertEqual(caught.exception.code, "UNEXPECTED_ENTRY")
+                self.assertEqual(
+                    caught.exception.detail, "unexpected entry: scenery"
+                )
+                rows += 1
+        self.assertEqual(rows, len(TARGETS))
+
+    @staticmethod
+    def _manifest_strings(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                yield key
+                yield from TestPayloadContractMatrix._manifest_strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from TestPayloadContractMatrix._manifest_strings(item)
+        elif isinstance(value, str):
+            yield value
+
+    def test_manifest_privacy_per_target(self):
+        rows = 0
+        markers = ("timestamp", "created_at", "hostname", "username", "path")
+        for target in TARGETS:
+            with self.subTest(target=target):
+                notice = self.source("LICENSE", NOTICE_BYTES)
+                _, output = self.stage(
+                    target,
+                    self.native(target),
+                    output=self.tmp / f"privacy-{target}",
+                    notices=(notice,),
+                )
+                text = (output / MANIFEST_NAME).read_text(encoding="utf-8")
+                manifest = json.loads(text)
+                self.assertEqual(set(manifest), MANIFEST_KEYS)
+                self.assertEqual(set(manifest["binary"]), BINARY_KEYS)
+                self.assertEqual(set(manifest["scenery"]), SCENERY_KEYS)
+                for entry in manifest["notices"]:
+                    self.assertEqual(set(entry), NOTICE_KEYS)
+                for value in self._manifest_strings(manifest):
+                    self.assertNotIn("/", value)
+                    self.assertNotIn("\\", value)
+                    self.assertNotIn(str(self.tmp), value)
+                    for marker in markers:
+                        self.assertNotIn(marker, value.lower())
+                rows += 1
+        self.assertEqual(rows, len(TARGETS))
+
+
 class TestCli(ReviewCase):
     def run_cli(self, argv: list[str]) -> int:
         with (
