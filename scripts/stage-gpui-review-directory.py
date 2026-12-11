@@ -1851,6 +1851,8 @@ class TestPayloadContractMatrix(ReviewCase):
                     self.stage(target, self.native(target), output=output)
                     path = output / MANIFEST_NAME
                     manifest = json.loads(path.read_text(encoding="utf-8"))
+                    # Keep the relabelled manifest self-consistent so parsing
+                    # succeeds; the requested target is compared later.
                     manifest["target"] = other
                     manifest["binary"].update({
                         "name": TARGETS[other]["entry"],
@@ -1865,6 +1867,29 @@ class TestPayloadContractMatrix(ReviewCase):
                         caught.exception.detail,
                         f"expected {target}, recorded {other}",
                     )
+                    # Without --expect-target the manifest still claims
+                    # ``other`` while the payload is ``target``'s native
+                    # binary, so validation must reach the payload check.
+                    if TARGETS[other]["entry"] != TARGETS[target]["entry"]:
+                        (output / TARGETS[target]["entry"]).rename(
+                            output / TARGETS[other]["entry"]
+                        )
+                    with self.assertRaises(ReviewError) as caught:
+                        validate_review_directory(output)
+                    if TARGETS[other]["format"] != TARGETS[target]["format"]:
+                        expected_code = "NATIVE_FORMAT_MISMATCH"
+                        expected_detail = (
+                            f"{other} requires {TARGETS[other]['format']}, "
+                            f"found {TARGETS[target]['format']}"
+                        )
+                    else:
+                        expected_code = "NATIVE_ARCH_MISMATCH"
+                        expected_detail = (
+                            f"{other} requires {TARGETS[other]['arch']}, "
+                            f"found {TARGETS[target]['arch']}"
+                        )
+                    self.assertEqual(caught.exception.code, expected_code)
+                    self.assertEqual(caught.exception.detail, expected_detail)
                     rows += 1
         self.assertEqual(rows, len(TARGETS) * (len(TARGETS) - 1))
 
