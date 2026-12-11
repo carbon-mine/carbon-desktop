@@ -795,6 +795,7 @@ impl Launcher {
             if let Some((label, role)) = section_empty_row(
                 section,
                 searching,
+                self.library_mode,
                 self.worlds_loading,
                 library_empty,
                 empty_label,
@@ -4000,14 +4001,17 @@ fn library_rail_status(
 
 /// The empty or loading row one section paints, if any. A search or a
 /// loading scan owns the trailing status line: it paints once at the end
-/// instead of repeating under every empty section. Only a truly empty
+/// instead of repeating under every empty section. Only a Worlds scan is a
+/// loading state for this rail; it must not silence the Instances empty row,
+/// which has no trailing loading status of its own. Only a truly empty
 /// library announces the global empty state from the ungrouped row; a named
 /// folder's emptiness stays a static label, and an ungrouped section whose
 /// items are all filed elsewhere paints nothing.
 fn section_empty_row(
     section: &Section,
     searching: bool,
-    loading: bool,
+    library_mode: LibraryMode,
+    worlds_loading: bool,
     library_empty: bool,
     empty_label: &'static str,
 ) -> Option<(&'static str, Role)> {
@@ -4017,6 +4021,7 @@ fn section_empty_row(
     if !section.is_ungrouped() {
         return Some(("Empty folder", Role::Label));
     }
+    let loading = library_mode == LibraryMode::Worlds && worlds_loading;
     if loading || !library_empty {
         return None;
     }
@@ -4788,25 +4793,60 @@ mod tests {
         let ungrouped = section(FolderKey::Ungrouped, true, 0);
         let folder = section(FolderKey::Folder(Uuid::new_v4()), true, 0);
         assert_eq!(
-            section_empty_row(&ungrouped, false, false, true, "No instances"),
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
             Some(("No instances", Role::Status))
         );
         assert_eq!(
-            section_empty_row(&folder, false, false, true, "No instances"),
+            section_empty_row(
+                &folder,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
             Some(("Empty folder", Role::Label))
         );
         // One trailing search status replaces every per-section empty row.
         assert_eq!(
-            section_empty_row(&ungrouped, true, false, true, "No matching instances"),
+            section_empty_row(
+                &ungrouped,
+                true,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No matching instances"
+            ),
             None
         );
         assert_eq!(
-            section_empty_row(&folder, true, false, true, "No matching instances"),
+            section_empty_row(
+                &folder,
+                true,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No matching instances"
+            ),
             None
         );
         // A loading scan owns the trailing status too.
         assert_eq!(
-            section_empty_row(&ungrouped, false, true, true, "Reading local worlds…"),
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Worlds,
+                true,
+                true,
+                "Reading local worlds…"
+            ),
             None
         );
         // A collapsed or populated section paints no empty row either way.
@@ -4814,6 +4854,7 @@ mod tests {
             section_empty_row(
                 &section(FolderKey::Ungrouped, false, 0),
                 false,
+                LibraryMode::Instances,
                 false,
                 true,
                 "No instances"
@@ -4824,6 +4865,7 @@ mod tests {
             section_empty_row(
                 &section(FolderKey::Ungrouped, true, 2),
                 false,
+                LibraryMode::Instances,
                 false,
                 true,
                 "No instances"
@@ -4837,12 +4879,26 @@ mod tests {
         let ungrouped = section(FolderKey::Ungrouped, true, 0);
         // A folder still lists the items, so the global empty state is false.
         assert_eq!(
-            section_empty_row(&ungrouped, false, false, false, "No instances"),
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                false,
+                "No instances"
+            ),
             None
         );
         // Only a truly empty library announces the empty state.
         assert_eq!(
-            section_empty_row(&ungrouped, false, false, true, "No instances"),
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
             Some(("No instances", Role::Status))
         );
     }
@@ -4894,6 +4950,40 @@ mod tests {
         // Browsing paints no trailing status; the ungrouped row owns the empty state.
         assert_eq!(
             library_rail_status(LibraryMode::Worlds, false, false, true, "No local worlds"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_worlds_scan_keeps_the_instances_empty_status() {
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        // A Worlds scan has no loading status while the rail shows Instances.
+        assert_eq!(
+            library_rail_status(LibraryMode::Instances, true, false, true, "No instances"),
+            None
+        );
+        // So it must not silence the Instances ungrouped empty row either.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                true,
+                true,
+                "No instances"
+            ),
+            Some(("No instances", Role::Status))
+        );
+        // The same scan still owns the row while the rail shows Worlds.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Worlds,
+                true,
+                true,
+                "Reading local worlds…"
+            ),
             None
         );
     }
