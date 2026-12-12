@@ -27,6 +27,11 @@ public static class GpuiTestWindows {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    public static bool ShrinkToMinimum(IntPtr window) {
+        // Let the native child enforce its configured minimum at the current DPI.
+        return SetWindowPos(window, IntPtr.Zero, 0, 0, 1, 1, 0x0002 | 0x0004 | 0x0010);
+    }
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, uint msg, IntPtr w, IntPtr l);
     public static void PressInWindow(IntPtr window, int key) {
@@ -126,6 +131,36 @@ function Window-ForPrefix($Process, [string]$Prefix) {
 
 function Invoke-Control($Element) {
     $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+# A popup disables its owner's routed controls and removes their actions while it
+# is open. Closing it restores them on a later event-loop turn through a deferred
+# UIA update, so the popup HWND disappearing does not mean the owner control is
+# invokable again. Wait for the exact capability the next call uses instead of
+# retrying the invocation itself. A stale element is only treated as "not ready
+# yet"; every other failure still surfaces with the observed control and patterns.
+function Wait-Invokable($Window, [string]$Name, [int]$TimeoutMilliseconds = 5000) {
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $observed = "no '$Name' control was found"
+    do {
+        $element = $null
+        try {
+            $element = Named-Control $Window $Name
+            if ($element) {
+                $enabled = $element.Current.IsEnabled
+                $patterns = @($element.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
+                $observed = "ControlType=$($element.Current.ControlType.ProgrammaticName) name='$($element.Current.Name)' enabled=$enabled patterns=[$($patterns -join ', ')]"
+                $pattern = $null
+                if ($enabled -and $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                    return $element
+                }
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            $observed = "the '$Name' element went stale (ElementNotAvailableException)"
+        }
+        Start-Sleep -Milliseconds 120
+    } while ($elapsed.ElapsedMilliseconds -lt $TimeoutMilliseconds)
+    throw "The '$Name' control did not become enabled with InvokePattern within $TimeoutMilliseconds ms; last observed: $observed."
 }
 
 function Open-Popup([scriptblock]$Find, [string]$ErrorText) {
@@ -369,6 +404,21 @@ try {
     Wait-Value { Named-Control $main 'Review instance 099' } 'UIA selection did not update the instance detail.' > $null
     $selected = $filtered.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
     if (!$selected) { throw 'The selected profile state was not exposed.' }
+    foreach ($detail in @('Installation details', 'Minecraft: 24w14a', 'Game files: Awaiting installation')) {
+        Wait-Value { Named-Control $main $detail } "Missing installation detail '$detail'." > $null
+    }
+    Select-Control (Wait-Value { Named-Control $main 'Settings' } 'Missing instance Settings tab.')
+    foreach ($detail in @(
+        'Instance settings',
+        'Minecraft version: 24w14a',
+        'Maximum memory: 2048 MiB',
+        ('Starting window: 1280 {0} 720' -f [char]0x00D7),
+        'Files'
+    )) {
+        Wait-Value { Named-Control $main $detail } "Missing instance setting '$detail'." > $null
+    }
+    Select-Control (Wait-Value { Named-Control $main 'Overview' } 'Missing Overview tab.')
+    'PASS Selected instance exposes installation details and the configured version, memory and window size.'
     $new = Wait-Value {
         $action = Named-Control $main 'New instance'
         if (!$action) { $action = Named-Control $main '+  New instance' }
@@ -391,6 +441,7 @@ try {
     $name = Wait-Value { Named-Control $modal 'Instance name' } 'Missing name edit in the dialog.'
     $modalCount = Save-Tree $modal (Join-Path $evidence 'windows-dialog-tree.txt')
     if ($main.Current.NativeWindowHandle -eq $modal.Current.NativeWindowHandle) { throw 'Expected a separate dialog HWND.' }
+    if (!(Named-Control $modal 'Minecraft version')) { throw 'Missing Minecraft version heading in Create.' }
     foreach ($field in @('Maximum memory (MiB)', 'Window width', 'Window height')) {
         $element = Named-Control $modal $field
         if (!$element -or !(Read-Value $element)) { throw "Missing editable dialog field $field." }
@@ -399,13 +450,45 @@ try {
     $version.SetFocus()
     Wait-Value { $version.Current.HasKeyboardFocus } 'UIA focus did not reach the editor version choice.' > $null
     $save = Named-Control $modal 'Create instance'
+    $originalSize = $modal.Current.BoundingRectangle
+    if (![GpuiTestWindows]::ShrinkToMinimum([IntPtr]::new($modal.Current.NativeWindowHandle))) {
+        throw 'Could not resize the Create window.'
+    }
+    Wait-Value {
+        $size = $modal.Current.BoundingRectangle
+        $size.Width -lt $originalSize.Width -and $size.Height -lt $originalSize.Height
+    } 'The Create window did not reach a compact size.' > $null
+    $heightField = Named-Control $modal 'Window height'
+    $validHeight = Read-Value $heightField
+    $heightField.SetFocus()
+    Wait-Value { $heightField.Current.HasKeyboardFocus -and $heightField.Current.BoundingRectangle.Height -gt 0 } 'Window height did not scroll into view.' > $null
+    $fieldHeight = $heightField.Current.BoundingRectangle.Height
+    Set-Value $heightField 'invalid'
+    Wait-Value { (Read-Value $heightField) -eq 'invalid' } 'The invalid height did not reach the form.' > $null
+    [GpuiTestWindows]::PressInWindow([IntPtr]::new($modal.Current.NativeWindowHandle), 0x0D)
+    Wait-Value {
+        $errorNode = Named-Control $modal 'Could not save this instance. Window height needs a whole number.'
+        if (!$errorNode) { return $false }
+        $field = $heightField.Current.BoundingRectangle
+        $alert = $errorNode.Current.BoundingRectangle
+        $heightField.Current.HasKeyboardFocus -and $field.Height -ge $fieldHeight -and
+            $alert.Height -ge $save.Current.BoundingRectangle.Height -and
+            $field.Bottom -le $alert.Top -and $alert.Bottom -le $save.Current.BoundingRectangle.Top
+    } 'Keyboard validation hid the focused height field or its error.' > $null
+    Set-Value $heightField $validHeight
+    Wait-Value { (Read-Value $heightField) -eq $validHeight } 'Could not correct the rejected height.' > $null
     Invoke-Control $save
     Wait-Value {
         $nodes = $modal.FindAll($scope::Descendants, $everything)
         for ($i = 0; $i -lt $nodes.Count; $i++) {
-            if ($nodes.Item($i).Current.Name -like 'Could not save this instance*') { $true; break }
+            $node = $nodes.Item($i).Current
+            if ($node.Name -ne 'Could not save this instance. Use a profile name of 1 to 80 characters.') { continue }
+            $alert = $node.BoundingRectangle
+            $client = $modal.Current.BoundingRectangle
+            if (!$alert.IsEmpty -and $alert.Height -ge $save.Current.BoundingRectangle.Height -and $client.Contains($alert) -and
+                $alert.Bottom -le $save.Current.BoundingRectangle.Top) { $true; break }
         }
-    } 'A rejected Create did not expose validation.' > $null
+    } 'A rejected Create did not show the validation message above its compact footer.' > $null
     $name.SetFocus()
     Wait-Value { $name.Current.HasKeyboardFocus } 'UIA focus did not reach the instance name.' > $null
     Set-Value $name 'AccessKit verification fixture'
@@ -487,6 +570,29 @@ try {
     if ($folderClosed.Attempts -ne 2) { throw "The folder Escape witness expected two presses, got $($folderClosed.Attempts)." }
     Test-PopupReleased $process $main $folderDialog 'Folders' 'escape,escape' > $null
     'PASS Windows folder dialog two-stage Escape: the first press returned to the list and focused the New folder opener; the second closed it and restored the main opener.'
+
+    $appSettings = Wait-Invokable $main 'App settings'
+    Invoke-Control $appSettings
+    $settings = Wait-Value { Window-For $process 'App settings' } 'Missing separate App settings window.'
+    foreach ($copy in @(
+        'Library mode',
+        'Choose how the library starts. This changes presentation only; profiles, worlds, settings, IDs and saves stay exactly as they are.',
+        'Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified.',
+        'List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance.'
+    )) {
+        Wait-Value { Named-Control $settings $copy } "App settings is missing readable text: $copy" > $null
+    }
+    Save-Tree $settings (Join-Path $evidence 'windows-settings-tree.txt') > $null
+    $instances = (Find-Control $settings 'Instances' 'RadioButton').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    $worlds = (Find-Control $settings 'Worlds' 'RadioButton').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    if (!$instances.Current.IsSelected -or $worlds.Current.IsSelected) { throw 'App settings did not expose the seeded Instances selection.' }
+    $worlds.Select()
+    Wait-Value { $worlds.Current.IsSelected -and !$instances.Current.IsSelected } 'App settings did not expose the new Worlds selection.' > $null
+    $instances.Select()
+    Wait-Value { $instances.Current.IsSelected -and !$worlds.Current.IsSelected } 'App settings did not restore the Instances selection.' > $null
+    Invoke-Control (Named-Control $settings 'Close')
+    Wait-Value { $null -eq (Window-For $process 'App settings') } 'App settings did not close.' > $null
+    'PASS Windows App settings exposes its heading, both mode descriptions, scope and changing radio selection.'
 
     if ($AssertOwnerModality) {
         $mainHwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
@@ -720,6 +826,28 @@ try {
     Set-Value $search 'no-matching-instances-probe'
     Wait-Value { (Read-Value $search) -eq 'no-matching-instances-probe' } 'UIA value update did not reach the library search.' > $null
     Wait-Value { Find-Control $main 'No matching instances' 'StatusBar' } 'The merged library no-match status is missing from UIA.' > $null
+    # CDESK-134: assert the tree exposes a single no-match Status, so #333's
+    # trailing status cannot be duplicated. The duplicate-row guard itself (a
+    # search silences every per-section empty row) is covered by
+    # a_search_owns_the_empty_status_and_only_ungrouped_is_live in view.rs.
+    $countNoMatchStatuses = {
+        @($main.FindAll($scope::Descendants, $everything) | Where-Object {
+            $_.Current.ControlType.ProgrammaticName -eq 'ControlType.StatusBar' -and $_.Current.Name -eq 'No matching instances'
+        }).Count
+    }
+    # Require two equal reads so a duplicate painted a frame later is not
+    # missed and a transient duplicate does not fail the run. UIA reads only;
+    # no keyboard or pointer input is involved.
+    $noMatchCount = Wait-Value {
+        $first = & $countNoMatchStatuses
+        Start-Sleep -Milliseconds 150
+        $second = & $countNoMatchStatuses
+        if ($first -eq $second) { $first }
+    } 'The library no-match Status count did not settle.'
+    if ($noMatchCount -ne 1) {
+        throw "Expected one library no-match Status node, found $noMatchCount."
+    }
+    'PASS Windows UIA exposed exactly one library no-match Status node.'
     Set-Value $search ''
     Wait-Value { $null -eq (Find-Control $main 'No matching instances' 'StatusBar') } 'Clearing the query did not remove the library no-match status.' > $null
     'PASS Windows UIA exposed the merged library no-match status as a Status node and cleared it with the query.'

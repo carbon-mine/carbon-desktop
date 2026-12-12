@@ -976,6 +976,7 @@ impl Popup {
                 },
             )
             .with_focus(focus)
+            .within_scroller(&dialog.scroll)
     }
 
     pub(super) fn home_close_control(

@@ -199,7 +199,7 @@ struct RawHit {
     author: String,
 }
 
-fn valid_text(value: &str, max_bytes: usize, allow_empty: bool) -> bool {
+pub(super) fn valid_text(value: &str, max_bytes: usize, allow_empty: bool) -> bool {
     (allow_empty || !value.is_empty())
         && value.len() <= max_bytes
         && value.trim() == value

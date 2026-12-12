@@ -748,21 +748,12 @@ impl Launcher {
         p: Palette,
         cx: &Context<Self>,
     ) -> (Vec<AnyElement>, &'static str, bool) {
-        let worlds = self.library_mode == LibraryMode::Worlds;
-        let empty_label = if worlds && self.worlds_loading {
-            "Reading local worlds…"
-        } else if worlds && query.is_empty() {
-            "No local worlds"
-        } else if worlds {
-            "No matching worlds"
-        } else if query.is_empty() {
-            "No instances"
-        } else {
-            "No matching instances"
-        };
+        let searching = !query.trim().is_empty();
+        let empty_label = library_status_label(self.library_mode, self.worlds_loading, query);
         let Some((items, grouped)) = self.grouped_library(query) else {
             return (Vec::new(), empty_label, true);
         };
+        let library_empty = grouped.matches() == 0;
         let heads: Vec<FocusHandle> = grouped
             .sections
             .iter()
@@ -801,12 +792,14 @@ impl Launcher {
             if !section.expanded {
                 continue;
             }
-            if section.members == 0 {
-                let label = if section.is_ungrouped() {
-                    empty_label
-                } else {
-                    "Empty folder"
-                };
+            if let Some((label, role)) = section_empty_row(
+                section,
+                searching,
+                self.library_mode,
+                self.worlds_loading,
+                library_empty,
+                empty_label,
+            ) {
                 entries.push(
                     self.accessibility
                         .text(
@@ -818,7 +811,7 @@ impl Launcher {
                                 .child(label),
                             format!("folder-empty-{}", folder_key_id(section.key)),
                             label,
-                            Role::Label,
+                            role,
                         )
                         .into_any_element(),
                 );
@@ -831,13 +824,19 @@ impl Launcher {
                 entries.push(self.recovery_row(section, reference, p, cx));
             }
         }
-        if !query.is_empty() && grouped.matches() == 0 {
+        if let Some((id, label)) = library_rail_status(
+            self.library_mode,
+            self.worlds_loading,
+            searching,
+            library_empty,
+            empty_label,
+        ) {
             entries.push(
                 self.accessibility
                     .text(
-                        div().px_2().py_2().text_color(p.muted).child(empty_label),
-                        "library-no-matches",
-                        empty_label,
+                        div().px_2().py_2().text_color(p.muted).child(label),
+                        id,
+                        label,
                         Role::Status,
                     )
                     .into_any_element(),
@@ -1880,16 +1879,25 @@ impl Launcher {
                 .when_some(profile.imported_pack.as_ref(), |panel, pack| {
                     panel.child(
                         col()
-                            .child(detail_row("Pack", pack.name.clone(), p))
-                            .child(detail_row(
-                                "Loader",
-                                pack.loader
-                                    .as_ref()
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| "Vanilla".into()),
+                            .child(self.readable_detail_row(
+                                "overview-pack",
+                                "Pack",
+                                pack.name.clone(),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(
+                                self.readable_detail_row(
+                                    "overview-loader",
+                                    "Loader",
+                                    pack.loader
+                                        .as_ref()
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| "Vanilla".into()),
+                                    p,
+                                ),
+                            )
+                            .child(self.readable_detail_row(
+                                "overview-pending",
                                 "Files pending",
                                 pack.pending_files.to_string(),
                                 p,
@@ -1900,13 +1908,19 @@ impl Launcher {
                     panel.child(
                         col()
                             .child(
-                                div()
-                                    .pb_2()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child("Installation details"),
+                                self.accessibility.text(
+                                    div()
+                                        .pb_2()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child("Installation details"),
+                                    "installation-details-heading",
+                                    "Installation details",
+                                    Role::Heading,
+                                ),
                             )
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "overview-minecraft",
                                 "Minecraft",
                                 if inspected {
                                     format!("{} · Metadata verified", profile.version.id())
@@ -1915,22 +1929,30 @@ impl Launcher {
                                 },
                                 p,
                             ))
-                            .child(detail_row("Managed JDK", jdk, p))
-                            .child(detail_row(
-                                "Game files",
-                                receipt
-                                    .map(|receipt| format!("{} verified", receipt.unique_files))
-                                    .unwrap_or_else(|| {
-                                        if settled {
-                                            "Private game folder ready".to_owned()
-                                        } else if cache_only {
-                                            "Cached · Instance folder pending".to_owned()
-                                        } else {
-                                            "Awaiting installation".to_owned()
-                                        }
-                                    }),
+                            .child(self.readable_detail_row(
+                                "overview-managed-jdk",
+                                "Managed JDK",
+                                jdk,
                                 p,
-                            )),
+                            ))
+                            .child(
+                                self.readable_detail_row(
+                                    "overview-game-files",
+                                    "Game files",
+                                    receipt
+                                        .map(|receipt| format!("{} verified", receipt.unique_files))
+                                        .unwrap_or_else(|| {
+                                            if settled {
+                                                "Private game folder ready".to_owned()
+                                            } else if cache_only {
+                                                "Cached · Instance folder pending".to_owned()
+                                            } else {
+                                                "Awaiting installation".to_owned()
+                                            }
+                                        }),
+                                    p,
+                                ),
+                            ),
                     )
                 })
                 .when(!pack_blocked, |panel| {
@@ -2005,27 +2027,33 @@ impl Launcher {
                     );
                 }
                 col()
-                    .child(
+                    .child(self.accessibility.text(
                         div()
                             .px_5()
                             .py_4()
                             .text_lg()
                             .font_semibold()
                             .child("Instance settings"),
-                    )
+                        "instance-settings-heading",
+                        "Instance settings",
+                        Role::Heading,
+                    ))
                     .child(
                         col().px_5()
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-version",
                                 "Minecraft version",
                                 profile.version.id().into(),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-memory",
                                 "Maximum memory",
                                 format!("{} MiB", profile.memory_mib),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-dimensions",
                                 "Starting window",
                                 format!("{} × {}", profile.window_width, profile.window_height),
                                 p,
@@ -2039,16 +2067,25 @@ impl Launcher {
                         "instance-settings-more",
                         cx,
                     )))
-                    .child(div().px_5().py_3().font_semibold().child("Files"))
+                    .child(self.accessibility.text(
+                        div().px_5().py_3().font_semibold().child("Files"),
+                        "instance-files-heading",
+                        "Files",
+                        Role::Heading,
+                    ))
                     .when(profile.imported_pack.is_some(), |settings| {
-                        settings.child(
+                        const NOTE: &str = "The pack defines the Minecraft version. Import it again to create an independent copy.";
+                        settings.child(self.accessibility.text(
                             div()
                                 .px_5()
                                 .py_3()
                                 .text_sm()
                                 .text_color(p.muted)
-                                .child("The pack defines the Minecraft version. Import it again to create an independent copy."),
-                        )
+                                .child(NOTE),
+                            "instance-settings-pack-note",
+                            NOTE,
+                            Role::Label,
+                        ))
                     })
                     .child(command_row(p).child(self.ranked_actions(
                         p,
@@ -2998,6 +3035,18 @@ impl Launcher {
         section.into_any_element()
     }
 
+    fn readable_detail_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: String,
+        palette: Palette,
+    ) -> super::accessibility::Semantic {
+        let text = format!("{label}: {value}");
+        self.accessibility
+            .text(detail_row(label, value, palette), id, text, Role::Label)
+    }
+
     fn setup_diagnostics(
         &self,
         p: Palette,
@@ -3190,48 +3239,60 @@ impl Launcher {
             carbon_vanilla::Origin::Cache => "Local cache",
         };
         panel = panel
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-source",
                 "Version source",
                 format!("{} · {provenance}", metadata.release_type),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-sha1",
                 "Metadata SHA‑1",
                 metadata.metadata_sha1.clone(),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-client-size",
                 "Client size",
                 size_label(metadata.client_bytes),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-asset-index-size",
                 "Asset index size",
                 size_label(metadata.asset_index_bytes),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-library-count",
                 "Library entries",
                 metadata.library_count.to_string(),
                 p,
             ))
             .when_some(receipt, |panel, receipt| {
-                panel.child(detail_row(
+                panel.child(self.readable_detail_row(
+                    "setup-reused",
                     "Files reused",
                     size_label(receipt.reused_bytes),
                     p,
                 ))
             })
-            .child(detail_row("Detected Java", java, p))
-            .child(detail_row("Client JAR", client.to_owned(), p))
+            .child(self.readable_detail_row("setup-detected-java", "Detected Java", java, p))
+            .child(self.readable_detail_row("setup-client-jar", "Client JAR", client.to_owned(), p))
             .when_some(managed, |panel, (_, state, release, bytes)| {
                 panel
-                    .child(detail_row(
+                    .child(self.readable_detail_row(
+                        "setup-managed-jdk",
                         "Managed JDK",
                         format!("Java {} · {state} · {release}", metadata.java_major),
                         p,
                     ))
-                    .child(detail_row("JDK download", size_label(bytes), p))
+                    .child(self.readable_detail_row(
+                        "setup-jdk-download",
+                        "JDK download",
+                        size_label(bytes),
+                        p,
+                    ))
             });
         if let Some(summary) = storage {
             panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
@@ -3972,6 +4033,72 @@ impl Render for Launcher {
     }
 }
 
+/// The Library status line for the active mode. Loading outranks a query in
+/// Worlds because the list is not ready to judge matches yet; a query outranks
+/// the empty state because it explains why nothing is listed.
+fn library_status_label(
+    library_mode: LibraryMode,
+    worlds_loading: bool,
+    query: &str,
+) -> &'static str {
+    let searching = !query.trim().is_empty();
+    match library_mode {
+        LibraryMode::Worlds if worlds_loading => "Reading local worlds…",
+        LibraryMode::Worlds if searching => "No matching worlds",
+        LibraryMode::Worlds => "No local worlds",
+        LibraryMode::Instances if searching => "No matching instances",
+        LibraryMode::Instances => "No instances",
+    }
+}
+
+/// The single trailing rail status, if one belongs at the end. Loading
+/// outranks a query, and a query outranks the empty state, which the
+/// ungrouped row announces instead so it stays attached to that section.
+fn library_rail_status(
+    library_mode: LibraryMode,
+    worlds_loading: bool,
+    searching: bool,
+    library_empty: bool,
+    empty_label: &'static str,
+) -> Option<(&'static str, &'static str)> {
+    if library_mode == LibraryMode::Worlds && worlds_loading {
+        return Some(("library-loading", empty_label));
+    }
+    if searching && library_empty {
+        return Some(("library-no-matches", empty_label));
+    }
+    None
+}
+
+/// The empty or loading row one section paints, if any. A search or a
+/// loading scan owns the trailing status line: it paints once at the end
+/// instead of repeating under every empty section. Only a Worlds scan is a
+/// loading state for this rail; it must not silence the Instances empty row,
+/// which has no trailing loading status of its own. Only a truly empty
+/// library announces the global empty state from the ungrouped row; a named
+/// folder's emptiness stays a static label, and an ungrouped section whose
+/// items are all filed elsewhere paints nothing.
+fn section_empty_row(
+    section: &Section,
+    searching: bool,
+    library_mode: LibraryMode,
+    worlds_loading: bool,
+    library_empty: bool,
+    empty_label: &'static str,
+) -> Option<(&'static str, Role)> {
+    if searching || !section.expanded || section.members != 0 {
+        return None;
+    }
+    if !section.is_ungrouped() {
+        return Some(("Empty folder", Role::Label));
+    }
+    let loading = library_mode == LibraryMode::Worlds && worlds_loading;
+    if loading || !library_empty {
+        return None;
+    }
+    Some((empty_label, Role::Status))
+}
+
 fn folder_key_id(key: FolderKey) -> String {
     key.folder_id()
         .map_or_else(|| "ungrouped".to_owned(), |id| id.to_string())
@@ -4683,6 +4810,273 @@ mod tests {
         assert_ne!(
             folder_key_id(FolderKey::Ungrouped),
             folder_key_id(FolderKey::Folder(first))
+        );
+    }
+
+    #[test]
+    fn library_status_label_covers_empty_loading_and_search_states() {
+        // Loading outranks a query: matches cannot be judged before the scan ends.
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, true, ""),
+            "Reading local worlds…"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, true, "forge"),
+            "Reading local worlds…"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, false, ""),
+            "No local worlds"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, false, "survival"),
+            "No matching worlds"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, ""),
+            "No instances"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, "forge"),
+            "No matching instances"
+        );
+        // A whitespace-only query is browsing, matching the grouping rule.
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, "  "),
+            "No instances"
+        );
+    }
+
+    fn section(key: FolderKey, expanded: bool, members: usize) -> Section {
+        Section {
+            key,
+            label: "Section".to_owned(),
+            collapsed: !expanded,
+            expanded,
+            items: Vec::new(),
+            references: Vec::new(),
+            members,
+        }
+    }
+
+    #[test]
+    fn a_search_owns_the_empty_status_and_only_ungrouped_is_live() {
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        let folder = section(FolderKey::Folder(Uuid::new_v4()), true, 0);
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            Some(("No instances", Role::Status))
+        );
+        assert_eq!(
+            section_empty_row(
+                &folder,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            Some(("Empty folder", Role::Label))
+        );
+        // One trailing search status replaces every per-section empty row.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                true,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No matching instances"
+            ),
+            None
+        );
+        assert_eq!(
+            section_empty_row(
+                &folder,
+                true,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No matching instances"
+            ),
+            None
+        );
+        // A loading scan owns the trailing status too.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Worlds,
+                true,
+                true,
+                "Reading local worlds…"
+            ),
+            None
+        );
+        // A collapsed or populated section paints no empty row either way.
+        assert_eq!(
+            section_empty_row(
+                &section(FolderKey::Ungrouped, false, 0),
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            None
+        );
+        assert_eq!(
+            section_empty_row(
+                &section(FolderKey::Ungrouped, true, 2),
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_ungrouped_row_is_silent_when_every_item_is_filed_elsewhere() {
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        // A folder still lists the items, so the global empty state is false.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                false,
+                "No instances"
+            ),
+            None
+        );
+        // Only a truly empty library announces the empty state.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            Some(("No instances", Role::Status))
+        );
+    }
+
+    #[test]
+    fn a_search_keeps_one_no_match_status_when_every_item_is_filed() {
+        // The duplicate-row regression #333 fixed needs an empty ungrouped
+        // section while a search is active: the per-section empty row and the
+        // trailing rail status would both announce "No matching instances".
+        // The UIA fixture lists 100 unfiled instances, so it cannot reach that
+        // state; pin it here with the synthetic section instead.
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        let label = "No matching instances";
+        let row = section_empty_row(&ungrouped, true, LibraryMode::Instances, false, true, label);
+        let rail = library_rail_status(LibraryMode::Instances, false, true, true, label);
+        assert_eq!(row, None);
+        assert_eq!(rail, Some(("library-no-matches", label)));
+        let statuses = row
+            .into_iter()
+            .filter(|(_, role)| *role == Role::Status)
+            .count()
+            + usize::from(rail.is_some());
+        assert_eq!(statuses, 1);
+    }
+
+    #[test]
+    fn loading_owns_the_trailing_status_over_stale_search_matches() {
+        // Loading outranks a query even when the previous snapshot still matches.
+        assert_eq!(
+            library_rail_status(
+                LibraryMode::Worlds,
+                true,
+                true,
+                false,
+                "Reading local worlds…"
+            ),
+            Some(("library-loading", "Reading local worlds…"))
+        );
+        assert_eq!(
+            library_rail_status(
+                LibraryMode::Worlds,
+                true,
+                true,
+                true,
+                "Reading local worlds…"
+            ),
+            Some(("library-loading", "Reading local worlds…"))
+        );
+        // The search no-match status paints only when nothing matches.
+        assert_eq!(
+            library_rail_status(
+                LibraryMode::Instances,
+                false,
+                true,
+                true,
+                "No matching instances"
+            ),
+            Some(("library-no-matches", "No matching instances"))
+        );
+        assert_eq!(
+            library_rail_status(
+                LibraryMode::Instances,
+                false,
+                true,
+                false,
+                "No matching instances"
+            ),
+            None
+        );
+        // Browsing paints no trailing status; the ungrouped row owns the empty state.
+        assert_eq!(
+            library_rail_status(LibraryMode::Worlds, false, false, true, "No local worlds"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_worlds_scan_keeps_the_instances_empty_status() {
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        // A Worlds scan has no loading status while the rail shows Instances.
+        assert_eq!(
+            library_rail_status(LibraryMode::Instances, true, false, true, "No instances"),
+            None
+        );
+        // So it must not silence the Instances ungrouped empty row either.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                true,
+                true,
+                "No instances"
+            ),
+            Some(("No instances", Role::Status))
+        );
+        // The same scan still owns the row while the rail shows Worlds.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Worlds,
+                true,
+                true,
+                "Reading local worlds…"
+            ),
+            None
         );
     }
 

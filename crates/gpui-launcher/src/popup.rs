@@ -74,6 +74,7 @@ pub(crate) enum Kind {
 }
 
 struct Form {
+    scroll: gpui::ScrollHandle,
     mode: Mode,
     original: Option<Profile>,
     name: Entity<InputState>,
@@ -416,6 +417,7 @@ impl Popup {
                 name.update(cx, |input, cx| input.focus(window, cx));
                 (
                     Some(Form {
+                        scroll: gpui::ScrollHandle::new(),
                         mode,
                         original,
                         name,
@@ -777,6 +779,7 @@ impl Popup {
             }
             Err(error) => {
                 self.error = Some(error);
+                self.accessibility.reveal_focused_control();
                 cx.notify();
             }
         }
@@ -870,19 +873,24 @@ impl Render for Popup {
                 }
             }));
         let row = |label: &'static str, input: &Entity<InputState>| {
+            let field = self.accessibility.input(
+                Input::new(input).small().bordered(true),
+                label,
+                Role::TextInput,
+                input,
+                false,
+                cx,
+            );
+            let field = match &self.form {
+                Some(form) => field.within_scroller(&form.scroll),
+                None => field,
+            };
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().child(label))
-                .child(self.accessibility.input(
-                    Input::new(input).small().bordered(true),
-                    label,
-                    Role::TextInput,
-                    input,
-                    false,
-                    cx,
-                ))
+                .child(field)
         };
         let mut content = div()
             .flex()
@@ -900,7 +908,9 @@ impl Render for Popup {
             .p_5()
             .gap_3();
         if let Some(form) = &self.form {
-            content = content.child(row("Instance name", &form.name));
+            content = content
+                .track_scroll(&form.scroll)
+                .child(row("Instance name", &form.name));
             if form.mode == Mode::Clone {
                 let scope = "The copy starts with these instance preferences. Saved worlds and other game files stay in the original instance.";
                 content = content.child(self.accessibility.text(
@@ -914,21 +924,34 @@ impl Render for Popup {
                     .as_ref()
                     .is_some_and(|profile| profile.server_address.is_some())
                 {
-                    content = content.child("The copy starts without a server address.");
+                    let copy = "The copy starts without a server address.";
+                    content = content.child(self.accessibility.text(
+                        copy,
+                        "clone-server",
+                        copy,
+                        Role::Label,
+                    ));
                 }
             } else {
                 content = content
-                    .child("Minecraft version")
+                    .child(self.accessibility.text(
+                        "Minecraft version",
+                        "version-heading",
+                        "Minecraft version",
+                        Role::Heading,
+                    ))
                     .when(
                         form.original
                             .as_ref()
                             .is_some_and(|profile| profile.imported_pack.is_some()),
                         |content| {
-                            content.child(
-                                div()
-                                    .text_color(p.muted)
-                                    .child(format!("{} · Fixed by the pack", form.version.id())),
-                            )
+                            let version = format!("{} · Fixed by the pack", form.version.id());
+                            content.child(self.accessibility.text(
+                                div().text_color(p.muted).child(version.clone()),
+                                "pack-fixed-version",
+                                version,
+                                Role::Label,
+                            ))
                         },
                     )
                     .when(
@@ -965,6 +988,7 @@ impl Render for Popup {
                                             cx.notify();
                                         },
                                     )
+                                    .within_scroller(&form.scroll)
                                 }),
                             ))
                         },
@@ -992,6 +1016,7 @@ impl Render for Popup {
                     Role::Label,
                 ));
         } else if let Some((_, review)) = &self.pack {
+            let consequence = "Import copies these overrides into a separate local instance.";
             content =
                 content
                     .child(self.accessibility.text(
@@ -1010,11 +1035,12 @@ impl Render for Popup {
                             )
                         },
                     ))
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .child("Import copies these overrides into a separate local instance."),
-                    );
+                    .child(self.accessibility.text(
+                        div().text_color(p.muted).child(consequence),
+                        "pack-import-consequence",
+                        consequence,
+                        Role::Label,
+                    ));
         }
         if let Some(targets) = &self.targets {
             content = content.child(self.target_content(targets, cx));
@@ -1040,24 +1066,33 @@ impl Render for Popup {
             content = content.child(self.scene_choices(scene, cx));
         }
         if let Some(mode) = self.settings {
+            let scope = "Choose how the library starts. This changes presentation only; profiles, worlds, settings, IDs and saves stay exactly as they are.";
             content = content
-                .child(div().font_semibold().child("Library mode"))
-                .child(div().text_sm().text_color(p.muted).child(
-                    "Choose how the library starts. This changes presentation only; profiles, worlds, settings, IDs and saves stay exactly as they are.",
+                .child(self.accessibility.text(
+                    div().font_semibold().child("Library mode"),
+                    "library-mode-heading",
+                    "Library mode",
+                    Role::Heading,
+                ))
+                .child(self.accessibility.text(
+                    div().text_sm().text_color(p.muted).child(scope),
+                    "library-mode-scope",
+                    scope,
+                    Role::Label,
                 ));
             for candidate in LibraryMode::ALL {
                 let selected = candidate == mode;
-                let name = match candidate {
-                    LibraryMode::Worlds => "Worlds",
-                    LibraryMode::Instances => "Instances",
-                };
-                let description = match candidate {
-                    LibraryMode::Worlds => {
-                        "Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified."
-                    }
-                    LibraryMode::Instances => {
-                        "List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance."
-                    }
+                let (id, name, description) = match candidate {
+                    LibraryMode::Worlds => (
+                        "library-mode-worlds",
+                        "Worlds",
+                        "Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified.",
+                    ),
+                    LibraryMode::Instances => (
+                        "library-mode-instances",
+                        "Instances",
+                        "List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance.",
+                    ),
                 };
                 let treatment = if selected {
                     Partition::Selected
@@ -1065,16 +1100,7 @@ impl Render for Popup {
                     Partition::Neutral
                 };
                 let button = label(
-                    compact_action(
-                        match candidate {
-                            LibraryMode::Worlds => "library-mode-worlds",
-                            LibraryMode::Instances => "library-mode-instances",
-                        },
-                        p,
-                        treatment,
-                        false,
-                        cx,
-                    ),
+                    compact_action(id, p, treatment, false, cx),
                     name,
                     p,
                     treatment,
@@ -1082,10 +1108,7 @@ impl Render for Popup {
                 );
                 content = content.child(self.control(
                     button,
-                    match candidate {
-                        LibraryMode::Worlds => "library-mode-worlds",
-                        LibraryMode::Instances => "library-mode-instances",
-                    },
+                    id,
                     name,
                     Role::RadioButton,
                     false,
@@ -1093,7 +1116,12 @@ impl Render for Popup {
                     cx,
                     move |this, _, cx| this.save_settings_mode(candidate, cx),
                 ));
-                content = content.child(div().text_sm().text_color(p.muted).child(description));
+                content = content.child(self.accessibility.text(
+                    div().text_sm().text_color(p.muted).child(description),
+                    format!("{id}-description"),
+                    description,
+                    Role::Label,
+                ));
             }
         }
         if let Some(dialog) = &self.folders {
@@ -1135,8 +1163,32 @@ impl Render for Popup {
                 target.focus(window);
             }
         }
-        // Forms keep validation inside their scroller until #312 lands; every other
-        // dialog pins it above the footer so it stays visible at the minimum height.
+        // Keep form validation visible above the footer while the player
+        // corrects a scrolled field. The non-focusable band carries the live
+        // alert role; other dialogs use the focusable pinned band below.
+        let form_validation = if self.form.is_some() {
+            validation.take().map(|reason| {
+                let band = div()
+                    .id("form-validation")
+                    .flex_none()
+                    .max_h(gpui::relative(0.35))
+                    .overflow_y_scroll()
+                    .px_5()
+                    .child(
+                        div()
+                            .bg(self.palette.layer)
+                            .p_2()
+                            .text_color(self.palette.warning)
+                            .child(reason.clone()),
+                    );
+                self.accessibility
+                    .text(band, "validation", reason, Role::Alert)
+            })
+        } else {
+            None
+        };
+        // Non-form dialogs pin validation above the footer so it stays visible
+        // at the minimum height.
         let validation_band = if self.form.is_none() {
             validation.take().map(|reason| {
                 let band = div()
@@ -1346,7 +1398,10 @@ impl Render for Popup {
             bar
         };
         self.accessibility.frame(
-            body.child(content).children(validation_band).child(bar),
+            body.child(content)
+                .children(validation_band)
+                .children(form_validation)
+                .child(bar),
             false,
         )
     }

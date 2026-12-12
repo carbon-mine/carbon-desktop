@@ -4,8 +4,8 @@
 
 A release-promotion record lives at ``docs/release-evidence/<version>.md`` and
 follows ``docs/release-evidence/_template.md``. This checker validates field
-presence and shape only: it does not resolve links, verify approvals, compare a
-digest with an artifact, or validate a signature.
+presence and shape. The optional package-entry dry run also compares local
+package bytes. Neither mode resolves links, verifies approvals or checks signatures.
 
 Usage::
 
@@ -16,6 +16,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import sys
 import tempfile
@@ -188,14 +189,42 @@ def _keyed_rows(rows, key, errors, label, transform=_normalize):
     return keyed
 
 
-def check_record(path, text=None):
+def _distribution_packages(sections, errors):
+    """Index reviewed final packages separately from the executable rows."""
+    section = sections.get("distribution packages")
+    if section is None:
+        return {}
+    tables = _tables(section)
+    if len(tables) != 1 or tables[0][0] != ["target", "artifact", "sha-256", "provenance"] or not tables[0][1]:
+        errors.append("Distribution packages: expected one populated Target / Artifact / SHA-256 / Provenance table")
+        return {}
+    packages = {}
+    for row in tables[0][1]:
+        target, name, digest = row.get("target", ""), row.get("artifact", ""), row.get("sha-256", "")
+        label = f"Distribution packages: {target}/{name}"
+        if target not in TARGETS:
+            errors.append(f"{label}: unsupported target")
+        if _is_placeholder(name) or name in (".", "..") or any(c in name for c in "/\\:"):
+            errors.append(f"{label}: expected a package filename")
+        if name in TARGETS.values():
+            errors.append(f"{label}: expected a final package, got a build executable")
+        if not SHA256_RE.fullmatch(digest):
+            errors.append(f"{label}: invalid SHA-256")
+        _require(row.get("provenance", ""), f"{label} provenance", errors, evidence=True)
+        if (target, name) in packages:
+            errors.append(f"{label}: duplicate package identity")
+        packages[target, name] = digest
+    return packages
+
+
+def check_record(path, text=None, *, package_entry=None):
     """Return a list of problems; an empty list means the record is complete."""
     path = Path(path)
     errors = []
     if text is None:
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError as error:
+        except (OSError, UnicodeError) as error:
             return [f"cannot read record: {error}"]
 
     name = path.name
@@ -292,6 +321,11 @@ def check_record(path, text=None):
     for target in artifacts:
         if target not in {_normalize(item) for item in TARGETS}:
             errors.append(f"Build artifacts: unexpected target {target}")
+
+    packages = _distribution_packages(sections, errors)
+    executable_hashes = {row.get("sha-256") for row in artifact_rows}
+    if any(digest in executable_hashes for digest in packages.values()):
+        errors.append("Distribution packages: final package SHA-256 reuses a build executable digest")
 
     asset_section = sections.get("asset and license review", "")
     asset_tables = _tables(asset_section)
@@ -415,7 +449,33 @@ def check_record(path, text=None):
         errors.append("Approval: Decision must be withheld while Release hold is held")
     if hold == "cleared" and decision not in {"approved", ""}:
         errors.append("Approval: Decision must be approved before Release hold is cleared")
+    if package_entry and not errors:
+        errors.extend(_check_package_entry(version, packages, *package_entry))
     return errors
+
+
+def _check_package_entry(release_version, packages, package, version, target, digest):
+    """Compare transcribed entry fields and local bytes with the record's package row."""
+    package = Path(package)
+    if version != release_version:
+        return [f"package entry version {version!r} differs from release {release_version!r}"]
+    reviewed = packages.get((target, package.name))
+    if reviewed is None:
+        return [f"no reviewed distribution package for {target}/{package.name}"]
+    if digest != reviewed:
+        return ["package entry SHA-256 differs from the reviewed final package digest"]
+    try:
+        if not package.is_file():
+            return ["expected a local regular package file"]
+        actual = hashlib.sha256()
+        with package.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                actual.update(block)
+    except OSError as error:
+        return [f"cannot read local package: {error}"]
+    if actual.hexdigest() != reviewed:
+        return ["local package bytes differ from the reviewed final package digest"]
+    return []
 
 
 def check_directory(directory):
@@ -581,6 +641,40 @@ class ReleaseEvidenceTests(unittest.TestCase):
         path = self.write("9.9.9.md", text)
         self.assertTrue(any("needs 'reason:'" in error for error in check_record(path)))
 
+    def test_package_entry_matches_reviewed_package_bytes_on_a_held_record(self):
+        package = self.write("example-installer.zip", "synthetic container")
+        digest = hashlib.sha256(package.read_bytes()).hexdigest()
+        target = "x86_64-pc-windows-msvc"
+        section = (
+            "\n## Distribution packages\n\n| Target | Artifact | SHA-256 | Provenance |\n"
+            "| --- | --- | --- | --- |\n"
+        )
+        row = f"| {target} | {package.name} | {digest} | synthetic packaging build |\n"
+        record = self.write("9.9.9.md", _sample_record() + section + row)
+        entry = (package, "9.9.9", target, digest)
+        self.assertEqual([], check_record(record, package_entry=entry))
+        for mismatch, message in [
+            ((package, "9.9.8", target, digest), "version"),
+            ((package, "9.9.9", "aarch64-pc-windows-msvc", digest), "no reviewed"),
+            ((package.with_name("renamed.zip"), "9.9.9", target, digest), "no reviewed"),
+            ((package, "9.9.9", target, "a" * 64), "entry SHA-256"),
+        ]:
+            with self.subTest(entry=mismatch):
+                self.assertIn(message, " ".join(check_record(record, package_entry=mismatch)))
+        package.write_bytes(b"other build")
+        self.assertIn("local package bytes", " ".join(check_record(record, package_entry=entry)))
+        package.unlink()
+        self.assertIn("local regular package", " ".join(check_record(record, package_entry=entry)))
+        for extra, message in [
+            ("", "no reviewed"),
+            (section + row + row, "duplicate package identity"),
+            (section + row.replace(digest, "a" * 64), "executable digest"),
+            (section + row.replace(package.name, "../other.zip"), "package filename"),
+            (section + row.replace("synthetic packaging build", "<reference>"), "provenance"),
+        ]:
+            with self.subTest(record=message):
+                self.assertIn(message, " ".join(check_record(record, _sample_record() + extra, package_entry=entry)))
+
     def test_directory_scan_skips_template_and_readme(self):
         directory = Path(self.folder.name) / "records"
         directory.mkdir()
@@ -597,8 +691,20 @@ def main(argv=None):
     parser.add_argument("record", nargs="?", help="record file to check")
     parser.add_argument("--directory", help="check every <version>.md record in a directory")
     parser.add_argument("--self-test", action="store_true", help="run the focused unittest suite")
+    parser.add_argument("--package-entry", nargs=4, metavar=("FILE", "VERSION", "TARGET", "SHA256"),
+                        help="dry-run a proposed entry against local package bytes and a release record")
     args = parser.parse_args(argv)
 
+    if args.package_entry:
+        if not args.record or args.directory or args.self_test:
+            parser.error("--package-entry requires one release record and no other mode")
+        errors = check_record(args.record, package_entry=args.package_entry)
+        for error in errors:
+            print(error, file=sys.stderr)
+        if errors:
+            return 1
+        print("MATCH: local package and proposed entry agree with the record (offline dry run only)")
+        return 0
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReleaseEvidenceTests)
         result = unittest.TextTestRunner(verbosity=2).run(suite)

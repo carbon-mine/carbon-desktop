@@ -1,4 +1,5 @@
 use super::{cache, GameFileProgress, Object, Plan, Store};
+use carbon_compat::failure::{decide, Failure, RetryPolicy};
 use reqwest::{blocking::Client, redirect::Policy};
 use sha1::{Digest, Sha1};
 use std::{
@@ -24,8 +25,10 @@ pub(super) fn client() -> Result<Client, String> {
 }
 pub(super) fn fetch(client: &Client, object: &Object) -> Result<Box<dyn Read + Send>, String> {
     // Only exact approved object URLs constructed/checked by Plan enter this function.
-    for attempt in 0..2 {
-        match client.get(&object.url).send() {
+    let sha1 = &object.sha1;
+    let policy = RetryPolicy::single_retry();
+    for attempt in 1..=policy.max_attempts() {
+        let failure = match client.get(&object.url).send() {
             Ok(response) if response.status().as_u16() == 200 => {
                 if response
                     .content_length()
@@ -38,22 +41,29 @@ pub(super) fn fetch(client: &Client, object: &Object) -> Result<Box<dyn Read + S
                 }
                 return Ok(Box::new(response));
             }
-            Ok(response) if attempt == 0 && response.status().is_server_error() => continue,
-            Ok(response) => {
-                return Err(format!(
-                    "Official game download returned HTTP {} for {}. Check access and retry.",
-                    response.status().as_u16(),
-                    object.sha1
-                ))
-            }
-            Err(_) if attempt == 0 => continue,
-            Err(_) => {
-                return Err(format!(
-                "Could not reach the official game source for {}. Check the connection and retry.",
-                object.sha1
-            ))
-            }
+            Ok(response) => match response.status().as_u16() {
+                404 => Failure::NotFound,
+                410 => Failure::Withdrawn,
+                status @ 500..=599 => Failure::ServerError { status },
+                status => return Err(format!(
+                    "Official game download returned HTTP {status} for {sha1}. Check access and retry."
+                )),
+            },
+            Err(error) if error.is_timeout() => Failure::Timeout,
+            Err(_) => Failure::Transport,
+        };
+        if decide(failure, attempt, policy).is_retry() {
+            continue;
         }
+        return Err(match failure {
+            Failure::NotFound => format!("Mojang could not find game file {sha1} (HTTP 404)."),
+            Failure::Withdrawn => format!("Mojang has withdrawn game file {sha1} (HTTP 410)."),
+            Failure::ServerError { status } => format!(
+                "Official game download returned HTTP {status} for {sha1}. Retry preparation later."
+            ),
+            Failure::Timeout => format!("The request for game file {sha1} timed out. Retry preparation later."),
+            _ => format!("Could not reach the official game source for {sha1}. Check the connection and retry."),
+        });
     }
     Err("Could not fetch the game object.".into())
 }
@@ -263,8 +273,8 @@ pub(super) fn objects(
     Ok((p.fetched, p.reused))
 }
 
-// These tests are fully offline and synthetic. They never construct an HTTP client,
-// never fetch an object, and never touch the real user cache.
+// Tests use synthetic files and a test-only loopback origin. They never contact
+// the official source or open the real user cache.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +328,64 @@ mod tests {
         }
         found.sort();
         found
+    }
+
+    #[test]
+    fn provider_absence_preserves_local_files_and_server_errors_retry_once() {
+        use carbon_test_origin::{Origin, Reply};
+
+        let bytes = b"synthetic verified game object";
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .build()
+            .unwrap();
+        for (status, expected) in [(404, "could not find"), (410, "withdrawn"), (503, "503")] {
+            let origin =
+                Origin::start([Reply::new(status).body(b"private provider text".to_vec())])
+                    .unwrap();
+            let mut pinned = object(bytes);
+            pinned.url = origin.url("/game-object");
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("object");
+            fs::write(&path, bytes).unwrap();
+            let acquire = || {
+                one(
+                    &path,
+                    &pinned,
+                    false,
+                    &|object| fetch(&client, object),
+                    |_| Ok(()),
+                )
+            };
+
+            assert!(!acquire().unwrap());
+            assert_eq!(origin.requests(), 0);
+            fs::write(&path, b"previous unverified bytes").unwrap();
+            let error = acquire().unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("private provider text"));
+            assert_eq!(origin.requests(), if status == 503 { 2 } else { 1 });
+            assert_eq!(fs::read(&path).unwrap(), b"previous unverified bytes");
+            assert_eq!(names(temp.path()), vec!["object".to_string()]);
+        }
+
+        let origin =
+            Origin::start([Reply::new(503), Reply::new(200).body(bytes.to_vec())]).unwrap();
+        let mut pinned = object(bytes);
+        pinned.url = origin.url("/game-object");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("object");
+        assert!(one(
+            &path,
+            &pinned,
+            false,
+            &|object| fetch(&client, object),
+            |_| Ok(())
+        )
+        .unwrap());
+        assert_eq!(origin.requests(), 2);
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]
