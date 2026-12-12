@@ -64,7 +64,7 @@ Carbon reads the requirement from the **verified Mojang version document** (`jav
 | --- | --- | --- | --- |
 | `26.3` | release | 25 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 25`). |
 | `24w14a` | snapshot | 21 | Pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 21`). |
-| `1.21.1` | release | 21 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix). |
+| `1.21.1` | release | 21 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 21`, SHA-256 `c777c905…`, asset index `17`). |
 | `1.20.4` | release | 17 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); vanilla synthetic metadata tests use `majorVersion: 17`. |
 | `26.4-pre-1` | prerelease | 25 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); not a selectable profile in this checkout. |
 | `1.20.1` | release | 17* | Selectable in `VanillaVersion`; this desk review did not re-pin its version document, so preparation must read the major from its own verified metadata before claiming coverage. |

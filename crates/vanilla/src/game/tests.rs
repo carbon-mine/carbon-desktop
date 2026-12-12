@@ -2620,8 +2620,8 @@ fn launch_admission_rechecks_selection_and_activation_before_any_runtime_use() {
             .err()
     };
 
-    // The synthetic fixture pins a version outside the reviewed launch corpus (the corpus only
-    // carries 26.3 and 24w14a), so admission stops there instead of consuming a runtime lease.
+    // The synthetic fixture pins a version outside the reviewed launch corpus (the corpus carries
+    // 26.3, 24w14a and 1.21.1), so admission stops there instead of consuming a runtime lease.
     assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
 
     let mut other_version = profile.clone();
