@@ -678,6 +678,16 @@ try {
     Set-Value $search 'no-matching-instances-probe'
     Wait-Value { (Read-Value $search) -eq 'no-matching-instances-probe' } 'UIA value update did not reach the library search.' > $null
     Wait-Value { Find-Control $main 'No matching instances' 'StatusBar' } 'The merged library no-match status is missing from UIA.' > $null
+    # CDESK-134: #333 paints one trailing no-match Status. A per-section empty
+    # row would announce the same text again, so count the Status nodes instead
+    # of accepting the first match.
+    $noMatchStatuses = @($main.FindAll($scope::Descendants, $everything) | Where-Object {
+        $_.Current.ControlType.ProgrammaticName -eq 'ControlType.StatusBar' -and $_.Current.Name -eq 'No matching instances'
+    })
+    if ($noMatchStatuses.Count -ne 1) {
+        throw "Expected one library no-match Status node, found $($noMatchStatuses.Count)."
+    }
+    'PASS Windows UIA exposed exactly one library no-match Status node.'
     Set-Value $search ''
     Wait-Value { $null -eq (Find-Control $main 'No matching instances' 'StatusBar') } 'Clearing the query did not remove the library no-match status.' > $null
     'PASS Windows UIA exposed the merged library no-match status as a Status node and cleared it with the query.'
