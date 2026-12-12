@@ -35,8 +35,8 @@ use carbon_vanilla::{GameFilePlan, GameFileStoreSummary, GameFilesPrepared};
 use data::{Activity, DataRoot, Inspection, size_label};
 use gpui::{
     AnyWindowHandle, App, Application, Context, Entity, FocusHandle, KeyBinding, MouseButton,
-    Point, ScrollHandle, TitlebarOptions, Window, WindowDecorations, WindowOptions, actions,
-    prelude::*, px,
+    Point, ScrollAnchor, ScrollHandle, TitlebarOptions, Window, WindowDecorations, WindowOptions,
+    actions, prelude::*, px,
 };
 use gpui_component::{Root, input::InputState};
 use std::{
@@ -837,6 +837,7 @@ struct Launcher {
     show_detail: bool,
     library_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
+    task_anchor: ScrollAnchor,
     library_scroll_offset: Point<gpui::Pixels>,
     detail_scroll_offset: Point<gpui::Pixels>,
     preference: Preference,
@@ -1005,6 +1006,7 @@ impl Launcher {
         );
         #[cfg(windows)]
         let minimize_watch = shell::watch_minimize(window, cx);
+        let detail_scroll = ScrollHandle::new();
         let mut launcher = Self {
             #[cfg(target_os = "linux")]
             reduced_motion,
@@ -1063,7 +1065,8 @@ impl Launcher {
             diagnostics_open: false,
             show_detail: false,
             library_scroll: ScrollHandle::new(),
-            detail_scroll: ScrollHandle::new(),
+            task_anchor: ScrollAnchor::for_handle(detail_scroll.clone()),
+            detail_scroll,
             library_scroll_offset: Point::default(),
             detail_scroll_offset: Point::default(),
             preference,
@@ -1245,7 +1248,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn apply_library_mode(&mut self, mode: LibraryMode, cx: &mut Context<Self>) {
+    fn set_library_mode(&mut self, mode: LibraryMode, cx: &mut Context<Self>) {
         if self.library_mode != mode {
             self.world_packs = None;
         }
@@ -1258,6 +1261,10 @@ impl Launcher {
         if mode == LibraryMode::Worlds {
             self.ensure_world_selection(cx);
         }
+    }
+
+    fn apply_library_mode(&mut self, mode: LibraryMode, cx: &mut Context<Self>) {
+        self.set_library_mode(mode, cx);
         self.message = match mode {
             LibraryMode::Worlds => {
                 "Library mode: Worlds. Existing instances and saves are unchanged.".to_owned()
@@ -1990,15 +1997,40 @@ impl Launcher {
             Some(ActivityTarget::Personal(id))
                 if self.profiles.iter().any(|profile| profile.id == id) =>
             {
+                // A Worlds detail can show its own backing instance's task. An explicit
+                // jump to any other instance needs the same persisted mode as a Home
+                // instance card. Keep the task's completion message in Activity.
+                if self.library_mode == LibraryMode::Worlds
+                    && self
+                        .selected_world()
+                        .is_none_or(|world| world.id.instance != id)
+                {
+                    self.set_library_mode(LibraryMode::Instances, cx);
+                    self.message
+                        .push_str(" Library switched to Instances mode.");
+                }
                 self.select_personal(id, cx);
                 self.tab = Tab::Overview;
+                // The task may first be painted by this navigation. Scroll after that
+                // layout has supplied its anchor, then show focus at the new position.
+                let focus = self.task_focus.clone();
+                let anchor = self.task_anchor.clone();
+                window.on_next_frame(move |window, cx| {
+                    anchor.scroll_to(window, cx);
+                    window.on_next_frame(move |window, _| {
+                        focus.focus(window);
+                        window.refresh();
+                    });
+                });
             }
-            Some(ActivityTarget::Fixture(id)) => self.choose_fixture(id),
+            Some(ActivityTarget::Fixture(id)) => {
+                self.choose_fixture(id);
+                self.focus_detail(window);
+            }
             _ => return,
         }
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.focus_detail(window);
         cx.notify();
     }
 

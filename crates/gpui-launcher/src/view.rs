@@ -1742,6 +1742,7 @@ impl Launcher {
         let main = {
             let task = row()
                 .id("profile-task")
+                .anchor_scroll(Some(self.task_anchor.clone()))
                 .track_focus(&self.task_focus)
                 .items_start()
                 .min_w_0()
@@ -3578,7 +3579,15 @@ impl Render for Launcher {
             && self
                 .task
                 .as_ref()
-                .is_some_and(|task| task.profile.is_some() && task.profile == self.personal);
+                .and_then(|task| task.profile)
+                .is_some_and(|id| match self.library_mode {
+                    LibraryMode::Instances => have_detail && self.personal == Some(id),
+                    LibraryMode::Worlds => {
+                        self.selected_world()
+                            .is_some_and(|world| world.id.instance == id)
+                            && self.profiles.iter().any(|profile| profile.id == id)
+                    }
+                });
         let activity_name = self
             .activity_target()
             .and_then(|target| self.activity_name(target));
@@ -3588,9 +3597,9 @@ impl Render for Launcher {
             .or(self.fixture_task.as_ref())
             .map(|task| {
                 if inline_activity {
-                    self.selected_profile().map_or_else(
+                    activity_name.map_or_else(
                         || "Instance task running".to_owned(),
-                        |profile| format!("Working on {}", profile.name),
+                        |name| format!("Working on {name}"),
                     )
                 } else if task.activity.cancel.load(Ordering::Acquire) {
                     "Cancellation requested…".to_owned()
