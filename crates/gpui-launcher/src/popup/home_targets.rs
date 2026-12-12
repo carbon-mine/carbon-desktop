@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 //! Native Home quick switcher for instances and their saved destinations.
+use super::targets::destination_matches;
 use super::*;
 use crate::TargetsState;
 use crate::accessibility;
@@ -136,6 +137,10 @@ pub(super) struct HomeTargets {
     import_focus: FocusHandle,
     instance_focus: HashMap<Uuid, FocusHandle>,
     target_focus: HashMap<String, FocusHandle>,
+    /// Session-only filter over saved servers. The query lives in this
+    /// input rather than in the snapshot or storage, so it survives
+    /// owner refreshes and never reaches disk.
+    search: Entity<InputState>,
     message: Option<String>,
     busy: bool,
     committed: bool,
@@ -149,6 +154,13 @@ impl HomeTargets {
         window: &mut Window,
         cx: &mut Context<Popup>,
     ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search saved servers"));
+        cx.subscribe_in(&search, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let mut dialog = Self {
             snapshot,
             scroll: ScrollHandle::new(),
@@ -156,6 +168,7 @@ impl HomeTargets {
             import_focus: cx.focus_handle().tab_stop(true),
             instance_focus: HashMap::new(),
             target_focus: HashMap::new(),
+            search,
             message: None,
             busy: false,
             committed: false,
@@ -688,6 +701,19 @@ impl Popup {
 
                 section =
                     section.child(self.home_subheading("Saved servers", "home-servers-heading", p));
+                // Session-only display filter over the already-loaded list.
+                // The query lives in the search input, never in the snapshot
+                // or storage; clearing it restores the persisted order.
+                let query = dialog.search.read(cx).value();
+                let shown = filtered_saved_servers(list, &query);
+                section = section.child(self.accessibility.input(
+                    Input::new(&dialog.search).small().bordered(true),
+                    "Search saved servers",
+                    Role::SearchInput,
+                    &dialog.search,
+                    false,
+                    cx,
+                ));
                 if list.servers.is_empty() {
                     section =
                         section.child(self.home_muted(
@@ -695,8 +721,17 @@ impl Popup {
                             "home-servers-empty",
                         ));
                 } else {
+                    if shown.is_empty() {
+                        let message = format!("No saved servers match '{}'.", query.trim());
+                        section = section.child(self.accessibility.text(
+                            div().text_sm().text_color(p.muted).child(message.clone()),
+                            "home-servers-no-match",
+                            message,
+                            Role::Status,
+                        ));
+                    }
                     let mut servers = div().flex().flex_col().gap_1();
-                    for (id, name, address) in &list.servers {
+                    for (id, name, address) in shown {
                         let key = TargetKey::Server(*id);
                         let selected = list.selected.as_ref() == Some(&key);
                         servers = servers.child(self.home_target_option(
@@ -1073,6 +1108,23 @@ fn import_enabled(snapshot: &HomeSnapshot, busy: bool) -> bool {
     matches!(snapshot.targets, TargetsSnapshot::Ready(_)) && !busy && !snapshot.picker_open
 }
 
+/// Pure session-only display filter over a Home target list's saved
+/// servers: keep the rows whose name or address matches the trimmed query
+/// case-insensitively, in persisted order. The list, its IDs and its
+/// selection are never mutated; an empty query returns every row, so
+/// clearing the search restores the full persisted list. The match
+/// contract is the already-tested `destination_matches`.
+fn filtered_saved_servers<'a>(
+    list: &'a TargetList,
+    query: &str,
+) -> Vec<&'a (Uuid, String, String)> {
+    let needle = query.trim().to_lowercase();
+    list.servers
+        .iter()
+        .filter(|(_, name, address)| destination_matches(name, address, &needle))
+        .collect()
+}
+
 fn home_mark(p: Palette, icon: Icon) -> gpui::Div {
     div()
         .flex_none()
@@ -1180,5 +1232,68 @@ mod tests {
         assert!(!import_enabled(&bound, false));
         assert!(!import_enabled(&ready, true));
         assert!(!import_enabled(&picking, false));
+    }
+
+    #[test]
+    fn home_saved_server_search_filters_in_persisted_order_without_mutating_selection() {
+        let zulu = Uuid::new_v4();
+        let alpha = Uuid::new_v4();
+        let mango = Uuid::new_v4();
+        let mut targets = snapshot(mango);
+        targets.destinations = vec![
+            SavedDestination {
+                id: zulu,
+                name: "Zulu".into(),
+                address: ServerAddress::parse("zulu.example.net").unwrap(),
+            },
+            SavedDestination {
+                id: alpha,
+                name: "Alpha".into(),
+                address: ServerAddress::parse("alpha.example.net").unwrap(),
+            },
+            SavedDestination {
+                id: mango,
+                name: "Mango".into(),
+                address: ServerAddress::parse("mango.example.net:25565").unwrap(),
+            },
+        ];
+        targets.selected = Some(TargetKey::Server(mango));
+        let list = TargetList::from(&targets);
+
+        let by_address = filtered_saved_servers(&list, "example.net");
+        assert_eq!(
+            by_address
+                .iter()
+                .map(|(_, name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Zulu", "Alpha", "Mango"]
+        );
+        assert_eq!(list.selected, Some(TargetKey::Server(mango)));
+
+        let by_port = filtered_saved_servers(&list, "25565");
+        assert_eq!(
+            by_port.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            vec![mango]
+        );
+        assert_eq!(list.selected, Some(TargetKey::Server(mango)));
+
+        let by_name_case_insensitive = filtered_saved_servers(&list, "ZULU");
+        assert_eq!(
+            by_name_case_insensitive
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![zulu]
+        );
+        assert_eq!(list.selected, Some(TargetKey::Server(mango)));
+
+        assert_eq!(filtered_saved_servers(&list, "").len(), 3);
+        assert_eq!(list.selected, Some(TargetKey::Server(mango)));
+
+        assert!(filtered_saved_servers(&list, "no-such-server").is_empty());
+        assert_eq!(list.selected, Some(TargetKey::Server(mango)));
+
+        assert_eq!(list.servers.len(), 3);
+        assert_eq!(list.selected, Some(TargetKey::Server(mango)));
     }
 }
