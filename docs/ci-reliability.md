@@ -11,10 +11,11 @@ qualification or distribution signing; those remain in
 [Release promotion gates](release-gates.md) and the
 [distribution qualification](distribution-qualification.md) record.
 
-Evidence boundary: the rows below are hosted-runner observations read on
-7-8 December 2026 against `262dee5` and the linked GitHub Actions runs. A hosted
-run is build/test/lint evidence only. It is not a hardware qualification, a
-release approval, or a claim that a flaky failure has a known root cause.
+Evidence boundary: rows R-001 to R-010 are hosted-runner observations read on
+7-8 December 2026 against `262dee5`; later rows name their own date, run and
+revision. A hosted run is build/test/lint evidence only. It is not a hardware
+qualification, a release approval, or a claim that a flaky failure has a known
+root cause.
 
 ## Result vocabulary
 
@@ -61,6 +62,8 @@ gets a row.
 | R-008 | 2026-12-04 | [47297283364](https://github.com/carbon-mine/carbon-desktop/actions/runs/47297283364) | `49761b5` | Windows x64 | `Pass` (merge group and main push) | Test flake |
 | R-009 | 2026-12-04 | [47301390445](https://github.com/carbon-mine/carbon-desktop/actions/runs/47301390445) | `84074f4` (merge group) | Windows x64 | `Fail`; gate `Fail`; requeue `Pass` | Test flake |
 | R-010 | 2026-12-04 | [47320091986](https://github.com/carbon-mine/carbon-desktop/actions/runs/47320091986) | `7da95d9` | Windows x64 | `Pass` (merge group and main push) | Test flake |
+| R-011 | 2026-12-12 | [48960677022](https://github.com/carbon-mine/carbon-desktop/actions/runs/48960677022) | `c5307f8` | Linux x64 | `Fail`, then `Pass` on same-SHA rerun | Test flake |
+| R-012 | 2026-12-12 | [49007390853](https://github.com/carbon-mine/carbon-desktop/actions/runs/49007390853) | `cb841f3` | Windows x64 | `Fail`, then `Pass` on same-SHA rerun | Test flake |
 
 Queue means run creation to job start. Duration means job start to job
 completion as reported by the Actions API. Durations include checkout, toolchain
@@ -276,6 +279,70 @@ times.
 - Action taken: merged after the protected merge-group run.
 - Follow-up: none open. If a real-decoder timeout recurs, capture whether the
   test held the guard before changing any deadline.
+
+### R-011 - Linux private-view lock witness race after drop
+
+- Date: 2026-12-12 10:00-11:40 UTC. Main push run 48960677022, revision
+  `c5307f8` (PR #323, CDESK-32), attempt 1 failed and attempt 2 passed.
+- Queue / duration: the Linux x64 job started 31s after run creation and failed
+  after 4m43s; the gate failed at 10:19:14. Attempt 2's Linux x64 job passed
+  after 8m38s and the run concluded successfully at 11:40:39.
+- First failing step: `Test the locked Rust workspace`.
+- Recorded log:
+  ```text
+  ---- game::tests::exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched stdout ----
+  thread 'game::tests::exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched' (17493) panicked at crates/vanilla/src/game/tests.rs:2560:33:
+  err=Private game files are in use., phase=private-view-shared-after-drop lock=would-block: the lock is held by another handle
+  test result: FAILED. 128 passed; 1 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.41s
+  error: test failed, to rerun pass `-p carbon-vanilla --lib`
+  ```
+- Other evidence: Windows x64 passed on attempt 1 and the failed Linux job
+  passed on a same-SHA rerun. PR #344 ("test(vanilla): release the private view
+  probe before relocking (CDESK-68)", merged 2026-12-12 as `d24d47c`) records
+  the same `private-view-shared-after-drop` signature. Its diagnosis is that a
+  forked child inherits the flock descriptor, so dropping the parent's handle
+  closes only one descriptor and the lock still reports `would-block`. The fix
+  is test-only: release the lock explicitly on Linux before closing, plus a
+  deterministic regression test.
+- Action taken: reran the failed Linux job on the same SHA. No assertion,
+  timeout, cache, required check or protection change.
+- Follow-up: the inherited-descriptor mechanism is addressed, but one green
+  rerun does not prove elimination. If it recurs, capture whether the forked
+  child still holds a descriptor at `phase=private-view-shared-after-drop`.
+
+### R-012 - Windows UIA InvokePattern not ready after the icon picker
+
+- Date: 2026-12-12 18:01-18:54 UTC. Main push run 49007390853, revision
+  `cb841f3` (PR #306, CDESK-129), attempt 1 failed and attempt 2 passed.
+- Queue / duration: the Windows x64 job started 3s after run creation and
+  failed after 6m45s; the gate failed at 18:25:11. Attempt 2's Windows x64 job
+  passed after 12m55s and the run concluded successfully at 18:54:28.
+- First failing step: `Verify the native accessibility tree`.
+- Recorded log:
+  ```text
+  Exception calling "GetCurrentPattern" with "1" argument(s): "Unsupported Pattern."
+  ##[error]Process completed with exit code 1.
+  ```
+- Other evidence: the same signature occurred on main push run 48999434563 at
+  `207c3e9` (Windows x64 job 150712367302, 16:50:55). That run concluded
+  `cancelled` after its macOS Intel job was cancelled, so this row claims no
+  same-SHA rerun for it; the cancellation remains in the macOS triage below. In
+  run 49007390853 the failed Windows job passed on a same-SHA rerun. PR #348
+  ("Wait for enabled InvokePattern before invoking App settings (CDESK-62)",
+  merged 2026-12-12 as `9b6d728`) records the call site
+  `Invoke-Control (Wait-Value { Named-Control $main 'App settings' } ...)`: the
+  wait required only element existence, not `IsEnabled` or `InvokePattern`, and
+  a popup owner's actions are republished a frame after the popup closes. The
+  fix polls the exact capability, invokes once and adds
+  `scripts/test-uia-invokable-wait.ps1`, which is not in the required gate.
+  Hosted Windows proof at fix head `0dd3a42`: run 49012707995, Windows x64 job
+  150755550970 including this step; gate job 150763316330 passed.
+- Action taken: reran the failed Windows job on the same SHA. No assertion,
+  timeout, workflow, cache, required check or protection change.
+- Follow-up: one green run after the fix is a single sample of an intermittent
+  failure. The deterministic helper test is not wired into the required gate; a
+  residual race remains because the invoke re-queries the pattern after the
+  wait. Do not relax the UIA assertions on this evidence.
 
 ## Monthly measurement snapshot
 
