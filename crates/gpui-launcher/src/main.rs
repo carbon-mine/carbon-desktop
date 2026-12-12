@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 mod accessibility;
+#[cfg(target_os = "macos")]
+mod accessibility_macos;
 mod account_mode;
 mod account_panel;
 mod artwork;
@@ -3427,8 +3429,8 @@ fn main() -> anyhow::Result<()> {
                 },
                 window_decorations: Some(WindowDecorations::Server),
                 app_id: Some("dev.carbonmine.gpui".into()),
-                show: !cfg!(windows),
-                focus: !cfg!(windows),
+                show: !cfg!(any(windows, target_os = "macos")),
+                focus: !cfg!(any(windows, target_os = "macos")),
                 ..Default::default()
             },
             |window, cx| {
@@ -3453,7 +3455,7 @@ fn main() -> anyhow::Result<()> {
                         .unwrap_or(true)
                 });
                 let root = cx.new(|cx| Root::new(view, window, cx));
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 window.activate_window();
                 root
             },

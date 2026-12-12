@@ -8,6 +8,8 @@ pub mod scenery;
 // its own copies and never enables this module tree.
 #[cfg(feature = "dev-community-worlds-review")]
 pub mod accessibility;
+#[cfg(all(feature = "dev-community-worlds-review", target_os = "macos"))]
+pub mod accessibility_macos;
 #[cfg(feature = "dev-community-worlds-review")]
 pub mod community_worlds_view;
 #[cfg(feature = "dev-community-worlds-review")]

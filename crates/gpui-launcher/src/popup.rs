@@ -289,8 +289,8 @@ pub(crate) fn open(
             window_decorations: Some(WindowDecorations::Server),
             app_id: Some("dev.carbonmine.gpui".into()),
             is_minimizable: false,
-            show: !cfg!(windows),
-            focus: !cfg!(windows),
+            show: !cfg!(any(windows, target_os = "macos")),
+            focus: !cfg!(any(windows, target_os = "macos")),
             ..Default::default()
         },
         move |window, cx| {
@@ -319,7 +319,7 @@ pub(crate) fn open(
                 weak.upgrade().is_none_or(|popup| !popup.read(cx).importing)
             });
             let root = cx.new(|cx| Root::new(popup, window, cx));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if attached.get() {
                 window.activate_window();
             }
