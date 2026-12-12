@@ -17,6 +17,12 @@ View offers System, Light and Dark, with a selection mark on the active preferen
 
 The Windows menu uses muda 0.20.0 under its Apache-2.0 or MIT license. Its ComCtl32 window subclass forwards unhandled messages. The launcher selects GPUI’s GPU-accelerated HWND swap chain so Windows can composite the native menu row and GPU-rendered workspace together. The menu and caption follow the resolved app palette. When Windows reports High Contrast, the native menu and caption use system colors. On Linux, GPUI 0.2.2 creates a transient for the active X11 parent for floating windows. Carbon also restores the previous GPUI focus handle when a child closes. On Wayland, the pinned GPUI implementation asks the compositor for a parented toplevel. A Wayland desktop was unavailable for verification.
 
+## Caption seam
+
+Window chrome and surface content are separate layers. The OS caption bar owns only window-system chrome: the platform menu entry point, the drag region and the drawn or native window controls. The surface header keeps identity, navigation, account, search and workspace actions, and nothing from it is repeated in the caption. `crates/gpui-launcher/src/caption.rs` is the single seam for that split.
+
+The only kind shipping today is `CaptionKind::Native`. `Launcher::caption` returns an empty element, adds no accessibility group and reserves no layout, DPI or window-bounds space, so Home and Library render exactly what they render without the seam. The drawn kinds, breakpoint heights, leading and trailing reserves and drag minimums exist for the later Windows, Linux and macOS slices; no drawn caption is active yet.
+
 ## Verification
 
 The Windows and Linux launcher both built against the lockfile. Placement tests cover disconnected displays, negative monitor coordinates and invalid bounds. Appearance tests cover persistence and malformed preference files.
