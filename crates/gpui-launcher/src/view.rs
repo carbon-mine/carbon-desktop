@@ -4975,6 +4975,27 @@ mod tests {
     }
 
     #[test]
+    fn a_search_keeps_one_no_match_status_when_every_item_is_filed() {
+        // The duplicate-row regression #333 fixed needs an empty ungrouped
+        // section while a search is active: the per-section empty row and the
+        // trailing rail status would both announce "No matching instances".
+        // The UIA fixture lists 100 unfiled instances, so it cannot reach that
+        // state; pin it here with the synthetic section instead.
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        let label = "No matching instances";
+        let row = section_empty_row(&ungrouped, true, LibraryMode::Instances, false, true, label);
+        let rail = library_rail_status(LibraryMode::Instances, false, true, true, label);
+        assert_eq!(row, None);
+        assert_eq!(rail, Some(("library-no-matches", label)));
+        let statuses = row
+            .into_iter()
+            .filter(|(_, role)| *role == Role::Status)
+            .count()
+            + usize::from(rail.is_some());
+        assert_eq!(statuses, 1);
+    }
+
+    #[test]
     fn loading_owns_the_trailing_status_over_stale_search_matches() {
         // Loading outranks a query even when the previous snapshot still matches.
         assert_eq!(
