@@ -678,14 +678,26 @@ try {
     Set-Value $search 'no-matching-instances-probe'
     Wait-Value { (Read-Value $search) -eq 'no-matching-instances-probe' } 'UIA value update did not reach the library search.' > $null
     Wait-Value { Find-Control $main 'No matching instances' 'StatusBar' } 'The merged library no-match status is missing from UIA.' > $null
-    # CDESK-134: #333 paints one trailing no-match Status. A per-section empty
-    # row would announce the same text again, so count the Status nodes instead
-    # of accepting the first match.
-    $noMatchStatuses = @($main.FindAll($scope::Descendants, $everything) | Where-Object {
-        $_.Current.ControlType.ProgrammaticName -eq 'ControlType.StatusBar' -and $_.Current.Name -eq 'No matching instances'
-    })
-    if ($noMatchStatuses.Count -ne 1) {
-        throw "Expected one library no-match Status node, found $($noMatchStatuses.Count)."
+    # CDESK-134: assert the tree exposes a single no-match Status, so #333's
+    # trailing status cannot be duplicated. The duplicate-row guard itself (a
+    # search silences every per-section empty row) is covered by
+    # a_search_owns_the_empty_status_and_only_ungrouped_is_live in view.rs.
+    $countNoMatchStatuses = {
+        @($main.FindAll($scope::Descendants, $everything) | Where-Object {
+            $_.Current.ControlType.ProgrammaticName -eq 'ControlType.StatusBar' -and $_.Current.Name -eq 'No matching instances'
+        }).Count
+    }
+    # Require two equal reads so a duplicate painted a frame later is not
+    # missed and a transient duplicate does not fail the run. UIA reads only;
+    # no keyboard or pointer input is involved.
+    $noMatchCount = Wait-Value {
+        $first = & $countNoMatchStatuses
+        Start-Sleep -Milliseconds 150
+        $second = & $countNoMatchStatuses
+        if ($first -eq $second) { $first }
+    } 'The library no-match Status count did not settle.'
+    if ($noMatchCount -ne 1) {
+        throw "Expected one library no-match Status node, found $noMatchCount."
     }
     'PASS Windows UIA exposed exactly one library no-match Status node.'
     Set-Value $search ''
