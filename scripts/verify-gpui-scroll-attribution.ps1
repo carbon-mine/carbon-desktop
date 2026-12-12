@@ -354,8 +354,10 @@ $windowMatch = [regex]::Match($appMarkerSource, 'const SCROLL_SAMPLE_WINDOW: Dur
 Assert-True $windowMatch.Success 'app sample window is a pinned constant'
 Assert-Equal $windowMatch.Groups[1].Value 1 'app sample window is 1 s'
 Assert-True ($appMarkerSource.Contains('A gap longer than')) 'app documents that a long gap starts a new burst'
-$offsetResetCount = ([regex]::Matches($appMarkerSource, 'scroll_changed_at:\s*None')).Count
-Assert-Equal $offsetResetCount 1 'scroll_changed_at is initialized once and never reset between samples'
+$initializerCount = ([regex]::Matches($appMarkerSource, '(?<![\w.])scroll_changed_at\s*:\s*None\b')).Count
+Assert-Equal $initializerCount 1 'scroll_changed_at is initialized to None once'
+$resetCount = ([regex]::Matches($appMarkerSource, '(?<![\w.])(?:self\.)?scroll_changed_at\s*=\s*None\b|(?<![\w.])(?:self\.)?scroll_changed_at\s*\.\s*take\s*\(\s*\)|mem::replace\(\s*&mut\s+(?:self\.)?scroll_changed_at\s*,\s*None\b')).Count
+Assert-Equal $resetCount 0 'scroll_changed_at is never reset by assignment or take() between samples'
 
 Write-Output ''
 Write-Output '## 10. Performance budgets are preserved'
