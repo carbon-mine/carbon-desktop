@@ -15,7 +15,7 @@ use accesskit::Role;
 use account::AccountDialog;
 use carbon_pack::PackReview;
 use carbon_profiles::{LibraryMode, Profile, ProfileAction, ServerAddress, VanillaVersion};
-use folders::FolderDialog;
+use folders::{FolderDialog, StageCancel};
 use gpui::{
     AnyWindowHandle, Bounds, Context, Entity, FocusHandle, TitlebarOptions, WeakEntity, Window,
     WindowBounds, WindowDecorations, WindowOptions, actions, div, prelude::*, px, size,
@@ -679,11 +679,18 @@ impl Popup {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(target) = self.folders.as_mut().and_then(FolderDialog::cancel_stage) {
-            self.accessibility.focus_button_after_paint(target);
-            self.focus.focus(window);
-            cx.notify();
-            return;
+        // A cancelled folder stage returns to the folder list even when its
+        // opener cannot take focus; only the list itself closes the dialog.
+        match self.folders.as_mut().map(FolderDialog::cancel_stage) {
+            Some(StageCancel::ReturnToBrowse { focus }) => {
+                if let Some(target) = focus {
+                    self.accessibility.focus_button_after_paint(target);
+                }
+                self.focus.focus(window);
+                cx.notify();
+                return;
+            }
+            Some(StageCancel::CloseDialog) | None => {}
         }
         if let Some(targets) = self.targets.as_mut()
             && targets.cancel_edit()
