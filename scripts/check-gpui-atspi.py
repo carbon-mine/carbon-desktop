@@ -231,13 +231,15 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
 
             wait(lambda: checked("Instances") and not checked("Worlds"),
                  "App settings did not expose the seeded Instances mode.")
-            activate(wait(lambda: named(settings, "Worlds", "radio button")))
+            activate(wait(lambda: named(settings, "Worlds", "radio button"),
+                          "Missing the Worlds mode radio."))
             wait(lambda: checked("Worlds") and not checked("Instances"),
                  "The Worlds radio did not become the chosen mode.")
             mode_file = next(private.glob(
                 "carbon-gpui-review-*/library/personal/library-mode.json"))
             wait(lambda: saved_mode(mode_file) == "worlds", "Worlds mode was not saved.")
-            activate(wait(lambda: named(settings, "Instances", "radio button")))
+            activate(wait(lambda: named(settings, "Instances", "radio button"),
+                          "Missing the Instances mode radio."))
             wait(lambda: checked("Instances") and not checked("Worlds"),
                  "The Instances radio did not become the chosen mode.")
             wait(lambda: saved_mode(mode_file) == "instances", "Instances mode was not restored.")
