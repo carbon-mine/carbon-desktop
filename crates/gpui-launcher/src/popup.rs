@@ -1097,7 +1097,7 @@ impl Render for Popup {
                     );
                 self.accessibility
                     .alert(band, "validation", reason, &self.validation_focus)
-                    .with_focus_outline(self.palette.accent)
+                    .with_focus_outline(self.palette.ink())
             })
         } else {
             None
