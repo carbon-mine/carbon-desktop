@@ -19,9 +19,9 @@
 //! HTTPS transport refuses redirects, bounds connect/read time and body size,
 //! preserves a non-`200` status before reading its body, and carries a typed
 //! `Retry-After` value (numeric seconds or an HTTP-date resolved against receipt
-//! time) without retrying or applying rate-limit policy. A separate
-//! orchestration layer owns that policy and must bound every advisory before
-//! use. These seams grant no install authority.
+//! time) without retrying or applying rate-limit policy. The optional
+//! [search recovery operation](search_recovery) bounds waits and retry against
+//! a deadline and cancellation flag. These seams grant no install authority.
 //!
 //! The exact-version seam parses one already-fetched provider exact-version
 //! response, checking requested identities and file metadata while leaving
@@ -50,6 +50,7 @@ pub mod sources;
 mod additional_content;
 mod provider;
 mod search;
+pub mod search_recovery;
 mod search_response;
 mod search_transport;
 mod version;

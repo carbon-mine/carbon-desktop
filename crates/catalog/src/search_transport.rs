@@ -256,9 +256,17 @@ impl<T: SearchTransport> SearchService<T> {
     /// policy outside this type so one attempt cannot become an unbounded retry
     /// loop.
     pub fn attempt(&self, request: &SearchDescriptor) -> Result<SearchAttempt, SearchServiceError> {
+        self.attempt_with_timeout(request, SEARCH_REQUEST_TIMEOUT)
+    }
+
+    pub(crate) fn attempt_with_timeout(
+        &self,
+        request: &SearchDescriptor,
+        timeout: Duration,
+    ) -> Result<SearchAttempt, SearchServiceError> {
         let response = self
             .transport
-            .get(request, SEARCH_REQUEST_TIMEOUT)
+            .get(request, timeout)
             .map_err(SearchServiceError::from)?;
         let retry_after = response.retry_after();
         let response = handle_search_response(
