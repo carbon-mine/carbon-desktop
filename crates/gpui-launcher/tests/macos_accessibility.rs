@@ -177,14 +177,23 @@ mod macos {
         let window = new_window();
         let (mut adapter, events) = attach(&window);
         // NoTree returns no initial tree, so the adapter holds a placeholder
-        // and accepts the first full tree from update_if_active.
+        // and accepts the first full tree from update_if_active. The host
+        // view is not focused yet, so AccessKit defers the focus event and
+        // the first update reports no events even though the tree is
+        // accepted.
         query_content_view(&window, &events);
-        let Some(queued) = adapter.update_if_active(tree_update) else {
-            panic!("the placeholder adapter accepts a full tree");
+        let _ = adapter.update_if_active(tree_update);
+        // Only an active adapter reports focus changes, so this both proves
+        // the placeholder accepted the full tree and raises the deferred
+        // focus event.
+        let Some(queued) = adapter.update_view_focus_state(true) else {
+            panic!("an initialized adapter reports focus changes");
         };
         queued.raise();
-        let Some(queued) = adapter.update_view_focus_state(true) else {
-            panic!("an active adapter reports focus changes");
+        // A later update runs against the accepted tree, not a new
+        // placeholder.
+        let Some(queued) = adapter.update_if_active(tree_update) else {
+            panic!("an active adapter raises update events");
         };
         queued.raise();
         drop(adapter);
