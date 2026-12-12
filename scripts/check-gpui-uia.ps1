@@ -284,6 +284,33 @@ function Test-PopupReleased($Process, $Main, $Opened, [string]$Kind, [string]$Ro
     [pscustomobject]@{ Foreground = $foreground; Focus = $focusRestored; OwnerControlEnabled = $ownerEnabled }
 }
 
+# CDESK-133: the folder dialog stages Escape. The first press cancels the name
+# stage back to the folder list and returns focus to the New folder opener;
+# only the second press closes the dialog. Invoke-PopupClose's retry would hide
+# that, so each press is asserted on its own.
+function Invoke-FolderEscapeWitness($Opened) {
+    Wait-Value {
+        $button = Find-Control $Opened.Element 'Create folder' 'Button'
+        if ($button -and $button.Current.IsEnabled) { $button }
+    } 'The folder name stage did not expose an enabled Create folder control.' > $null
+    Wait-Value { Find-Control $Opened.Element 'Folder name' 'Edit' } 'The folder name stage did not expose its name edit.' > $null
+
+    [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x1B)
+    Wait-Value {
+        if (![GpuiTestWindows]::IsWindow($Opened.Hwnd)) { throw 'The first Escape closed the folder dialog instead of returning to its list.' }
+        $Opened.Element = $uia::FromHandle($Opened.Hwnd)
+        if ((-not (Find-Control $Opened.Element 'Folder name' 'Edit')) -and (Find-Control $Opened.Element 'New folder' 'Button')) { $true }
+    } 'The first Escape did not return the folder dialog to its list.' > $null
+    Wait-Value {
+        $button = Find-Control $Opened.Element 'New folder' 'Button'
+        if ($button -and $button.Current.HasKeyboardFocus) { $button }
+    } 'The first Escape did not focus the New folder opener.' > $null
+
+    [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x1B)
+    if (!(Wait-PopupGone $Opened)) { throw 'The second Escape did not close the folder dialog.' }
+    [pscustomobject]@{ Route = 'escape'; Attempts = 2 }
+}
+
 function Save-Tree($Element, [string]$Path) {
     $nodes = $Element.FindAll($scope::Descendants, $everything)
     $lines = for ($i = 0; $i -lt $nodes.Count; $i++) {
@@ -450,6 +477,17 @@ try {
     'PASS Windows icon picker keyboard focus, footer isolation, stale-edit recovery and persisted reset.'
     "PASS Windows UIA main descendants=$mainCount dialog descendants=$modalCount. Search value, focus, filter, selection, dialog, validation and persisted profile verified."
 
+    # CDESK-133: this runs in the default flow because the hosted UIA lane does
+    # not pass -AssertOwnerModality. After Show task the launcher is out of
+    # review mode, so the real folder dialog is reachable here.
+    Select-Surface $main 'Library'
+    $folderOpener = Open-Popup { $b = Find-Control $main 'New folder' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New folder action.'
+    $folderDialog = Get-OwnedPopup $process $main 'Library folders' 'Folders' $folderOpener
+    $folderClosed = Invoke-FolderEscapeWitness $folderDialog
+    if ($folderClosed.Attempts -ne 2) { throw "The folder Escape witness expected two presses, got $($folderClosed.Attempts)." }
+    Test-PopupReleased $process $main $folderDialog 'Folders' 'escape,escape' > $null
+    'PASS Windows folder dialog two-stage Escape: the first press returned to the list and focused the New folder opener; the second closed it and restored the main opener.'
+
     if ($AssertOwnerModality) {
         $mainHwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
         $mainTitle = [GpuiTestWindows]::Title($mainHwnd)
@@ -468,7 +506,7 @@ try {
         if ($declared.Count -eq 0) { throw "Could not read the popup::Kind variants from $popupSource." }
         $table = @(
             [pscustomobject]@{
-                Kind = 'Folders'; Variant = 'Folders'; Title = 'Library folders'; Dismiss = @('Close', 'Cancel folder change'); Reachable = $true; Reason = ''
+                Kind = 'Folders'; Variant = 'Folders'; Title = 'Library folders'; Dismiss = @('Close', 'Cancel folder change'); Reachable = $true; Reason = ''; TwoStageEscape = $true
                 Prepare = { Select-Surface $main 'Library' }
                 Open = { Open-Popup { $b = Find-Control $main 'New folder' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New folder action.' }
             }
@@ -586,7 +624,11 @@ try {
                 & $row.Prepare
                 $opener = & $row.Open
                 $opened = Get-OwnedPopup $process $main $row.Title $row.Kind $opener
-                $closed = Invoke-PopupClose $opened $row.Dismiss $route
+                $closed = if ($route -eq 'escape' -and $row.PSObject.Properties['TwoStageEscape'] -and $row.TwoStageEscape) {
+                    Invoke-FolderEscapeWitness $opened
+                } else {
+                    Invoke-PopupClose $opened $row.Dismiss $route
+                }
                 $released = Test-PopupReleased $process $main $opened $row.Kind $route
                 if ($RequireInteractiveDismiss -and !$released.Foreground) {
                     throw "$($row.Kind) did not restore launcher foreground after $($closed.Route)."
