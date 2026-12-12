@@ -2555,7 +2555,9 @@ fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
     assert_private_view_canaries(&settings, &save);
 
     drop(held);
-    let view = lease_installed_view(root, &profile).unwrap();
+    let phase = lock_phase("private-view-shared-after-drop");
+    let view = lease_installed_view(root, &profile)
+        .unwrap_or_else(|error| panic!("err={error}, {}", lock_context(phase)));
     view.verify_for_launch().unwrap();
     assert_eq!(fs::read(&client).unwrap(), before);
     assert_private_view_canaries(&settings, &save);
