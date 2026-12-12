@@ -263,6 +263,12 @@ impl FolderDialog {
         self.notice = None;
     }
 
+    /// The current validation message. The popup renders it in the shared
+    /// alert band above the footer so it stays visible at the minimum height.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     /// Escape returns to the folder list before it closes the dialog.
     pub(super) fn cancel_stage(&mut self) -> bool {
         if matches!(self.stage, Stage::Browse) {
@@ -496,9 +502,6 @@ impl Popup {
             Stage::Picker { id, checked } => self.folder_picker(*id, checked, dialog, p, cx),
         };
         content = content.child(stage);
-        if let Some(error) = &dialog.error {
-            content = content.child(self.folders_alert(error.clone(), "folders-error", p));
-        }
         if let Some(notice) = &dialog.notice {
             content = content.child(self.accessibility.text(
                 div().text_sm().text_color(p.muted).child(notice.clone()),
@@ -1041,6 +1044,7 @@ impl Popup {
                     |this, _, cx| {
                         if let Some(dialog) = this.folders.as_mut() {
                             dialog.stage = Stage::Browse;
+                            dialog.error = None;
                         }
                         cx.notify();
                     },

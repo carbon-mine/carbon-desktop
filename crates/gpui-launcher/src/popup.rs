@@ -206,6 +206,14 @@ fn validation_reason(error: &str, pack: bool, settings: bool, server_or_targets:
     }
 }
 
+/// The shared band owns popup errors and dialog-level folder validation.
+fn combined_validation(primary: Option<String>, folder: Option<String>) -> Option<String> {
+    match (primary, folder) {
+        (Some(primary), Some(folder)) => Some(format!("{primary} {folder}")),
+        (primary, folder) => primary.or(folder),
+    }
+}
+
 /// Keyboard scrolling for the validation band. Scroll offsets are negative downwards.
 fn validation_scroll_target(key: &str, offset: f32, max: f32, page: f32) -> Option<f32> {
     const LINE: f32 = 24.;
@@ -1090,14 +1098,25 @@ impl Render for Popup {
         if let Some(dialog) = &self.actions {
             content = content.child(self.actions_content(dialog, cx));
         }
-        let mut validation = self.error.as_ref().map(|error| {
-            validation_reason(
-                error,
-                self.pack.is_some(),
-                self.settings.is_some(),
-                self.server.is_some() || self.targets.is_some(),
-            )
-        });
+        // Folders reports through its own dialog channel. Surface it in the
+        // shared band too, so a long folder error cannot be clipped below the
+        // content scroller at the minimum dialog height.
+        let folder_error = self
+            .folders
+            .as_ref()
+            .and_then(FolderDialog::error)
+            .map(str::to_owned);
+        let mut validation = combined_validation(
+            self.error.as_ref().map(|error| {
+                validation_reason(
+                    error,
+                    self.pack.is_some(),
+                    self.settings.is_some(),
+                    self.server.is_some() || self.targets.is_some(),
+                )
+            }),
+            folder_error,
+        );
         let band_visible = self.form.is_none() && validation.is_some();
         match validation_focus_transition(band_visible, self.validation_focus.is_focused(window)) {
             ValidationFocus::Keep => {}
@@ -1876,6 +1895,24 @@ mod tests {
             ValidationFocus::Remember,
             "ordinary renders keep tracking the focused control"
         );
+    }
+
+    #[test]
+    fn folder_validation_reaches_the_shared_band() {
+        assert_eq!(
+            combined_validation(None, Some("Folders changed in another window.".into())),
+            Some("Folders changed in another window.".into()),
+            "a folder error must not need a popup-level error to become visible"
+        );
+        assert_eq!(
+            combined_validation(
+                Some("Could not save this instance.".into()),
+                Some("Retry.".into())
+            ),
+            Some("Could not save this instance. Retry.".into()),
+            "both messages stay readable when they coexist"
+        );
+        assert_eq!(combined_validation(None, None), None);
     }
 
     #[test]
