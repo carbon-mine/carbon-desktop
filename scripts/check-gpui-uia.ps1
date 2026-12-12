@@ -640,6 +640,18 @@ try {
         $lines | Set-Content -Encoding utf8 (Join-Path $evidence 'owner-modality.md')
         "PASS Windows owner modality checklist verified=$verified skipped=$skipped; wrote owner-modality.json and owner-modality.md."
     }
+
+    # CDESK-134: the merged #318 no-match status is a live Status node in the
+    # personal library. The Review tools surface above renders a plain fixture
+    # placeholder instead, so switch to the seeded personal library first.
+    Invoke-Control (Wait-Value { Find-Control $main 'Library' 'Button' } 'Missing the Library surface action.')
+    $search = Wait-Value { Named-Control $main 'Find an instance' } 'The library search field did not return.'
+    Set-Value $search 'no-matching-instances-probe'
+    Wait-Value { (Read-Value $search) -eq 'no-matching-instances-probe' } 'UIA value update did not reach the library search.' > $null
+    Wait-Value { Find-Control $main 'No matching instances' 'StatusBar' } 'The merged library no-match status is missing from UIA.' > $null
+    Set-Value $search ''
+    Wait-Value { $null -eq (Find-Control $main 'No matching instances' 'StatusBar') } 'Clearing the query did not remove the library no-match status.' > $null
+    'PASS Windows UIA exposed the merged library no-match status as a Status node and cleared it with the query.'
 } finally {
     if (!$process.HasExited) {
         $process.Kill()
