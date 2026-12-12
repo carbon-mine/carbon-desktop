@@ -111,6 +111,12 @@ struct State {
 pub struct Accessibility(Rc<State>);
 
 impl Accessibility {
+    /// Recheck visibility when a validation message changes the scroll viewport
+    /// around a control that already has focus.
+    pub fn reveal_focused_control(&self) {
+        self.0.previous_focus.set(None);
+    }
+
     /// Resolve a navigation destination against the newly mounted button.
     /// A handle from the old surface can point to a control that no longer exists.
     pub fn focus_button_after_paint(&self, id: impl Into<ElementId>) {
