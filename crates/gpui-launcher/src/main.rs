@@ -5,6 +5,7 @@ mod accessibility;
 mod account_mode;
 mod account_panel;
 mod artwork;
+mod caption;
 mod data;
 #[cfg(feature = "dev-account-simulation")]
 mod dev_account_simulation;
