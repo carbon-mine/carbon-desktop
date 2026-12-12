@@ -679,11 +679,8 @@ impl Popup {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .folders
-            .as_mut()
-            .is_some_and(FolderDialog::cancel_stage)
-        {
+        if let Some(target) = self.folders.as_mut().and_then(FolderDialog::cancel_stage) {
+            self.accessibility.focus_button_after_paint(target);
             self.focus.focus(window);
             cx.notify();
             return;

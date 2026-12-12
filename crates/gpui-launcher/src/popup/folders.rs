@@ -269,14 +269,23 @@ impl FolderDialog {
         self.error.as_deref()
     }
 
-    /// Escape returns to the folder list before it closes the dialog.
-    pub(super) fn cancel_stage(&mut self) -> bool {
-        if matches!(self.stage, Stage::Browse) {
-            return false;
-        }
+    /// Escape returns to the folder list before it closes the dialog. The
+    /// returned id names the control that opened the stage so focus can return
+    /// there once the list paints.
+    pub(super) fn cancel_stage(&mut self) -> Option<&'static str> {
+        let target = match &self.stage {
+            Stage::Browse => return None,
+            Stage::Name { id: None, .. } => "folders-new",
+            Stage::Name { id: Some(_), .. } => "folder-rename",
+            Stage::Picker { .. } => "folder-file",
+        };
         self.stage = Stage::Browse;
         self.error = None;
-        true
+        let enabled = !self.pending && self.snapshot.issue.is_none();
+        let has_selection = self
+            .selected
+            .is_some_and(|id| self.snapshot.folder(id).is_some());
+        (enabled && (target == "folders-new" || has_selection)).then_some(target)
     }
 
     fn missing_members(&self, id: Uuid) -> Vec<FolderMember> {
