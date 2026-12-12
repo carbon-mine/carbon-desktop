@@ -59,8 +59,9 @@ mod tests {
         // requires corpus::reviewed(). This test makes the agreement/gap explicit so adding a
         // selectable version cannot silently create a prepare-then-UnsupportedVersion path.
         //
-        // Reviewed today (launch admission allowed after manifest hash match): 26.3, 24w14a.
-        // Selectable but NOT yet corpus-reviewed (would fail at launch admission): 1.21.1, 1.20.4, 1.20.1.
+        // Reviewed today (launch admission allowed after manifest hash match): 26.3, 24w14a,
+        // 1.21.1. Selectable but NOT yet corpus-reviewed (would fail at launch admission):
+        // 1.20.4, 1.20.1.
         // Do not remove versions; extend the reviewed corpus with pinned evidence before moving an
         // id from the unreviewed list to the reviewed list.
         let reviewed: Vec<_> = VanillaVersion::ALL
@@ -83,8 +84,8 @@ mod tests {
             })
             .map(|version| version.id())
             .collect();
-        assert_eq!(reviewed, vec!["26.3", "24w14a"]);
-        assert_eq!(unreviewed, vec!["1.21.1", "1.20.4", "1.20.1"]);
+        assert_eq!(reviewed, vec!["26.3", "1.21.1", "24w14a"]);
+        assert_eq!(unreviewed, vec!["1.20.4", "1.20.1"]);
     }
 
     #[test]
