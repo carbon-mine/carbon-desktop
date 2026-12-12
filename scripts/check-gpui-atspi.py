@@ -249,8 +249,13 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
             foreground("Carbon Desktop")
             print("PASS AT-SPI Library mode radios expose both guidance descriptions, "
                   "keep their names and switch the saved mode.")
-            focus = search.get_component_iface()
-            assert focus is not None and focus.grab_focus()
+            def focused_search():
+                control = named(main, "Find an instance")
+                component = control.get_component_iface() if control is not None else None
+                return control if component is not None and component.grab_focus() else None
+
+            search = wait(focused_search,
+                          "Search input could not take focus after App settings closed.")
             set_text(search, "099")
             verify_focus(search, "Search")
             option_name = "Review instance 099, Vanilla 24w14a"
