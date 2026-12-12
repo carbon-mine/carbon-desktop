@@ -268,6 +268,12 @@ jobs:
       - name: Check the regression matrix
         run: '"$PYTHON" scripts/check-regression-matrix.py'
 
+      - name: Self-test the static glass contrast witness
+        run: '"$PYTHON" scripts/check-gpui-contrast.py --self-test'
+
+      - name: Check the static glass contrast witness
+        run: '"$PYTHON" scripts/check-gpui-contrast.py --fixture scripts/fixtures/gpui-contrast.json --check-sources'
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 

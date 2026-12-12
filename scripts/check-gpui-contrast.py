@@ -10,7 +10,10 @@ excluded there because their composited color depends on the backdrop
 (``docs/gpui-accessibility.md``, "Contrast"). This checker bounds that backdrop:
 the shelf tint is composited over pure black and pure white, which bracket every
 possible scene, and each pair is evaluated against both extremes. The worse
-ratio is reported.
+ratio is reported. The bracket is verified, not assumed: an opaque foreground
+whose luminance falls inside the shelf range is rejected instead of measured,
+because a scene near its own luminance would drive the ratio toward 1:1
+between the extremes without appearing at either of them.
 
 Honesty rules
 -------------
@@ -28,6 +31,10 @@ Honesty rules
   a passing pair that regresses, both exit non-zero until the fixture is
   updated deliberately. Nothing is skipped: a missing token, malformed color,
   unknown theme or unreadable source is an error.
+* A pair may only use a theme the witness measures (``light`` or ``dark``),
+  and a backdrop must carry a ``shelf_tint`` and a non-empty ``scenes`` list.
+  A missing scene list or an extra theme such as ``sepia`` is a reported
+  error, never an uncaught ``KeyError`` or a silently dropped row.
 
 Usage::
 
@@ -54,6 +61,11 @@ BLOCK = re.compile(r"^(:root(?:\[[^\]]+\])?)\s*\{\s*$")
 DECL = re.compile(r"^(--desktop-[a-z0-9-]+):\s*([^;]+);\s*$")
 LIGHT_BLOCK = ":root"
 DARK_BLOCK = ':root[data-carbon-theme="dark"]'
+
+# The themes this witness measures, in evaluation order. A pair or backdrop
+# outside them is an error, never a silent skip: evaluate() would produce no
+# row for it and the run would under-report.
+EVALUATED_THEMES = ("light", "dark")
 
 # Declarations in the color blocks that are not colors. A new non-color token
 # must be classified here deliberately instead of being silently ignored.
@@ -155,6 +167,70 @@ def resolve(spec: str, theme: dict[str, Color]) -> Color:
     )
 
 
+def validate_fixture(fixture: dict, label: str) -> None:
+    """Reject any fixture the witness cannot measure completely.
+
+    A backdrop must be structurally complete, and every pair must name a
+    theme the witness evaluates. Anything else is a ``WitnessError``, so a
+    malformed fixture stops the run with a message instead of crashing on a
+    ``KeyError`` or dropping a pair silently.
+    """
+    for key in ("minimums", "backdrops", "pairs"):
+        if key not in fixture:
+            raise WitnessError(f"{label}: missing {key!r}")
+    if not isinstance(fixture["minimums"], dict):
+        raise WitnessError(f"{label}: 'minimums' must be an object")
+    if not isinstance(fixture["pairs"], list):
+        raise WitnessError(f"{label}: 'pairs' must be an array")
+    if not isinstance(fixture["backdrops"], dict):
+        raise WitnessError(f"{label}: 'backdrops' must be an object")
+    for theme_name in EVALUATED_THEMES:
+        if theme_name not in fixture["backdrops"]:
+            raise WitnessError(f"{label}: missing {theme_name!r} backdrop")
+    for theme_name, backdrop in fixture["backdrops"].items():
+        if theme_name not in EVALUATED_THEMES:
+            raise WitnessError(
+                f"{label}: backdrop {theme_name!r} is never measured; "
+                f"measured themes: {', '.join(EVALUATED_THEMES)}"
+            )
+        if not isinstance(backdrop, dict):
+            raise WitnessError(f"{label}: backdrop {theme_name!r} must be an object")
+        for key in ("shelf_tint", "scenes"):
+            if key not in backdrop:
+                raise WitnessError(f"{label}: backdrop {theme_name!r} is missing {key!r}")
+        scenes = backdrop["scenes"]
+        if not isinstance(scenes, list) or not scenes:
+            raise WitnessError(f"{label}: backdrop {theme_name!r} has no scenes")
+        for scene in scenes:
+            if not isinstance(scene, str):
+                raise WitnessError(
+                    f"{label}: backdrop {theme_name!r} scene is not a string: {scene!r}"
+                )
+            parse_color(scene)
+    seen = set()
+    for pair in fixture["pairs"]:
+        if not isinstance(pair, dict):
+            raise WitnessError(f"{label}: pair is not an object: {pair!r}")
+        for key in ("id", "theme", "fg", "bg", "min", "expect"):
+            if key not in pair:
+                raise WitnessError(f"{label}: pair {pair.get('id', '?')!r} is missing {key!r}")
+        if pair["theme"] not in EVALUATED_THEMES:
+            raise WitnessError(
+                f"{label}: pair {pair['id']!r} has theme {pair['theme']!r}, "
+                f"which the witness never measures"
+            )
+        if pair["theme"] not in fixture["backdrops"]:
+            raise WitnessError(f"{label}: pair {pair['id']!r} has unknown theme {pair['theme']!r}")
+        if pair["min"] not in fixture["minimums"]:
+            raise WitnessError(f"{label}: pair {pair['id']!r} has unknown minimum {pair['min']!r}")
+        if pair["expect"] not in ("pass", "fail"):
+            raise WitnessError(f"{label}: pair {pair['id']!r} has unknown expectation {pair['expect']!r}")
+        key = (pair["theme"], pair["id"])
+        if key in seen:
+            raise WitnessError(f"{label}: duplicate pair {key!r}")
+        seen.add(key)
+
+
 def load_fixture(path: Path) -> dict:
     try:
         fixture = json.loads(path.read_text(encoding="utf-8"))
@@ -162,24 +238,7 @@ def load_fixture(path: Path) -> dict:
         raise WitnessError(f"fixture not found: {path}") from error
     except json.JSONDecodeError as error:
         raise WitnessError(f"{path}: invalid JSON: {error}") from error
-    for key in ("minimums", "backdrops", "pairs"):
-        if key not in fixture:
-            raise WitnessError(f"{path}: missing {key!r}")
-    seen = set()
-    for pair in fixture["pairs"]:
-        for key in ("id", "theme", "fg", "bg", "min", "expect"):
-            if key not in pair:
-                raise WitnessError(f"{path}: pair {pair.get('id', '?')!r} is missing {key!r}")
-        if pair["theme"] not in fixture["backdrops"]:
-            raise WitnessError(f"{path}: pair {pair['id']!r} has unknown theme {pair['theme']!r}")
-        if pair["min"] not in fixture["minimums"]:
-            raise WitnessError(f"{path}: pair {pair['id']!r} has unknown minimum {pair['min']!r}")
-        if pair["expect"] not in ("pass", "fail"):
-            raise WitnessError(f"{path}: pair {pair['id']!r} has unknown expectation {pair['expect']!r}")
-        key = (pair["theme"], pair["id"])
-        if key in seen:
-            raise WitnessError(f"{path}: duplicate pair {key!r}")
-        seen.add(key)
+    validate_fixture(fixture, str(path))
     return fixture
 
 
@@ -191,6 +250,22 @@ def shelves_for(theme: dict[str, Color], backdrop: dict) -> list[Color]:
 def row_ratio(pair: dict, theme: dict[str, Color], shelves: list[Color]) -> float:
     foreground = resolve(pair["fg"], theme)
     backgrounds = shelves if pair["bg"] == "shelf" else [resolve(pair["bg"], theme)]
+    if pair["bg"] == "shelf" and foreground[3] == 255:
+        # The black/white scene bracket only bounds the worst case while the
+        # opaque foreground stays outside the shelf luminance range. Inside
+        # the range, a scene near the foreground's own luminance approaches
+        # 1:1 without appearing at either extreme, so no ratio here would be
+        # sound (review minor 1 on #346).
+        shelf_luminances = [luminance(shelf) for shelf in shelves]
+        low, high = min(shelf_luminances), max(shelf_luminances)
+        foreground_luminance = luminance(foreground)
+        if low < foreground_luminance < high:
+            raise WitnessError(
+                f"pair {pair['id']!r}: opaque foreground luminance "
+                f"{foreground_luminance:.4f} falls inside the shelf luminance range "
+                f"[{low:.4f}, {high:.4f}]; the black/white scenes do not bracket its "
+                f"worst case, so it is not measured"
+            )
     ratios = []
     for background in backgrounds:
         drawn = composite(foreground, background) if foreground[3] < 255 else foreground
@@ -203,7 +278,7 @@ def evaluate(
 ) -> list[dict]:
     minimums = fixture["minimums"]
     rows = []
-    for theme_name in ("light", "dark"):
+    for theme_name in EVALUATED_THEMES:
         theme = themes[theme_name]
         shelves = shelves_for(theme, fixture["backdrops"][theme_name])
         for pair in fixture["pairs"]:
@@ -301,9 +376,77 @@ def self_test(fixture_path: Path) -> int:
     assert any(
         row["id"] == "compact-hover-boundary" and not row["ok"] for row in changed
     ), "a mutated control-line token was not detected"
+    # 5. A malformed backdrop is a reported error, not an uncaught KeyError:
+    #    a missing scene list must stop the run with a message.
+    malformed = {
+        "minimums": {"ui": 3.0},
+        "backdrops": {
+            "light": {"shelf_tint": "#f3f4f8b8"},
+            "dark": {"shelf_tint": "#141518cc", "scenes": ["#000000", "#ffffff"]},
+        },
+        "pairs": [],
+    }
+    try:
+        validate_fixture(malformed, "malformed-fixture")
+    except WitnessError as error:
+        assert "missing 'scenes'" in str(error), f"wrong malformed-backdrop error: {error}"
+    else:
+        raise AssertionError("a backdrop without scenes was not rejected")
+    # 6. A pair outside the measured themes is an error, never a silent skip:
+    #    evaluate() would produce no row for it and the run would under-report.
+    sepia = {
+        "minimums": {"ui": 3.0},
+        "backdrops": {
+            "light": {"shelf_tint": "#f3f4f8b8", "scenes": ["#000000", "#ffffff"]},
+            "dark": {"shelf_tint": "#141518cc", "scenes": ["#000000", "#ffffff"]},
+        },
+        "pairs": [
+            {
+                "id": "sepia-shelf",
+                "theme": "sepia",
+                "fg": "#ffffff7a",
+                "bg": "shelf",
+                "min": "ui",
+                "expect": "fail",
+            }
+        ],
+    }
+    try:
+        validate_fixture(sepia, "sepia-fixture")
+    except WitnessError as error:
+        assert "sepia" in str(error), f"wrong extra-theme error: {error}"
+    else:
+        raise AssertionError("a sepia pair was not rejected")
+    # 7. The scene bracket is enforced: an opaque foreground whose luminance
+    #    falls inside the shelf range has an unbounded worst case and is
+    #    rejected instead of measured.
+    inside_shelf = {
+        "minimums": {"ui": 3.0},
+        "backdrops": {
+            "light": {"shelf_tint": "#80808080", "scenes": ["#000000", "#ffffff"]},
+            "dark": {"shelf_tint": "#141518cc", "scenes": ["#000000", "#ffffff"]},
+        },
+        "pairs": [
+            {
+                "id": "inside-shelf",
+                "theme": "light",
+                "fg": "#808080",
+                "bg": "shelf",
+                "min": "ui",
+                "expect": "pass",
+            }
+        ],
+    }
+    try:
+        evaluate(inside_shelf, themes)
+    except WitnessError as error:
+        assert "do not bracket" in str(error), f"wrong bracket error: {error}"
+    else:
+        raise AssertionError("an opaque foreground inside the shelf range was not rejected")
     print(
         "self-test: ok (21:1 anchor, identity anchor, alpha-sensitive composite, "
-        "fixture mutation detected, fixture baseline clean)"
+        "fixture mutation detected, fixture baseline clean, malformed backdrop "
+        "rejected, extra theme rejected, unbracketed opaque foreground rejected)"
     )
     return 0
 
