@@ -329,9 +329,11 @@ pub fn lease_installed_view(
         return Err("The private game files have no preparation lease.".into());
     }
     let lease = File::open(lock).map_err(|_| "Could not read the private game lease.")?;
-    lease
-        .try_lock_shared()
-        .map_err(|_| "Private game files are in use.")?;
+    lease.try_lock_shared().map_err(|_error| {
+        #[cfg(all(test, target_os = "linux"))]
+        super::lock_diagnostics::record(&super::lock_diagnostics::describe(&_error));
+        "Private game files are in use."
+    })?;
     let pin = installed_pin(root, profile)?.ok_or("The installed version pin is unavailable.")?;
     let id = profile.version.id();
     let versions = content.join("versions");

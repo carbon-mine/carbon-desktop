@@ -18,6 +18,7 @@ use std::{
 
 /// The exact-version response cap. A larger body is refused before parsing.
 pub const MAX_VERSION_RESPONSE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_DEPENDENCIES: usize = 256;
 
 const MAX_GAME_VERSIONS: usize = 256;
 const MAX_LOADER_TAGS: usize = 32;
@@ -62,6 +63,12 @@ pub enum ExactVersionError {
     MissingFiles,
     /// The response declares more files than the bounded field allows.
     TooManyFiles,
+    /// The exact-version record exceeds the dependency declaration limit.
+    TooManyDependencies,
+    /// The provider supplied an unknown dependency relation.
+    InvalidDependencyType,
+    /// A dependency's display-only filename is unsafe or too long.
+    InvalidDependencyFileName,
     /// A file source is not one exact HTTPS URL without credentials.
     InvalidFileUrl,
     /// A file name is not a safe leaf name.
@@ -102,6 +109,9 @@ impl fmt::Display for ExactVersionError {
             Self::TooManyLoaders => "provider version declares too many loader tags",
             Self::MissingFiles => "provider version declares no file",
             Self::TooManyFiles => "provider version declares too many files",
+            Self::TooManyDependencies => "provider version declares too many dependencies",
+            Self::InvalidDependencyType => "unknown provider dependency type",
+            Self::InvalidDependencyFileName => "invalid dependency display filename",
             Self::InvalidFileUrl => "file source must be one exact HTTPS URL without credentials",
             Self::InvalidFileName => "file name is not a safe leaf name",
             Self::DuplicateFileName => "provider version declares duplicate file names",
@@ -195,6 +205,41 @@ impl VersionFile {
     }
 }
 
+/// Modrinth's declared relationship to another version, project or external file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DependencyType {
+    Required,
+    Optional,
+    Incompatible,
+    Embedded,
+}
+
+/// One dependency declaration, in provider order. A project or version ID may
+/// be present on its own. A filename is only a display label; a declaration
+/// with all three references missing has an unidentified target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionDependency {
+    relation: DependencyType,
+    project_id: Option<ProviderProjectId>,
+    version_id: Option<ProviderVersionId>,
+    display_filename: Option<String>,
+}
+
+impl VersionDependency {
+    pub fn relation(&self) -> DependencyType {
+        self.relation
+    }
+    pub fn project_id(&self) -> Option<&ProviderProjectId> {
+        self.project_id.as_ref()
+    }
+    pub fn version_id(&self) -> Option<&ProviderVersionId> {
+        self.version_id.as_ref()
+    }
+    pub fn display_filename(&self) -> Option<&str> {
+        self.display_filename.as_deref()
+    }
+}
+
 /// The provider's metadata for one exact version, bound to the requested ids.
 ///
 /// The recorded loader values are families, not exact loader builds. The
@@ -208,9 +253,16 @@ pub struct ExactVersionRecord {
     claim: ProviderCompatibilityClaim,
     files: Vec<VersionFile>,
     primary_file: usize,
+    dependencies: Option<Vec<VersionDependency>>,
 }
 
 impl ExactVersionRecord {
+    /// Missing metadata is `None`. A declared empty array is `Some(&[])`.
+    /// Conflicting declarations stay visible for review.
+    pub fn dependencies(&self) -> Option<&[VersionDependency]> {
+        self.dependencies.as_deref()
+    }
+
     pub fn project_id(&self) -> &ProviderProjectId {
         &self.project_id
     }
@@ -305,6 +357,66 @@ struct RawVersion {
     game_versions: Vec<String>,
     loaders: Vec<String>,
     files: Vec<RawFile>,
+    #[serde(default, deserialize_with = "present_dependencies")]
+    dependencies: Option<Vec<RawDependency>>,
+}
+
+// Only a missing field defaults to None. A present null or any other
+// non-array value is malformed provider metadata.
+fn present_dependencies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<RawDependency>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RawDependency {
+    dependency_type: String,
+    project_id: Option<String>,
+    version_id: Option<String>,
+    file_name: Option<String>,
+}
+
+fn parse_dependencies(
+    items: Vec<RawDependency>,
+) -> Result<Vec<VersionDependency>, ExactVersionError> {
+    if items.len() > MAX_DEPENDENCIES {
+        return Err(ExactVersionError::TooManyDependencies);
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            let relation = match item.dependency_type.as_str() {
+                "required" => DependencyType::Required,
+                "optional" => DependencyType::Optional,
+                "incompatible" => DependencyType::Incompatible,
+                "embedded" => DependencyType::Embedded,
+                _ => return Err(ExactVersionError::InvalidDependencyType),
+            };
+            if item.file_name.as_deref().is_some_and(|name| {
+                !crate::search::valid_text(name, 255, false)
+                    || matches!(name, "." | "..")
+                    || name.contains(['/', '\\', ':'])
+            }) {
+                return Err(ExactVersionError::InvalidDependencyFileName);
+            }
+            Ok(VersionDependency {
+                relation,
+                project_id: item
+                    .project_id
+                    .as_deref()
+                    .map(ProviderProjectId::parse)
+                    .transpose()?,
+                version_id: item
+                    .version_id
+                    .as_deref()
+                    .map(ProviderVersionId::parse)
+                    .transpose()
+                    .map_err(|_| ExactVersionError::InvalidVersionId)?,
+                display_filename: item.file_name,
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -355,6 +467,7 @@ pub fn parse_exact_version(
         game_versions,
         loaders,
         files,
+        dependencies,
     } = raw;
 
     let version_id =
@@ -454,6 +567,7 @@ pub fn parse_exact_version(
         claim,
         files: parsed_files,
         primary_file,
+        dependencies: dependencies.map(parse_dependencies).transpose()?,
     })
 }
 

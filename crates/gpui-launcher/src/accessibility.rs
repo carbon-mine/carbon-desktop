@@ -312,6 +312,26 @@ impl Accessibility {
         self.wrap(element, id.into(), node, Binding::None)
     }
 
+    /// A live alert whose text can be reached and scrolled from the keyboard.
+    pub fn alert(
+        &self,
+        element: impl IntoElement,
+        id: impl Into<String>,
+        text: impl Into<String>,
+        focus: &FocusHandle,
+    ) -> Semantic {
+        let mut node = Node::new(Role::Alert);
+        node.set_label(text.into());
+        node.set_live(Live::Assertive);
+        node.add_action(Action::Focus);
+        self.wrap(
+            element,
+            id.into(),
+            node,
+            Binding::Group(Some(focus.clone())),
+        )
+    }
+
     pub fn progress(&self, meter: &Entity<super::progress::Meter>, cx: &App) -> Semantic {
         let mut node = Node::new(Role::ProgressIndicator);
         let update = meter.read(cx).target;

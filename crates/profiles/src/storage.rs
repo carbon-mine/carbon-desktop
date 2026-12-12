@@ -1,41 +1,19 @@
 use crate::{Library, Profile};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
     path::Path,
 };
 
-pub(super) const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
-const INDEX: &str = "profiles.json";
-const NEXT: &str = "profiles.next";
-const LOCK: &str = "profiles.lock";
+use carbon_profile_bootstrap::{open_writer, seed_missing_index, INDEX, LOCK, NEXT};
+pub(super) use carbon_profile_bootstrap::{
+    ordinary, publish, regular_file, sync_directory, MAX_INDEX_BYTES,
+};
 const IMPORT: &str = "pack-import.json";
 const IMPORT_NEXT: &str = "pack-import.next";
 const IMPORT_COMPLETE: &str = ".carbon-import-complete";
 const MAX_IMPORT_BYTES: u64 = 4096;
-
-pub(super) fn ordinary(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    !meta.is_symlink()
-}
-
-pub(super) fn regular_file(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if ordinary(&m) && m.is_file() => Ok(true),
-        Ok(_) => {
-            Err("Expected a regular profile file. Links and special files are refused.".into())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err("Could not inspect the personal profile library.".into()),
-    }
-}
 
 pub(super) fn ordinary_directory(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
@@ -45,16 +23,6 @@ pub(super) fn ordinary_directory(path: &Path) -> Result<bool, String> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err("Could not inspect the profile directory.".into()),
-    }
-}
-
-pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    return File::open(path)?.sync_all();
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
     }
 }
 
@@ -126,44 +94,17 @@ pub(super) fn open(root: &Path) -> Result<(File, Library), String> {
     private_directory(root)?;
     let dir = root.join("personal");
     private_directory(&dir)?;
-    let lock_path = dir.join(LOCK);
-    regular_file(&lock_path)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|_| "Could not open the personal library lock.")?;
+    let lock = open_writer(&dir)?;
     lock.lock()
         .map_err(|_| "Could not lock the personal library.")?;
 
     let index = dir.join(INDEX);
     let marker = dir.join("initialized");
     let initialized = regular_file(&marker)?;
-    let mut library = if regular_file(&index)? {
-        read_index(&index)?
-    } else {
-        if initialized {
-            return Err("The personal profile index is missing. Restore it from a backup.".into());
-        }
-        for entry in fs::read_dir(&dir).map_err(|_| "Could not inspect the personal directory.")? {
-            let name = entry
-                .map_err(|_| "Could not inspect personal directory contents.")?
-                .file_name();
-            if name != LOCK && name != NEXT {
-                return Err(
-                    "Missing profile index beside existing data. Preserve the directory.".into(),
-                );
-            }
-        }
-        let fresh = Library {
-            version: 1,
-            profiles: vec![],
-        };
-        save(&dir, &fresh)?;
-        fresh
-    };
+    if !regular_file(&index)? {
+        seed_missing_index(&dir)?;
+    }
+    let mut library = read_index(&index)?;
     if !initialized {
         File::create_new(&marker)
             .and_then(|file| file.sync_all())
@@ -370,32 +311,4 @@ pub(super) fn java_choices(dir: &Path) -> Result<Choices, String> {
 pub(super) fn save_java_choices(dir: &Path, choices: &Choices) -> Result<(), String> {
     let bytes = serde_json::to_vec(choices).map_err(|_| "Could not encode Java selections.")?;
     publish(dir, "java.json", "java.next", &bytes)
-}
-
-pub(super) fn publish(
-    dir: &Path,
-    index_name: &str,
-    next_name: &str,
-    bytes: &[u8],
-) -> Result<(), String> {
-    if bytes.len() as u64 > MAX_INDEX_BYTES {
-        return Err("The personal library is too large to save this change.".into());
-    }
-    let index = dir.join(index_name);
-    regular_file(&index)?;
-    let next = dir.join(next_name);
-    if regular_file(&next)? {
-        fs::remove_file(&next).map_err(|_| "Could not release the interrupted profile write.")?;
-    }
-    let mut file = File::create_new(&next).map_err(|_| "Could not stage personal profiles.")?;
-    file.write_all(bytes)
-        .and_then(|_| file.sync_all())
-        .map_err(|_| {
-            "Could not finish writing personal profiles. The previous index remains active."
-        })?;
-    drop(file);
-    fs::rename(next, index)
-        .map_err(|_| "Could not publish personal profiles. Reload before retrying.")?;
-    sync_directory(dir)
-        .map_err(|_| "The profile index was replaced but durability could not be confirmed. Reload before retrying.".into())
 }

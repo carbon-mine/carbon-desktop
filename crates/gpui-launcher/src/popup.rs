@@ -95,6 +95,9 @@ struct Popup {
     root_path: PathBuf,
     palette: super::theme::Palette,
     focus: FocusHandle,
+    validation_focus: FocusHandle,
+    validation_scroll: gpui::ScrollHandle,
+    validation_return_focus: Option<FocusHandle>,
     icon: Option<icon::Picker>,
     form: Option<Form>,
     server: Option<ServerForm>,
@@ -200,6 +203,45 @@ fn validation_reason(error: &str, pack: bool, settings: bool, server_or_targets:
         error.to_owned()
     } else {
         format!("Could not save this instance. {error}")
+    }
+}
+
+/// Keyboard scrolling for the validation band. Scroll offsets are negative downwards.
+fn validation_scroll_target(key: &str, offset: f32, max: f32, page: f32) -> Option<f32> {
+    const LINE: f32 = 24.;
+    let max = max.max(0.);
+    if max == 0. {
+        return None;
+    }
+    let offset = offset.clamp(-max, 0.);
+    let page = page.max(LINE);
+    match key {
+        "up" => Some((offset + LINE).min(0.)),
+        "down" => Some((offset - LINE).max(-max)),
+        "pageup" => Some((offset + page).min(0.)),
+        "pagedown" => Some((offset - page).max(-max)),
+        "home" => Some(0.),
+        "end" => Some(-max),
+        _ => None,
+    }
+}
+
+/// What keyboard focus should do when the validation band's visibility changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValidationFocus {
+    /// Leave focus where it is.
+    Keep,
+    /// Remember the current focus as the place to return to.
+    Remember,
+    /// The band disappeared while focused: return focus to the remembered control.
+    Restore,
+}
+
+fn validation_focus_transition(band_visible: bool, band_focused: bool) -> ValidationFocus {
+    match (band_visible, band_focused) {
+        (true, true) => ValidationFocus::Keep,
+        (false, true) => ValidationFocus::Restore,
+        _ => ValidationFocus::Remember,
     }
 }
 
@@ -312,6 +354,7 @@ impl Popup {
         let accessibility =
             super::accessibility::Accessibility::new(window, cx, title(&kind).into());
         let focus = cx.focus_handle();
+        let validation_focus = cx.focus_handle().tab_stop(true);
         let mut icon = None;
         let mut server = None;
         let mut targets = None;
@@ -493,6 +536,9 @@ impl Popup {
             root_path,
             palette,
             focus,
+            validation_focus,
+            validation_scroll: gpui::ScrollHandle::new(),
+            validation_return_focus: None,
             icon,
             form,
             server,
@@ -645,6 +691,19 @@ impl Popup {
         self.account_dismiss(window, cx);
     }
 
+    fn scroll_validation(&mut self, key: &str, cx: &mut Context<Self>) {
+        let max = f32::from(self.validation_scroll.max_offset().height);
+        let page = f32::from(self.validation_scroll.bounds().size.height);
+        let offset = f32::from(self.validation_scroll.offset().y);
+        let Some(target) = validation_scroll_target(key, offset, max, page) else {
+            return;
+        };
+        self.validation_scroll
+            .set_offset(gpui::point(px(0.), px(target)));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(form) = &self.server {
             let result = ServerAddress::parse_optional(form.input.read(cx).value().as_str())
@@ -768,7 +827,7 @@ impl Popup {
 }
 
 impl Render for Popup {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let body = div()
             .flex()
@@ -831,12 +890,13 @@ impl Render for Popup {
         if let Some(form) = &self.form {
             content = content.child(row("Instance name", &form.name));
             if form.mode == Mode::Clone {
-                let copy = "Copy this instance’s preferences. Game data and saves stay separate.";
-                content =
-                    content.child(
-                        self.accessibility
-                            .text(copy, "clone-scope", copy, Role::Label),
-                    );
+                let scope = "The copy starts with these instance preferences. Saved worlds and other game files stay in the original instance.";
+                content = content.child(self.accessibility.text(
+                    div().text_sm().child(scope),
+                    "clone-data-scope",
+                    scope,
+                    Role::Label,
+                ));
                 if form
                     .original
                     .as_ref()
@@ -1047,13 +1107,59 @@ impl Render for Popup {
         if let Some(dialog) = &self.actions {
             content = content.child(self.actions_content(dialog, cx));
         }
-        if let Some(error) = &self.error {
-            let reason = validation_reason(
+        let mut validation = self.error.as_ref().map(|error| {
+            validation_reason(
                 error,
                 self.pack.is_some(),
                 self.settings.is_some(),
                 self.server.is_some() || self.targets.is_some(),
-            );
+            )
+        });
+        let band_visible = self.form.is_none() && validation.is_some();
+        match validation_focus_transition(band_visible, self.validation_focus.is_focused(window)) {
+            ValidationFocus::Keep => {}
+            ValidationFocus::Remember => self.validation_return_focus = window.focused(cx),
+            ValidationFocus::Restore => {
+                // The band unmounted while focused; without this the window
+                // would be left with no focused control.
+                let target = self
+                    .validation_return_focus
+                    .take()
+                    .unwrap_or_else(|| self.focus.clone());
+                target.focus(window);
+            }
+        }
+        // Forms keep validation inside their scroller until #312 lands; every other
+        // dialog pins it above the footer so it stays visible at the minimum height.
+        let validation_band = if self.form.is_none() {
+            validation.take().map(|reason| {
+                let band = div()
+                    .id("validation-band")
+                    .track_focus(&self.validation_focus)
+                    .flex_none()
+                    .max_h(gpui::relative(0.35))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.validation_scroll)
+                    .px_5()
+                    .py_2()
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        this.scroll_validation(&event.keystroke.key, cx);
+                    }))
+                    .child(
+                        div()
+                            .bg(self.palette.layer)
+                            .p_2()
+                            .text_color(self.palette.warning)
+                            .child(reason.clone()),
+                    );
+                self.accessibility
+                    .alert(band, "validation", reason, &self.validation_focus)
+                    .with_focus_outline(self.palette.ink())
+            })
+        } else {
+            None
+        };
+        if let Some(reason) = validation {
             content = content.child(
                 self.accessibility.text(
                     div()
@@ -1233,8 +1339,10 @@ impl Render for Popup {
         } else {
             bar
         };
-        self.accessibility
-            .frame(body.child(content).child(bar), false)
+        self.accessibility.frame(
+            body.child(content).children(validation_band).child(bar),
+            false,
+        )
     }
 }
 
@@ -1735,6 +1843,56 @@ mod tests {
         ] {
             assert!(reason.contains("boom"), "the cause must survive: {reason}");
         }
+    }
+
+    #[test]
+    fn validation_band_scrolls_by_line_page_and_edges() {
+        assert_eq!(validation_scroll_target("down", 0., 100., 50.), Some(-24.));
+        assert_eq!(
+            validation_scroll_target("pagedown", -24., 100., 50.),
+            Some(-74.)
+        );
+        assert_eq!(
+            validation_scroll_target("down", -90., 100., 50.),
+            Some(-100.)
+        );
+        assert_eq!(validation_scroll_target("up", 0., 100., 50.), Some(0.));
+        assert_eq!(
+            validation_scroll_target("pageup", -100., 100., 50.),
+            Some(-50.)
+        );
+        assert_eq!(validation_scroll_target("home", -80., 100., 50.), Some(0.));
+        assert_eq!(validation_scroll_target("end", 0., 100., 50.), Some(-100.));
+        assert_eq!(validation_scroll_target("tab", 0., 100., 50.), None);
+        assert_eq!(
+            validation_scroll_target("down", 0., 0., 0.),
+            None,
+            "a short alert has nothing to scroll"
+        );
+    }
+
+    #[test]
+    fn validation_focus_returns_after_the_band_disappears() {
+        assert_eq!(
+            validation_focus_transition(true, true),
+            ValidationFocus::Keep,
+            "focus stays on a visible band"
+        );
+        assert_eq!(
+            validation_focus_transition(true, false),
+            ValidationFocus::Remember,
+            "the control that opened the band is the return target"
+        );
+        assert_eq!(
+            validation_focus_transition(false, true),
+            ValidationFocus::Restore,
+            "unmounting the focused band must hand focus back"
+        );
+        assert_eq!(
+            validation_focus_transition(false, false),
+            ValidationFocus::Remember,
+            "ordinary renders keep tracking the focused control"
+        );
     }
 
     #[test]

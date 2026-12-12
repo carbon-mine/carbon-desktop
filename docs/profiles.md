@@ -94,6 +94,14 @@ The personal index lives under `personal/profiles.json` inside the library root.
 
 Invalid, missing or unsupported metadata stops writes. Keep the original personal directory and restore a known backup of the complete directory with the app closed. The crate does not automatically back up data or delete profiles. Production retention, reinstall recovery, and explicit deletion-mode boundaries are defined in [Data retention contract](retention.md). It never creates a game directory, copies worlds or modifies the fixture store. Future materialization belongs to the shared installation core. The trust boundary is an application-owned root with cooperative writers. The profile library checks its directories and files for links and Windows reparse points.
 
+The profile and lifecycle services share first-use initialization. On a fresh
+library, whichever opens first publishes the empty version-1 profile index
+under `profiles.lock`. Lifecycle admission releases that writer lock before
+acquiring `lifecycle.lock`. The profile service validates the index before
+marking initialization complete. An existing lifecycle lock beside a missing
+index is insufficient evidence to reconstruct profiles. An interrupted profile
+write stays with the profile service for recovery.
+
 If an action's result is lost, reload the list before retrying. Every accepted create or clone adds a distinct profile.
 
 The Setup screen stores a chosen Java home or managed-runtime preference in a separate `personal/java.json` index keyed by profile UUID. The same writer lock protects both indexes. Existing profile files open without migration. A clone copies its Java choice before its new profile ID becomes visible. Changing the clone's choice leaves the original independent. A write based on an older game version is rejected. The folder picker and Rust core own local paths. The window receives the source label and checked version. See [vanilla preparation](vanilla.md).

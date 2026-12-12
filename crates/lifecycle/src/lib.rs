@@ -17,6 +17,9 @@
 //! it: a missing lock is a library that has not been initialized and is
 //! refused rather than manufactured.
 
+pub mod reservation;
+pub mod world_writer;
+
 use std::{
     fs::{self, File, Metadata, OpenOptions, TryLockError},
     io,
@@ -58,13 +61,27 @@ impl std::error::Error for LifecycleError {}
 #[derive(Debug)]
 pub struct LifecycleLock {
     _file: File,
+    #[cfg(unix)]
+    owner_process: u32,
+}
+
+#[cfg(unix)]
+impl Drop for LifecycleLock {
+    fn drop(&mut self) {
+        // A concurrently forked child can reference this open description until
+        // exec. Only the process that acquired it may end the owner's lease.
+        if self.owner_process == std::process::id() {
+            let _ = self._file.unlock();
+        }
+    }
 }
 
 /// Hold the lifecycle lock exclusively for the duration of a mutation.
 ///
-/// Creates `personal/` and `personal/lifecycle.lock` as ordinary entries when
-/// they are absent. A link, reparse point or special file fails closed, and a
-/// lock already held by anyone else reports [`LifecycleError::Busy`].
+/// On a fresh library, publishes the empty profile index under the profile
+/// writer lock before creating `personal/lifecycle.lock`. A missing index in
+/// an initialized or unexplained directory is refused. Links, reparse points
+/// and special files fail closed. Contention reports [`LifecycleError::Busy`].
 pub fn try_exclusive(root: &Path) -> Result<LifecycleLock, LifecycleError> {
     ordinary_root(root)?;
     let personal = root.join(PERSONAL);
@@ -74,6 +91,10 @@ pub fn try_exclusive(root: &Path) -> Result<LifecycleLock, LifecycleError> {
             return Err(LifecycleError::Unavailable);
         }
     }
+    carbon_profile_bootstrap::prepare_for_lifecycle(&personal).map_err(|error| match error {
+        carbon_profile_bootstrap::AdmissionError::Busy => LifecycleError::Busy,
+        carbon_profile_bootstrap::AdmissionError::Unavailable => LifecycleError::Unavailable,
+    })?;
     let file = open_lock(&personal.join(LOCK), true)?;
     lock(file, false)
 }
@@ -103,7 +124,11 @@ fn lock(file: File, shared: bool) -> Result<LifecycleLock, LifecycleError> {
         TryLockError::WouldBlock => LifecycleError::Busy,
         TryLockError::Error(error) => LifecycleError::Io(error),
     })?;
-    Ok(LifecycleLock { _file: file })
+    Ok(LifecycleLock {
+        _file: file,
+        #[cfg(unix)]
+        owner_process: std::process::id(),
+    })
 }
 
 fn ordinary(meta: &Metadata) -> bool {
@@ -256,6 +281,34 @@ mod tests {
         drop(first);
         drop(second);
         assert!(try_exclusive(root.path()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_release_does_not_wait_for_an_inherited_open_description() {
+        let root = fixture_root();
+        let writer = try_exclusive(root.path()).unwrap();
+        let inherited = writer._file.try_clone().unwrap();
+        // A copied guard in a different process may close its descriptor but
+        // must not explicitly unlock the original process's description.
+        drop(LifecycleLock {
+            _file: inherited.try_clone().unwrap(),
+            owner_process: std::process::id().wrapping_add(1),
+        });
+        assert!(matches!(try_shared(root.path()), Err(LifecycleError::Busy)));
+        drop(writer);
+        let first = try_shared(root.path()).unwrap();
+        let second = try_shared(root.path()).unwrap();
+        let inherited_reader = first._file.try_clone().unwrap();
+        drop(first);
+        // The independent second reader still owns its own open description.
+        assert!(matches!(
+            try_exclusive(root.path()),
+            Err(LifecycleError::Busy)
+        ));
+        drop(second);
+        let _new_owner = try_exclusive(root.path()).unwrap();
+        drop((inherited, inherited_reader));
     }
 
     #[test]
