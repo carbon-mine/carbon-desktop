@@ -2519,6 +2519,17 @@ fn shared_view_leases_coexist_and_block_every_replacement() {
     assert_private_view_canaries(&settings, &save);
 }
 
+/// Release an advisory lock for the whole open file description.
+///
+/// An flock belongs to the description, not this handle: a child forked by a concurrent test
+/// keeps the description alive until it execs. Unlock first, as `PreparationGuard` does, so the
+/// release does not wait for that inherited descriptor to close.
+#[cfg(target_os = "linux")]
+fn release_lock(file: std::fs::File) {
+    file.unlock().unwrap();
+    drop(file);
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
@@ -2554,6 +2565,9 @@ fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
     assert_eq!(fs::read(&client).unwrap(), before);
     assert_private_view_canaries(&settings, &save);
 
+    #[cfg(target_os = "linux")]
+    release_lock(held);
+    #[cfg(not(target_os = "linux"))]
     drop(held);
     let phase = lock_phase("private-view-shared-after-drop");
     let view = lease_installed_view(root, &profile)
@@ -2561,6 +2575,34 @@ fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
     view.verify_for_launch().unwrap();
     assert_eq!(fs::read(&client).unwrap(), before);
     assert_private_view_canaries(&settings, &save);
+}
+
+/// A duplicated descriptor keeps an flock alive after the original handle closes, the way a
+/// forked child does before exec. Releasing the lock must not depend on that descriptor closing.
+#[cfg(target_os = "linux")]
+#[test]
+fn release_lock_releases_a_shared_description() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("view.lock");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap();
+    held.try_lock().unwrap();
+    let inherited = held.try_clone().unwrap();
+
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(probe.try_lock_shared().is_err());
+    release_lock(held);
+    probe.try_lock_shared().unwrap();
+    drop(inherited);
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
