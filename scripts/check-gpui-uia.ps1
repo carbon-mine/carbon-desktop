@@ -379,6 +379,7 @@ try {
     $name = Wait-Value { Named-Control $modal 'Instance name' } 'Missing name edit in the dialog.'
     $modalCount = Save-Tree $modal (Join-Path $evidence 'windows-dialog-tree.txt')
     if ($main.Current.NativeWindowHandle -eq $modal.Current.NativeWindowHandle) { throw 'Expected a separate dialog HWND.' }
+    if (!(Named-Control $modal 'Minecraft version')) { throw 'Missing Minecraft version heading in Create.' }
     foreach ($field in @('Maximum memory (MiB)', 'Window width', 'Window height')) {
         $element = Named-Control $modal $field
         if (!$element -or !(Read-Value $element)) { throw "Missing editable dialog field $field." }
@@ -464,6 +465,28 @@ try {
     if ($reset.PSObject.Properties['iconId']) { throw 'Use default did not remove the stored override.' }
     'PASS Windows icon picker keyboard focus, footer isolation, stale-edit recovery and persisted reset.'
     "PASS Windows UIA main descendants=$mainCount dialog descendants=$modalCount. Search value, focus, filter, selection, dialog, validation and persisted profile verified."
+
+    Invoke-Control (Wait-Value { Named-Control $main 'App settings' } 'Missing App settings.')
+    $settings = Wait-Value { Window-For $process 'App settings' } 'Missing separate App settings window.'
+    foreach ($copy in @(
+        'Library mode',
+        'Choose how the library starts. This changes presentation only; profiles, worlds, settings, IDs and saves stay exactly as they are.',
+        'Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified.',
+        'List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance.'
+    )) {
+        Wait-Value { Named-Control $settings $copy } "App settings is missing readable text: $copy" > $null
+    }
+    Save-Tree $settings (Join-Path $evidence 'windows-settings-tree.txt') > $null
+    $instances = (Find-Control $settings 'Instances' 'RadioButton').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    $worlds = (Find-Control $settings 'Worlds' 'RadioButton').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    if (!$instances.Current.IsSelected -or $worlds.Current.IsSelected) { throw 'App settings did not expose the seeded Instances selection.' }
+    $worlds.Select()
+    Wait-Value { $worlds.Current.IsSelected -and !$instances.Current.IsSelected } 'App settings did not expose the new Worlds selection.' > $null
+    $instances.Select()
+    Wait-Value { $instances.Current.IsSelected -and !$worlds.Current.IsSelected } 'App settings did not restore the Instances selection.' > $null
+    Invoke-Control (Named-Control $settings 'Close')
+    Wait-Value { $null -eq (Window-For $process 'App settings') } 'App settings did not close.' > $null
+    'PASS Windows App settings exposes its heading, both mode descriptions, scope and changing radio selection.'
 
     if ($AssertOwnerModality) {
         $mainHwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
