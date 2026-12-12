@@ -18,6 +18,17 @@ UNAVAILABLE_ACCOUNT = (
     "No account can be added or changed here."
 )
 
+# The visible guidance under each Library mode radio in App settings. CDESK-132
+# attaches it to the radio itself, so AT-SPI must expose it as the Description.
+WORLDS_GUIDANCE = (
+    "Foreground named local worlds and recommend one on Home. "
+    "Create, copy, delete and direct launch remain unavailable until those operations are qualified."
+)
+INSTANCES_GUIDANCE = (
+    "List and create instances, keep imported and server-bound instances, "
+    "and manage worlds inside the selected instance."
+)
+
 
 def descendants(element):
     yield element
@@ -188,6 +199,54 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
             search = wait(lambda: named(main, "Find an instance"), "Missing actual GPUI search.")
             main_count = describe(main, evidence / "linux-main-tree.json")
             assert main_count >= 100
+
+            # CDESK-132: both Library mode radios must expose their visible
+            # guidance as the AT-SPI Description while keeping their name, role
+            # and the saved mode. This is protocol evidence only; speech is a
+            # separate requirement recorded in the CDESK-132 packet.
+            activate(wait(lambda: named(main, "App settings", "push button"),
+                          "Missing the App settings command."))
+            settings = wait(lambda: window("App settings"), "App settings frame missing.")
+            foreground("App settings")
+            wait(lambda: named(settings, "Library mode", "heading"),
+                 "App settings did not expose its Library mode heading.")
+            for name, guidance in (("Worlds", WORLDS_GUIDANCE),
+                                   ("Instances", INSTANCES_GUIDANCE)):
+                radio = wait(lambda: named(settings, name, "radio button"),
+                             f"Missing the {name} Library mode radio.")
+                radio.clear_cache()
+                assert radio.get_name() == name, radio.get_name()
+                assert radio.get_description() == guidance, (
+                    f"{name} radio description {radio.get_description()!r} != {guidance!r}")
+
+            def checked(name):
+                radio = named(settings, name, "radio button")
+                return radio is not None and has_state(radio, Atspi.StateType.CHECKED)
+
+            def saved_mode(path):
+                try:
+                    return json.loads(path.read_text(encoding="utf-8"))["mode"]
+                except (OSError, ValueError, KeyError):
+                    return None
+
+            wait(lambda: checked("Instances") and not checked("Worlds"),
+                 "App settings did not expose the seeded Instances mode.")
+            activate(wait(lambda: named(settings, "Worlds", "radio button")))
+            wait(lambda: checked("Worlds") and not checked("Instances"),
+                 "The Worlds radio did not become the chosen mode.")
+            mode_file = next(private.glob(
+                "carbon-gpui-review-*/library/personal/library-mode.json"))
+            wait(lambda: saved_mode(mode_file) == "worlds", "Worlds mode was not saved.")
+            activate(wait(lambda: named(settings, "Instances", "radio button")))
+            wait(lambda: checked("Instances") and not checked("Worlds"),
+                 "The Instances radio did not become the chosen mode.")
+            wait(lambda: saved_mode(mode_file) == "instances", "Instances mode was not restored.")
+            activate(wait(lambda: named(settings, "Close", "push button"),
+                          "App settings has no Close action."))
+            wait(lambda: window("App settings") is None, "App settings did not close.")
+            foreground("Carbon Desktop")
+            print("PASS AT-SPI Library mode radios expose both guidance descriptions, "
+                  "keep their names and switch the saved mode.")
             focus = search.get_component_iface()
             assert focus is not None and focus.grab_focus()
             set_text(search, "099")
