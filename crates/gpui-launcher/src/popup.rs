@@ -890,8 +890,13 @@ impl Render for Popup {
         if let Some(form) = &self.form {
             content = content.child(row("Instance name", &form.name));
             if form.mode == Mode::Clone {
-                content = content
-                    .child("Copy this instance’s preferences. Game data and saves stay separate.");
+                let scope = "The copy starts with these instance preferences. Saved worlds and other game files stay in the original instance.";
+                content = content.child(self.accessibility.text(
+                    div().text_sm().child(scope),
+                    "clone-data-scope",
+                    scope,
+                    Role::Label,
+                ));
                 if form
                     .original
                     .as_ref()
