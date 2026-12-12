@@ -263,14 +263,29 @@ impl FolderDialog {
         self.notice = None;
     }
 
-    /// Escape returns to the folder list before it closes the dialog.
-    pub(super) fn cancel_stage(&mut self) -> bool {
-        if matches!(self.stage, Stage::Browse) {
-            return false;
-        }
+    /// The current validation message. The popup renders it in the shared
+    /// alert band above the footer so it stays visible at the minimum height.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Escape returns to the folder list before it closes the dialog. The
+    /// returned id names the control that opened the stage so focus can return
+    /// there once the list paints.
+    pub(super) fn cancel_stage(&mut self) -> Option<&'static str> {
+        let target = match &self.stage {
+            Stage::Browse => return None,
+            Stage::Name { id: None, .. } => "folders-new",
+            Stage::Name { id: Some(_), .. } => "folder-rename",
+            Stage::Picker { .. } => "folder-file",
+        };
         self.stage = Stage::Browse;
         self.error = None;
-        true
+        let enabled = !self.pending && self.snapshot.issue.is_none();
+        let has_selection = self
+            .selected
+            .is_some_and(|id| self.snapshot.folder(id).is_some());
+        (enabled && (target == "folders-new" || has_selection)).then_some(target)
     }
 
     fn missing_members(&self, id: Uuid) -> Vec<FolderMember> {
@@ -496,9 +511,6 @@ impl Popup {
             Stage::Picker { id, checked } => self.folder_picker(*id, checked, dialog, p, cx),
         };
         content = content.child(stage);
-        if let Some(error) = &dialog.error {
-            content = content.child(self.folders_alert(error.clone(), "folders-error", p));
-        }
         if let Some(notice) = &dialog.notice {
             content = content.child(self.accessibility.text(
                 div().text_sm().text_color(p.muted).child(notice.clone()),
@@ -1041,6 +1053,7 @@ impl Popup {
                     |this, _, cx| {
                         if let Some(dialog) = this.folders.as_mut() {
                             dialog.stage = Stage::Browse;
+                            dialog.error = None;
                         }
                         cx.notify();
                     },
