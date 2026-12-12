@@ -1181,9 +1181,11 @@ version = "0.0.0"
 name = "carbon-vanilla"
 version = "0.0.0"
 dependencies = [
+ "carbon-compat",
  "carbon-profiles",
  "carbon-runtime",
  "carbon-store",
+ "carbon-test-origin",
  "hex",
  "libc",
  "reqwest",
