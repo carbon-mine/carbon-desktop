@@ -880,24 +880,6 @@ impl Render for Popup {
                 .child(div().text_sm().child(label))
                 .child(field)
         };
-        let mut validation = self.error.as_ref().map(|error| {
-            let reason = validation_reason(
-                error,
-                self.pack.is_some(),
-                self.settings.is_some(),
-                self.server.is_some() || self.targets.is_some(),
-            );
-            self.accessibility.text(
-                div()
-                    .bg(p.layer)
-                    .p_2()
-                    .text_color(p.warning)
-                    .child(reason.clone()),
-                "validation",
-                reason,
-                Role::Alert,
-            )
-        });
         let mut content = div()
             .flex()
             .flex_col()
