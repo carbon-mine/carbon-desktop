@@ -98,7 +98,14 @@ fn shared_lifecycle(root: &Path) -> Result<carbon_lifecycle::LifecycleLock, Sess
                 // exclusive guard is brief, so retry the shared acquisition
                 // once instead of failing a sample that could proceed.
                 Err(carbon_lifecycle::LifecycleError::Busy) => {
-                    carbon_lifecycle::try_shared(root).map_err(lifecycle_error)
+                    match carbon_lifecycle::try_shared(root) {
+                        // The competing profile initializer can still hold the
+                        // writer lock before lifecycle.lock has been published.
+                        Err(carbon_lifecycle::LifecycleError::Unavailable) => {
+                            Err(SessionError::Busy)
+                        }
+                        result => result.map_err(lifecycle_error),
+                    }
                 }
                 Err(error) => Err(lifecycle_error(error)),
             }
@@ -639,6 +646,22 @@ mod lifecycle_tests {
             Err(SessionError::Busy)
         ));
         drop(writer);
+    }
+
+    #[test]
+    fn session_admission_reports_an_in_progress_profile_bootstrap_as_busy() {
+        let root = fixture();
+        let dir = root.path().join("personal");
+        std::fs::create_dir(&dir).unwrap();
+        let writer = std::fs::File::create_new(dir.join("profiles.lock")).unwrap();
+        writer.lock().unwrap();
+        assert!(matches!(
+            shared_lifecycle(root.path()),
+            Err(SessionError::Busy)
+        ));
+        assert!(!dir.join("lifecycle.lock").exists());
+        drop(writer);
+        assert!(shared_lifecycle(root.path()).is_ok());
     }
 
     #[test]

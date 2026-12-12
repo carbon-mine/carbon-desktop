@@ -1039,6 +1039,7 @@ version = "0.0.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
+ "carbon-profile-bootstrap",
  "libc",
  "tempfile",
  "uuid",
@@ -1086,12 +1087,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbon-profile-bootstrap"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "carbon-profiles"
 version = "0.0.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
  "carbon-compat",
+ "carbon-lifecycle",
+ "carbon-profile-bootstrap",
  "flate2",
  "serde",
  "serde_json",

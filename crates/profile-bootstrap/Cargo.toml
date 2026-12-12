@@ -1,0 +1,9 @@
+[package]
+name = "carbon-profile-bootstrap"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
