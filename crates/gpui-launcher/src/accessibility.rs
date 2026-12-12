@@ -3,7 +3,7 @@ use accesskit::{
     Action, ActionData, ActionRequest, Live, Node, NodeId, Rect, Role, TextPosition, TextSelection,
     Toggled, TreeId, TreeInfo, TreeUpdate,
 };
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use accesskit::{ActionHandler, ActivationHandler};
 use gpui::{
     AnyElement, App, Bounds, Context, Element, ElementId, Entity, EntityInputHandler, FocusHandle,
@@ -23,18 +23,18 @@ const ROOT: NodeId = NodeId(0);
 type Snapshot = Arc<Mutex<Option<TreeUpdate>>>;
 type Invoke = Rc<dyn Fn(ActionRequest, &mut Window, &mut App)>;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct Activation(Snapshot);
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         self.0.lock().ok()?.clone()
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct Actions(async_channel::Sender<ActionRequest>);
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl ActionHandler for Actions {
     fn do_action(&mut self, request: ActionRequest) {
         // Platform callbacks may run off the GPUI thread. Queue a bounded request and return.
@@ -49,15 +49,17 @@ impl accesskit::DeactivationHandler for Deactivation {
     fn deactivate_accessibility(&mut self) {}
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 enum Platform {
     #[cfg(windows)]
     Windows(accesskit_windows::SubclassingAdapter),
     #[cfg(target_os = "linux")]
     Linux(accesskit_unix::Adapter),
+    #[cfg(target_os = "macos")]
+    Mac(crate::accessibility_macos::MacAdapter),
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl Platform {
     #[cfg(windows)]
     fn attach(window: &Window, activation: Activation, actions: Actions) -> Self {
@@ -83,6 +85,13 @@ impl Platform {
             Deactivation,
         ))
     }
+
+    #[cfg(target_os = "macos")]
+    fn attach(window: &Window, activation: Activation, actions: Actions) -> Self {
+        Self::Mac(crate::accessibility_macos::MacAdapter::attach(
+            window, activation, actions,
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -99,7 +108,7 @@ struct State {
     focus_after_paint: RefCell<Option<ElementId>>,
     title: String,
     pinned_snapshot: Snapshot,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     platform: RefCell<Platform>,
     frame: RefCell<Frame>,
     routes: RefCell<HashMap<NodeId, Invoke>>,
@@ -119,25 +128,25 @@ impl Accessibility {
 
     pub fn new<T: Render>(window: &mut Window, cx: &mut Context<T>, title: String) -> Self {
         let snapshot = Snapshot::default();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let (send, receive) = async_channel::bounded(128);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let platform = Platform::attach(window, Activation(snapshot.clone()), Actions(send));
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = (window, cx);
         let state = Rc::new(State {
             previous_focus: Default::default(),
             focus_after_paint: RefCell::default(),
             title,
             pinned_snapshot: snapshot,
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             platform: RefCell::new(platform),
             frame: RefCell::new(Frame::default()),
             routes: RefCell::new(HashMap::new()),
         });
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let weak = Rc::downgrade(&state);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         cx.spawn_in(window, async move |_, cx| {
             while let Ok(request) = receive.recv().await {
                 #[cfg(target_os = "linux")]
@@ -179,6 +188,22 @@ impl Accessibility {
                 if let Some(state) = weak.upgrade() {
                     let Platform::Linux(adapter) = &mut *state.platform.borrow_mut();
                     adapter.update_window_focus_state(window.is_window_active());
+                }
+            })
+            .detach();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let weak = Rc::downgrade(&state);
+            cx.observe_window_activation(window, move |_, window, _| {
+                if let Some(state) = weak.upgrade() {
+                    let events = {
+                        let Platform::Mac(adapter) = &mut *state.platform.borrow_mut();
+                        adapter.update_view_focus(window.is_window_active())
+                    };
+                    if let Some(events) = events {
+                        events.raise();
+                    }
                 }
             })
             .detach();
@@ -710,9 +735,9 @@ impl State {
         if !unchanged && let Ok(mut snapshot) = self.pinned_snapshot.lock() {
             snapshot.replace(update.clone());
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let state = self.clone();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         window.defer(_cx, move |_window, _| {
             #[cfg(windows)]
             if !unchanged {
@@ -721,6 +746,17 @@ impl State {
                     adapter.update_if_active(|| update)
                 };
                 // UIA may synchronously make a new WM_GETOBJECT request.
+                if let Some(events) = events {
+                    events.raise();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if !unchanged {
+                let events = {
+                    let Platform::Mac(adapter) = &mut *state.platform.borrow_mut();
+                    adapter.update_if_active(|| update)
+                };
+                // VoiceOver may synchronously read the tree while the event is posted.
                 if let Some(events) = events {
                     events.raise();
                 }
