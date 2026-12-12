@@ -97,6 +97,7 @@ struct Popup {
     focus: FocusHandle,
     validation_focus: FocusHandle,
     validation_scroll: gpui::ScrollHandle,
+    validation_return_focus: Option<FocusHandle>,
     icon: Option<icon::Picker>,
     form: Option<Form>,
     server: Option<ServerForm>,
@@ -222,6 +223,25 @@ fn validation_scroll_target(key: &str, offset: f32, max: f32, page: f32) -> Opti
         "home" => Some(0.),
         "end" => Some(-max),
         _ => None,
+    }
+}
+
+/// What keyboard focus should do when the validation band's visibility changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValidationFocus {
+    /// Leave focus where it is.
+    Keep,
+    /// Remember the current focus as the place to return to.
+    Remember,
+    /// The band disappeared while focused: return focus to the remembered control.
+    Restore,
+}
+
+fn validation_focus_transition(band_visible: bool, band_focused: bool) -> ValidationFocus {
+    match (band_visible, band_focused) {
+        (true, true) => ValidationFocus::Keep,
+        (false, true) => ValidationFocus::Restore,
+        _ => ValidationFocus::Remember,
     }
 }
 
@@ -518,6 +538,7 @@ impl Popup {
             focus,
             validation_focus,
             validation_scroll: gpui::ScrollHandle::new(),
+            validation_return_focus: None,
             icon,
             form,
             server,
@@ -806,7 +827,7 @@ impl Popup {
 }
 
 impl Render for Popup {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let body = div()
             .flex()
@@ -1072,6 +1093,20 @@ impl Render for Popup {
                 self.server.is_some() || self.targets.is_some(),
             )
         });
+        let band_visible = self.form.is_none() && validation.is_some();
+        match validation_focus_transition(band_visible, self.validation_focus.is_focused(window)) {
+            ValidationFocus::Keep => {}
+            ValidationFocus::Remember => self.validation_return_focus = window.focused(cx),
+            ValidationFocus::Restore => {
+                // The band unmounted while focused; without this the window
+                // would be left with no focused control.
+                let target = self
+                    .validation_return_focus
+                    .take()
+                    .unwrap_or_else(|| self.focus.clone());
+                target.focus(window);
+            }
+        }
         // Forms keep validation inside their scroller until #312 lands; every other
         // dialog pins it above the footer so it stays visible at the minimum height.
         let validation_band = if self.form.is_none() {
@@ -1811,6 +1846,30 @@ mod tests {
             validation_scroll_target("down", 0., 0., 0.),
             None,
             "a short alert has nothing to scroll"
+        );
+    }
+
+    #[test]
+    fn validation_focus_returns_after_the_band_disappears() {
+        assert_eq!(
+            validation_focus_transition(true, true),
+            ValidationFocus::Keep,
+            "focus stays on a visible band"
+        );
+        assert_eq!(
+            validation_focus_transition(true, false),
+            ValidationFocus::Remember,
+            "the control that opened the band is the return target"
+        );
+        assert_eq!(
+            validation_focus_transition(false, true),
+            ValidationFocus::Restore,
+            "unmounting the focused band must hand focus back"
+        );
+        assert_eq!(
+            validation_focus_transition(false, false),
+            ValidationFocus::Remember,
+            "ordinary renders keep tracking the focused control"
         );
     }
 
