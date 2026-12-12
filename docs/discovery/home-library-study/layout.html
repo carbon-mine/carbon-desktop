@@ -1,0 +1,727 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MPL-2.0. Artwork credits and screenshot terms are in ../combined-home-library-playback.md. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Carbon Desktop · Home and Library layout study</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        color-scheme: dark;
+      }
+      body {
+        margin: 0;
+        font:
+          15px/1.4 "Segoe UI Variable",
+          "Segoe UI",
+          sans-serif;
+        background: #16191b;
+        color: #f4f4f4;
+      }
+      main {
+        height: 100vh;
+        min-height: 500px;
+        display: flex;
+        flex-direction: column;
+      }
+      header,
+      footer,
+      .line,
+      .tools,
+      .item,
+      .thumb,
+      .brand,
+      .meta,
+      .card-row {
+        display: flex;
+        align-items: center;
+      }
+      .bar {
+        padding: 0 22px;
+        gap: 18px;
+        height: 58px;
+        border-bottom: 1px solid #43484b;
+        flex: none;
+        background: #202326;
+      }
+      .brand {
+        gap: 10px;
+        font-weight: 650;
+        font-size: 18px;
+      }
+      .brand img {
+        width: 23px;
+        height: 25px;
+      }
+      .spacer {
+        flex: 1;
+      }
+      button,
+      input {
+        font: inherit;
+        color: inherit;
+      }
+      button,
+      .button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 40px;
+        padding: 0 13px;
+        border: 1px solid #576065;
+        border-radius: 4px;
+        background: #2b3033;
+        font-weight: 550;
+      }
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid #f5e399;
+        outline-offset: 2px;
+      }
+      .primary {
+        color: #171b1c;
+        background: #eceeeb;
+        border-color: #eceeeb;
+        box-shadow: inset 0 -3px #a4aca9;
+      }
+      .workspace {
+        display: flex;
+        min-height: 0;
+        flex: 1;
+      }
+      .rail {
+        width: 236px;
+        flex: none;
+        border-right: 1px solid #42474a;
+        overflow: hidden;
+        padding: 20px 12px;
+      }
+      .tools {
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .segment {
+        display: inline-flex;
+        background: #202427;
+        padding: 3px;
+        border: 1px solid #42484d;
+        border-radius: 5px;
+      }
+      .segment span {
+        padding: 5px 10px;
+        font-size: 13px;
+      }
+      .on {
+        color: #fcfcfc;
+        background: #41474a;
+        border-radius: 3px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 31px;
+        line-height: 1.15;
+        letter-spacing: -0.5px;
+      }
+      h2 {
+        font-size: 19px;
+      }
+      h3 {
+        font-size: 14px;
+      }
+      .label,
+      .secondary,
+      .sub,
+      small {
+        color: #c6cdd0;
+      }
+      .label {
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .rail .label {
+        margin: 20px 8px 6px;
+      }
+      .search {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 14px;
+        background: #1c1f21;
+        border: 1px solid #737c7e;
+        border-radius: 4px;
+        padding: 0 9px;
+        height: 40px;
+      }
+      .search input {
+        width: 100%;
+        min-width: 0;
+        background: none;
+        border: 0;
+      }
+      .search kbd {
+        white-space: nowrap;
+        font-size: 11px;
+        color: #bec5c7;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 7px 8px;
+        min-height: 47px;
+        border-left: 2px solid transparent;
+      }
+      .row.sel {
+        background: #363d3f;
+        border-left-color: #e3e9e9;
+      }
+      .sprite {
+        width: 28px;
+        height: 28px;
+        image-rendering: pixelated;
+        flex: none;
+      }
+      .text {
+        min-width: 0;
+      }
+      .name {
+        font-weight: 600;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        overflow: hidden;
+      }
+      .sub,
+      small {
+        font-size: 12px;
+      }
+      .heading {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      .detail,
+      .dashboard {
+        flex: 1;
+        min-width: 0;
+        overflow: auto;
+        padding: 22px 24px;
+      }
+      .hero {
+        display: flex;
+        min-height: 164px;
+        overflow: hidden;
+        border: 1px solid #52595c;
+        border-radius: 6px;
+        background: #202427;
+      }
+      .hero-text {
+        padding: 20px 22px;
+        flex: 1;
+        min-width: 0;
+      }
+      .hero h1 {
+        margin: 4px 0;
+      }
+      .hero .tools {
+        margin-top: 12px;
+      }
+      .photo {
+        width: 40%;
+        position: relative;
+        background: center 48% / cover
+          url(../../../design-system/landscapes/tuscany-villas.jpg);
+      }
+      .credit {
+        position: absolute;
+        left: 6px;
+        bottom: 5px;
+        color: #fff;
+        background: #16191be8;
+        padding: 2px 5px;
+        border-radius: 2px;
+        font-size: 10px;
+      }
+      .body-cols {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 240px;
+        gap: 20px;
+        margin-top: 22px;
+      }
+      .section {
+        margin-bottom: 18px;
+      }
+      .summary {
+        border-left: 1px solid #42474a;
+        padding-left: 20px;
+      }
+      .group {
+        border-top: 1px solid #454a4d;
+      }
+      .item {
+        padding: 10px 0;
+        gap: 12px;
+        border-bottom: 1px solid #383e41;
+        min-height: 55px;
+      }
+      .item .spacer {
+        min-width: 6px;
+      }
+      .hint,
+      .count {
+        font-size: 13px;
+        color: #bdc5c7;
+      }
+      .summary p {
+        font-size: 14px;
+        color: #ced5d6;
+        margin: 7px 0 13px;
+      }
+      .summary h2 {
+        margin-bottom: 14px;
+      }
+      .tag {
+        padding: 2px 6px;
+        border: 1px solid #555f61;
+        border-radius: 3px;
+        font-size: 12px;
+      }
+      .dashboard .hero {
+        min-height: 200px;
+      }
+      .dashboard .hero-text {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        justify-content: center;
+      }
+      .dashboard .photo {
+        width: 48%;
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+      }
+      .card-row {
+        gap: 12px;
+        padding: 12px;
+        background: #252a2d;
+        border: 1px solid #444a4c;
+        border-radius: 5px;
+      }
+      .dash-list {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 0 24px;
+      }
+      .dashboard .section {
+        margin-top: 17px;
+      }
+      .dashboard .search {
+        width: 280px;
+        margin: 0;
+      }
+      footer {
+        border-top: 1px solid #484d50;
+        height: 33px;
+        padding: 0 18px;
+        gap: 10px;
+        font-size: 12px;
+        background: #212527;
+        flex: none;
+      }
+      .narrow,
+      .detail-narrow {
+        display: none;
+      }
+      .link {
+        font-size: 13px;
+        color: #edf2f2;
+      }
+      .card-row .sub,
+      .item .sub {
+        display: block;
+      }
+      .note {
+        padding: 10px 0;
+        color: #c7cdcf;
+        font-size: 13px;
+      }
+      @media (max-width: 1199px) {
+        .body-cols {
+          grid-template-columns: 1fr;
+        }
+        .summary {
+          border-left: 0;
+          border-top: 1px solid #454a4d;
+          padding: 15px 0;
+        }
+        .rail {
+          width: 222px;
+        }
+        .detail {
+          padding: 18px;
+        }
+        .hero-text {
+          padding: 15px;
+        }
+        .photo {
+          width: 30%;
+        }
+      }
+      @media (max-width: 735px) {
+        .bar {
+          height: 51px;
+          padding: 0 14px;
+          gap: 10px;
+        }
+        .bar .brand {
+          font-size: 16px;
+        }
+        .bar .minor {
+          display: none;
+        }
+        .workspace {
+          display: block;
+          overflow: auto;
+        }
+        .detail {
+          display: none;
+        }
+        .rail {
+          width: auto;
+          border: 0;
+          padding: 14px 16px;
+          overflow: visible;
+        }
+        .narrow {
+          display: block;
+        }
+        .rail .hero {
+          margin: 0 0 16px;
+          min-height: 130px;
+        }
+        .rail .hero h1 {
+          font-size: 23px;
+        }
+        .rail .hero-text {
+          padding: 12px;
+        }
+        .rail .hero .tools {
+          margin-top: 7px;
+        }
+        .rail .hero .photo {
+          width: 34%;
+        }
+        .rail .row {
+          min-height: 42px;
+        }
+        .rail .label {
+          margin-top: 13px;
+        }
+        .dashboard {
+          padding: 14px 16px;
+        }
+        .dashboard .hero {
+          min-height: 145px;
+        }
+        .dashboard .hero h1 {
+          font-size: 25px;
+        }
+        .dashboard .photo {
+          width: 32%;
+        }
+        .cards {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .cards .card-row:last-child {
+          display: none;
+        }
+        .dash-list {
+          display: block;
+        }
+        .dashboard .search {
+          width: 48%;
+        }
+        .large-only {
+          display: none;
+        }
+        .detail-narrow {
+          display: block;
+        }
+      }
+      @media (max-width: 420px) {
+        .photo,
+        .rail .hero .photo,
+        .dashboard .photo {
+          display: none;
+        }
+        .credit {
+          display: none;
+        }
+        .bar .brand img {
+          width: 18px;
+        }
+        .bar button {
+          min-height: 36px;
+          font-size: 13px;
+        }
+        .detail,
+        .dashboard,
+        .rail {
+          padding: 12px;
+        }
+        .cards {
+          grid-template-columns: 1fr;
+        }
+        .cards .card-row:nth-child(2) {
+          display: none;
+        }
+        .dashboard .heading {
+          gap: 8px;
+        }
+        .dashboard .search {
+          width: 50%;
+        }
+      }
+
+      .drill {
+        flex: 1;
+        min-width: 0;
+        overflow: auto;
+      }
+      .drill .detail {
+        display: block;
+      }
+      .back {
+        margin: 14px 20px 0;
+        color: inherit;
+      }
+      .search input::placeholder {
+        color: #aeb9bd;
+      }
+      .cards {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      body.light {
+        background: #f6f7f7;
+        color: #1b2225;
+        color-scheme: light;
+      }
+      .light .bar,
+      .light footer,
+      .light .segment,
+      .light .hero,
+      .light .card-row,
+      .light .search {
+        background: #fff;
+      }
+      .light .segment .on,
+      .light .row.sel {
+        background: #dce3e3;
+        color: #151d20;
+      }
+      .light .sub,
+      .light .secondary,
+      .light .label,
+      .light .count,
+      .light .hint,
+      .light .note,
+      .light .summary p,
+      .light .search input::placeholder {
+        color: #4b595f;
+      }
+      .light button {
+        background: #e8eded;
+        color: #192023;
+      }
+      .light button.primary {
+        background: #283136;
+        color: #fff;
+        border-color: #283136;
+      }
+      .light .bar .brand img {
+        filter: invert(1);
+      }
+      .light .back {
+        color: #303b40;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app"></main>
+    <script>
+      const q = new URLSearchParams(location.search),
+        b = q.get("layout") === "dashboard",
+        instances = q.get("mode") === "instances";
+      document.body.classList.toggle("light", q.get("theme") === "light");
+      const a = "../../../design-system/",
+        icon = (n) =>
+          '<img class="sprite" alt="" src="' +
+          a +
+          "instance-icons/" +
+          n +
+          '.png">';
+      const mode = instances ? "Instances" : "Worlds",
+        s = instances ? "instance" : "world";
+      const rows = instances
+        ? [
+            ["block", "Coast vanilla", "Vanilla · 1.21.1"],
+            ["crystal", "Forest pack", "Fabric · 1.21.1"],
+            ["beacon", "Harbour server", "Dedicated server"],
+            ["pine", "Nightly exploration", "Vanilla · 1.21.1"],
+            ["potion", "Experiments", "Fabric · 1.20.1"],
+            ["golem", "Survival archive", "Vanilla · 1.20.4"],
+          ]
+        : [
+            ["block", "Harbour", "Coast vanilla"],
+            ["crystal", "Highlands", "Forest pack"],
+            ["compass", "Cove", "Coast vanilla"],
+            ["pine", "Ridge", "Nightly exploration"],
+            ["potion", "Harbour", "Experiments · harbour-old"],
+            ["golem", "West mine", "Survival archive"],
+          ];
+      const name = rows[0][1],
+        total = instances ? 100 : 1003;
+      const modeControl =
+        '<div class="segment"><span class="' +
+        (!instances ? "on" : "") +
+        '">Worlds</span><span class="' +
+        (instances ? "on" : "") +
+        '">Instances</span></div>';
+      const search =
+        '<label class="search"><input aria-label="Find a ' +
+        s +
+        '" placeholder="Find a ' +
+        s +
+        '"><kbd>Ctrl F</kbd></label>';
+      const drilled = q.get("view") === "detail";
+      const sub = instances
+        ? "Vanilla · Minecraft 1.21.1"
+        : "Coast vanilla · Minecraft 1.21.1";
+      const hero =
+        '<div class="hero"><div class="hero-text"><div class="label">Continue</div><h1>' +
+        name +
+        '</h1><p class="secondary">' +
+        sub +
+        '</p><div class="tools"><button class="primary">Open ' +
+        s +
+        '</button><button>Pin</button></div></div><div class="photo"><span class="credit">Scenery · Tuscany Villas</span></div></div>';
+      const row = (r, i, card = false) =>
+        '<div class="' +
+        (card ? "card-row" : "row" + (i === 0 ? " sel" : "")) +
+        '">' +
+        icon(r[0]) +
+        '<div class="text"><div class="name">' +
+        r[1] +
+        '</div><span class="sub">' +
+        r[2] +
+        "</span></div></div>";
+      const item = (r, act = "") =>
+        '<div class="item">' +
+        icon(r[0]) +
+        '<div class="text"><div class="name">' +
+        r[1] +
+        '</div><span class="sub">' +
+        r[2] +
+        '</span></div><div class="spacer"></div>' +
+        (act ? '<span class="hint">' + act + "</span>" : "") +
+        "</div>";
+      const label = (left, right = "") =>
+        '<div class="heading"><h2>' +
+        left +
+        '</h2><span class="count">' +
+        right +
+        "</span></div>";
+      const rail =
+        '<aside class="rail"><div class="narrow">' +
+        hero +
+        "</div>" +
+        modeControl +
+        search +
+        '<div class="label">Pinned</div>' +
+        row(rows[1], 1) +
+        row(rows[3], 3) +
+        '<div class="label">Recent</div>' +
+        row(rows[0], 0) +
+        row(rows[2], 2) +
+        '<div class="label">All ' +
+        mode.toLowerCase() +
+        " · " +
+        total.toLocaleString("en-US") +
+        "</div>" +
+        rows
+          .slice(4)
+          .map((r, i) => row(r, i + 3))
+          .join("") +
+        "</aside>";
+      const destinations =
+        '<section class="section">' +
+        label("In Coast vanilla", "137 worlds · 24 servers") +
+        '<div class="segment"><span class="on">Worlds</span><span>Servers</span></div><div class="group">' +
+        item(
+          ["block", "Harbour", "Last confirmed visit · Overworld"],
+          "Selected",
+        ) +
+        item(["compass", "Cove", "No confirmed visit"]) +
+        item(["pine", "North ridge", "No confirmed visit"]) +
+        '</div><div class="note">View all 137 worlds</div></section>';
+      const selected = hero
+        .replace(">Continue<", ">Selected " + s + "<")
+        .replace("Open " + s + "</button>", "Open setup</button>");
+      const detail =
+        '<article class="detail">' +
+        selected +
+        '<div class="body-cols"><div>' +
+        destinations +
+        '</div><aside class="summary">' +
+        label("Instance") +
+        '<h3>Coast vanilla</h3><p>Vanilla · 1.21.1</p><h3>Setup required</h3><p>Review game files before launch.</p><h3 style="margin-top:20px">World map</h3><p>No drawable map for Harbour.</p></aside></div></article>';
+      const dashboard =
+        '<article class="dashboard">' +
+        hero +
+        '<section class="section">' +
+        label("Pinned", "View all pins") +
+        '<div class="cards">' +
+        [rows[1], rows[3]].map((r) => row(r, 1, true)).join("") +
+        '</div></section><section class="section">' +
+        label("Recent", "Last opened") +
+        '<div class="dash-list group">' +
+        [rows[0], rows[2]].map((r) => item(r)).join("") +
+        '</div></section><section class="section"><div class="heading"><div>' +
+        modeControl +
+        "</div>" +
+        search +
+        '</div><div class="heading"><h2>All ' +
+        mode.toLowerCase() +
+        '</h2><span class="count">' +
+        total.toLocaleString("en-US") +
+        '</span></div><div class="dash-list group">' +
+        rows.map((r) => item(r)).join("") +
+        "</div></section></article>";
+      document.querySelector("#app").innerHTML =
+        '<header class="bar"><div class="brand"><img alt="" src="' +
+        a +
+        'inherited/brand/mark-light.svg">Carbon Desktop</div><div class="spacer"></div><span class="minor">Scenery</span><button>Sign in</button></header><div class="workspace">' +
+        (drilled
+          ? '<div class="drill"><p class="back">‹ Back to ' +
+            mode.toLowerCase() +
+            "</p>" +
+            detail +
+            "</div>"
+          : b
+            ? dashboard
+            : rail + detail) +
+        '</div><footer><strong>Activity</strong><span class="secondary">No active tasks</span></footer>';
+    </script>
+  </body>
+</html>

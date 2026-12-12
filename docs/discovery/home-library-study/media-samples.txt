@@ -1,0 +1,29 @@
+totals {"jpeg_packs": 169776806, "posters": 704342, "mp4": 320360363, "package_posters": 12178374}
+seam {"view": "tuscany-villas", "framepack_sha": "be99976b0f4caef33a750063bda4c7226ce689fefe64c9a86e1b706e442c9f6b", "mp4_sha": "17a0e7f670163736f8c6ea53820a53dbdfc12dd6a95f46821765fee9a227ca6e", "frames": 240, "adjacent_median": 1.925, "adjacent_p95": 2.5492291666666667, "first_last": 0.4523611111111111}
+encode {"view": "tuscany-villas", "codec": "AVC", "bytes": 503097, "SSIM": 0.9465}
+encode {"view": "tuscany-villas", "codec": "HEVC", "bytes": 564313, "SSIM": 0.962322}
+encode {"view": "tuscany-villas", "codec": "VP9", "bytes": 844864, "SSIM": 0.960337}
+encode {"view": "tuscany-villas", "codec": "AV1", "bytes": 418334, "SSIM": 0.967069}
+decode {"view": "tuscany-villas", "mode": "software", "run": 0, "cpu": 4.781, "wall": 3.253}
+decode {"view": "tuscany-villas", "mode": "software", "run": 1, "cpu": 4.186999999999999, "wall": 2.081}
+decode {"view": "tuscany-villas", "mode": "software", "run": 2, "cpu": 4.344, "wall": 4.663}
+decode {"view": "tuscany-villas", "mode": "hardware", "run": 0, "cpu": 0.344, "wall": 0.719}
+decode {"view": "tuscany-villas", "mode": "hardware", "run": 1, "cpu": 0.42200000000000004, "wall": 0.666}
+decode {"view": "tuscany-villas", "mode": "hardware", "run": 2, "cpu": 0.516, "wall": 0.682}
+decode {"view": "tuscany-villas", "mode": "download", "run": 0, "cpu": 3.5940000000000003, "wall": 4.917}
+decode {"view": "tuscany-villas", "mode": "download", "run": 1, "cpu": 3.8600000000000003, "wall": 4.117}
+decode {"view": "tuscany-villas", "mode": "download", "run": 2, "cpu": 3.391, "wall": 3.9}
+seam {"view": "kingdom-courtyard", "framepack_sha": "8c1eee57f383ea308eea6e11956ee6da9105f77a6c2ef32aaa589d9f44d02f84", "mp4_sha": "67a47ea4f4e0052ca29b24b7742bfbbb33f6455a35032b53661a4710ee2d46b4", "frames": 240, "adjacent_median": 1.3322916666666667, "adjacent_p95": 2.078673611111111, "first_last": 0.33826388888888886}
+encode {"view": "kingdom-courtyard", "codec": "AVC", "bytes": 489031, "SSIM": 0.978836}
+encode {"view": "kingdom-courtyard", "codec": "HEVC", "bytes": 533544, "SSIM": 0.982277}
+encode {"view": "kingdom-courtyard", "codec": "VP9", "bytes": 529371, "SSIM": 0.969487}
+encode {"view": "kingdom-courtyard", "codec": "AV1", "bytes": 457762, "SSIM": 0.985472}
+decode {"view": "kingdom-courtyard", "mode": "software", "run": 0, "cpu": 3.641, "wall": 1.418}
+decode {"view": "kingdom-courtyard", "mode": "software", "run": 1, "cpu": 3.938, "wall": 2.761}
+decode {"view": "kingdom-courtyard", "mode": "software", "run": 2, "cpu": 3.625, "wall": 1.469}
+decode {"view": "kingdom-courtyard", "mode": "hardware", "run": 0, "cpu": 0.282, "wall": 0.649}
+decode {"view": "kingdom-courtyard", "mode": "hardware", "run": 1, "cpu": 0.406, "wall": 0.717}
+decode {"view": "kingdom-courtyard", "mode": "hardware", "run": 2, "cpu": 0.297, "wall": 0.706}
+decode {"view": "kingdom-courtyard", "mode": "download", "run": 0, "cpu": 3.828, "wall": 4.322}
+decode {"view": "kingdom-courtyard", "mode": "download", "run": 1, "cpu": 3.9370000000000003, "wall": 3.998}
+decode {"view": "kingdom-courtyard", "mode": "download", "run": 2, "cpu": 2.968, "wall": 3.494}
