@@ -49,7 +49,7 @@ pub fn compact_action(
         .h(px(32.))
         .when(
             !disabled && !matches!(treatment, Partition::Selected),
-            |button| button.border_1().border_color(palette.stroke),
+            |button| button.border_1().border_color(palette.control_line),
         )
 }
 
@@ -496,6 +496,7 @@ mod tests {
                 ("window", palette.frame),
                 ("surface", palette.surface),
                 ("layer", palette.layer),
+                ("selected", palette.selected),
             ] {
                 assert_contrast(
                     theme,
