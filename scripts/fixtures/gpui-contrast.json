@@ -1,0 +1,147 @@
+{
+  "schema": 1,
+  "jira": "CDESK-135",
+  "notes": [
+    "Opaque roles resolve from design-system/workspace.css; only translucent GPUI literals are repeated here, each with a source line.",
+    "Each pair is evaluated with the shelf tint composited over #000000 and #ffffff, which bracket every scene; the worse ratio is reported.",
+    "expect: fail entries are known gaps. A gap that starts passing fails the run until this fixture is updated deliberately.",
+    "Disabled glass states are exempt under WCAG 1.4.11 (inactive controls) and are not asserted.",
+    "Adjacency-unproven pairs (focus ring on an action face, control line on a primary face) are intentionally not asserted."
+  ],
+  "minimums": {
+    "text": 4.5,
+    "ui": 3.0
+  },
+  "backdrops": {
+    "light": {
+      "scenes": ["#000000", "#ffffff"],
+      "shelf_tint": "#f3f4f8b8",
+      "source": {
+        "path": "crates/gpui-launcher/src/home.rs",
+        "line": 1626,
+        "literal": "0xf3f4f8b8"
+      }
+    },
+    "dark": {
+      "scenes": ["#000000", "#ffffff"],
+      "shelf_tint": "#141518cc",
+      "source": {
+        "path": "crates/gpui-launcher/src/home.rs",
+        "line": 1603,
+        "literal": "0x141518cc"
+      }
+    }
+  },
+  "pairs": [
+    {
+      "id": "compact-hover-boundary",
+      "theme": "light",
+      "fg": "control-line",
+      "bg": "selected",
+      "min": "ui",
+      "expect": "pass"
+    },
+    {
+      "id": "focus-on-hover-face",
+      "theme": "light",
+      "fg": "focus",
+      "bg": "selected",
+      "min": "ui",
+      "expect": "pass"
+    },
+    {
+      "id": "glass-control-border",
+      "theme": "light",
+      "fg": "#00000024",
+      "bg": "shelf",
+      "min": "ui",
+      "expect": "fail",
+      "source": {
+        "path": "crates/gpui-launcher/src/theme.rs",
+        "line": 77,
+        "literal": "0x00000024"
+      }
+    },
+    {
+      "id": "glass-rest-fill",
+      "theme": "light",
+      "fg": "#ffffff7a",
+      "bg": "shelf",
+      "min": "ui",
+      "expect": "fail",
+      "source": {
+        "path": "crates/gpui-launcher/src/theme.rs",
+        "line": 71,
+        "literal": "0xffffff7a"
+      }
+    },
+    {
+      "id": "glass-hover-fill",
+      "theme": "light",
+      "fg": "#ffffffa8",
+      "bg": "shelf",
+      "min": "ui",
+      "expect": "fail",
+      "source": {
+        "path": "crates/gpui-launcher/src/theme.rs",
+        "line": 71,
+        "literal": "0xffffffa8"
+      }
+    },
+    {
+      "id": "compact-hover-boundary",
+      "theme": "dark",
+      "fg": "control-line",
+      "bg": "selected",
+      "min": "ui",
+      "expect": "pass"
+    },
+    {
+      "id": "focus-on-hover-face",
+      "theme": "dark",
+      "fg": "focus",
+      "bg": "selected",
+      "min": "ui",
+      "expect": "pass"
+    },
+    {
+      "id": "glass-control-border",
+      "theme": "dark",
+      "fg": "#ffffff24",
+      "bg": "shelf",
+      "min": "ui",
+      "expect": "fail",
+      "source": {
+        "path": "crates/gpui-launcher/src/theme.rs",
+        "line": 75,
+        "literal": "0xffffff24"
+      }
+    },
+    {
+      "id": "glass-rest-fill",
+      "theme": "dark",
+      "fg": "#ffffff12",
+      "bg": "shelf",
+      "min": "ui",
+      "expect": "fail",
+      "source": {
+        "path": "crates/gpui-launcher/src/theme.rs",
+        "line": 69,
+        "literal": "0xffffff12"
+      }
+    },
+    {
+      "id": "glass-hover-fill",
+      "theme": "dark",
+      "fg": "#ffffff20",
+      "bg": "shelf",
+      "min": "ui",
+      "expect": "fail",
+      "source": {
+        "path": "crates/gpui-launcher/src/theme.rs",
+        "line": 69,
+        "literal": "0xffffff20"
+      }
+    }
+  ]
+}
