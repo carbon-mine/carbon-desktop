@@ -133,6 +133,36 @@ function Invoke-Control($Element) {
     $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+# A popup disables its owner's routed controls and removes their actions while it
+# is open. Closing it restores them on a later event-loop turn through a deferred
+# UIA update, so the popup HWND disappearing does not mean the owner control is
+# invokable again. Wait for the exact capability the next call uses instead of
+# retrying the invocation itself. A stale element is only treated as "not ready
+# yet"; every other failure still surfaces with the observed control and patterns.
+function Wait-Invokable($Window, [string]$Name, [int]$TimeoutMilliseconds = 5000) {
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    $observed = "no '$Name' control was found"
+    do {
+        $element = $null
+        try {
+            $element = Named-Control $Window $Name
+            if ($element) {
+                $enabled = $element.Current.IsEnabled
+                $patterns = @($element.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
+                $observed = "ControlType=$($element.Current.ControlType.ProgrammaticName) name='$($element.Current.Name)' enabled=$enabled patterns=[$($patterns -join ', ')]"
+                $pattern = $null
+                if ($enabled -and $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                    return $element
+                }
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            $observed = "the '$Name' element went stale (ElementNotAvailableException)"
+        }
+        Start-Sleep -Milliseconds 120
+    } while ($elapsed.ElapsedMilliseconds -lt $TimeoutMilliseconds)
+    throw "The '$Name' control did not become enabled with InvokePattern within $TimeoutMilliseconds ms; last observed: $observed."
+}
+
 function Open-Popup([scriptblock]$Find, [string]$ErrorText) {
     $button = Wait-Value $Find $ErrorText
     $button.SetFocus()
@@ -503,7 +533,8 @@ try {
     'PASS Windows icon picker keyboard focus, footer isolation, stale-edit recovery and persisted reset.'
     "PASS Windows UIA main descendants=$mainCount dialog descendants=$modalCount. Search value, focus, filter, selection, dialog, validation and persisted profile verified."
 
-    Invoke-Control (Wait-Value { Named-Control $main 'App settings' } 'Missing App settings.')
+    $appSettings = Wait-Invokable $main 'App settings'
+    Invoke-Control $appSettings
     $settings = Wait-Value { Window-For $process 'App settings' } 'Missing separate App settings window.'
     foreach ($copy in @(
         'Library mode',
