@@ -1249,6 +1249,24 @@ mod tests {
     }
 
     #[test]
+    fn no_registered_source_qualifies_for_downloadable_java_maps() {
+        for record in SourceRegistry::ALL {
+            let grant = record
+                .grant(Capability::DownloadableJavaMap)
+                .expect("every record declares the capability");
+            assert!(
+                !grant.status.is_qualified(),
+                "{} would enable a live downloadable source",
+                record.id
+            );
+        }
+        assert_eq!(
+            SourceRegistry::qualified(Capability::DownloadableJavaMap).count(),
+            0
+        );
+    }
+
+    #[test]
     fn blocking_facts_are_never_softened() {
         for id in ["planet-minecraft", "minecraftmaps"] {
             let record = SourceRegistry::get(id).expect("record exists");

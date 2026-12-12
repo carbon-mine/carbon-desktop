@@ -43,6 +43,7 @@
 //! `Retry-After` parsing. Provider adapters such as the Modrinth search
 //! transport delegate to it and keep their own fixed request shape.
 
+pub mod acquisition;
 pub mod community_worlds;
 pub mod http;
 pub mod sources;

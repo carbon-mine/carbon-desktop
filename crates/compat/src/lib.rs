@@ -497,6 +497,29 @@ impl FileOrigin {
     pub fn is_https(&self) -> bool {
         Self::https(&self.0).is_ok()
     }
+
+    /// Whether this exact source matches a canonical HTTPS origin.
+    ///
+    /// Both values must parse as URLs and use `https`. Hosts compare ASCII
+    /// case-insensitively, and both effective ports must be 443, so an absent
+    /// port and an explicit `:443` are equal. Path, query and fragment are
+    /// ignored. A value that does not parse never matches.
+    pub fn matches_origin(&self, canonical: &str) -> bool {
+        let Ok(origin) = url::Url::parse(&self.0) else {
+            return false;
+        };
+        let Ok(canonical) = url::Url::parse(canonical) else {
+            return false;
+        };
+        origin.scheme() == "https"
+            && canonical.scheme() == "https"
+            && origin
+                .host_str()
+                .zip(canonical.host_str())
+                .is_some_and(|(origin, canonical)| origin.eq_ignore_ascii_case(canonical))
+            && origin.port_or_known_default() == Some(443)
+            && canonical.port_or_known_default() == Some(443)
+    }
 }
 
 impl fmt::Display for FileOrigin {
@@ -1200,6 +1223,21 @@ mod tests {
             ),
             Err(CompatibilityError::EmptyFileOrigins)
         );
+    }
+
+    #[test]
+    fn file_origins_match_canonical_https_hosts() {
+        let declared = origin("https://example.invalid/maps/forest.zip?download=1");
+        assert!(declared.matches_origin("https://example.invalid"));
+        assert!(declared.matches_origin("https://EXAMPLE.invalid:443"));
+        assert!(!declared.matches_origin("https://example.invalid:8443"));
+        assert!(!declared.matches_origin("http://example.invalid"));
+        assert!(!declared.matches_origin("https://cdn.example.invalid"));
+        assert!(!declared.matches_origin("https://sub.example.invalid"));
+        assert!(!declared.matches_origin("not a url"));
+        assert!(!FileOrigin::declared("http://example.invalid/forest.zip")
+            .unwrap()
+            .matches_origin("https://example.invalid"));
     }
 
     #[test]
