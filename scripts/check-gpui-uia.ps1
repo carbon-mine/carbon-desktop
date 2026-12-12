@@ -27,6 +27,11 @@ public static class GpuiTestWindows {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    public static bool ShrinkToMinimum(IntPtr window) {
+        // Let the native child enforce its configured minimum at the current DPI.
+        return SetWindowPos(window, IntPtr.Zero, 0, 0, 1, 1, 0x0002 | 0x0004 | 0x0010);
+    }
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, uint msg, IntPtr w, IntPtr l);
     public static void PressInWindow(IntPtr window, int key) {
@@ -388,13 +393,45 @@ try {
     $version.SetFocus()
     Wait-Value { $version.Current.HasKeyboardFocus } 'UIA focus did not reach the editor version choice.' > $null
     $save = Named-Control $modal 'Create instance'
+    $originalSize = $modal.Current.BoundingRectangle
+    if (![GpuiTestWindows]::ShrinkToMinimum([IntPtr]::new($modal.Current.NativeWindowHandle))) {
+        throw 'Could not resize the Create window.'
+    }
+    Wait-Value {
+        $size = $modal.Current.BoundingRectangle
+        $size.Width -lt $originalSize.Width -and $size.Height -lt $originalSize.Height
+    } 'The Create window did not reach a compact size.' > $null
+    $heightField = Named-Control $modal 'Window height'
+    $validHeight = Read-Value $heightField
+    $heightField.SetFocus()
+    Wait-Value { $heightField.Current.HasKeyboardFocus -and $heightField.Current.BoundingRectangle.Height -gt 0 } 'Window height did not scroll into view.' > $null
+    $fieldHeight = $heightField.Current.BoundingRectangle.Height
+    Set-Value $heightField 'invalid'
+    Wait-Value { (Read-Value $heightField) -eq 'invalid' } 'The invalid height did not reach the form.' > $null
+    [GpuiTestWindows]::PressInWindow([IntPtr]::new($modal.Current.NativeWindowHandle), 0x0D)
+    Wait-Value {
+        $errorNode = Named-Control $modal 'Could not save this instance. Window height needs a whole number.'
+        if (!$errorNode) { return $false }
+        $field = $heightField.Current.BoundingRectangle
+        $alert = $errorNode.Current.BoundingRectangle
+        $heightField.Current.HasKeyboardFocus -and $field.Height -ge $fieldHeight -and
+            $alert.Height -ge $save.Current.BoundingRectangle.Height -and
+            $field.Bottom -le $alert.Top -and $alert.Bottom -le $save.Current.BoundingRectangle.Top
+    } 'Keyboard validation hid the focused height field or its error.' > $null
+    Set-Value $heightField $validHeight
+    Wait-Value { (Read-Value $heightField) -eq $validHeight } 'Could not correct the rejected height.' > $null
     Invoke-Control $save
     Wait-Value {
         $nodes = $modal.FindAll($scope::Descendants, $everything)
         for ($i = 0; $i -lt $nodes.Count; $i++) {
-            if ($nodes.Item($i).Current.Name -like 'Could not save this instance*') { $true; break }
+            $node = $nodes.Item($i).Current
+            if ($node.Name -ne 'Could not save this instance. Use a profile name of 1 to 80 characters.') { continue }
+            $alert = $node.BoundingRectangle
+            $client = $modal.Current.BoundingRectangle
+            if (!$alert.IsEmpty -and $alert.Height -ge $save.Current.BoundingRectangle.Height -and $client.Contains($alert) -and
+                $alert.Bottom -le $save.Current.BoundingRectangle.Top) { $true; break }
         }
-    } 'A rejected Create did not expose validation.' > $null
+    } 'A rejected Create did not show the validation message above its compact footer.' > $null
     $name.SetFocus()
     Wait-Value { $name.Current.HasKeyboardFocus } 'UIA focus did not reach the instance name.' > $null
     Set-Value $name 'AccessKit verification fixture'

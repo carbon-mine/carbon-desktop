@@ -74,6 +74,7 @@ pub(crate) enum Kind {
 }
 
 struct Form {
+    scroll: gpui::ScrollHandle,
     mode: Mode,
     original: Option<Profile>,
     name: Entity<InputState>,
@@ -408,6 +409,7 @@ impl Popup {
                 name.update(cx, |input, cx| input.focus(window, cx));
                 (
                     Some(Form {
+                        scroll: gpui::ScrollHandle::new(),
                         mode,
                         original,
                         name,
@@ -765,6 +767,7 @@ impl Popup {
             }
             Err(error) => {
                 self.error = Some(error);
+                self.accessibility.reveal_focused_control();
                 cx.notify();
             }
         }
@@ -858,19 +861,24 @@ impl Render for Popup {
                 }
             }));
         let row = |label: &'static str, input: &Entity<InputState>| {
+            let field = self.accessibility.input(
+                Input::new(input).small().bordered(true),
+                label,
+                Role::TextInput,
+                input,
+                false,
+                cx,
+            );
+            let field = match &self.form {
+                Some(form) => field.within_scroller(&form.scroll),
+                None => field,
+            };
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().child(label))
-                .child(self.accessibility.input(
-                    Input::new(input).small().bordered(true),
-                    label,
-                    Role::TextInput,
-                    input,
-                    false,
-                    cx,
-                ))
+                .child(field)
         };
         let mut content = div()
             .flex()
@@ -888,7 +896,9 @@ impl Render for Popup {
             .p_5()
             .gap_3();
         if let Some(form) = &self.form {
-            content = content.child(row("Instance name", &form.name));
+            content = content
+                .track_scroll(&form.scroll)
+                .child(row("Instance name", &form.name));
             if form.mode == Mode::Clone {
                 let scope = "The copy starts with these instance preferences. Saved worlds and other game files stay in the original instance.";
                 content = content.child(self.accessibility.text(
@@ -966,6 +976,7 @@ impl Render for Popup {
                                             cx.notify();
                                         },
                                     )
+                                    .within_scroller(&form.scroll)
                                 }),
                             ))
                         },
@@ -1129,8 +1140,32 @@ impl Render for Popup {
                 target.focus(window);
             }
         }
-        // Forms keep validation inside their scroller until #312 lands; every other
-        // dialog pins it above the footer so it stays visible at the minimum height.
+        // Keep form validation visible above the footer while the player
+        // corrects a scrolled field. The non-focusable band carries the live
+        // alert role; other dialogs use the focusable pinned band below.
+        let form_validation = if self.form.is_some() {
+            validation.take().map(|reason| {
+                let band = div()
+                    .id("form-validation")
+                    .flex_none()
+                    .max_h(gpui::relative(0.35))
+                    .overflow_y_scroll()
+                    .px_5()
+                    .child(
+                        div()
+                            .bg(self.palette.layer)
+                            .p_2()
+                            .text_color(self.palette.warning)
+                            .child(reason.clone()),
+                    );
+                self.accessibility
+                    .text(band, "validation", reason, Role::Alert)
+            })
+        } else {
+            None
+        };
+        // Non-form dialogs pin validation above the footer so it stays visible
+        // at the minimum height.
         let validation_band = if self.form.is_none() {
             validation.take().map(|reason| {
                 let band = div()
@@ -1340,7 +1375,10 @@ impl Render for Popup {
             bar
         };
         self.accessibility.frame(
-            body.child(content).children(validation_band).child(bar),
+            body.child(content)
+                .children(validation_band)
+                .children(form_validation)
+                .child(bar),
             false,
         )
     }
