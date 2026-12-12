@@ -2,6 +2,7 @@
 use super::*;
 use crate::layout::{CONTEXT_WIDTH, LayoutStage, layout_stage, main_column_width};
 use accesskit::Role;
+use carbon_content::ContentState as ModState;
 use carbon_profiles::{
     ContentCategory, ContentFolder, ContentFolderState, ContentRootState, FolderMember,
     MemberResolution,
@@ -20,7 +21,7 @@ use library_folders::{
     FolderKey, FolderRequest, GroupedLibrary, LibraryItem, RecoveryRef, Section, reorder_target,
     scope_label,
 };
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 use theme::{
     Palette, Partition, compact_action, label as control_label, partition, partition_strip,
 };
@@ -31,6 +32,20 @@ pub(super) fn col() -> gpui::Div {
 pub(super) fn row() -> gpui::Div {
     div().flex().items_center()
 }
+fn mod_inventory_status(state: ModState, enabled: bool) -> Cow<'static, str> {
+    let recorded = if enabled { "Enabled" } else { "Disabled" };
+    let issue = match state {
+        ModState::Ready => return Cow::Borrowed(recorded),
+        ModState::Untracked => return Cow::Borrowed("Untracked file"),
+        ModState::Missing => "Missing file",
+        ModState::Damaged => "Size changed",
+        ModState::NameConflict => "Name conflict",
+        ModState::UnsupportedKind => "Unsupported type",
+        ModState::Interrupted => "Change interrupted",
+    };
+    Cow::Owned(format!("{recorded}, {issue}"))
+}
+
 /// Keep detail content mounted while softening only its first paint. The
 /// wrapper adds no id, focus handle or hit area, so selection, scroll and
 /// accessibility nodes are unchanged.
@@ -733,21 +748,12 @@ impl Launcher {
         p: Palette,
         cx: &Context<Self>,
     ) -> (Vec<AnyElement>, &'static str, bool) {
-        let worlds = self.library_mode == LibraryMode::Worlds;
-        let empty_label = if worlds && self.worlds_loading {
-            "Reading local worlds…"
-        } else if worlds && query.is_empty() {
-            "No local worlds"
-        } else if worlds {
-            "No matching worlds"
-        } else if query.is_empty() {
-            "No instances"
-        } else {
-            "No matching instances"
-        };
+        let searching = !query.trim().is_empty();
+        let empty_label = library_status_label(self.library_mode, self.worlds_loading, query);
         let Some((items, grouped)) = self.grouped_library(query) else {
             return (Vec::new(), empty_label, true);
         };
+        let library_empty = grouped.matches() == 0;
         let heads: Vec<FocusHandle> = grouped
             .sections
             .iter()
@@ -786,12 +792,14 @@ impl Launcher {
             if !section.expanded {
                 continue;
             }
-            if section.members == 0 {
-                let label = if section.is_ungrouped() {
-                    empty_label
-                } else {
-                    "Empty folder"
-                };
+            if let Some((label, role)) = section_empty_row(
+                section,
+                searching,
+                self.library_mode,
+                self.worlds_loading,
+                library_empty,
+                empty_label,
+            ) {
                 entries.push(
                     self.accessibility
                         .text(
@@ -803,7 +811,7 @@ impl Launcher {
                                 .child(label),
                             format!("folder-empty-{}", folder_key_id(section.key)),
                             label,
-                            Role::Label,
+                            role,
                         )
                         .into_any_element(),
                 );
@@ -816,13 +824,21 @@ impl Launcher {
                 entries.push(self.recovery_row(section, reference, p, cx));
             }
         }
-        if !query.is_empty() && grouped.matches() == 0 {
+        if let Some((id, label)) = library_rail_status(
+            self.library_mode,
+            self.worlds_loading,
+            searching,
+            library_empty,
+            empty_label,
+        ) {
             entries.push(
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_color(p.muted)
-                    .child(empty_label)
+                self.accessibility
+                    .text(
+                        div().px_2().py_2().text_color(p.muted).child(label),
+                        id,
+                        label,
+                        Role::Status,
+                    )
                     .into_any_element(),
             );
         }
@@ -1725,6 +1741,7 @@ impl Launcher {
         let main = {
             let task = row()
                 .id("profile-task")
+                .anchor_scroll(Some(self.task_anchor.clone()))
                 .track_focus(&self.task_focus)
                 .items_start()
                 .min_w_0()
@@ -1862,16 +1879,25 @@ impl Launcher {
                 .when_some(profile.imported_pack.as_ref(), |panel, pack| {
                     panel.child(
                         col()
-                            .child(detail_row("Pack", pack.name.clone(), p))
-                            .child(detail_row(
-                                "Loader",
-                                pack.loader
-                                    .as_ref()
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| "Vanilla".into()),
+                            .child(self.readable_detail_row(
+                                "overview-pack",
+                                "Pack",
+                                pack.name.clone(),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(
+                                self.readable_detail_row(
+                                    "overview-loader",
+                                    "Loader",
+                                    pack.loader
+                                        .as_ref()
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| "Vanilla".into()),
+                                    p,
+                                ),
+                            )
+                            .child(self.readable_detail_row(
+                                "overview-pending",
                                 "Files pending",
                                 pack.pending_files.to_string(),
                                 p,
@@ -1882,13 +1908,19 @@ impl Launcher {
                     panel.child(
                         col()
                             .child(
-                                div()
-                                    .pb_2()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child("Installation details"),
+                                self.accessibility.text(
+                                    div()
+                                        .pb_2()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child("Installation details"),
+                                    "installation-details-heading",
+                                    "Installation details",
+                                    Role::Heading,
+                                ),
                             )
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "overview-minecraft",
                                 "Minecraft",
                                 if inspected {
                                     format!("{} · Metadata verified", profile.version.id())
@@ -1897,22 +1929,30 @@ impl Launcher {
                                 },
                                 p,
                             ))
-                            .child(detail_row("Managed JDK", jdk, p))
-                            .child(detail_row(
-                                "Game files",
-                                receipt
-                                    .map(|receipt| format!("{} verified", receipt.unique_files))
-                                    .unwrap_or_else(|| {
-                                        if settled {
-                                            "Private game folder ready".to_owned()
-                                        } else if cache_only {
-                                            "Cached · Instance folder pending".to_owned()
-                                        } else {
-                                            "Awaiting installation".to_owned()
-                                        }
-                                    }),
+                            .child(self.readable_detail_row(
+                                "overview-managed-jdk",
+                                "Managed JDK",
+                                jdk,
                                 p,
-                            )),
+                            ))
+                            .child(
+                                self.readable_detail_row(
+                                    "overview-game-files",
+                                    "Game files",
+                                    receipt
+                                        .map(|receipt| format!("{} verified", receipt.unique_files))
+                                        .unwrap_or_else(|| {
+                                            if settled {
+                                                "Private game folder ready".to_owned()
+                                            } else if cache_only {
+                                                "Cached · Instance folder pending".to_owned()
+                                            } else {
+                                                "Awaiting installation".to_owned()
+                                            }
+                                        }),
+                                    p,
+                                ),
+                            ),
                     )
                 })
                 .when(!pack_blocked, |panel| {
@@ -1987,27 +2027,33 @@ impl Launcher {
                     );
                 }
                 col()
-                    .child(
+                    .child(self.accessibility.text(
                         div()
                             .px_5()
                             .py_4()
                             .text_lg()
                             .font_semibold()
                             .child("Instance settings"),
-                    )
+                        "instance-settings-heading",
+                        "Instance settings",
+                        Role::Heading,
+                    ))
                     .child(
                         col().px_5()
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-version",
                                 "Minecraft version",
                                 profile.version.id().into(),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-memory",
                                 "Maximum memory",
                                 format!("{} MiB", profile.memory_mib),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-dimensions",
                                 "Starting window",
                                 format!("{} × {}", profile.window_width, profile.window_height),
                                 p,
@@ -2021,16 +2067,25 @@ impl Launcher {
                         "instance-settings-more",
                         cx,
                     )))
-                    .child(div().px_5().py_3().font_semibold().child("Files"))
+                    .child(self.accessibility.text(
+                        div().px_5().py_3().font_semibold().child("Files"),
+                        "instance-files-heading",
+                        "Files",
+                        Role::Heading,
+                    ))
                     .when(profile.imported_pack.is_some(), |settings| {
-                        settings.child(
+                        const NOTE: &str = "The pack defines the Minecraft version. Import it again to create an independent copy.";
+                        settings.child(self.accessibility.text(
                             div()
                                 .px_5()
                                 .py_3()
                                 .text_sm()
                                 .text_color(p.muted)
-                                .child("The pack defines the Minecraft version. Import it again to create an independent copy."),
-                        )
+                                .child(NOTE),
+                            "instance-settings-pack-note",
+                            NOTE,
+                            Role::Label,
+                        ))
                     })
                     .child(command_row(p).child(self.ranked_actions(
                         p,
@@ -2625,31 +2680,43 @@ impl Launcher {
                 "Content",
                 Role::Heading,
             ))
-            .child(div().text_sm().text_color(p.muted).child(
-                "Read-only inventory of top-level resource packs and shader packs in this instance's game folder. Carbon does not open pack archives.",
-            ));
+            .when_some(
+                self.selected_world()
+                    .filter(|_| self.library_mode == LibraryMode::Worlds),
+                |panel, world| panel.child(self.world_pack_section(world, p, cx)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child("Read-only inventory of local mods, resource packs and shader packs."),
+            );
         match self.content.as_ref() {
-            Some(ContentState::Ready { inventory, .. }) => {
-                if inventory.game_root == ContentRootState::Missing {
-                    panel = panel.child(
-                        self.content_status(
+            Some(ContentState::Ready { scan, .. }) => {
+                panel = panel.child(self.mods_inventory(&scan.mods, p));
+                match &scan.packs {
+                    Ok(inventory) => {
+                        if inventory.game_root == ContentRootState::Missing {
+                            panel = panel.child(self.content_status(
                             "content-root",
                             "This instance has no game folder yet, so there is no content to list."
                                 .to_owned(),
                             p,
-                        ),
-                    );
+                            ));
+                        }
+                        for folder in &inventory.folders {
+                            panel = panel.child(self.content_folder(folder, p));
+                        }
+                    }
+                    Err(_) => {
+                        panel = panel.child(self.content_status(
+                            "content-error",
+                            "Resource packs and shader packs could not be read. Refresh content to try again."
+                                .to_owned(),
+                            p,
+                        ));
+                    }
                 }
-                for folder in &inventory.folders {
-                    panel = panel.child(self.content_folder(folder, p));
-                }
-            }
-            Some(ContentState::Error { .. }) => {
-                panel = panel.child(self.content_status(
-                    "content-error",
-                    "Content could not be read. Refresh content to try again.".to_owned(),
-                    p,
-                ));
             }
             Some(ContentState::Loading { .. }) | None => {
                 panel = panel.child(self.content_status(
@@ -2672,6 +2739,59 @@ impl Launcher {
             .into_any_element()
     }
 
+    fn world_pack_section(
+        &self,
+        world: &LibraryWorld,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let current = self
+            .world_packs
+            .as_ref()
+            .filter(|read| read.world == world.id);
+        let label = format!("Data packs for {}", world.display_name);
+        let section = col()
+            .gap_2()
+            .child(self.accessibility.text(
+                div().font_semibold().child(label.clone()),
+                "world-packs-heading",
+                label,
+                Role::Heading,
+            ))
+            .child(command_row(p).child(self.command(
+                p,
+                "read-world-packs",
+                if current.is_none() {
+                    "Inspect data packs"
+                } else {
+                    "Refresh data packs"
+                },
+                false,
+                self.popup.is_some() || current.is_some_and(|read| read.result.is_none()),
+                cx,
+                |this, _, cx| this.read_world_packs(cx),
+            )));
+        match current.map(|read| &read.result) {
+            None => section,
+            Some(None) => section.child(self.content_status(
+                "world-packs-loading",
+                "Reading local data packs…".into(),
+                p,
+            )),
+            Some(Some(Err(message))) => {
+                section.child(self.content_status("world-packs-error", message.clone(), p))
+            }
+            Some(Some(Ok(folder))) => section
+                .child(self.content_status(
+                    "world-packs-activation",
+                    "Minecraft manages activation for this world.".into(),
+                    p,
+                ))
+                .child(self.content_folder(folder, p)),
+        }
+        .into_any_element()
+    }
+
     fn content_status(&self, id: impl Into<String>, text: String, p: Palette) -> AnyElement {
         self.accessibility
             .text(
@@ -2683,10 +2803,150 @@ impl Launcher {
             .into_any_element()
     }
 
+    fn mods_inventory(
+        &self,
+        result: &Result<carbon_content::ContentSnapshot, carbon_content::ContentError>,
+        p: Palette,
+    ) -> gpui::Div {
+        use carbon_content::{ContentError, NoteReason};
+
+        const MAX_VISIBLE_ROWS: usize = 256;
+
+        let mut section = col().gap_1().py_2().child(self.accessibility.text(
+            div().font_semibold().child("Mods"),
+            "content-mods-heading",
+            "Mods",
+            Role::Heading,
+        ));
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let message = match error {
+                    ContentError::Busy => {
+                        "Mods are in use. Refresh content when the instance is idle."
+                    }
+                    ContentError::IndexInvalid | ContentError::IndexOversized => {
+                        "The managed mod index could not be read."
+                    }
+                    ContentError::LimitExceeded => {
+                        "The mod inventory exceeds the supported scan limit."
+                    }
+                    _ => "The mod inventory could not be read. Refresh content to try again.",
+                };
+                return section.child(self.content_status(
+                    "content-mods-error",
+                    message.to_owned(),
+                    p,
+                ));
+            }
+        };
+        let count = snapshot.entries.len() + snapshot.untracked.len();
+        if count == 0 {
+            let message = if snapshot.instance_present {
+                "No mods listed."
+            } else {
+                "This instance has no prepared content directory yet."
+            };
+            section =
+                section.child(self.content_status("content-mods-empty", message.to_owned(), p));
+        }
+        let tracked = snapshot.entries.iter().map(|entry| {
+            (
+                entry.filename.as_str(),
+                mod_inventory_status(entry.state, entry.enabled),
+            )
+        });
+        let untracked = snapshot
+            .untracked
+            .iter()
+            .map(|entry| (entry.filename.as_str(), Cow::Borrowed("Untracked file")));
+        for (index, (name, status)) in tracked.chain(untracked).take(MAX_VISIBLE_ROWS).enumerate() {
+            let label = name
+                .chars()
+                .take(120)
+                .map(|character| match character {
+                    c if c.is_control()
+                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+                    {
+                        '�'
+                    }
+                    c => c,
+                })
+                .collect::<String>();
+            section = section.child(self.inventory_row(
+                format!("content-mods-{index}"),
+                &label,
+                &status,
+                p,
+            ));
+        }
+        let mut notes = snapshot
+            .notes
+            .iter()
+            .filter(|note| {
+                !matches!(
+                    note.reason,
+                    NoteReason::InstanceMissing | NoteReason::IndexMissing
+                )
+            })
+            .map(|note| note.message())
+            .collect::<Vec<_>>();
+        notes.sort_unstable();
+        notes.dedup();
+        for (index, note) in notes.into_iter().enumerate() {
+            section = section.child(self.content_status(
+                format!("content-mods-note-{index}"),
+                note.to_owned(),
+                p,
+            ));
+        }
+        if count > MAX_VISIBLE_ROWS {
+            section = section.child(self.content_status(
+                "content-mods-omitted",
+                format!("Showing {MAX_VISIBLE_ROWS} of {count} entries."),
+                p,
+            ));
+        }
+        section
+    }
+
+    fn inventory_row(&self, id: String, name: &str, status: &str, p: Palette) -> AnyElement {
+        self.accessibility
+            .text(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(p.stroke)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(name.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(status.to_owned()),
+                    ),
+                id,
+                format!("{name}, {status}"),
+                Role::Label,
+            )
+            .into_any_element()
+    }
+
     fn content_folder(&self, folder: &ContentFolder, p: Palette) -> AnyElement {
         let key = match folder.category {
             ContentCategory::ResourcePacks => "resource-packs",
             ContentCategory::ShaderPacks => "shader-packs",
+            ContentCategory::DataPacks => "world-data-packs",
         };
         let summary = match folder.state {
             ContentFolderState::Missing => "Not present".to_owned(),
@@ -2717,7 +2977,7 @@ impl Launcher {
             ContentFolderState::Missing => {
                 section = section.child(self.content_status(
                     format!("content-{key}-missing"),
-                    "This folder is not in the instance's game folder. Carbon did not create it."
+                    if folder.category == ContentCategory::DataPacks { "This world has no data-pack folder." } else { "This folder is not in the instance's game folder. Carbon did not create it." }
                         .to_owned(),
                     p,
                 ));
@@ -2750,29 +3010,12 @@ impl Launcher {
                     carbon_profiles::ContentEntryKind::Zip => "ZIP archive",
                     carbon_profiles::ContentEntryKind::File => "File",
                 };
-                section = section.child(
-                    self.accessibility.text(
-                        row()
-                            .w_full()
-                            .min_w_0()
-                            .gap_3()
-                            .py_1()
-                            .border_t_1()
-                            .border_color(p.stroke)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .child(entry.name.clone()),
-                            )
-                            .child(div().flex_none().text_xs().text_color(p.muted).child(kind)),
-                        format!("content-{key}-{index}"),
-                        format!("{}, {kind}", entry.name),
-                        Role::Label,
-                    ),
-                );
+                section = section.child(self.inventory_row(
+                    format!("content-{key}-{index}"),
+                    &entry.name,
+                    kind,
+                    p,
+                ));
             }
             if folder.omitted {
                 section = section.child(self.content_status(
@@ -2790,6 +3033,18 @@ impl Launcher {
             }
         }
         section.into_any_element()
+    }
+
+    fn readable_detail_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: String,
+        palette: Palette,
+    ) -> super::accessibility::Semantic {
+        let text = format!("{label}: {value}");
+        self.accessibility
+            .text(detail_row(label, value, palette), id, text, Role::Label)
     }
 
     fn setup_diagnostics(
@@ -2984,48 +3239,60 @@ impl Launcher {
             carbon_vanilla::Origin::Cache => "Local cache",
         };
         panel = panel
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-source",
                 "Version source",
                 format!("{} · {provenance}", metadata.release_type),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-sha1",
                 "Metadata SHA‑1",
                 metadata.metadata_sha1.clone(),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-client-size",
                 "Client size",
                 size_label(metadata.client_bytes),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-asset-index-size",
                 "Asset index size",
                 size_label(metadata.asset_index_bytes),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-library-count",
                 "Library entries",
                 metadata.library_count.to_string(),
                 p,
             ))
             .when_some(receipt, |panel, receipt| {
-                panel.child(detail_row(
+                panel.child(self.readable_detail_row(
+                    "setup-reused",
                     "Files reused",
                     size_label(receipt.reused_bytes),
                     p,
                 ))
             })
-            .child(detail_row("Detected Java", java, p))
-            .child(detail_row("Client JAR", client.to_owned(), p))
+            .child(self.readable_detail_row("setup-detected-java", "Detected Java", java, p))
+            .child(self.readable_detail_row("setup-client-jar", "Client JAR", client.to_owned(), p))
             .when_some(managed, |panel, (_, state, release, bytes)| {
                 panel
-                    .child(detail_row(
+                    .child(self.readable_detail_row(
+                        "setup-managed-jdk",
                         "Managed JDK",
                         format!("Java {} · {state} · {release}", metadata.java_major),
                         p,
                     ))
-                    .child(detail_row("JDK download", size_label(bytes), p))
+                    .child(self.readable_detail_row(
+                        "setup-jdk-download",
+                        "JDK download",
+                        size_label(bytes),
+                        p,
+                    ))
             });
         if let Some(summary) = storage {
             panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
@@ -3373,7 +3640,15 @@ impl Render for Launcher {
             && self
                 .task
                 .as_ref()
-                .is_some_and(|task| task.profile.is_some() && task.profile == self.personal);
+                .and_then(|task| task.profile)
+                .is_some_and(|id| match self.library_mode {
+                    LibraryMode::Instances => have_detail && self.personal == Some(id),
+                    LibraryMode::Worlds => {
+                        self.selected_world()
+                            .is_some_and(|world| world.id.instance == id)
+                            && self.profiles.iter().any(|profile| profile.id == id)
+                    }
+                });
         let activity_name = self
             .activity_target()
             .and_then(|target| self.activity_name(target));
@@ -3383,9 +3658,9 @@ impl Render for Launcher {
             .or(self.fixture_task.as_ref())
             .map(|task| {
                 if inline_activity {
-                    self.selected_profile().map_or_else(
+                    activity_name.map_or_else(
                         || "Instance task running".to_owned(),
-                        |profile| format!("Working on {}", profile.name),
+                        |name| format!("Working on {name}"),
                     )
                 } else if task.activity.cancel.load(Ordering::Acquire) {
                     "Cancellation requested…".to_owned()
@@ -3758,6 +4033,72 @@ impl Render for Launcher {
     }
 }
 
+/// The Library status line for the active mode. Loading outranks a query in
+/// Worlds because the list is not ready to judge matches yet; a query outranks
+/// the empty state because it explains why nothing is listed.
+fn library_status_label(
+    library_mode: LibraryMode,
+    worlds_loading: bool,
+    query: &str,
+) -> &'static str {
+    let searching = !query.trim().is_empty();
+    match library_mode {
+        LibraryMode::Worlds if worlds_loading => "Reading local worlds…",
+        LibraryMode::Worlds if searching => "No matching worlds",
+        LibraryMode::Worlds => "No local worlds",
+        LibraryMode::Instances if searching => "No matching instances",
+        LibraryMode::Instances => "No instances",
+    }
+}
+
+/// The single trailing rail status, if one belongs at the end. Loading
+/// outranks a query, and a query outranks the empty state, which the
+/// ungrouped row announces instead so it stays attached to that section.
+fn library_rail_status(
+    library_mode: LibraryMode,
+    worlds_loading: bool,
+    searching: bool,
+    library_empty: bool,
+    empty_label: &'static str,
+) -> Option<(&'static str, &'static str)> {
+    if library_mode == LibraryMode::Worlds && worlds_loading {
+        return Some(("library-loading", empty_label));
+    }
+    if searching && library_empty {
+        return Some(("library-no-matches", empty_label));
+    }
+    None
+}
+
+/// The empty or loading row one section paints, if any. A search or a
+/// loading scan owns the trailing status line: it paints once at the end
+/// instead of repeating under every empty section. Only a Worlds scan is a
+/// loading state for this rail; it must not silence the Instances empty row,
+/// which has no trailing loading status of its own. Only a truly empty
+/// library announces the global empty state from the ungrouped row; a named
+/// folder's emptiness stays a static label, and an ungrouped section whose
+/// items are all filed elsewhere paints nothing.
+fn section_empty_row(
+    section: &Section,
+    searching: bool,
+    library_mode: LibraryMode,
+    worlds_loading: bool,
+    library_empty: bool,
+    empty_label: &'static str,
+) -> Option<(&'static str, Role)> {
+    if searching || !section.expanded || section.members != 0 {
+        return None;
+    }
+    if !section.is_ungrouped() {
+        return Some(("Empty folder", Role::Label));
+    }
+    let loading = library_mode == LibraryMode::Worlds && worlds_loading;
+    if loading || !library_empty {
+        return None;
+    }
+    Some((empty_label, Role::Status))
+}
+
 fn folder_key_id(key: FolderKey) -> String {
     key.folder_id()
         .map_or_else(|| "ungrouped".to_owned(), |id| id.to_string())
@@ -4035,6 +4376,32 @@ mod tests {
     use super::*;
     use carbon_profiles::{ServerAddress, VanillaVersion};
     use std::collections::HashSet;
+
+    #[test]
+    fn mod_inventory_reports_recorded_state_alongside_reconciliation() {
+        for (state, issue) in [
+            (ModState::Missing, "Missing file"),
+            (ModState::Damaged, "Size changed"),
+            (ModState::NameConflict, "Name conflict"),
+            (ModState::UnsupportedKind, "Unsupported type"),
+            (ModState::Interrupted, "Change interrupted"),
+        ] {
+            assert_eq!(
+                mod_inventory_status(state, true),
+                format!("Enabled, {issue}")
+            );
+            assert_eq!(
+                mod_inventory_status(state, false),
+                format!("Disabled, {issue}")
+            );
+        }
+        assert_eq!(mod_inventory_status(ModState::Ready, true), "Enabled");
+        assert_eq!(mod_inventory_status(ModState::Ready, false), "Disabled");
+        assert_eq!(
+            mod_inventory_status(ModState::Untracked, false),
+            "Untracked file"
+        );
+    }
 
     fn summary(state: GameFileStoreState) -> GameFileStoreSummary {
         GameFileStoreSummary {
@@ -4443,6 +4810,252 @@ mod tests {
         assert_ne!(
             folder_key_id(FolderKey::Ungrouped),
             folder_key_id(FolderKey::Folder(first))
+        );
+    }
+
+    #[test]
+    fn library_status_label_covers_empty_loading_and_search_states() {
+        // Loading outranks a query: matches cannot be judged before the scan ends.
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, true, ""),
+            "Reading local worlds…"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, true, "forge"),
+            "Reading local worlds…"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, false, ""),
+            "No local worlds"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Worlds, false, "survival"),
+            "No matching worlds"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, ""),
+            "No instances"
+        );
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, "forge"),
+            "No matching instances"
+        );
+        // A whitespace-only query is browsing, matching the grouping rule.
+        assert_eq!(
+            library_status_label(LibraryMode::Instances, false, "  "),
+            "No instances"
+        );
+    }
+
+    fn section(key: FolderKey, expanded: bool, members: usize) -> Section {
+        Section {
+            key,
+            label: "Section".to_owned(),
+            collapsed: !expanded,
+            expanded,
+            items: Vec::new(),
+            references: Vec::new(),
+            members,
+        }
+    }
+
+    #[test]
+    fn a_search_owns_the_empty_status_and_only_ungrouped_is_live() {
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        let folder = section(FolderKey::Folder(Uuid::new_v4()), true, 0);
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            Some(("No instances", Role::Status))
+        );
+        assert_eq!(
+            section_empty_row(
+                &folder,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            Some(("Empty folder", Role::Label))
+        );
+        // One trailing search status replaces every per-section empty row.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                true,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No matching instances"
+            ),
+            None
+        );
+        assert_eq!(
+            section_empty_row(
+                &folder,
+                true,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No matching instances"
+            ),
+            None
+        );
+        // A loading scan owns the trailing status too.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Worlds,
+                true,
+                true,
+                "Reading local worlds…"
+            ),
+            None
+        );
+        // A collapsed or populated section paints no empty row either way.
+        assert_eq!(
+            section_empty_row(
+                &section(FolderKey::Ungrouped, false, 0),
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            None
+        );
+        assert_eq!(
+            section_empty_row(
+                &section(FolderKey::Ungrouped, true, 2),
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_ungrouped_row_is_silent_when_every_item_is_filed_elsewhere() {
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        // A folder still lists the items, so the global empty state is false.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                false,
+                "No instances"
+            ),
+            None
+        );
+        // Only a truly empty library announces the empty state.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                false,
+                true,
+                "No instances"
+            ),
+            Some(("No instances", Role::Status))
+        );
+    }
+
+    #[test]
+    fn loading_owns_the_trailing_status_over_stale_search_matches() {
+        // Loading outranks a query even when the previous snapshot still matches.
+        assert_eq!(
+            library_rail_status(
+                LibraryMode::Worlds,
+                true,
+                true,
+                false,
+                "Reading local worlds…"
+            ),
+            Some(("library-loading", "Reading local worlds…"))
+        );
+        assert_eq!(
+            library_rail_status(
+                LibraryMode::Worlds,
+                true,
+                true,
+                true,
+                "Reading local worlds…"
+            ),
+            Some(("library-loading", "Reading local worlds…"))
+        );
+        // The search no-match status paints only when nothing matches.
+        assert_eq!(
+            library_rail_status(
+                LibraryMode::Instances,
+                false,
+                true,
+                true,
+                "No matching instances"
+            ),
+            Some(("library-no-matches", "No matching instances"))
+        );
+        assert_eq!(
+            library_rail_status(
+                LibraryMode::Instances,
+                false,
+                true,
+                false,
+                "No matching instances"
+            ),
+            None
+        );
+        // Browsing paints no trailing status; the ungrouped row owns the empty state.
+        assert_eq!(
+            library_rail_status(LibraryMode::Worlds, false, false, true, "No local worlds"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_worlds_scan_keeps_the_instances_empty_status() {
+        let ungrouped = section(FolderKey::Ungrouped, true, 0);
+        // A Worlds scan has no loading status while the rail shows Instances.
+        assert_eq!(
+            library_rail_status(LibraryMode::Instances, true, false, true, "No instances"),
+            None
+        );
+        // So it must not silence the Instances ungrouped empty row either.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Instances,
+                true,
+                true,
+                "No instances"
+            ),
+            Some(("No instances", Role::Status))
+        );
+        // The same scan still owns the row while the rail shows Worlds.
+        assert_eq!(
+            section_empty_row(
+                &ungrouped,
+                false,
+                LibraryMode::Worlds,
+                true,
+                true,
+                "Reading local worlds…"
+            ),
+            None
         );
     }
 

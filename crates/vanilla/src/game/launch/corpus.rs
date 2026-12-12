@@ -48,3 +48,56 @@ pub(super) fn reviewed(
     }
     Ok(entry)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectable_versions_launch_corpus_readiness_is_explicit() {
+        // CDESK-25: picker/selectable versions come from VanillaVersion::ALL, but launch admission
+        // requires corpus::reviewed(). This test makes the agreement/gap explicit so adding a
+        // selectable version cannot silently create a prepare-then-UnsupportedVersion path.
+        //
+        // Reviewed today (launch admission allowed after manifest hash match): 26.3, 24w14a,
+        // 1.21.1. Selectable but NOT yet corpus-reviewed (would fail at launch admission):
+        // 1.20.4, 1.20.1.
+        // Do not remove versions; extend the reviewed corpus with pinned evidence before moving an
+        // id from the unreviewed list to the reviewed list.
+        let reviewed: Vec<_> = VanillaVersion::ALL
+            .into_iter()
+            .filter(|version| {
+                entries()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.version == *version)
+            })
+            .map(|version| version.id())
+            .collect();
+        let unreviewed: Vec<_> = VanillaVersion::ALL
+            .into_iter()
+            .filter(|version| {
+                !entries()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.version == *version)
+            })
+            .map(|version| version.id())
+            .collect();
+        assert_eq!(reviewed, vec!["26.3", "1.21.1", "24w14a"]);
+        assert_eq!(unreviewed, vec!["1.20.4", "1.20.1"]);
+    }
+
+    #[test]
+    fn corpus_entries_are_known_selectable_versions() {
+        // Defense in depth: corpus entries should correspond to selectable versions so review
+        // coverage and picker state cannot drift silently.
+        for entry in entries().unwrap() {
+            assert!(
+                VanillaVersion::ALL.contains(&entry.version),
+                "corpus entry {} is not a selectable VanillaVersion",
+                entry.version.id()
+            );
+        }
+    }
+}

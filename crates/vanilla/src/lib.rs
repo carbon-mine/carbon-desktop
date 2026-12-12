@@ -15,9 +15,11 @@ pub use game::launch;
 pub use game::{
     game_file_plan, game_file_store_summary, has_game_install, has_instance_view,
     lease_installed_view, prepare_game_files, prepare_instance_view, prepare_reviewed_game_files,
-    prepare_reviewed_instance, GameFilePlan, GameFileProgress, GameFileStoreState,
+    prepare_reviewed_instance, reclaim_report, GameFilePlan, GameFileProgress, GameFileStoreState,
     GameFileStoreSummary, GameFilesPrepared, InstanceBinding, InstancePaths, InstanceViewSummary,
-    PreparedInstanceView, StoreGenerationCounts, StoreObjectCounts, StoreReceiptCounts,
+    ObjectCounts, ObjectEntry, ObjectStatus, PreparedInstanceView, ProtectedRoot,
+    ProtectedRootStatus, ReclaimBuckets, ReclaimReport, ReclaimState, RootCounts, RootReclaim,
+    StoreGenerationCounts, StoreObjectCounts, StoreReceiptCounts, RECLAIM_REPORT_SCHEMA_VERSION,
 };
 #[cfg(test)]
 mod tests;

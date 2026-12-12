@@ -177,13 +177,32 @@ jobs:
         # failed the whole group (2026-12-08 runs 48089160022 and 48095077099).
         # Retry the mirror fetch, bound each archive's deadline, and leave
         # headroom above the observed slow run.
+        #
+        # The accessibility runtime is published in the Ubuntu archive, but
+        # hosted runners also register unrelated third-party sources (for
+        # example packages.microsoft.com). A transient 403 there fails
+        # `apt-get update` before any of our packages are considered (run
+        # 48938281004, job 150516805718: 403 Forbidden from
+        # packages.microsoft.com/ubuntu/24.04/prod). Point apt at the image's
+        # Ubuntu source list only; signature verification stays at apt's
+        # defaults and the installed-package checks below are unchanged.
         timeout-minutes: 30
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [ ! -s "$ubuntu_sources" ]; then
+            ubuntu_sources=/etc/apt/sources.list
+          fi
+          if [ ! -s "$ubuntu_sources" ]; then
+            echo "::error::no non-empty Ubuntu APT source list found"
+            exit 1
+          fi
           apt_get() {
             sudo apt-get -o Acquire::Retries=5 \
-              -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 "$@"
+              -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+              -o Dir::Etc::sourcelist="$ubuntu_sources" \
+              -o Dir::Etc::sourceparts="-" "$@"
           }
           for attempt in 1 2 3; do
             if apt_get update && apt_get install --yes --no-install-recommends \

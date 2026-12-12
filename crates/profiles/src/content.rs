@@ -1,16 +1,15 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-//! Read-only inventory of top-level resource packs and shader packs.
+//! Read-only inventory of instance resource/shader packs and one world's data packs.
 //!
 //! The scan is deliberately narrow. It resolves one existing personal profile's
-//! own game directory, lists only the two named folders directly below it, and
+//! own game directory, or a selected save within it, and
 //! never opens an archive or writes a file. Display labels are bounded and
 //! carry no directory path.
-use crate::storage;
+use crate::WorldId;
+use cap_fs_ext::DirExt;
+use cap_std::fs::{Dir, Metadata};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{ffi::OsStr, io, path::Path};
 use uuid::Uuid;
 
 /// At most this many displayable entries are returned for each folder.
@@ -28,6 +27,7 @@ const PROFILE_UNAVAILABLE: &str =
 pub enum ContentCategory {
     ResourcePacks,
     ShaderPacks,
+    DataPacks,
 }
 
 impl ContentCategory {
@@ -35,6 +35,7 @@ impl ContentCategory {
         match self {
             Self::ResourcePacks => "Resource packs",
             Self::ShaderPacks => "Shader packs",
+            Self::DataPacks => "Data packs",
         }
     }
 
@@ -42,6 +43,7 @@ impl ContentCategory {
         match self {
             Self::ResourcePacks => "resourcepacks",
             Self::ShaderPacks => "shaderpacks",
+            Self::DataPacks => "datapacks",
         }
     }
 }
@@ -152,34 +154,90 @@ pub fn content_inventory(root: &Path, id: Uuid) -> Result<ContentInventory, Stri
 
 /// Resolve the established instance game path through ordinary directories.
 /// Every component is checked without following a link or reparse point.
-fn game_root(root: &Path, id: Uuid) -> Result<Option<PathBuf>, String> {
-    let instances = root.join("instances-v1");
-    if !storage::ordinary_directory(&instances)? {
-        return Ok(None);
+fn game_root(root: &Path, id: Uuid) -> Result<Option<Dir>, String> {
+    let mut directory = Dir::open_ambient_dir(root, cap_std::ambient_authority())
+        .map_err(|_| PROFILE_UNAVAILABLE)?;
+    for name in ["instances-v1", &id.to_string(), "game"] {
+        match ordinary_child(&directory, name) {
+            Ok(child) => directory = child,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(PROFILE_UNAVAILABLE.into()),
+        }
     }
-    let instance = instances.join(id.to_string());
-    if !storage::ordinary_directory(&instance)? {
-        return Ok(None);
-    }
-    let game = instance.join("game");
-    if !storage::ordinary_directory(&game)? {
-        return Ok(None);
-    }
-    Ok(Some(game))
+    Ok(Some(directory))
 }
 
-fn read_folder(game: &Path, category: ContentCategory) -> ContentFolder {
-    let path = game.join(category.folder_name());
-    match storage::ordinary_directory(&path) {
-        Ok(true) => scan_folder(&path, category),
-        Ok(false) => ContentFolder::absent(category, ContentFolderState::Missing),
-        // A link, reparse point or unreadable folder is never followed.
+fn ordinary(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    !metadata.is_symlink()
+}
+
+fn ordinary_child(parent: &Dir, name: &str) -> io::Result<Dir> {
+    // Check reparse points of all kinds on Windows. The subsequent no-follow
+    // open pins the child so enumeration does not resolve its ancestors again.
+    let metadata = parent.symlink_metadata(name)?;
+    if !metadata.is_dir() || !ordinary(&metadata) {
+        return Err(io::Error::other("Expected an ordinary directory"));
+    }
+    let child = parent.open_dir_nofollow(name)?;
+    if !ordinary(&child.dir_metadata()?) {
+        return Err(io::Error::other("Expected an ordinary directory"));
+    }
+    Ok(child)
+}
+
+/// List local entries directly under one existing save's `datapacks` directory.
+/// A label, saved server, or absent world never authorizes a filesystem path.
+pub fn world_data_packs(root: &Path, world: &WorldId) -> Result<ContentFolder, String> {
+    const UNAVAILABLE: &str = "This world is unavailable. Refresh the world library.";
+    if crate::existing_profile(root, world.instance)?.is_none() {
+        return Err(PROFILE_UNAVAILABLE.into());
+    }
+    let saves = game_root(root, world.instance)?
+        .and_then(|game| ordinary_child(&game, "saves").ok())
+        .ok_or(UNAVAILABLE)?;
+    if !crate::targets::valid_label(&world.directory, 255) {
+        return Err(UNAVAILABLE.into());
+    }
+    // Admit and open the exact name through the same pinned directory. The
+    // exact comparison matters even when the filesystem accepts case aliases.
+    for entry in saves
+        .entries()
+        .map_err(|_| UNAVAILABLE)?
+        .take(crate::targets::MAX_WORLD_ENTRIES)
+    {
+        if entry.map_err(|_| UNAVAILABLE)?.file_name() == OsStr::new(&world.directory) {
+            let save = ordinary_child(&saves, &world.directory).map_err(|_| UNAVAILABLE)?;
+            let level = save
+                .symlink_metadata("level.dat")
+                .map_err(|_| UNAVAILABLE)?;
+            if level.is_file() && ordinary(&level) {
+                return Ok(read_folder(&save, ContentCategory::DataPacks));
+            }
+            break;
+        }
+    }
+    Err(UNAVAILABLE.into())
+}
+
+fn read_folder(parent: &Dir, category: ContentCategory) -> ContentFolder {
+    match ordinary_child(parent, category.folder_name()) {
+        Ok(dir) => scan_folder(&dir, category),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            ContentFolder::absent(category, ContentFolderState::Missing)
+        }
         Err(_) => ContentFolder::absent(category, ContentFolderState::Unavailable),
     }
 }
 
-fn scan_folder(path: &Path, category: ContentCategory) -> ContentFolder {
-    let entries = match fs::read_dir(path) {
+fn scan_folder(dir: &Dir, category: ContentCategory) -> ContentFolder {
+    let entries = match dir.entries() {
         Ok(entries) => entries,
         Err(_) => return ContentFolder::absent(category, ContentFolderState::Unavailable),
     };
@@ -198,10 +256,10 @@ fn scan_folder(path: &Path, category: ContentCategory) -> ContentFolder {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
+        let Ok(metadata) = entry.metadata() else {
             return ContentFolder::absent(category, ContentFolderState::Unavailable);
         };
-        if !storage::ordinary(&metadata) {
+        if !ordinary(&metadata) {
             // Links, reparse points and special files are skipped without being
             // followed. They never become display entries.
             continue;
@@ -258,6 +316,7 @@ fn display_name(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::PathBuf};
 
     fn profile(root: &Path) -> Uuid {
         crate::seed_review_library(root, false).unwrap();
@@ -274,6 +333,112 @@ mod tests {
             .iter()
             .map(|entry| entry.name.as_str())
             .collect()
+    }
+
+    fn save(root: &Path, instance: Uuid, directory: &str) -> PathBuf {
+        let save = game(root, instance).join("saves").join(directory);
+        fs::create_dir_all(&save).unwrap();
+        fs::write(save.join("level.dat"), b"synthetic save marker").unwrap();
+        save
+    }
+
+    #[test]
+    fn data_packs_follow_the_exact_world_and_instance_without_reading_pack_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::seed_review_library(root, true).unwrap();
+        let profiles = crate::list(root).unwrap();
+        let (first, second) = (profiles[0].id, profiles[1].id);
+        for (instance, directory, pack) in [
+            (first, "Valley", "rivers.zip"),
+            (first, "Peaks", "snow.ZIP"),
+            (second, "Valley", "sand.zip"),
+        ] {
+            let packs = save(root, instance, directory).join("datapacks");
+            fs::create_dir(&packs).unwrap();
+            fs::write(packs.join(pack), b"inert non-archive").unwrap();
+            fs::create_dir(packs.join("local pack")).unwrap();
+        }
+        crate::change_instance_targets(
+            root,
+            first,
+            None,
+            crate::TargetAction::LabelWorld {
+                directory: "Valley".into(),
+                label: Some("Friendly valley".into()),
+            },
+        )
+        .unwrap();
+        for (instance, directory, pack) in [
+            (first, "Valley", "rivers.zip"),
+            (first, "Peaks", "snow.ZIP"),
+            (second, "Valley", "sand.zip"),
+        ] {
+            let inventory = world_data_packs(root, &WorldId::new(instance, directory)).unwrap();
+            assert_eq!(inventory.category, ContentCategory::DataPacks);
+            assert_eq!(inventory.state, ContentFolderState::Listed);
+            assert_eq!(inventory.entries.len(), 2);
+            assert!(inventory.entries.contains(&ContentEntry {
+                name: pack.into(),
+                kind: ContentEntryKind::Zip
+            }));
+        }
+        for directory in [
+            "Friendly valley",
+            "valley",
+            "../Valley",
+            "Peaks/datapacks",
+            "",
+        ] {
+            assert!(world_data_packs(root, &WorldId::new(first, directory)).is_err());
+        }
+        assert!(world_data_packs(root, &WorldId::new(Uuid::new_v4(), "Valley")).is_err());
+    }
+
+    #[test]
+    fn a_world_needs_an_ordinary_save_marker_and_absent_data_packs_stay_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let instance = profile(root);
+        let id = WorldId::new(instance, "Valley");
+        let dir = save(root, instance, &id.directory);
+        let packs = dir.join("datapacks");
+        assert_eq!(
+            world_data_packs(root, &id).unwrap().state,
+            ContentFolderState::Missing
+        );
+        assert!(!packs.exists());
+        fs::create_dir(&packs).unwrap();
+        assert_eq!(
+            world_data_packs(root, &id).unwrap().state,
+            ContentFolderState::Empty
+        );
+        for n in 0..MAX_CONTENT_SCAN + 2 {
+            fs::write(packs.join(format!("pack{n}.zip")), []).unwrap();
+        }
+        let limited = world_data_packs(root, &id).unwrap();
+        assert!(limited.omitted && limited.scan_limited);
+        assert_eq!(limited.entries.len(), MAX_CONTENT_ENTRIES);
+        fs::remove_file(dir.join("level.dat")).unwrap();
+        assert!(world_data_packs(root, &id).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_linked_world_data_pack_folder_never_supplies_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let instance = profile(temp.path());
+        let id = WorldId::new(instance, "Valley");
+        let packs = save(temp.path(), instance, &id.directory).join("datapacks");
+        fs::write(outside.path().join("outside.zip"), b"inert").unwrap();
+        #[cfg(windows)]
+        assert!(link_directory(outside.path(), &packs));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &packs).unwrap();
+        let folder = world_data_packs(temp.path(), &id).unwrap();
+        assert_eq!(folder.state, ContentFolderState::Unavailable);
+        assert!(folder.entries.is_empty());
     }
 
     /// Create a directory link without requiring elevation. A junction is a

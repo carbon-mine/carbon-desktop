@@ -347,16 +347,44 @@ try {
     Wait-Value { Named-Control $main 'Review instance 099' } 'UIA selection did not update the instance detail.' > $null
     $selected = $filtered.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
     if (!$selected) { throw 'The selected profile state was not exposed.' }
+    foreach ($detail in @('Installation details', 'Minecraft: 24w14a', 'Game files: Awaiting installation')) {
+        Wait-Value { Named-Control $main $detail } "Missing installation detail '$detail'." > $null
+    }
+    Select-Control (Wait-Value { Named-Control $main 'Settings' } 'Missing instance Settings tab.')
+    foreach ($detail in @(
+        'Instance settings',
+        'Minecraft version: 24w14a',
+        'Maximum memory: 2048 MiB',
+        ('Starting window: 1280 {0} 720' -f [char]0x00D7),
+        'Files'
+    )) {
+        Wait-Value { Named-Control $main $detail } "Missing instance setting '$detail'." > $null
+    }
+    Select-Control (Wait-Value { Named-Control $main 'Overview' } 'Missing Overview tab.')
+    'PASS Selected instance exposes installation details and the configured version, memory and window size.'
     $new = Wait-Value {
         $action = Named-Control $main 'New instance'
         if (!$action) { $action = Named-Control $main '+  New instance' }
         $action
     } 'Missing New instance action.'
-    Invoke-Control $new
+    $newName = $new.Current.Name
+    # Create in Worlds with no local saves, as on a first run.
+    Invoke-Control (Wait-Value { Named-Control $main 'App settings' } 'Missing App settings.')
+    $modeDialog = Wait-Value { Window-For $process 'App settings' } 'Missing library mode dialog.'
+    $worlds = Find-Control $modeDialog 'Worlds' 'RadioButton'
+    Select-Control $worlds
+    Wait-Value { $worlds.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } 'Worlds mode was not selected.' > $null
+    Invoke-Control (Named-Control $modeDialog 'Close')
+    Wait-Value { $null -eq (Window-For $process 'App settings') } 'Library mode dialog did not close.' > $null
+    Invoke-Control (Wait-Value {
+        $action = Named-Control $main $newName
+        if ($action -and $action.Current.IsEnabled) { $action }
+    } 'New instance is unavailable after the switch to Worlds.')
     $modal = Wait-Value { Window-For $process 'New vanilla instance' } 'UIA did not open the actual create window.'
     $name = Wait-Value { Named-Control $modal 'Instance name' } 'Missing name edit in the dialog.'
     $modalCount = Save-Tree $modal (Join-Path $evidence 'windows-dialog-tree.txt')
     if ($main.Current.NativeWindowHandle -eq $modal.Current.NativeWindowHandle) { throw 'Expected a separate dialog HWND.' }
+    if (!(Named-Control $modal 'Minecraft version')) { throw 'Missing Minecraft version heading in Create.' }
     foreach ($field in @('Maximum memory (MiB)', 'Window width', 'Window height')) {
         $element = Named-Control $modal $field
         if (!$element -or !(Read-Value $element)) { throw "Missing editable dialog field $field." }
@@ -410,7 +438,24 @@ try {
     Wait-Value { (Read-Value $name) -eq 'AccessKit verification fixture' } 'UIA edit did not reach the GPUI form.' > $null
     Invoke-Control $save
     Wait-Value { $null -eq (Window-For $process 'New vanilla instance') } 'The valid form did not close after saving.' > $null
-    Wait-Value { Named-Control $main 'AccessKit verification fixture' } 'The saved profile was not selected.' > $null
+    $activityBefore = Wait-Value { Find-ControlPrefix $main 'AccessKit verification fixture' 'StatusBar' } 'Create did not report the saved instance in Activity.'
+    $completion = $activityBefore.Current.Name
+    if ($completion -notlike '*Instance saved.*') { throw "Unexpected Create outcome '$completion'." }
+    $modeFile = Get-ChildItem -LiteralPath $private -Recurse -File -Filter library-mode.json | Select-Object -First 1
+    if ((Get-Content -LiteralPath $modeFile.FullName -Raw | ConvertFrom-Json).mode -ne 'worlds') {
+        throw 'Saving the instance changed the preferred library mode before Show task.'
+    }
+    Invoke-Control (Wait-Value { Named-Control $main 'Show task' } 'Missing Show task for the created instance.')
+    $workspace = Wait-Value { Find-Control $main 'AccessKit verification fixture' 'Group' } 'Show task did not open the created instance.'
+    Wait-Value {
+        $task = Named-Control $workspace 'Current instance task'
+        $task -and $task.Current.HasKeyboardFocus -and $task.Current.BoundingRectangle.Width -gt 0 -and $task.Current.BoundingRectangle.Height -gt 0
+    } 'The created instance task panel did not receive visible focus.' > $null
+    Wait-Value { Named-Control $main "$completion Library switched to Instances mode." } 'Show task lost the completion message or mode change.' > $null
+    if ((Get-Content -LiteralPath $modeFile.FullName -Raw | ConvertFrom-Json).mode -ne 'instances') {
+        throw 'Show task did not persist the instance destination in this disposable library.'
+    }
+    'PASS Show task opened the saved instance from Worlds, focused its task and retained its completion message.'
     $profiles = Get-ChildItem -LiteralPath $private -Recurse -File -Filter profiles.json | Select-Object -First 1
     $saved = (Get-Content -LiteralPath $profiles.FullName -Raw | ConvertFrom-Json).profiles |
         Where-Object name -eq 'AccessKit verification fixture'
@@ -457,6 +502,28 @@ try {
     if ($reset.PSObject.Properties['iconId']) { throw 'Use default did not remove the stored override.' }
     'PASS Windows icon picker keyboard focus, footer isolation, stale-edit recovery and persisted reset.'
     "PASS Windows UIA main descendants=$mainCount dialog descendants=$modalCount. Search value, focus, filter, selection, dialog, validation and persisted profile verified."
+
+    Invoke-Control (Wait-Value { Named-Control $main 'App settings' } 'Missing App settings.')
+    $settings = Wait-Value { Window-For $process 'App settings' } 'Missing separate App settings window.'
+    foreach ($copy in @(
+        'Library mode',
+        'Choose how the library starts. This changes presentation only; profiles, worlds, settings, IDs and saves stay exactly as they are.',
+        'Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified.',
+        'List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance.'
+    )) {
+        Wait-Value { Named-Control $settings $copy } "App settings is missing readable text: $copy" > $null
+    }
+    Save-Tree $settings (Join-Path $evidence 'windows-settings-tree.txt') > $null
+    $instances = (Find-Control $settings 'Instances' 'RadioButton').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    $worlds = (Find-Control $settings 'Worlds' 'RadioButton').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+    if (!$instances.Current.IsSelected -or $worlds.Current.IsSelected) { throw 'App settings did not expose the seeded Instances selection.' }
+    $worlds.Select()
+    Wait-Value { $worlds.Current.IsSelected -and !$instances.Current.IsSelected } 'App settings did not expose the new Worlds selection.' > $null
+    $instances.Select()
+    Wait-Value { $instances.Current.IsSelected -and !$worlds.Current.IsSelected } 'App settings did not restore the Instances selection.' > $null
+    Invoke-Control (Named-Control $settings 'Close')
+    Wait-Value { $null -eq (Window-For $process 'App settings') } 'App settings did not close.' > $null
+    'PASS Windows App settings exposes its heading, both mode descriptions, scope and changing radio selection.'
 
     if ($AssertOwnerModality) {
         $mainHwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
@@ -677,6 +744,18 @@ try {
         $lines | Set-Content -Encoding utf8 (Join-Path $evidence 'owner-modality.md')
         "PASS Windows owner modality checklist verified=$verified skipped=$skipped; wrote owner-modality.json and owner-modality.md."
     }
+
+    # CDESK-134: the merged #318 no-match status is a live Status node in the
+    # personal library. The Review tools surface above renders a plain fixture
+    # placeholder instead, so switch to the seeded personal library first.
+    Invoke-Control (Wait-Value { Find-Control $main 'Library' 'Button' } 'Missing the Library surface action.')
+    $search = Wait-Value { Named-Control $main 'Find an instance' } 'The library search field did not return.'
+    Set-Value $search 'no-matching-instances-probe'
+    Wait-Value { (Read-Value $search) -eq 'no-matching-instances-probe' } 'UIA value update did not reach the library search.' > $null
+    Wait-Value { Find-Control $main 'No matching instances' 'StatusBar' } 'The merged library no-match status is missing from UIA.' > $null
+    Set-Value $search ''
+    Wait-Value { $null -eq (Find-Control $main 'No matching instances' 'StatusBar') } 'Clearing the query did not remove the library no-match status.' > $null
+    'PASS Windows UIA exposed the merged library no-match status as a Status node and cleared it with the query.'
 } finally {
     if (!$process.HasExited) {
         $process.Kill()

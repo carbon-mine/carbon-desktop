@@ -96,6 +96,9 @@ struct Popup {
     root_path: PathBuf,
     palette: super::theme::Palette,
     focus: FocusHandle,
+    validation_focus: FocusHandle,
+    validation_scroll: gpui::ScrollHandle,
+    validation_return_focus: Option<FocusHandle>,
     icon: Option<icon::Picker>,
     form: Option<Form>,
     server: Option<ServerForm>,
@@ -201,6 +204,45 @@ fn validation_reason(error: &str, pack: bool, settings: bool, server_or_targets:
         error.to_owned()
     } else {
         format!("Could not save this instance. {error}")
+    }
+}
+
+/// Keyboard scrolling for the validation band. Scroll offsets are negative downwards.
+fn validation_scroll_target(key: &str, offset: f32, max: f32, page: f32) -> Option<f32> {
+    const LINE: f32 = 24.;
+    let max = max.max(0.);
+    if max == 0. {
+        return None;
+    }
+    let offset = offset.clamp(-max, 0.);
+    let page = page.max(LINE);
+    match key {
+        "up" => Some((offset + LINE).min(0.)),
+        "down" => Some((offset - LINE).max(-max)),
+        "pageup" => Some((offset + page).min(0.)),
+        "pagedown" => Some((offset - page).max(-max)),
+        "home" => Some(0.),
+        "end" => Some(-max),
+        _ => None,
+    }
+}
+
+/// What keyboard focus should do when the validation band's visibility changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValidationFocus {
+    /// Leave focus where it is.
+    Keep,
+    /// Remember the current focus as the place to return to.
+    Remember,
+    /// The band disappeared while focused: return focus to the remembered control.
+    Restore,
+}
+
+fn validation_focus_transition(band_visible: bool, band_focused: bool) -> ValidationFocus {
+    match (band_visible, band_focused) {
+        (true, true) => ValidationFocus::Keep,
+        (false, true) => ValidationFocus::Restore,
+        _ => ValidationFocus::Remember,
     }
 }
 
@@ -313,6 +355,7 @@ impl Popup {
         let accessibility =
             super::accessibility::Accessibility::new(window, cx, title(&kind).into());
         let focus = cx.focus_handle();
+        let validation_focus = cx.focus_handle().tab_stop(true);
         let mut icon = None;
         let mut server = None;
         let mut targets = None;
@@ -495,6 +538,9 @@ impl Popup {
             root_path,
             palette,
             focus,
+            validation_focus,
+            validation_scroll: gpui::ScrollHandle::new(),
+            validation_return_focus: None,
             icon,
             form,
             server,
@@ -647,6 +693,19 @@ impl Popup {
         self.account_dismiss(window, cx);
     }
 
+    fn scroll_validation(&mut self, key: &str, cx: &mut Context<Self>) {
+        let max = f32::from(self.validation_scroll.max_offset().height);
+        let page = f32::from(self.validation_scroll.bounds().size.height);
+        let offset = f32::from(self.validation_scroll.offset().y);
+        let Some(target) = validation_scroll_target(key, offset, max, page) else {
+            return;
+        };
+        self.validation_scroll
+            .set_offset(gpui::point(px(0.), px(target)));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(form) = &self.server {
             let result = ServerAddress::parse_optional(form.input.read(cx).value().as_str())
@@ -771,7 +830,7 @@ impl Popup {
 }
 
 impl Render for Popup {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let body = div()
             .flex()
@@ -859,28 +918,46 @@ impl Render for Popup {
                 .track_scroll(&form.scroll)
                 .child(row("Instance name", &form.name));
             if form.mode == Mode::Clone {
-                content = content
-                    .child("Copy this instance’s preferences. Game data and saves stay separate.");
+                let scope = "The copy starts with these instance preferences. Saved worlds and other game files stay in the original instance.";
+                content = content.child(self.accessibility.text(
+                    div().text_sm().child(scope),
+                    "clone-data-scope",
+                    scope,
+                    Role::Label,
+                ));
                 if form
                     .original
                     .as_ref()
                     .is_some_and(|profile| profile.server_address.is_some())
                 {
-                    content = content.child("The copy starts without a server address.");
+                    let copy = "The copy starts without a server address.";
+                    content = content.child(self.accessibility.text(
+                        copy,
+                        "clone-server",
+                        copy,
+                        Role::Label,
+                    ));
                 }
             } else {
                 content = content
-                    .child("Minecraft version")
+                    .child(self.accessibility.text(
+                        "Minecraft version",
+                        "version-heading",
+                        "Minecraft version",
+                        Role::Heading,
+                    ))
                     .when(
                         form.original
                             .as_ref()
                             .is_some_and(|profile| profile.imported_pack.is_some()),
                         |content| {
-                            content.child(
-                                div()
-                                    .text_color(p.muted)
-                                    .child(format!("{} · Fixed by the pack", form.version.id())),
-                            )
+                            let version = format!("{} · Fixed by the pack", form.version.id());
+                            content.child(self.accessibility.text(
+                                div().text_color(p.muted).child(version.clone()),
+                                "pack-fixed-version",
+                                version,
+                                Role::Label,
+                            ))
                         },
                     )
                     .when(
@@ -945,6 +1022,7 @@ impl Render for Popup {
                     Role::Label,
                 ));
         } else if let Some((_, review)) = &self.pack {
+            let consequence = "Import copies these overrides into a separate local instance.";
             content =
                 content
                     .child(self.accessibility.text(
@@ -963,11 +1041,12 @@ impl Render for Popup {
                             )
                         },
                     ))
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .child("Import copies these overrides into a separate local instance."),
-                    );
+                    .child(self.accessibility.text(
+                        div().text_color(p.muted).child(consequence),
+                        "pack-import-consequence",
+                        consequence,
+                        Role::Label,
+                    ));
         }
         if let Some(targets) = &self.targets {
             content = content.child(self.target_content(targets, cx));
@@ -993,24 +1072,33 @@ impl Render for Popup {
             content = content.child(self.scene_choices(scene, cx));
         }
         if let Some(mode) = self.settings {
+            let scope = "Choose how the library starts. This changes presentation only; profiles, worlds, settings, IDs and saves stay exactly as they are.";
             content = content
-                .child(div().font_semibold().child("Library mode"))
-                .child(div().text_sm().text_color(p.muted).child(
-                    "Choose how the library starts. This changes presentation only; profiles, worlds, settings, IDs and saves stay exactly as they are.",
+                .child(self.accessibility.text(
+                    div().font_semibold().child("Library mode"),
+                    "library-mode-heading",
+                    "Library mode",
+                    Role::Heading,
+                ))
+                .child(self.accessibility.text(
+                    div().text_sm().text_color(p.muted).child(scope),
+                    "library-mode-scope",
+                    scope,
+                    Role::Label,
                 ));
             for candidate in LibraryMode::ALL {
                 let selected = candidate == mode;
-                let name = match candidate {
-                    LibraryMode::Worlds => "Worlds",
-                    LibraryMode::Instances => "Instances",
-                };
-                let description = match candidate {
-                    LibraryMode::Worlds => {
-                        "Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified."
-                    }
-                    LibraryMode::Instances => {
-                        "List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance."
-                    }
+                let (id, name, description) = match candidate {
+                    LibraryMode::Worlds => (
+                        "library-mode-worlds",
+                        "Worlds",
+                        "Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified.",
+                    ),
+                    LibraryMode::Instances => (
+                        "library-mode-instances",
+                        "Instances",
+                        "List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance.",
+                    ),
                 };
                 let treatment = if selected {
                     Partition::Selected
@@ -1018,16 +1106,7 @@ impl Render for Popup {
                     Partition::Neutral
                 };
                 let button = label(
-                    compact_action(
-                        match candidate {
-                            LibraryMode::Worlds => "library-mode-worlds",
-                            LibraryMode::Instances => "library-mode-instances",
-                        },
-                        p,
-                        treatment,
-                        false,
-                        cx,
-                    ),
+                    compact_action(id, p, treatment, false, cx),
                     name,
                     p,
                     treatment,
@@ -1035,10 +1114,7 @@ impl Render for Popup {
                 );
                 content = content.child(self.control(
                     button,
-                    match candidate {
-                        LibraryMode::Worlds => "library-mode-worlds",
-                        LibraryMode::Instances => "library-mode-instances",
-                    },
+                    id,
                     name,
                     Role::RadioButton,
                     false,
@@ -1046,7 +1122,12 @@ impl Render for Popup {
                     cx,
                     move |this, _, cx| this.save_settings_mode(candidate, cx),
                 ));
-                content = content.child(div().text_sm().text_color(p.muted).child(description));
+                content = content.child(self.accessibility.text(
+                    div().text_sm().text_color(p.muted).child(description),
+                    format!("{id}-description"),
+                    description,
+                    Role::Label,
+                ));
             }
         }
         if let Some(dialog) = &self.folders {
@@ -1055,22 +1136,96 @@ impl Render for Popup {
         if let Some(dialog) = &self.actions {
             content = content.child(self.actions_content(dialog, cx));
         }
-        // Keep the error and footer in view while the player corrects a
-        // scrolled field. Long backend messages can scroll within the band.
+        let mut validation = self.error.as_ref().map(|error| {
+            validation_reason(
+                error,
+                self.pack.is_some(),
+                self.settings.is_some(),
+                self.server.is_some() || self.targets.is_some(),
+            )
+        });
+        let band_visible = self.form.is_none() && validation.is_some();
+        match validation_focus_transition(band_visible, self.validation_focus.is_focused(window)) {
+            ValidationFocus::Keep => {}
+            ValidationFocus::Remember => self.validation_return_focus = window.focused(cx),
+            ValidationFocus::Restore => {
+                // The band unmounted while focused; without this the window
+                // would be left with no focused control.
+                let target = self
+                    .validation_return_focus
+                    .take()
+                    .unwrap_or_else(|| self.focus.clone());
+                target.focus(window);
+            }
+        }
+        // Keep form validation visible above the footer while the player
+        // corrects a scrolled field. The non-focusable band carries the live
+        // alert role; other dialogs use the focusable pinned band below.
         let form_validation = if self.form.is_some() {
-            validation.take().map(|alert| {
-                div()
+            validation.take().map(|reason| {
+                let band = div()
                     .id("form-validation")
                     .flex_none()
                     .max_h(gpui::relative(0.35))
                     .overflow_y_scroll()
                     .px_5()
-                    .child(alert)
+                    .child(
+                        div()
+                            .bg(self.palette.layer)
+                            .p_2()
+                            .text_color(self.palette.warning)
+                            .child(reason.clone()),
+                    );
+                self.accessibility
+                    .text(band, "validation", reason, Role::Alert)
             })
         } else {
             None
         };
-        content = content.children(validation);
+        // Non-form dialogs pin validation above the footer so it stays visible
+        // at the minimum height.
+        let validation_band = if self.form.is_none() {
+            validation.take().map(|reason| {
+                let band = div()
+                    .id("validation-band")
+                    .track_focus(&self.validation_focus)
+                    .flex_none()
+                    .max_h(gpui::relative(0.35))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.validation_scroll)
+                    .px_5()
+                    .py_2()
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        this.scroll_validation(&event.keystroke.key, cx);
+                    }))
+                    .child(
+                        div()
+                            .bg(self.palette.layer)
+                            .p_2()
+                            .text_color(self.palette.warning)
+                            .child(reason.clone()),
+                    );
+                self.accessibility
+                    .alert(band, "validation", reason, &self.validation_focus)
+                    .with_focus_outline(self.palette.ink())
+            })
+        } else {
+            None
+        };
+        if let Some(reason) = validation {
+            content = content.child(
+                self.accessibility.text(
+                    div()
+                        .bg(self.palette.layer)
+                        .p_2()
+                        .text_color(self.palette.warning)
+                        .child(reason.clone()),
+                    "validation",
+                    reason,
+                    Role::Alert,
+                ),
+            );
+        }
         let (dismiss, treatment) = if self.notice.is_some() {
             ("OK", Partition::Primary)
         } else if let Some(account) = &self.account {
@@ -1238,7 +1393,10 @@ impl Render for Popup {
             bar
         };
         self.accessibility.frame(
-            body.child(content).children(form_validation).child(bar),
+            body.child(content)
+                .children(validation_band)
+                .children(form_validation)
+                .child(bar),
             false,
         )
     }
@@ -1741,6 +1899,56 @@ mod tests {
         ] {
             assert!(reason.contains("boom"), "the cause must survive: {reason}");
         }
+    }
+
+    #[test]
+    fn validation_band_scrolls_by_line_page_and_edges() {
+        assert_eq!(validation_scroll_target("down", 0., 100., 50.), Some(-24.));
+        assert_eq!(
+            validation_scroll_target("pagedown", -24., 100., 50.),
+            Some(-74.)
+        );
+        assert_eq!(
+            validation_scroll_target("down", -90., 100., 50.),
+            Some(-100.)
+        );
+        assert_eq!(validation_scroll_target("up", 0., 100., 50.), Some(0.));
+        assert_eq!(
+            validation_scroll_target("pageup", -100., 100., 50.),
+            Some(-50.)
+        );
+        assert_eq!(validation_scroll_target("home", -80., 100., 50.), Some(0.));
+        assert_eq!(validation_scroll_target("end", 0., 100., 50.), Some(-100.));
+        assert_eq!(validation_scroll_target("tab", 0., 100., 50.), None);
+        assert_eq!(
+            validation_scroll_target("down", 0., 0., 0.),
+            None,
+            "a short alert has nothing to scroll"
+        );
+    }
+
+    #[test]
+    fn validation_focus_returns_after_the_band_disappears() {
+        assert_eq!(
+            validation_focus_transition(true, true),
+            ValidationFocus::Keep,
+            "focus stays on a visible band"
+        );
+        assert_eq!(
+            validation_focus_transition(true, false),
+            ValidationFocus::Remember,
+            "the control that opened the band is the return target"
+        );
+        assert_eq!(
+            validation_focus_transition(false, true),
+            ValidationFocus::Restore,
+            "unmounting the focused band must hand focus back"
+        );
+        assert_eq!(
+            validation_focus_transition(false, false),
+            ValidationFocus::Remember,
+            "ordinary renders keep tracking the focused control"
+        );
     }
 
     #[test]

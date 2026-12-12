@@ -934,8 +934,9 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
     assert!(!has_game_install(root, f.profile).unwrap());
     let interrupted = object.with_file_name(format!(".{}.game-part", selected.sha1));
     fs::write(&interrupted, b"interrupted download").unwrap();
-    lock_phase("reuse");
-    let prepared = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let phase = lock_phase("reuse");
+    let prepared = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o))
+        .unwrap_or_else(|error| panic!("err={error}, {}", lock_context(phase)));
     assert!(!interrupted.exists());
     assert!(prepared.reused_bytes > 0);
     let saved = fs::read(store.receipt(f.profile)).unwrap();
@@ -943,8 +944,9 @@ fn cancellation_source_failure_or_changed_version_cannot_publish_the_profile() {
     lock_phase("damaged-activation");
     assert!(prepare_with(root, &store, &plan, true, |_| true, |_| panic!()).is_err());
     assert_eq!(fs::read(store.receipt(f.profile)).unwrap(), saved);
-    lock_phase("repair");
-    let repaired = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let phase = lock_phase("repair");
+    let repaired = prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o))
+        .unwrap_or_else(|error| panic!("err={error}, {}", lock_context(phase)));
     assert_eq!(repaired.fetched_bytes, selected.size);
     let phase = lock_phase("changed-version");
     let err = prepare_with(
@@ -2517,6 +2519,17 @@ fn shared_view_leases_coexist_and_block_every_replacement() {
     assert_private_view_canaries(&settings, &save);
 }
 
+/// Release an advisory lock for the whole open file description.
+///
+/// An flock belongs to the description, not this handle: a child forked by a concurrent test
+/// keeps the description alive until it execs. Unlock first, as `PreparationGuard` does, so the
+/// release does not wait for that inherited descriptor to close.
+#[cfg(target_os = "linux")]
+fn release_lock(file: std::fs::File) {
+    file.unlock().unwrap();
+    drop(file);
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
@@ -2552,11 +2565,44 @@ fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
     assert_eq!(fs::read(&client).unwrap(), before);
     assert_private_view_canaries(&settings, &save);
 
+    #[cfg(target_os = "linux")]
+    release_lock(held);
+    #[cfg(not(target_os = "linux"))]
     drop(held);
-    let view = lease_installed_view(root, &profile).unwrap();
+    let phase = lock_phase("private-view-shared-after-drop");
+    let view = lease_installed_view(root, &profile)
+        .unwrap_or_else(|error| panic!("err={error}, {}", lock_context(phase)));
     view.verify_for_launch().unwrap();
     assert_eq!(fs::read(&client).unwrap(), before);
     assert_private_view_canaries(&settings, &save);
+}
+
+/// A duplicated descriptor keeps an flock alive after the original handle closes, the way a
+/// forked child does before exec. Releasing the lock must not depend on that descriptor closing.
+#[cfg(target_os = "linux")]
+#[test]
+fn release_lock_releases_a_shared_description() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("view.lock");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap();
+    held.try_lock().unwrap();
+    let inherited = held.try_clone().unwrap();
+
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(probe.try_lock_shared().is_err());
+    release_lock(held);
+    probe.try_lock_shared().unwrap();
+    drop(inherited);
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
@@ -2582,6 +2628,25 @@ fn shared_cache_preparation_lock_refuses_private_activation_before_writing() {
     assert_eq!(view.summary().copied_bytes, view.summary().total_bytes);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn preparation_guard_releases_lock_even_if_the_open_description_is_still_referenced() {
+    let f = Fixture::with_legacy_natives(false);
+    let (store, _) = f.store_plan();
+    let guard = store.lock().unwrap();
+    // A forked child can retain a reference to this same open description until exec.
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(store
+        .lock()
+        .err()
+        .is_some_and(|error| error.contains("Another game file operation is running")));
+    drop(guard);
+
+    let reacquired = store.lock().unwrap();
+    drop(inherited);
+    drop(reacquired);
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 fn launch_admission_rechecks_selection_and_activation_before_any_runtime_use() {
@@ -2599,8 +2664,8 @@ fn launch_admission_rechecks_selection_and_activation_before_any_runtime_use() {
             .err()
     };
 
-    // The synthetic fixture pins a version outside the reviewed launch corpus (the corpus only
-    // carries 26.3 and 24w14a), so admission stops there instead of consuming a runtime lease.
+    // The synthetic fixture pins a version outside the reviewed launch corpus (the corpus carries
+    // 26.3, 24w14a and 1.21.1), so admission stops there instead of consuming a runtime lease.
     assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
 
     let mut other_version = profile.clone();

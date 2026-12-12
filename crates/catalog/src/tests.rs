@@ -63,6 +63,116 @@ fn assert_parse_error(value: &Value, error: ExactVersionError) {
 }
 
 #[test]
+fn dependency_declarations_preserve_reference_shapes_order_and_conflicts() {
+    use crate::DependencyType::*;
+    let mut value = version_value();
+    value["dependencies"] = json!([
+        {"dependency_type":"required","project_id":"Dep00001","version_id":"Pin00001","file_name":"addon.jar","future":123},
+        {"dependency_type":"optional","project_id":"Dep00002","version_id":null},
+        {"dependency_type":"incompatible","project_id":"Dep00001","version_id":"Pin00001"},
+        {"dependency_type":"embedded","version_id":"Pin00003"},
+        {"dependency_type":"required","file_name":"雪原 + pack.jar"},
+        {"dependency_type":"required","project_id":null,"version_id":null,"file_name":null}
+    ]);
+    let record = parse_exact_version(&encoded(&value), &request()).unwrap();
+    let rows: Vec<_> = record
+        .dependencies()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.relation(),
+                row.project_id().map(|id| id.as_str()),
+                row.version_id().map(|id| id.as_str()),
+                row.display_filename(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                Required,
+                Some("Dep00001"),
+                Some("Pin00001"),
+                Some("addon.jar")
+            ),
+            (Optional, Some("Dep00002"), None, None),
+            (Incompatible, Some("Dep00001"), Some("Pin00001"), None),
+            (Embedded, None, Some("Pin00003"), None),
+            (Required, None, None, Some("雪原 + pack.jar")),
+            (Required, None, None, None),
+        ]
+    );
+}
+
+#[test]
+fn absent_and_explicitly_empty_dependencies_stay_distinct_for_callers() {
+    let mut value = version_value();
+    let record = parse_exact_version(&encoded(&value), &request()).unwrap();
+    assert_eq!(record.dependencies(), Some([].as_slice()));
+
+    value.as_object_mut().unwrap().remove("dependencies");
+    let bytes = encoded(&value);
+    let runtime = target("1.20.1", Some(("fabric", "0.16.10")));
+    let result = match_exact_version(&bytes, &request(), &runtime).unwrap();
+    assert!(result.is_compatible());
+    assert_eq!(result.record().dependencies(), None);
+    let extra = crate::match_exact_additional_content(
+        &bytes,
+        &request(),
+        carbon_compat::ContentKind::ResourcePack,
+        &runtime,
+        carbon_compat::content_target::WorldSelection::Unselected,
+        carbon_compat::content_target::ShaderCapability::Missing,
+    )
+    .unwrap();
+    assert!(extra.is_compatible());
+    assert_eq!(extra.record().dependencies(), None);
+}
+
+#[test]
+fn dependency_lists_and_untrusted_values_are_bounded() {
+    let mut value = version_value();
+    let n = crate::version::MAX_DEPENDENCIES;
+    let entry = json!({"dependency_type":"optional","project_id":"Dep00002"});
+    value["dependencies"] = vec![entry.clone(); n].into();
+    assert_eq!(
+        parse_exact_version(&encoded(&value), &request())
+            .unwrap()
+            .dependencies()
+            .unwrap()
+            .len(),
+        n
+    );
+    value["dependencies"].as_array_mut().unwrap().push(entry);
+    assert_parse_error(&value, TooManyDependencies);
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!([{}]),
+        json!([{"dependency_type":false}]),
+    ] {
+        value["dependencies"] = bad;
+        assert_parse_error(&value, MalformedResponse);
+    }
+    for (field, invalid, reason) in [
+        ("dependency_type", "suggested", InvalidDependencyType),
+        ("project_id", "display-slug", InvalidProjectId),
+        ("version_id", "latest", InvalidVersionId),
+        ("file_name", "../other.jar", InvalidDependencyFileName),
+        ("file_name", "C:other.jar", InvalidDependencyFileName),
+        ("file_name", "name\u{202e}.jar", InvalidDependencyFileName),
+    ] {
+        value["dependencies"] = json!([{"dependency_type":"optional"}]);
+        value["dependencies"][0][field] = json!(invalid);
+        assert_parse_error(&value, reason);
+    }
+    value["dependencies"] = json!([{"dependency_type":"required","file_name":"a".repeat(256)}]);
+    assert_parse_error(&value, InvalidDependencyFileName);
+}
+
+#[test]
 fn compatible_older_selection_is_metadata_only() {
     let target = target("1.20.1", Some(("fabric", "0.16.10")));
     let result = match_exact_version(&encoded(&version_value()), &request(), &target).unwrap();

@@ -2,7 +2,9 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [string]$EvidenceDirectory = '.artifacts\gpui-responsiveness',
     [int]$Rounds = 3,
-    [int]$SamplesPerRound = 6
+    [int]$SamplesPerRound = 6,
+    [ValidatePattern('^[0-9a-fA-F]{40}$')][string]$BuildCommit,
+    [ValidateSet('debug','release','unknown')][string]$BuildProfile = 'unknown'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -14,6 +16,10 @@ $controlType = [System.Windows.Automation.ControlType]
 $listItemCondition = [System.Windows.Automation.PropertyCondition]::new(
     $uia::ControlTypeProperty,
     $controlType::ListItem
+)
+$progressCondition = [System.Windows.Automation.PropertyCondition]::new(
+    $uia::ControlTypeProperty,
+    $controlType::ProgressBar
 )
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 
@@ -175,11 +181,10 @@ function Find-FirstVisibleRow($Root, $WindowRectangle) {
 }
 
 function Find-Progress($Root) {
-    $nodes = $Root.FindAll($scope::Descendants, $everything)
-    for ($i = 0; $i -lt $nodes.Count; $i++) {
-        $item = $nodes.Item($i)
-        if ($item.Current.IsOffscreen) { continue }
-        if ($item.Current.ControlType.ProgrammaticName -eq 'ControlType.ProgressBar') { return $item }
+    $bars = $Root.FindAll($scope::Descendants, $progressCondition)
+    for ($i = 0; $i -lt $bars.Count; $i++) {
+        $bar = $bars.Item($i)
+        if (!$bar.Current.IsOffscreen) { return $bar }
     }
     return $null
 }
@@ -346,15 +351,29 @@ function Invoke-SearchSample([string]$Phase, [int]$Round, [int]$Sample, [IntPtr]
     Add-Sample $Phase $Round $Sample $marker $actionMilliseconds $uiaMilliseconds 'search value 099; one provider row' 'typed 099 at 50 ms spacing'
 }
 
+function Get-IsolatedScrollStart($WindowRectangle) {
+    $row = Find-FirstVisibleRow $script:main $WindowRectangle
+    if (!$row) { throw 'No visible library row was exposed before the scroll sample.' }
+    $name = $row.Current.Name
+    $bounds = $row.Current.BoundingRectangle
+    # The app can pair offset changes within one second. Leave a quiet
+    # interval after search reset or a previous input path before sampling.
+    Start-Sleep -Milliseconds 1100
+    $settled = Find-FirstVisibleRow $script:main $WindowRectangle
+    if (!$settled -or $settled.Current.Name -ne $name -or [Math]::Abs($settled.Current.BoundingRectangle.Top - $bounds.Top) -gt 1) {
+        throw 'The list offset changed before the isolated scroll sequence.'
+    }
+    Clear-Markers 'scroll'
+    [pscustomobject]@{ Name = $settled.Current.Name; Bounds = $settled.Current.BoundingRectangle }
+}
+
 function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
     $windowRectangle = $script:main.Current.BoundingRectangle
-    $probe = Find-FirstVisibleRow $script:main $windowRectangle
-    if (!$probe) { throw 'No visible library row was exposed before the scroll sample.' }
-    $probeName = $probe.Current.Name
-    $before = $probe.Current.BoundingRectangle
+    $start = Get-IsolatedScrollStart $windowRectangle
+    $probeName = $start.Name
+    $before = $start.Bounds
     $x = [int]($before.Left + ($before.Width / 2))
     $y = [int]($before.Top + ($before.Height / 2))
-    Clear-Markers 'scroll'
     $actionWatch = [Diagnostics.Stopwatch]::StartNew()
     $input = 'wheel'
     for ($event = 1; $event -le 6; $event++) {
@@ -366,18 +385,22 @@ function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
     $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds
     $uiaWatch = [Diagnostics.Stopwatch]::StartNew()
     $after = $null
+    $uiaMilliseconds = $null
     try {
         $after = Wait-Value {
             $top = Find-FirstVisibleRow $script:main $windowRectangle
             if ($top -and ($top.Current.Name -ne $probeName -or [Math]::Abs($top.Current.BoundingRectangle.Top - $before.Top) -gt 1)) { $top }
         } 'A wheel event did not change the provider-owned row rectangle.' 1200
+        $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
     } catch {
     }
     $pending = @($script:markers | Where-Object { $_.Phase -eq 'scroll' -and !$_.Consumed })
     $marker = $null
     if ($pending.Count -gt 0) { $marker = $pending[0] }
     if (!$marker -or !$after) {
-        Clear-Markers 'scroll'
+        $start = Get-IsolatedScrollStart $windowRectangle
+        $probeName = $start.Name
+        $before = $start.Bounds
         $rows = Get-LibraryRows $script:main
         $candidates = @($rows | Sort-Object { $_.Current.BoundingRectangle.Top } | Select-Object -Last 2)
         if ($candidates.Count -eq 0) { throw 'Scroll failed: no row was available for ScrollIntoView fallback.' }
@@ -393,12 +416,12 @@ function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
             $top = Find-FirstVisibleRow $script:main $windowRectangle
             if ($top -and ($top.Current.Name -ne $probeName -or [Math]::Abs($top.Current.BoundingRectangle.Top - $before.Top) -gt 1)) { $top }
         } 'ScrollIntoView did not change the provider-owned row rectangle.' 3000
+        $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
         $marker = Wait-Marker 'scroll' 5000
     } else {
         $marker.Consumed = $true
     }
     Clear-Markers 'scroll'
-    $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
     $afterRectangle = $after.Current.BoundingRectangle
     $delta = $afterRectangle.Top - $before.Top
     $observation = '{0}; top row before "{1}" at y={2:F1}; after "{3}" at y={4:F1}; delta={5:F1}' -f $input, $probeName, $before.Top, $after.Current.Name, $afterRectangle.Top, $delta
@@ -490,12 +513,15 @@ function Quote-Argument([string]$Value) {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $executablePath = (Resolve-Path -LiteralPath $Executable).Path
+$executableHash = (Get-FileHash -LiteralPath $executablePath -Algorithm SHA256).Hash
 if (![IO.Path]::IsPathRooted($EvidenceDirectory)) {
     $EvidenceDirectory = Join-Path $repoRoot $EvidenceDirectory
 }
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
-$runDirectory = Join-Path ([IO.Path]::GetFullPath($EvidenceDirectory)) $runId
-[IO.Directory]::CreateDirectory($runDirectory) > $null
+$evidencePath = [IO.Path]::GetFullPath($EvidenceDirectory)
+[IO.Directory]::CreateDirectory($evidencePath) > $null
+$runDirectory = Join-Path $evidencePath $runId
+New-Item -ItemType Directory -Path $runDirectory > $null
 $privateDirectory = Join-Path $runDirectory 'private'
 [IO.Directory]::CreateDirectory($privateDirectory) > $null
 $fixtureRoot = Join-Path $runDirectory 'fixture-large'
@@ -523,7 +549,6 @@ $script:runWatch = [Diagnostics.Stopwatch]::StartNew()
 $seedArguments = @(
     '--seed-fixtures', 'large',
     '--seed-only',
-    '--reset-fixtures',
     '--fixture-root', $fixtureRoot
 ) | ForEach-Object { Quote-Argument $_ }
 $seedLine = $seedArguments -join ' '
@@ -534,6 +559,9 @@ if ($seed.ExitCode -ne 0) {
     if (Test-Path -LiteralPath $seedErrPath) { $seedError = Get-Content -LiteralPath $seedErrPath -Raw }
     throw "Seeding the large fixture failed with exit code $($seed.ExitCode). $seedError"
 }
+
+# The large fixture defaults to Worlds. Benchmark its instance rail only.
+[IO.File]::WriteAllText((Join-Path $fixtureRoot 'personal/library-mode.json'), '{"version":1,"mode":"instances"}')
 
 $launchArguments = @(
     '--fixture-root', $fixtureRoot,
@@ -620,6 +648,9 @@ try {
     Read-Markers
     Drain-ProgressMarkers
 
+    if ((Get-FileHash -LiteralPath $executablePath -Algorithm SHA256).Hash -ne $executableHash) {
+        throw 'The executable changed during the run. Use a stable binary and retry.'
+    }
     $budgets = [ordered]@{
         'search-idle' = 50
         'search-loaded' = 100
@@ -633,8 +664,7 @@ try {
     $commit = (& git -C $repoRoot rev-parse HEAD).Trim()
     $dirty = (& git -C $repoRoot status --porcelain) -join '; '
     if (!$dirty) { $dirty = 'clean' }
-    $buildProfile = 'debug'
-    if ($executablePath -match '\\release\\') { $buildProfile = 'release' }
+    $binaryCommit = if ($BuildCommit) { "supplied commit $BuildCommit" } else { 'source commit not supplied' }
     $cpu = 'unknown'
     try { $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name } catch { }
     $memory = 'unknown'
@@ -656,9 +686,10 @@ try {
     } catch { }
     $summaryLines.Add('# GPUI responsiveness evidence') > $null
     $summaryLines.Add('') > $null
-    $summaryLines.Add("- Tested commit: ``$commit`` (worktree: $dirty)") > $null
-    $summaryLines.Add("- Executable: ``$executablePath`` ($buildProfile)") > $null
-    $summaryLines.Add("- Dataset: synthetic ``large`` fixture, 100 review profiles, freshly created per run") > $null
+    $summaryLines.Add("- Harness checkout: ``$commit`` (worktree: $dirty)") > $null
+    $summaryLines.Add("- Executable: ``$executablePath`` ($BuildProfile, $binaryCommit)") > $null
+    $summaryLines.Add("- Executable SHA-256: ``$executableHash``") > $null
+    $summaryLines.Add('- Dataset: fresh synthetic `large` fixture in Instances mode, 100 review profiles') > $null
     $summaryLines.Add(("- Viewport: {0:F0}x{1:F0} at ({2:F0}, {3:F0}); DPI scale {4}" -f $windowRectangle.Width, $windowRectangle.Height, $windowRectangle.Left, $windowRectangle.Top, $scale)) > $null
     $summaryLines.Add("- Host: $([Environment]::OSVersion.VersionString); $cpu; $memory; GPU: $gpu; power: $power") > $null
     $summaryLines.Add("- Windows PowerShell: $($PSVersionTable.PSVersion)") > $null
@@ -667,9 +698,9 @@ try {
     $summaryLines.Add('- Network/provider state: not used; disposable synthetic fixture only') > $null
     $summaryLines.Add("- Run: $Rounds rounds x $SamplesPerRound samples; no warm-up samples discarded") > $null
     $summaryLines.Add('- Percentiles: nearest-rank over every recorded sample, including outliers') > $null
-    $summaryLines.Add('- UIA columns are observed separately from app markers; they are not substitutes for app timing') > $null
+    $summaryLines.Add('- UIA observation starts after the measured action block and includes provider polling until the expected state is found') > $null
     $summaryLines.Add('') > $null
-    $summaryLines.Add('| Phase | n | median ms | p95 ms | budget ms | result | UIA n | UIA median ms | UIA p95 ms |') > $null
+    $summaryLines.Add('| Marker phase | App n | App median ms | App p95 ms | App budget ms | result | Post-action UIA n | UIA median ms | UIA p95 ms |') > $null
     $summaryLines.Add('| --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |') > $null
     foreach ($phase in $budgets.Keys) {
         $phaseRows = @($script:rows | Where-Object { $_.phase -eq $phase -and $_.app_marker_ms -ne '' })
@@ -690,8 +721,9 @@ try {
             $uiaValues.Count, (Format-Milliseconds $uiaMedian), (Format-Milliseconds $uiaP95))) > $null
     }
     $summaryLines.Add('') > $null
-    $summaryLines.Add('Scroll is an app-side scroll-spacing measurement emitted when a changed offset is presented. It is not input-to-frame latency. Wheel rows use a posted ``WM_MOUSEWHEEL`` over a provider-owned row rectangle; fallback rows say ``scroll-into-view``.') > $null
-    $summaryLines.Add('Progress rows include every ``progress-repaint`` marker in the run, not only the first marker of a cycle.') > $null
+    $summaryLines.Add('App marker durations use whole milliseconds. Search measures first query change through its app render, selection times its action handler, and cancel measures the app request through completion handling.') > $null
+    $summaryLines.Add('Scroll measures spacing between app renders that observe different offsets in a burst. Each input path follows a 1.1 s settling interval. Wheel rows use posted `WM_MOUSEWHEEL` and fallback rows say `scroll-into-view`.') > $null
+    $summaryLines.Add('Progress includes each app meter-update callback marker. The harness takes no compositor or display-present timestamps.') > $null
     $summaryLines.Add('') > $null
     if ($budgetFailures.Count -eq 0) {
         $summaryLines.Add('**Overall: PASS.** Every phase reached n >= 18 and stayed within its p95 budget.') > $null

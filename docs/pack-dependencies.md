@@ -1,6 +1,12 @@
 # Pack dependencies and catalog updates
 
-Status: **unshipped contract**. This document defines the planned pure dependency-resolution and catalog-update review surface for CDESK-40. It does not ship runtime behavior, Rust types, Cargo changes, UI, schema migrations, provider traffic, or download/install execution.
+The catalog service reads dependency declarations from an exact Modrinth version response. Graph resolution, pin review, catalog-update comparison and application remain planned under CDESK-40.
+
+## Exact-version declarations
+
+`ExactVersionRecord::dependencies()` preserves each declared required, optional, incompatible or embedded relationship, in provider order. Each row carries the supplied project ID, version ID and optional display filename. A row may identify an external file only by name, or have an unidentified target. The filename is display text. A resolver needs separate evidence to identify or acquire that content. [Modrinth version schema](https://docs.modrinth.com/api/operations/getversion/) · [Exact-version parser](../crates/catalog/src/version.rs)
+
+Legacy inputs that omit the list return `None`. A declared empty list returns `Some(&[])`. The parser admits up to 256 declarations in a response of up to 256 KiB, validates present IDs and filename labels, and rejects unsupported relation types and malformed lists. Contradictory and repeated declarations remain available to a future review. Runtime compatibility continues to describe the selected target's match with the provider's declaration.
 
 ## Scope
 
