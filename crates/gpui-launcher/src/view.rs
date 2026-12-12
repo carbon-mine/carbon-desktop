@@ -1879,16 +1879,25 @@ impl Launcher {
                 .when_some(profile.imported_pack.as_ref(), |panel, pack| {
                     panel.child(
                         col()
-                            .child(detail_row("Pack", pack.name.clone(), p))
-                            .child(detail_row(
-                                "Loader",
-                                pack.loader
-                                    .as_ref()
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| "Vanilla".into()),
+                            .child(self.readable_detail_row(
+                                "overview-pack",
+                                "Pack",
+                                pack.name.clone(),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(
+                                self.readable_detail_row(
+                                    "overview-loader",
+                                    "Loader",
+                                    pack.loader
+                                        .as_ref()
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| "Vanilla".into()),
+                                    p,
+                                ),
+                            )
+                            .child(self.readable_detail_row(
+                                "overview-pending",
                                 "Files pending",
                                 pack.pending_files.to_string(),
                                 p,
@@ -1899,13 +1908,19 @@ impl Launcher {
                     panel.child(
                         col()
                             .child(
-                                div()
-                                    .pb_2()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child("Installation details"),
+                                self.accessibility.text(
+                                    div()
+                                        .pb_2()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child("Installation details"),
+                                    "installation-details-heading",
+                                    "Installation details",
+                                    Role::Heading,
+                                ),
                             )
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "overview-minecraft",
                                 "Minecraft",
                                 if inspected {
                                     format!("{} · Metadata verified", profile.version.id())
@@ -1914,22 +1929,30 @@ impl Launcher {
                                 },
                                 p,
                             ))
-                            .child(detail_row("Managed JDK", jdk, p))
-                            .child(detail_row(
-                                "Game files",
-                                receipt
-                                    .map(|receipt| format!("{} verified", receipt.unique_files))
-                                    .unwrap_or_else(|| {
-                                        if settled {
-                                            "Private game folder ready".to_owned()
-                                        } else if cache_only {
-                                            "Cached · Instance folder pending".to_owned()
-                                        } else {
-                                            "Awaiting installation".to_owned()
-                                        }
-                                    }),
+                            .child(self.readable_detail_row(
+                                "overview-managed-jdk",
+                                "Managed JDK",
+                                jdk,
                                 p,
-                            )),
+                            ))
+                            .child(
+                                self.readable_detail_row(
+                                    "overview-game-files",
+                                    "Game files",
+                                    receipt
+                                        .map(|receipt| format!("{} verified", receipt.unique_files))
+                                        .unwrap_or_else(|| {
+                                            if settled {
+                                                "Private game folder ready".to_owned()
+                                            } else if cache_only {
+                                                "Cached · Instance folder pending".to_owned()
+                                            } else {
+                                                "Awaiting installation".to_owned()
+                                            }
+                                        }),
+                                    p,
+                                ),
+                            ),
                     )
                 })
                 .when(!pack_blocked, |panel| {
@@ -2004,27 +2027,33 @@ impl Launcher {
                     );
                 }
                 col()
-                    .child(
+                    .child(self.accessibility.text(
                         div()
                             .px_5()
                             .py_4()
                             .text_lg()
                             .font_semibold()
                             .child("Instance settings"),
-                    )
+                        "instance-settings-heading",
+                        "Instance settings",
+                        Role::Heading,
+                    ))
                     .child(
                         col().px_5()
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-version",
                                 "Minecraft version",
                                 profile.version.id().into(),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-memory",
                                 "Maximum memory",
                                 format!("{} MiB", profile.memory_mib),
                                 p,
                             ))
-                            .child(detail_row(
+                            .child(self.readable_detail_row(
+                                "instance-settings-dimensions",
                                 "Starting window",
                                 format!("{} × {}", profile.window_width, profile.window_height),
                                 p,
@@ -2038,16 +2067,25 @@ impl Launcher {
                         "instance-settings-more",
                         cx,
                     )))
-                    .child(div().px_5().py_3().font_semibold().child("Files"))
+                    .child(self.accessibility.text(
+                        div().px_5().py_3().font_semibold().child("Files"),
+                        "instance-files-heading",
+                        "Files",
+                        Role::Heading,
+                    ))
                     .when(profile.imported_pack.is_some(), |settings| {
-                        settings.child(
+                        const NOTE: &str = "The pack defines the Minecraft version. Import it again to create an independent copy.";
+                        settings.child(self.accessibility.text(
                             div()
                                 .px_5()
                                 .py_3()
                                 .text_sm()
                                 .text_color(p.muted)
-                                .child("The pack defines the Minecraft version. Import it again to create an independent copy."),
-                        )
+                                .child(NOTE),
+                            "instance-settings-pack-note",
+                            NOTE,
+                            Role::Label,
+                        ))
                     })
                     .child(command_row(p).child(self.ranked_actions(
                         p,
@@ -2997,6 +3035,18 @@ impl Launcher {
         section.into_any_element()
     }
 
+    fn readable_detail_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        value: String,
+        palette: Palette,
+    ) -> super::accessibility::Semantic {
+        let text = format!("{label}: {value}");
+        self.accessibility
+            .text(detail_row(label, value, palette), id, text, Role::Label)
+    }
+
     fn setup_diagnostics(
         &self,
         p: Palette,
@@ -3189,48 +3239,60 @@ impl Launcher {
             carbon_vanilla::Origin::Cache => "Local cache",
         };
         panel = panel
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-source",
                 "Version source",
                 format!("{} · {provenance}", metadata.release_type),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-sha1",
                 "Metadata SHA‑1",
                 metadata.metadata_sha1.clone(),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-client-size",
                 "Client size",
                 size_label(metadata.client_bytes),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-asset-index-size",
                 "Asset index size",
                 size_label(metadata.asset_index_bytes),
                 p,
             ))
-            .child(detail_row(
+            .child(self.readable_detail_row(
+                "setup-library-count",
                 "Library entries",
                 metadata.library_count.to_string(),
                 p,
             ))
             .when_some(receipt, |panel, receipt| {
-                panel.child(detail_row(
+                panel.child(self.readable_detail_row(
+                    "setup-reused",
                     "Files reused",
                     size_label(receipt.reused_bytes),
                     p,
                 ))
             })
-            .child(detail_row("Detected Java", java, p))
-            .child(detail_row("Client JAR", client.to_owned(), p))
+            .child(self.readable_detail_row("setup-detected-java", "Detected Java", java, p))
+            .child(self.readable_detail_row("setup-client-jar", "Client JAR", client.to_owned(), p))
             .when_some(managed, |panel, (_, state, release, bytes)| {
                 panel
-                    .child(detail_row(
+                    .child(self.readable_detail_row(
+                        "setup-managed-jdk",
                         "Managed JDK",
                         format!("Java {} · {state} · {release}", metadata.java_major),
                         p,
                     ))
-                    .child(detail_row("JDK download", size_label(bytes), p))
+                    .child(self.readable_detail_row(
+                        "setup-jdk-download",
+                        "JDK download",
+                        size_label(bytes),
+                        p,
+                    ))
             });
         if let Some(summary) = storage {
             panel = panel.child(storage_snapshot(&self.accessibility, summary, p));
