@@ -222,7 +222,11 @@ function Add-Sample(
     $UiaActionMilliseconds,
     $UiaObservedMilliseconds,
     [string]$Observation,
-    [string]$Note
+    [string]$Note,
+    $InputKind = $null,
+    $InputPostedMilliseconds = $null,
+    $InputToMarkerMilliseconds = $null,
+    $WheelEvents = $null
 ) {
     $markerMilliseconds = ''
     $markerElapsedMilliseconds = ''
@@ -238,6 +242,20 @@ function Add-Sample(
     if ($null -ne $UiaObservedMilliseconds) {
         $observed = [Convert]::ToString([double]$UiaObservedMilliseconds, $invariant)
     }
+    $inputKindText = ''
+    if ($null -ne $InputKind) { $inputKindText = [string]$InputKind }
+    $inputPosted = ''
+    if ($null -ne $InputPostedMilliseconds) {
+        $inputPosted = [Convert]::ToString([double]$InputPostedMilliseconds, $invariant)
+    }
+    $inputToMarker = ''
+    if ($null -ne $InputToMarkerMilliseconds) {
+        $inputToMarker = [Convert]::ToString([double]$InputToMarkerMilliseconds, $invariant)
+    }
+    $wheelEventCount = ''
+    if ($null -ne $WheelEvents) {
+        $wheelEventCount = [Convert]::ToString([int]$WheelEvents, $invariant)
+    }
     $script:rows.Add([pscustomobject][ordered]@{
         phase = $Phase
         round = $Round
@@ -248,6 +266,10 @@ function Add-Sample(
         uia_observation = $Observation
         marker_elapsed_ms = $markerElapsedMilliseconds
         note = $Note
+        input_kind = $inputKindText
+        input_posted_ms = $inputPosted
+        input_to_marker_ms = $inputToMarker
+        wheel_events = $wheelEventCount
     }) > $null
 }
 
@@ -376,8 +398,11 @@ function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
     $y = [int]($before.Top + ($before.Height / 2))
     $actionWatch = [Diagnostics.Stopwatch]::StartNew()
     $input = 'wheel'
+    $wheelEvents = 0
+    $inputPosted = $script:runWatch.Elapsed.TotalMilliseconds
     for ($event = 1; $event -le 6; $event++) {
         [GpuiResponsivenessWindows]::Wheel($WindowHandle, $x, $y, -120)
+        $wheelEvents++
         Start-Sleep -Milliseconds 80
         Read-Markers
         if (@($script:markers | Where-Object { $_.Phase -eq 'scroll' -and !$_.Consumed }).Count -gt 0) { break }
@@ -397,6 +422,7 @@ function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
     $pending = @($script:markers | Where-Object { $_.Phase -eq 'scroll' -and !$_.Consumed })
     $marker = $null
     if ($pending.Count -gt 0) { $marker = $pending[0] }
+    $burstMarkers = @()
     if (!$marker -or !$after) {
         $start = Get-IsolatedScrollStart $windowRectangle
         $probeName = $start.Name
@@ -405,6 +431,8 @@ function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
         $candidates = @($rows | Sort-Object { $_.Current.BoundingRectangle.Top } | Select-Object -Last 2)
         if ($candidates.Count -eq 0) { throw 'Scroll failed: no row was available for ScrollIntoView fallback.' }
         $actionWatch.Restart()
+        $inputPosted = $script:runWatch.Elapsed.TotalMilliseconds
+        $wheelEvents = 0
         foreach ($candidate in $candidates) {
             $candidate.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
             Start-Sleep -Milliseconds 120
@@ -418,14 +446,26 @@ function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
         } 'ScrollIntoView did not change the provider-owned row rectangle.' 3000
         $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
         $marker = Wait-Marker 'scroll' 5000
+        $burstMarkers = @($marker) + @($script:markers | Where-Object { $_.Phase -eq 'scroll' -and !$_.Consumed })
     } else {
         $marker.Consumed = $true
+        $burstMarkers = @($pending)
+    }
+    $inputToMarkerMilliseconds = $null
+    if ($null -ne $marker -and $null -ne $inputPosted) {
+        $inputToMarkerMilliseconds = [double]$marker.ElapsedMilliseconds - [double]$inputPosted
+        if ($inputToMarkerMilliseconds -lt 0) {
+            throw ('Scroll input-to-marker clock inconsistency: the marker was parsed at {0} ms of run time, before the input posted at {1} ms.' -f (Format-Milliseconds $marker.ElapsedMilliseconds), (Format-Milliseconds $inputPosted))
+        }
+    }
+    foreach ($burstMarker in $burstMarkers) {
+        $script:scrollGaps.Add([double]$burstMarker.Milliseconds) > $null
     }
     Clear-Markers 'scroll'
     $afterRectangle = $after.Current.BoundingRectangle
     $delta = $afterRectangle.Top - $before.Top
     $observation = '{0}; top row before "{1}" at y={2:F1}; after "{3}" at y={4:F1}; delta={5:F1}' -f $input, $probeName, $before.Top, $after.Current.Name, $afterRectangle.Top, $delta
-    Add-Sample 'scroll' $Round $Sample $marker $actionMilliseconds $uiaMilliseconds $observation $input
+    Add-Sample 'scroll' $Round $Sample $marker $actionMilliseconds $uiaMilliseconds $observation $input $input $inputPosted $inputToMarkerMilliseconds $wheelEvents
 }
 
 function Invoke-SelectionSample([int]$Round, [int]$Sample) {
@@ -535,6 +575,7 @@ $summaryPath = Join-Path $runDirectory 'summary.md'
 $treePath = Join-Path $runDirectory 'uia-main-tree.txt'
 $script:rows = [Collections.ArrayList]::new()
 $script:markers = [Collections.ArrayList]::new()
+$script:scrollGaps = [Collections.ArrayList]::new()
 $script:parsedMarkers = 0
 $script:markerRegex = [regex]'(?m)^CARBON_INTERACTION\s+(?<phase>[a-z-]+)\s+(?<milliseconds>[0-9]+(?:\.[0-9]+)?)\s*$'
 $script:lastSelected = ''
@@ -620,9 +661,14 @@ try {
     [GpuiResponsivenessWindows]::SetForegroundWindow($windowHandle) > $null
     Wait-Value { [GpuiResponsivenessWindows]::GetForegroundWindow() -eq $windowHandle } 'The disposable launcher did not reach the foreground.' 8000 > $null
     $windowRectangle = $script:main.Current.BoundingRectangle
+    $readyMilliseconds = $null
     if (Test-Path -LiteralPath $readyPath) {
         $ready = Get-Content -LiteralPath $readyPath -Raw
-        if ($ready -notmatch '^CARBON_LIBRARY_READY [0-9]+') { throw "Unexpected ready marker: $ready" }
+        if ($ready -match '^CARBON_LIBRARY_READY ([0-9]+)') {
+            $readyMilliseconds = [double]::Parse($Matches[1], $invariant)
+        } else {
+            throw "Unexpected ready marker: $ready"
+        }
     }
 
     for ($round = 1; $round -le $Rounds; $round++) {
@@ -724,6 +770,31 @@ try {
     $summaryLines.Add('App marker durations use whole milliseconds. Search measures first query change through its app render, selection times its action handler, and cancel measures the app request through completion handling.') > $null
     $summaryLines.Add('Scroll measures spacing between app renders that observe different offsets in a burst. Each input path follows a 1.1 s settling interval. Wheel rows use posted `WM_MOUSEWHEEL` and fallback rows say `scroll-into-view`.') > $null
     $summaryLines.Add('Progress includes each app meter-update callback marker. The harness takes no compositor or display-present timestamps.') > $null
+    $summaryLines.Add('') > $null
+    $summaryLines.Add('## Diagnostic clocks') > $null
+    $summaryLines.Add('') > $null
+    $summaryLines.Add('The official table above counts the first gap (official): only the first unconsumed scroll marker of each burst. The rows below report the clocks the official table cannot show; the scroll row counts all emitted gaps (diagnostic), meaning every unconsumed scroll marker belonging to each burst, first gap included.') > $null
+    $summaryLines.Add('') > $null
+    $summaryLines.Add('| Diagnostic clock | n | median ms | p95 ms | max ms | meaning |') > $null
+    $summaryLines.Add('| --- | ---: | ---: | ---: | ---: | --- |') > $null
+    $startupN = 0
+    if ($null -ne $readyMilliseconds) { $startupN = 1 }
+    $summaryLines.Add(('| Startup CARBON_LIBRARY_READY | {0} | {1} | - | - | process start through the first populated frame; an absent ready file prints n/a and does not fail |' -f $startupN, (Format-Milliseconds $readyMilliseconds))) > $null
+    $inputRows = @($script:rows | Where-Object { $_.phase -eq 'scroll' -and $_.input_to_marker_ms -ne '' })
+    $inputValues = [double[]]@($inputRows | ForEach-Object { [double]$_.input_to_marker_ms })
+    $inputMax = $null
+    if ($inputValues.Count -gt 0) { $inputMax = ($inputValues | Measure-Object -Maximum).Maximum }
+    $inputMedian = Format-Milliseconds (Get-Percentile $inputValues 0.5)
+    $inputP95 = Format-Milliseconds (Get-Percentile $inputValues 0.95)
+    $summaryLines.Add(('| Scroll input -> first marker (upper bound) | {0} | {1} | {2} | {3} | run watch from the first posted input of the recorded attempt to the marker parse; includes wheel cadence (up to six posts 80 ms apart), the 20 ms marker poll and harness scheduling; excludes compositor present and display; never compared with a budget |' -f $inputValues.Count, $inputMedian, $inputP95, (Format-Milliseconds $inputMax))) > $null
+    $gapValues = [double[]]@($script:scrollGaps)
+    $gapMax = $null
+    if ($gapValues.Count -gt 0) { $gapMax = ($gapValues | Measure-Object -Maximum).Maximum }
+    $gapMedian = Format-Milliseconds (Get-Percentile $gapValues 0.5)
+    $gapP95 = Format-Milliseconds (Get-Percentile $gapValues 0.95)
+    $summaryLines.Add(('| Scroll all emitted gaps (diagnostic) | {0} | {1} | {2} | {3} | every unconsumed scroll marker per burst, first gap included; still censored by the app''s 1 s SCROLL_SAMPLE_WINDOW, so the maximum is a lower bound on the true burst tail; not budgeted |' -f $gapValues.Count, $gapMedian, $gapP95, (Format-Milliseconds $gapMax))) > $null
+    $summaryLines.Add('') > $null
+    $summaryLines.Add('Diagnostic clocks never change the exit code: the overall result and the exit code come only from the official first-gap samples and the unchanged budgets.') > $null
     $summaryLines.Add('') > $null
     if ($budgetFailures.Count -eq 0) {
         $summaryLines.Add('**Overall: PASS.** Every phase reached n >= 18 and stayed within its p95 budget.') > $null

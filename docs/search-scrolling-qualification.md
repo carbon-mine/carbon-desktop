@@ -88,6 +88,23 @@ exposes the expected result. Before each wheel sequence or fallback, the
 harness waits 1.1 s and checks the leading visible row stayed settled.
 Each scroll sample records whether it used the wheel or `ScrollIntoView`.
 
+Scroll rows also carry four append-only input columns: `input_kind`
+(`wheel` or `scroll-into-view`), `input_posted_ms` (run-watch time of the
+first posted input of the recorded attempt), `input_to_marker_ms`
+(marker parse time minus that posted time) and `wheel_events` (posted
+wheel count; fallback rows record 0). `input_to_marker_ms` is a
+cross-process upper bound: it includes the wheel cadence, the 20 ms
+marker poll and harness scheduling, and it excludes compositor present
+and display time. The harness throws when the value would be negative
+instead of clamping it.
+
+The summary keeps the official first-gap table and its budgets unchanged
+and adds a diagnostic table below it: startup `CARBON_LIBRARY_READY`
+(an absent ready file prints n/a), the scroll input-to-first-marker
+upper bound, and all emitted scroll gaps per burst. The all-gaps row is
+still censored by the app's 1 s `SCROLL_SAMPLE_WINDOW`; diagnostic rows
+never change the exit code and are never compared with a budget.
+
 The default run is 3 rounds x 6 samples, so every phase needs at least 18
 app-side samples. Its pass criteria are p95 <= 50 ms for `search-idle`, <= 100
 ms for `search-loaded` and `selection`, <= 150 ms for `scroll`, <= 250 ms for
