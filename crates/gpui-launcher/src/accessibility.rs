@@ -479,6 +479,13 @@ impl Semantic {
         }
         self
     }
+
+    /// Guidance announced with the control; its name, role and state stay unchanged.
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        let description = description.into();
+        self.node = described(self.node, &description);
+        self
+    }
 }
 
 impl IntoElement for Semantic {
@@ -772,6 +779,12 @@ fn button_node(role: Role, label: String, disabled: bool, selected: Option<bool>
     node
 }
 
+/// Attach guidance without changing what the control is or which option it names.
+fn described(mut node: Node, description: &str) -> Node {
+    node.set_description(description);
+    node
+}
+
 /// A row inside a scroller answers ScrollIntoView as well as focus and activation.
 fn scrollable_node(mut node: Node) -> Node {
     node.add_action(Action::ScrollIntoView);
@@ -1013,6 +1026,23 @@ mod tests {
         assert_eq!(node.label(), Some("Save"));
         assert!(!node.supports_action(Action::Focus));
         assert!(!node.supports_action(Action::Click));
+    }
+
+    #[test]
+    fn guidance_describes_a_radio_without_replacing_its_name_or_selection() {
+        let radio = button_node(Role::RadioButton, "Worlds".into(), false, Some(true));
+        assert_eq!(radio.description(), None);
+
+        let radio = described(
+            radio,
+            "Foreground named local worlds and recommend one on Home.",
+        );
+        assert_eq!(radio.label(), Some("Worlds"));
+        assert_eq!(radio.toggled(), Some(Toggled::True));
+        assert_eq!(
+            radio.description(),
+            Some("Foreground named local worlds and recommend one on Home.")
+        );
     }
 
     #[test]

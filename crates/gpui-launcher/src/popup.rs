@@ -1106,16 +1106,19 @@ impl Render for Popup {
                     treatment,
                     false,
                 );
-                content = content.child(self.control(
-                    button,
-                    id,
-                    name,
-                    Role::RadioButton,
-                    false,
-                    Some(selected),
-                    cx,
-                    move |this, _, cx| this.save_settings_mode(candidate, cx),
-                ));
+                content = content.child(
+                    self.control(
+                        button,
+                        id,
+                        name,
+                        Role::RadioButton,
+                        false,
+                        Some(selected),
+                        cx,
+                        move |this, _, cx| this.save_settings_mode(candidate, cx),
+                    )
+                    .with_description(description),
+                );
                 content = content.child(self.accessibility.text(
                     div().text_sm().text_color(p.muted).child(description),
                     format!("{id}-description"),
