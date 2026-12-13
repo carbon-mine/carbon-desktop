@@ -319,9 +319,12 @@ function Wait-Marker([string]$Phase, [int]$TimeoutMilliseconds = 8000) {
 
 function Clear-Markers([string]$Phase) {
     Read-Markers
+    $cleared = @()
     foreach ($marker in @($script:markers | Where-Object { $_.Phase -eq $Phase -and !$_.Consumed })) {
         $marker.Consumed = $true
+        $cleared += $marker
     }
+    return $cleared
 }
 
 function Drain-ProgressMarkers {
@@ -360,7 +363,7 @@ function Invoke-SearchSample([string]$Phase, [int]$Round, [int]$Sample, [IntPtr]
     Focus-Control $search
     Set-Value $search ''
     Wait-Value { (Read-Value $search) -eq '' } 'Search field did not clear.' 4000 > $null
-    Clear-Markers $Phase
+    $null = Clear-Markers $Phase
     $actionWatch.Restart()
     Type-Query '099' $WindowHandle
     $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds
@@ -385,7 +388,7 @@ function Get-IsolatedScrollStart($WindowRectangle) {
     if (!$settled -or $settled.Current.Name -ne $name -or [Math]::Abs($settled.Current.BoundingRectangle.Top - $bounds.Top) -gt 1) {
         throw 'The list offset changed before the isolated scroll sequence.'
     }
-    Clear-Markers 'scroll'
+    Clear-Markers 'scroll' > $null
     [pscustomobject]@{ Name = $settled.Current.Name; Bounds = $settled.Current.BoundingRectangle }
 }
 
@@ -459,9 +462,12 @@ function Invoke-ScrollSample([int]$Round, [int]$Sample, [IntPtr]$WindowHandle) {
         }
     }
     foreach ($burstMarker in $burstMarkers) {
+        $burstMarker.Consumed = $true
         $script:scrollGaps.Add([double]$burstMarker.Milliseconds) > $null
     }
-    Clear-Markers 'scroll'
+    foreach ($clearedMarker in @(Clear-Markers 'scroll')) {
+        $script:scrollGaps.Add([double]$clearedMarker.Milliseconds) > $null
+    }
     $afterRectangle = $after.Current.BoundingRectangle
     $delta = $afterRectangle.Top - $before.Top
     $observation = '{0}; top row before "{1}" at y={2:F1}; after "{3}" at y={4:F1}; delta={5:F1}' -f $input, $probeName, $before.Top, $after.Current.Name, $afterRectangle.Top, $delta
@@ -475,7 +481,7 @@ function Invoke-SelectionSample([int]$Round, [int]$Sample) {
     if (!$row) { throw 'No visible library row was available for the selection sample.' }
     $name = $row.Current.Name
     $baseName = Get-RowBaseName $name
-    Clear-Markers 'selection'
+    $null = Clear-Markers 'selection'
     $actionWatch = [Diagnostics.Stopwatch]::StartNew()
     Select-Control $row
     $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds
@@ -518,7 +524,7 @@ function Invoke-CancelSample([int]$Round, [int]$Sample) {
         $button = Named-Control $script:main 'Cancel'
         if ($button -and $button.Current.IsEnabled -and !$button.Current.IsOffscreen) { $button }
     } 'Cancel is unavailable while the synthetic activity is running.' 5000
-    Clear-Markers 'cancel-ack'
+    $null = Clear-Markers 'cancel-ack'
     $actionWatch = [Diagnostics.Stopwatch]::StartNew()
     Invoke-Control $cancel
     $actionMilliseconds = $actionWatch.Elapsed.TotalMilliseconds

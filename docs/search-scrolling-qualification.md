@@ -101,7 +101,8 @@ instead of clamping it.
 The summary keeps the official first-gap table and its budgets unchanged
 and adds a diagnostic table below it: startup `CARBON_LIBRARY_READY`
 (an absent ready file prints n/a), the scroll input-to-first-marker
-upper bound, and all emitted scroll gaps per burst. The all-gaps row is
+upper bound, and all emitted scroll gaps per burst, including markers
+parsed when the burst is cleared. The all-gaps row is
 still censored by the app's 1 s `SCROLL_SAMPLE_WINDOW`; diagnostic rows
 never change the exit code and are never compared with a budget.
 
