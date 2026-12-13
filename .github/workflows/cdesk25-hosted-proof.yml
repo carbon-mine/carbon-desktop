@@ -9,21 +9,21 @@ permissions:
 
 jobs:
   corpus:
-    name: Pinned official corpus at 423c7cd
+    name: Pinned official corpus at 09ade5c
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Check out the exact draft head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 423c7cd30d8397c6438236016f40a4dafeb549ae
+          ref: 09ade5c432dd8c4374f8114e726cb1281aea58b1
           fetch-depth: 1
           persist-credentials: false
 
       - name: Confirm the exact commit
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "423c7cd30d8397c6438236016f40a4dafeb549ae"
+          test "$(git rev-parse HEAD)" = "09ade5c432dd8c4374f8114e726cb1281aea58b1"
           git rev-parse HEAD
 
       - name: Install native development dependencies
