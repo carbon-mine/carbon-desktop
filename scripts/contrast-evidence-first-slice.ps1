@@ -1037,7 +1037,7 @@ function Resize-EvidenceWindow {
 
     $observedMaxOuterWidth = 0
     $observedMaxOuterHeight = 0
-    foreach ($row in @($attempts) + @($ladder)) {
+    foreach ($row in $attempts.ToArray() + $ladder.ToArray()) {
         $rowOuter = $row['outerAfter']
         if ($rowOuter.width -gt $observedMaxOuterWidth) { $observedMaxOuterWidth = $rowOuter.width }
         if ($rowOuter.height -gt $observedMaxOuterHeight) { $observedMaxOuterHeight = $rowOuter.height }
@@ -1073,8 +1073,8 @@ function Resize-EvidenceWindow {
         achieved                    = $achieved
         clamp                       = [ordered]@{ width = $clampWidth; height = $clampHeight; reason = $clampReason }
         offscreen                   = $offscreen
-        attempts                    = @($attempts)
-        ladder                      = @($ladder)
+        attempts                    = $attempts.ToArray()
+        ladder                      = $ladder.ToArray()
         chrome                      = [ordered]@{ width = $chromeWidth; height = $chromeHeight }
         outerTarget                 = $outerTarget
         adaptiveSetWindowPosReturn  = [bool]$adaptiveOk
