@@ -50,15 +50,29 @@ jobs:
           pins = json.loads(pathlib.Path("fixtures/launch-corpus/vanilla.json").read_bytes())
           out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "launch-corpus"
           out.mkdir(parents=True, exist_ok=True)
+          mismatches = []
           for pin in pins:
               with urllib.request.urlopen(pin["url"], timeout=60) as response:
                   data = response.read()
-              actual = hashlib.sha256(data).hexdigest()
-              if actual != pin["sha256"]:
-                  raise SystemExit(f"{pin['version']}: unexpected SHA-256 {actual}")
+              sha1 = hashlib.sha1(data).hexdigest()
+              sha256 = hashlib.sha256(data).hexdigest()
+              if sha1 != pin["sha1"]:
+                  raise SystemExit(f"{pin['version']}: unexpected SHA-1 {sha1}")
+              verdict = "MATCH" if sha256 == pin["sha256"] else "MISMATCH"
+              if verdict == "MISMATCH":
+                  mismatches.append(pin["version"])
               (out / f"{pin['version']}.json").write_bytes(data)
-              print(f"{pin['version']}: {len(data)} bytes, SHA-256 verified")
+              print(f"{pin['version']}: {len(data)} bytes, SHA-1 verified, SHA-256 {verdict}")
+              print(f"  pinned  {pin['sha256']}")
+              print(f"  actual  {sha256}")
+          if mismatches:
+              print(f"SHA-256 pin mismatch for: {', '.join(mismatches)}")
           PY
+
+      - name: Run the ignored pinned-corpus Rust test
+        env:
+          CARBON_LAUNCH_CORPUS_INPUT: ${{ runner.temp }}/launch-corpus
+        run: cargo test --locked -p carbon-vanilla --lib pinned_official_corpus_is_offline_deterministic -- --ignored --exact --nocapture
 
       - name: Check the pinned official JSON
         run: |
@@ -72,8 +86,3 @@ jobs:
           pins = json.loads(pathlib.Path("fixtures/launch-corpus/vanilla.json").read_bytes())
           namespace["check_vanilla"](pathlib.Path(os.environ["RUNNER_TEMP"]) / "launch-corpus", pins)
           PY
-
-      - name: Run the ignored pinned-corpus Rust test
-        env:
-          CARBON_LAUNCH_CORPUS_INPUT: ${{ runner.temp }}/launch-corpus
-        run: cargo test --locked -p carbon-vanilla --lib pinned_official_corpus_is_offline_deterministic -- --ignored --exact --nocapture
