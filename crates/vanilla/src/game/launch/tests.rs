@@ -442,6 +442,71 @@ fn pinned_official_corpus_is_offline_deterministic() {
             let warm_ms = start.elapsed().as_secs_f64() * 1000. / 50.;
             println!("{} {label}: {expected} classpath, {} JVM args, {} game args, {cold_ms:.3} ms first, {warm_ms:.3} ms warmed mean", entry.version.id(), cold.jvm.len(), cold.game.len());
         }
+        for revision in &entry.legacy_revisions {
+            let name = format!("{}.{}.json", entry.version.id(), revision.sha1);
+            let raw = std::fs::read(root.join(&name))
+                .unwrap_or_else(|error| panic!("missing legacy revision evidence {name}: {error}"));
+            let (matched_entry, matched_legacy) =
+                corpus::matched_revision(entry.version, &raw).unwrap();
+            assert!(std::ptr::eq(matched_entry, entry));
+            assert!(std::ptr::eq(matched_legacy.unwrap(), revision));
+            let document: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(
+                document["javaVersion"]["majorVersion"].as_u64(),
+                Some(u64::from(entry.java_major)),
+                "{name} must declare the canonical Java major"
+            );
+            let kind = document["type"].as_str().unwrap().to_owned();
+            let pin = Pin {
+                id: entry.version.id().into(),
+                kind: kind.clone(),
+                sha1: revision.sha1.clone(),
+                url: format!(
+                    "https://piston-meta.mojang.com/v1/packages/{}/{}.json",
+                    revision.sha1,
+                    entry.version.id()
+                ),
+            };
+            assert!(pin.valid_for(entry.version.id(), &kind));
+            let info = verified(&raw, &pin, profile.id, Origin::Cache).unwrap();
+            for (label, expected) in [
+                ("windows-x86_64", entry.windows_classpath),
+                ("linux-x86_64", entry.linux_classpath),
+            ] {
+                let platform = Platform::launch_platform(label).unwrap();
+                let plan = Plan::version(&info, &raw, platform).unwrap();
+                assert_eq!(plan.asset_index_id, entry.asset_index);
+                assert_eq!(plan.index.sha1, revision.asset_index_sha1);
+                assert!(
+                    plan.native_archives.is_empty(),
+                    "requires legacy native extraction"
+                );
+                let view = Path::new("/Synthetic Review/content");
+                let classpath: Vec<_> = plan
+                    .classpath
+                    .iter()
+                    .map(|p| view.join(p))
+                    .chain(std::iter::once(
+                        view.join(format!("versions/{0}/{0}.jar", entry.version.id())),
+                    ))
+                    .collect();
+                assert_eq!(classpath.len(), expected);
+                let log = plan.logging_path.map(|p| view.join(p));
+                arguments::build(
+                    &raw,
+                    platform,
+                    &profile,
+                    entry.java_major,
+                    Material {
+                        asset_index: &plan.asset_index_id,
+                        classpath: &classpath,
+                        log: log.as_deref(),
+                    },
+                )
+                .unwrap();
+                println!("{name} {label}: {expected} classpath accepted as the still-served legacy revision");
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -452,6 +517,89 @@ fn pinned_official_corpus_is_offline_deterministic() {
             );
         }
     }
+}
+
+#[test]
+fn unlisted_same_size_manifest_is_unreviewed() {
+    // A same-length mutation of any accepted document must fail closed as
+    // unreviewed: admission is by exact digest, never by shape or size.
+    let mut raw = serde_json::to_vec(&manifest()).unwrap();
+    let original_len = raw.len();
+    let flipped = original_len / 2;
+    raw[flipped] ^= 0x20;
+    assert_eq!(raw.len(), original_len);
+    assert_eq!(
+        corpus::matched_revision(VanillaVersion::Release26_3, &raw).err(),
+        Some(PlanError::UnreviewedManifest)
+    );
+}
+
+#[test]
+fn corpus_revisions_are_unique_and_bound() {
+    // Fail-closed fixture invariants: unique version ids, distinct digests within
+    // an entry, a legacy asset index that differs from the canonical one,
+    // allowlisted legacy URLs, and the exact per-version legacy counts.
+    let entries = corpus::entries().unwrap();
+    corpus::validate_revisions(entries).unwrap();
+    for (version, expected) in [
+        (VanillaVersion::Release26_3, 1),
+        (VanillaVersion::Snapshot24w14a, 1),
+        (VanillaVersion::Release1_21_1, 0),
+        (VanillaVersion::Release1_20_4, 0),
+    ] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.version == version)
+            .unwrap();
+        assert_eq!(entry.legacy_revisions.len(), expected, "{}", version.id());
+    }
+}
+
+#[test]
+fn duplicate_corpus_revision_digests_are_rejected() {
+    let entry = |legacy_revisions: Value| {
+        json!({
+            "version": "26.3",
+            "sha1": "a49f7d618fe9028d0a983d6dc24c8194b0e5dfb7",
+            "sha256": "c6507ef0176af6ab8a572d20b44f6f9818f0094c2c26ec99cbd20893941d1172",
+            "url": "https://piston-meta.mojang.com/v1/packages/a49f7d618fe9028d0a983d6dc24c8194b0e5dfb7/26.3.json",
+            "javaMajor": 25,
+            "assetIndex": "34",
+            "assetIndexSha1": "4ae5e74d691076cb661cb15ddcc3f6a29cc231c1",
+            "windowsClasspath": 75,
+            "linuxClasspath": 67,
+            "legacyRevisions": legacy_revisions,
+        })
+    };
+    let error = corpus::validate_revisions(
+        &serde_json::from_value(vec![entry(json!([
+            {
+                "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
+                "sha256": "c6507ef0176af6ab8a572d20b44f6f9818f0094c2c26ec99cbd20893941d1172",
+                "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
+            }
+        ]))])
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.contains("SHA-256"), "{error}");
+    let error = corpus::validate_revisions(
+        &serde_json::from_value(vec![entry(json!([
+            {
+                "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
+                "sha256": "e2bdba52ed09b3681040b804b8fcccd1ba2c60273428831d99c7f5e6800c1f29",
+                "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
+            },
+            {
+                "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
+                "sha256": "e2bdba52ed09b3681040b804b8fcccd1ba2c60273428831d99c7f5e6800c1f29",
+                "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
+            }
+        ]))])
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.contains("SHA-256"), "{error}");
 }
 
 #[test]
