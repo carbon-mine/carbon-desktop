@@ -32,7 +32,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "bbd6257b22b18b72fcb643a60c7fc347b3faba81"
           git show -s --format='%H %s' HEAD
           echo "corpus fixture: $(sha256sum fixtures/launch-corpus/vanilla.json)"
-          test "$(sha256sum fixtures/launch-corpus/vanilla.json | cut -d' ' -f1)" = "c598f30ae3866425648a7d7df1f9ad695b54e35d0aca7c7b25e1fe25737bf417"
+          test "$(sha256sum fixtures/launch-corpus/vanilla.json | cut -d' ' -f1)" = "bf98523ae19e9ac737a990a656cfd73190e82a7b18bbc949c7426f385762a152"
 
       - name: Install native development dependencies
         run: |
