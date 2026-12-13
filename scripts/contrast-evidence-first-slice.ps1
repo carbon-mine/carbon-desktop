@@ -196,7 +196,8 @@ public static class CarbonContrastNative {
             data.FallbackOriginTop = wr.Top;
             data.FallbackWidth = fw;
             data.FallbackHeight = fh;
-            data.RectSource = rectSource;
+            // The fallback origin above comes from GetWindowRect, so record that truthfully.
+            data.RectSource = "getwindowrect";
             return data;
         } finally {
             ReleaseDC(hwnd, screenDc);
@@ -277,9 +278,10 @@ $conditionTrue = [System.Windows.Automation.Condition]::TrueCondition
 # harness. Do not edit a mirrored function here. Edit the source and re-mirror, or
 # extract the helpers into a shared .ps1 in a separate, non-required change.
 #
-# Drift guard: Assert-HelperDrift() extracts every function definition present in
-# BOTH scripts, normalizes line endings and trailing whitespace, and compares
-# SHA-256 hashes. Any divergence fails this script before launch (plan 2.9).
+# Drift guard: Assert-HelperDrift() asserts the expected 13 mirrored names exist in
+# BOTH scripts, extracts every function definition present in both, normalizes line
+# endings and trailing whitespace, and compares SHA-256 hashes. Any divergence or a
+# missing/renamed helper fails this script before launch (plan 2.9).
 # ---------------------------------------------------------------------------
 Add-Type -TypeDefinition @'
 using System;
@@ -429,268 +431,6 @@ public static class CarbonCaptureMouse {
     public const uint MOUSEEVENTF_LEFTUP = 0x0004;
 }
 '@ -ErrorAction SilentlyContinue
-
-function Click-UiaCenter([System.Windows.Automation.AutomationElement]$Element) {
-    if ($null -eq $Element) { throw 'Cannot click null UIA element' }
-    $r = $Element.Current.BoundingRectangle
-    $x = [int]($r.X + ($r.Width / 2))
-    $y = [int]($r.Y + ($r.Height / 2))
-    [void][CarbonCaptureMouse]::SetCursorPos($x, $y)
-    Start-Sleep -Milliseconds 60
-    [CarbonCaptureMouse]::mouse_event([CarbonCaptureMouse]::MOUSEEVENTF_LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
-    [CarbonCaptureMouse]::mouse_event([CarbonCaptureMouse]::MOUSEEVENTF_LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
-}
-
-function Invoke-UiaElement([System.Windows.Automation.AutomationElement]$Element) {
-    if ($null -eq $Element) { throw 'Cannot invoke null UIA element' }
-    $invokeRef = $null
-    if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invokeRef)) {
-        $p = $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-        $p.Invoke()
-        return
-    }
-    $selRef = $null
-    if ($Element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selRef)) {
-        $p = $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
-        $p.Select()
-        return
-    }
-    Click-UiaCenter $Element
-}
-
-function Wait-UiaName([System.Windows.Automation.AutomationElement]$Root, [string]$Name, [int]$TimeoutSeconds = 30) {
-    Wait-Until { Find-UiaElement $Root $Name } "UIA element not found: $Name" $TimeoutSeconds
-}
-
-$exe = (Resolve-Path -LiteralPath $Executable).Path
-$out = [IO.Path]::GetFullPath($OutputDir)
-$manifestOut = [IO.Path]::GetFullPath($ManifestPath)
-[IO.Directory]::CreateDirectory($out) | Out-Null
-[IO.Directory]::CreateDirectory((Split-Path -Parent $manifestOut)) | Out-Null
-
-if (-not $CommitSha) {
-    try { $CommitSha = (& git -C (Split-Path -Parent $exe) rev-parse HEAD 2>$null) } catch { }
-    if (-not $CommitSha) { $CommitSha = 'unknown' }
-}
-
-$work = Join-Path ([IO.Path]::GetTempPath()) ("carbon-readme-screenshots-" + [Guid]::NewGuid().ToString('N'))
-$fixtureRoot = Join-Path $work 'fixture-root'
-$readyFile = Join-Path $work 'ready.txt'
-[IO.Directory]::CreateDirectory($fixtureRoot) | Out-Null
-
-# Seed fixtures first (seed-only) so we can write deterministic appearance before launch.
-$seedPsi = [Diagnostics.ProcessStartInfo]::new($exe)
-$seedPsi.UseShellExecute = $false
-$seedPsi.WorkingDirectory = Split-Path -Parent $exe
-$seedPsi.ArgumentList.Add('--seed-fixtures')
-$seedPsi.ArgumentList.Add('default')
-$seedPsi.ArgumentList.Add('--fixture-root')
-$seedPsi.ArgumentList.Add($fixtureRoot)
-$seedPsi.ArgumentList.Add('--seed-only')
-$seedPsi.Environment['GPUI_DISABLE_DIRECT_COMPOSITION'] = '1'
-$seedProc = [Diagnostics.Process]::Start($seedPsi)
-$seedProc.WaitForExit()
-if ($seedProc.ExitCode -ne 0) {
-    throw "Fixture seed failed with exit code $($seedProc.ExitCode)"
-}
-
-# Force deterministic dark appearance in the disposable fixture root only.
-Set-Content -LiteralPath (Join-Path $fixtureRoot 'shell-appearance.json') -Value '"dark"' -Encoding utf8
-
-$process = $null
-try {
-    $psi = [Diagnostics.ProcessStartInfo]::new($exe)
-    $psi.UseShellExecute = $false
-    $psi.WorkingDirectory = Split-Path -Parent $exe
-    $psi.ArgumentList.Add('--fixture-root')
-    $psi.ArgumentList.Add($fixtureRoot)
-    $psi.ArgumentList.Add('--ready-file')
-    $psi.ArgumentList.Add($readyFile)
-    $psi.Environment['GPUI_DISABLE_DIRECT_COMPOSITION'] = '1'
-    $psi.Environment['CARBON_README_SCREENSHOT'] = '1'
-    $process = [Diagnostics.Process]::Start($psi)
-
-    $deadline = [DateTime]::UtcNow.AddSeconds($ReadyTimeoutSeconds)
-    $ready = $false
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if ($process.HasExited) {
-            throw "Launcher exited before CARBON_LIBRARY_READY (exit code $($process.ExitCode))"
-        }
-        if (Test-Path -LiteralPath $readyFile) {
-            $text = Get-Content -LiteralPath $readyFile -Raw -ErrorAction SilentlyContinue
-            if ($text -match 'CARBON_LIBRARY_READY\s+\d+') { $ready = $true; break }
-        }
-        Start-Sleep -Milliseconds 200
-    }
-    if (-not $ready) {
-        throw "CARBON_LIBRARY_READY marker not observed within $ReadyTimeoutSeconds seconds"
-    }
-
-    $hwnd = Wait-Until {
-        if ($process.HasExited) { throw "Launcher exited while waiting for window" }
-        $h = [CarbonCaptureNative]::FindMainWindow([uint32]$process.Id, 'Carbon Desktop')
-        if ($h -ne [IntPtr]::Zero) { $h } else { $null }
-    } 'Main window not found' 60
-
-    [void][CarbonCaptureNative]::ShowWindow($hwnd, [CarbonCaptureNative]::SW_RESTORE)
-    [void][CarbonCaptureNative]::SetForegroundWindow($hwnd)
-    Start-Sleep -Milliseconds 1000
-
-    $root = Wait-Until {
-        try { $uia::FromHandle($hwnd) } catch { $null }
-    } 'UIA root not available for main window' 30
-
-    $captures = New-Object System.Collections.Generic.List[object]
-
-    function Capture-State([string]$Id, [string]$Alt, [int]$Width, [int]$Height, [scriptblock]$Prepare) {
-        & $Prepare
-        Set-WindowSize $hwnd $Width $Height
-        Start-Sleep -Milliseconds $SettleMilliseconds
-        $rect = Get-WindowRectObject $hwnd
-        $file = Join-Path $out ($Id + '.png')
-        $cap = Invoke-StableCapture $hwnd $file $Id
-        $captures.Add([ordered]@{
-            id = $Id
-            file = (Split-Path -Leaf $file)
-            alt = $Alt
-            width = $cap.width
-            height = $cap.height
-            bytes = $cap.bytes
-            sha256 = $cap.sha256
-            windowRect = [ordered]@{ left = $rect.left; top = $rect.top; right = $rect.right; bottom = $rect.bottom; width = $rect.width; height = $rect.height }
-            stats = [ordered]@{
-                uniqueRgbSampleCount = $cap.stats.uniqueRgbSampleCount
-                sampleCount = $cap.stats.sampleCount
-                luminanceMean = $cap.stats.luminanceMean
-                luminanceVariance = $cap.stats.luminanceVariance
-            }
-            stableTwoGrab = $cap.stable
-            secondGrabSha256 = $cap.secondGrabSha256
-        }) | Out-Null
-        Write-Host "Captured $Id $($cap.width)x$($cap.height) sha256=$($cap.sha256)"
-    }
-
-    # library-wide: navigate to Library tab/surface in a wide window.
-    Capture-State -Id 'library-wide' -Alt 'Carbon Desktop library showing local instances in a wide window' -Width 1280 -Height 860 -Prepare {
-        $library = Find-UiaElement $root 'Library'
-        if ($null -ne $library) {
-            Invoke-UiaElement $library
-            Start-Sleep -Milliseconds 500
-        }
-    }
-
-    # library-compact: compact library list.
-    Capture-State -Id 'library-compact' -Alt 'Carbon Desktop library list in a compact window' -Width 520 -Height 900 -Prepare {
-        $library = Find-UiaElement $root 'Library'
-        if ($null -eq $library) { $library = Find-UiaElementLike $root '*Library*' }
-        if ($null -ne $library) {
-            Invoke-UiaElement $library
-            Start-Sleep -Milliseconds 500
-        }
-        # If a detail/back button is present, go back to list.
-        $back = Find-UiaElementLike $root '*Back to library*'
-        if ($null -ne $back) {
-            Invoke-UiaElement $back
-            Start-Sleep -Milliseconds 500
-        }
-        $listControl = Find-UiaElement $root 'Find an instance'
-        if ($null -eq $listControl) { throw 'library-compact: expected library list control "Find an instance"' }
-        if (Find-UiaElementLike $root '*Back to library*') { throw 'library-compact: unexpected detail control "Back to library"' }
-    }
-
-    # instance-compact: select a known instance in compact view and assert detail pane.
-    Capture-State -Id 'instance-compact' -Alt 'Carbon Desktop selected instance details in a compact window' -Width 520 -Height 900 -Prepare {
-        $library = Find-UiaElement $root 'Library'
-        if ($null -eq $library) { $library = Find-UiaElementLike $root '*Library*' }
-        if ($null -ne $library) { Invoke-UiaElement $library; Start-Sleep -Milliseconds 400 }
-        $back = Find-UiaElementLike $root '*Back to library*'
-        if ($null -ne $back) { Invoke-UiaElement $back; Start-Sleep -Milliseconds 400 }
-
-        $target = $null
-        $all = $root.FindAll($scope::Descendants, $conditionTrue)
-        for ($i = 0; $i -lt $all.Count; $i++) {
-            $n = $all.Item($i).Current.Name
-            if ($n -and $n -like '*Vanilla survival*') { $target = $all.Item($i); break }
-        }
-        if ($null -eq $target) { throw 'Could not find Vanilla survival instance for instance-compact capture' }
-
-        $invoked = $false
-        try { Invoke-UiaElement $target; $invoked = $true } catch { }
-        Start-Sleep -Milliseconds 500
-        $detail = Find-UiaElementLike $root '*Back to library*'
-        if ($null -eq $detail) {
-            # Fallback: click the element center to drive single-pane navigation.
-            Click-UiaCenter $target
-            Start-Sleep -Milliseconds 700
-            $detail = Find-UiaElementLike $root '*Back to library*'
-        }
-        if ($null -eq $detail) {
-            throw "instance-compact: expected detail view ('Back to library') after selecting instance; invoked=$invoked"
-        }
-        if (Find-UiaElement $root 'Find an instance') {
-            throw 'instance-compact: still in the library list ("Find an instance" present)'
-        }
-    }
-
-    # Reject duplicate screens (guards against stale/wrong-state captures).
-    $hashes = @($captures | ForEach-Object { [string]$_.sha256 })
-    $unique = @($hashes | Select-Object -Unique)
-    if ($unique.Count -ne $hashes.Count) {
-        throw "Duplicate screenshot hashes detected: $($hashes -join ', ')"
-    }
-    $wideShot = $captures | Where-Object { $_.id -eq 'library-wide' } | Select-Object -First 1
-    $compactShot = $captures | Where-Object { $_.id -eq 'library-compact' } | Select-Object -First 1
-    if ($null -eq $wideShot -or $null -eq $compactShot) { throw 'Missing wide/compact screenshots for width check' }
-    if ([int]$wideShot.width -lt 900) { throw "library-wide width too small: $($wideShot.width)" }
-    if ([int]$compactShot.width -gt 700) { throw "library-compact width too large: $($compactShot.width)" }
-    if (([int]$wideShot.width - [int]$compactShot.width) -lt 200) {
-        throw "Wide/compact width separation too small: wide=$($wideShot.width) compact=$($compactShot.width)"
-    }
-    $detailShot = $captures | Where-Object { $_.id -eq 'instance-compact' } | Select-Object -First 1
-    if ($null -eq $detailShot) { throw 'Missing instance-compact capture' }
-    $detailShot['detailControlVerified'] = 'Back to library'
-
-    $shots = @()
-    foreach ($c in $captures) { $shots += $c }
-    $manifest = [ordered]@{}
-    $manifest['schema'] = 'carbon-readme-screenshots/v1'
-    $manifest['generatedAt'] = [DateTime]::UtcNow.ToString('o')
-    $manifest['commit'] = [string]$CommitSha
-    $manifest['sourceRef'] = [string]$SourceRef
-    $manifest['repository'] = 'carbon-mine/carbon-desktop'
-    $manifest['appearance'] = 'dark'
-    $manifest['executable'] = [string]$exe
-    $manifest['seed'] = [ordered]@{
-        fixtures = 'default'
-        fixtureRoot = [string]$fixtureRoot
-        readyFile = [string]$readyFile
-        readyMarker = 'CARBON_LIBRARY_READY'
-    }
-    $manifest['screenshots'] = $shots
-    $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestOut -Encoding utf8
-    Write-Host "Wrote manifest $manifestOut"
-}
-catch {
-    Write-Host "CAPTURE ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
-    Write-Host "SCRIPT STACK: $($_.ScriptStackTrace)"
-    if ($_.Exception.InnerException) { Write-Host "INNER: $($_.Exception.InnerException.Message)" }
-    throw
-}
-finally {
-    if ($null -ne $process -and -not $process.HasExited) {
-        try { $process.CloseMainWindow() | Out-Null } catch { }
-        Start-Sleep -Milliseconds 500
-        if (-not $process.HasExited) {
-            try { $process.Kill() } catch { }
-        }
-    }
-    if ($null -ne $process) {
-        try { $process.Dispose() } catch { }
-    }
-    if (Test-Path -LiteralPath $work) {
-        try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch { }
-    }
-}
 
 function Wait-Until([scriptblock]$Condition, [string]$Message, [int]$TimeoutSeconds = 30) {
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -946,10 +686,18 @@ function Assert-HelperDrift {
     }
     $sourceDefs = Get-FunctionDefinitions -Path $sourcePath
     $selfDefs = Get-FunctionDefinitions -Path $PSCommandPath
-    $sharedNames = @($sourceDefs.Keys | Where-Object { $selfDefs.Contains($_) } | Sort-Object)
-    if ($sharedNames.Count -eq 0) {
-        throw 'Helper drift guard: no shared function definitions found between the evidence script and scripts/capture-readme-screenshots.ps1'
+    # Fail closed on deletion or rename: the expected mirror set must exist in BOTH scripts.
+    $expectedMirrored = @(
+        'Assert-CaptureValid', 'Click-UiaCenter', 'Find-UiaElement', 'Find-UiaElementLike',
+        'Get-BitmapStats', 'Get-FileSha256', 'Get-WindowRectObject', 'Invoke-StableCapture',
+        'Invoke-UiaElement', 'Save-Capture', 'Set-WindowSize', 'Wait-UiaName', 'Wait-Until'
+    )
+    $missingFromSource = @($expectedMirrored | Where-Object { -not $sourceDefs.Contains($_) })
+    $missingFromSelf = @($expectedMirrored | Where-Object { -not $selfDefs.Contains($_) })
+    if ($missingFromSource.Count -gt 0 -or $missingFromSelf.Count -gt 0) {
+        throw "Helper drift guard: expected mirrored functions missing (source: $($missingFromSource -join ', '); evidence script: $($missingFromSelf -join ', ')). Re-mirror the helper block instead of deleting or renaming it."
     }
+    $sharedNames = @($sourceDefs.Keys | Where-Object { $selfDefs.Contains($_) } | Sort-Object)
     $mismatches = New-Object System.Collections.Generic.List[string]
     $entries = New-Object System.Collections.Generic.List[object]
     foreach ($name in $sharedNames) {
@@ -967,10 +715,11 @@ function Assert-HelperDrift {
         throw "Helper drift guard: mirrored helpers diverged from scripts/capture-readme-screenshots.ps1: $($mismatches -join ', '). Re-mirror the helper block instead of editing it."
     }
     return [ordered]@{
-        source          = 'scripts/capture-readme-screenshots.ps1'
-        sharedFunctions = $sharedNames
-        functions       = $entries
-        verdict         = 'match'
+        source            = 'scripts/capture-readme-screenshots.ps1'
+        expectedFunctions = $expectedMirrored
+        sharedFunctions   = $sharedNames
+        functions         = $entries
+        verdict           = 'match'
     }
 }
 
@@ -2049,6 +1798,10 @@ $manifest = [ordered]@{
         lightPairing    = 'open (home-light-focus not run in the first slice)'
     }
     verdict     = 'barrier'
+    verdictScope = [ordered]@{
+        overall = 'scene.verdict and targets[].verdict (contrast)'
+        focus   = 'targets[].focus.verdict is recorded as separate evidence and is not folded into the overall verdict (plan 2.2 item 7)'
+    }
 }
 
 if ($null -eq $exe) {
@@ -2060,6 +1813,9 @@ if ($null -eq $exe) {
 }
 
 try {
+    # Plan 2.9: verify the mirrored helpers before any launch and record the result.
+    $manifest['helperDrift'] = Assert-HelperDrift
+
     # Step 1: seed fixtures into a fresh GUID root, force dark appearance, launch.
     $seedPsi = [Diagnostics.ProcessStartInfo]::new($exe)
     $seedPsi.UseShellExecute = $false
@@ -2368,9 +2124,14 @@ try {
     $belowReasons = New-Object System.Collections.Generic.List[string]
     if ($null -ne $measure.ratios.textOnFill -and $measure.ratios.textOnFill -lt $Th['contrastTextMin']) { $belowReasons.Add('textOnFill') }
     if ($null -ne $measure.ratios.boundaryOnBackdrop -and $measure.ratios.boundaryOnBackdrop -lt $Th['contrastNonTextMin']) { $belowReasons.Add('boundaryOnBackdrop') }
+    # Unmeasured contrast is never a pass: a null ratio defaults the target verdict to unproven.
+    $unprovenReasons = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $measure.ratios.textOnFill) { $unprovenReasons.Add('textOnFill was not measured (text cluster unavailable)') }
+    if ($null -eq $measure.ratios.boundaryOnBackdrop) { $unprovenReasons.Add('boundaryOnBackdrop was not measured (boundary backdrop unavailable)') }
+    if (-not $conversionValidated) { $unprovenReasons.Add('capture origin conversion was not validated') }
     $targetVerdict = 'pass'
     if ($belowReasons.Count -gt 0) { $targetVerdict = 'below' }
-    if (-not $conversionValidated) { $targetVerdict = 'unproven' }
+    elseif ($unprovenReasons.Count -gt 0) { $targetVerdict = 'unproven' }
 
     $scene = Measure-SceneIdentity -Buffer $bufferF -ControlInfos @(Get-DescendantInfos $root) -Origin $frameF.origin -Offset $appliedOffset -PosterPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'design-system\landscapes\mistral-canyon.jpg') -SceneId 'mistral-canyon'
     $scene['credit'] = $creditName
@@ -2421,6 +2182,7 @@ try {
         }
         verdict    = $targetVerdict
         belowReasons = @($belowReasons)
+        unprovenReasons = @($unprovenReasons)
     })
     $manifest['scene'] = $scene
 

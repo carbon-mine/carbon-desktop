@@ -10,12 +10,14 @@ on:
     paths:
       - .github/workflows/readme-screenshots.yml
       - scripts/capture-readme-screenshots.ps1
+      - scripts/contrast-evidence-first-slice.ps1
       - docs/readme-screenshots/**
   push:
     branches: [main]
     paths:
       - .github/workflows/readme-screenshots.yml
       - scripts/capture-readme-screenshots.ps1
+      - scripts/contrast-evidence-first-slice.ps1
       - docs/readme-screenshots/**
   workflow_run:
     workflows: [Desktop CI]
@@ -107,6 +109,9 @@ jobs:
       # if: always() so a barrier manifest is still uploaded. Non-required.
       - name: Capture contrast evidence (first slice)
         if: always()
+        # Non-required evidence: a contrast failure must never fail this run or
+        # block the Documentation site deployment that consumes this artifact.
+        continue-on-error: true
         shell: pwsh
         env:
           SOURCE_REF: ${{ github.ref }}
