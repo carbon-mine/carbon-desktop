@@ -545,7 +545,7 @@ fn corpus_revisions_are_unique_and_bound() {
         (VanillaVersion::Release26_3, 1),
         (VanillaVersion::Snapshot24w14a, 1),
         (VanillaVersion::Release1_21_1, 0),
-        (VanillaVersion::Release1_20_4, 0),
+        (VanillaVersion::Release1_20_4, 1),
         (VanillaVersion::Release1_20_1, 0),
     ] {
         let entry = entries
