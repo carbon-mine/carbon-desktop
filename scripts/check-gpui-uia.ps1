@@ -884,8 +884,15 @@ try {
         Save-Tree $searchMain (Join-Path $evidence 'home-search-main.uia.txt') > $null
 
         function Open-HomeSwitcher {
-            $opener = Wait-Value { Find-ControlPrefix $searchMain 'Choose an instance or destination' 'Button' } 'Missing the Home destination picker.'
-            Open-Popup { $opener } 'Missing the Home destination picker.'
+            # The opener is disabled while the switcher is open, so wait for the
+            # enabled control when reopening after a choice dismisses it.
+            $opener = Wait-Value {
+                $candidate = Find-ControlPrefix $searchMain 'Choose an instance or destination' 'Button'
+                if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
+            } 'Missing the Home destination picker.'
+            # Open-Popup returns the opener; keep it out of this function's output
+            # so $opened is the popup object and not an array.
+            [void](Open-Popup { $opener } 'Missing the Home destination picker.')
             Get-OwnedPopup $searchProcess $searchMain 'Quick switcher' 'HomeTargets' $opener
         }
         function Get-SavedServerRows($Root) {
@@ -907,6 +914,7 @@ try {
         }
 
         $opened = Open-HomeSwitcher
+        Save-Tree $opened.Element (Join-Path $evidence 'home-search-popup-open.uia.txt') > $null
         $currentInstance = @($opened.Element.FindAll($scope::Descendants, $everything) | Where-Object {
             $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' -and $_.Current.Name -match ', current$'
         }) | Select-Object -First 1
@@ -917,8 +925,11 @@ try {
                 }) | Select-Object -First 1
             } 'The Targets · mixed instance row is missing from the Home switcher.'
             Invoke-Control $mixed
-            Start-Sleep -Milliseconds 400
-            if (![GpuiTestWindows]::IsWindow($opened.Hwnd)) { $opened = Open-HomeSwitcher }
+            # Choosing an instance dismisses the switcher. Wait for that exact
+            # transition instead of racing a fixed sleep, then reopen.
+            [void](Wait-Value { -not [GpuiTestWindows]::IsWindow($opened.Hwnd) } 'The Home switcher stayed open after choosing the Targets · mixed instance.')
+            $opened = Open-HomeSwitcher
+            Save-Tree $opened.Element (Join-Path $evidence 'home-search-popup-reopened.uia.txt') > $null
         }
         $homeSearch = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'The saved-server search field did not return.'
         if ((Read-Value $homeSearch) -ne '') { throw 'The saved-server search should start empty.' }
@@ -969,8 +980,8 @@ try {
             }) | Select-Object -First 1
         } 'The Bound server instance row is missing from the Home switcher.'
         Invoke-Control $bound
-        Start-Sleep -Milliseconds 400
-        if (![GpuiTestWindows]::IsWindow($opened.Hwnd)) { $opened = Open-HomeSwitcher }
+        [void](Wait-Value { -not [GpuiTestWindows]::IsWindow($opened.Hwnd) } 'The Home switcher stayed open after choosing the Bound server instance.')
+        $opened = Open-HomeSwitcher
         if ($null -ne (Named-Control $opened.Element 'Search saved servers')) { throw 'A bound instance rendered the saved-server search.' }
         $boundMessage = 'This instance uses its saved server address. Destinations are not used.'
         Wait-Value { Find-Control $opened.Element $boundMessage 'Text' } 'The bound-instance message is missing.' > $null
