@@ -851,6 +851,137 @@ try {
     Set-Value $search ''
     Wait-Value { $null -eq (Find-Control $main 'No matching instances' 'StatusBar') } 'Clearing the query did not remove the library no-match status.' > $null
     'PASS Windows UIA exposed the merged library no-match status as a Status node and cleared it with the query.'
+    # CDESK-131 / PR #352: saved-server search in the Home quick switcher.
+    # The comparison library above has no saved destinations, and --fixture-root
+    # cannot be combined with --comparison-review, so this section starts a
+    # second, disposable process from the smallest supported fixture that has
+    # saved servers and a bound instance. Everything is synthetic and offline:
+    # no row is selected, no Enter is sent, and no connection is attempted.
+    $fixtureRoot = [System.IO.Path]::GetFullPath((Join-Path $evidence 'home-search-fixture'))
+    if (Test-Path -LiteralPath $fixtureRoot) {
+        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
+    $seed = Start-Process -FilePath $exe -ArgumentList @('--seed-fixtures', 'default', '--fixture-root', "`"$fixtureRoot`"", '--seed-only') -Wait -PassThru
+    if ($seed.ExitCode -ne 0) { throw "Seeding the Home search fixture failed with exit code $($seed.ExitCode)." }
+    $searchTemp = Join-Path $evidence 'home-search-temp'
+    New-Item -ItemType Directory -Path $searchTemp -Force | Out-Null
+    $searchStart = [System.Diagnostics.ProcessStartInfo]::new($exe)
+    $searchStart.Arguments = "--fixture-root `"$fixtureRoot`""
+    $searchStart.UseShellExecute = $false
+    $searchStart.EnvironmentVariables['TEMP'] = $searchTemp
+    $searchStart.EnvironmentVariables['TMP'] = $searchTemp
+    $searchProcess = [System.Diagnostics.Process]::Start($searchStart)
+    try {
+        $searchMain = Wait-Value { Window-ForPrefix $searchProcess 'Carbon Desktop' } 'The Home search fixture window did not appear.'
+        Select-Surface $searchMain 'Home'
+        Save-Tree $searchMain (Join-Path $evidence 'home-search-main.uia.txt') > $null
+
+        function Open-HomeSwitcher {
+            $opener = Wait-Value { Find-ControlPrefix $searchMain 'Choose an instance or destination' 'Button' } 'Missing the Home destination picker.'
+            Open-Popup { $opener } 'Missing the Home destination picker.'
+            Get-OwnedPopup $searchProcess $searchMain 'Quick switcher' 'HomeTargets' $opener
+        }
+        function Get-SavedServerRows($Root) {
+            @($Root.FindAll($scope::Descendants, $everything) | Where-Object {
+                $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' -and
+                $_.Current.Name -match '^(Lantern Bay|Creative flat),'
+            })
+        }
+        function Assert-SavedServers($Root, [string[]]$Expected, [string]$Context) {
+            $actual = @(Get-SavedServerRows $Root | ForEach-Object { $_.Current.Name })
+            if (($actual -join '|') -ne ($Expected -join '|')) {
+                throw "$Context exposed [$($actual -join ' | ')]; expected [$($Expected -join ' | ')]."
+            }
+        }
+        function Set-HomeQuery([string]$Text) {
+            Set-Value $homeSearch $Text
+            Wait-Value { (Read-Value $homeSearch) -eq $Text } "The saved-server search did not accept '$Text'." > $null
+            if (-not $homeSearch.Current.HasKeyboardFocus) { throw "The saved-server search lost keyboard focus after '$Text'." }
+        }
+
+        $opened = Open-HomeSwitcher
+        $currentInstance = @($opened.Element.FindAll($scope::Descendants, $everything) | Where-Object {
+            $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' -and $_.Current.Name -match ', current$'
+        }) | Select-Object -First 1
+        if ($null -eq $currentInstance -or $currentInstance.Current.Name -notlike 'Targets · mixed*') {
+            $mixed = Wait-Value {
+                @($opened.Element.FindAll($scope::Descendants, $everything) | Where-Object {
+                    $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' -and $_.Current.Name -like 'Targets · mixed*'
+                }) | Select-Object -First 1
+            } 'The Targets · mixed instance row is missing from the Home switcher.'
+            Invoke-Control $mixed
+            Start-Sleep -Milliseconds 400
+            if (![GpuiTestWindows]::IsWindow($opened.Hwnd)) { $opened = Open-HomeSwitcher }
+        }
+        $homeSearch = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'The saved-server search field did not return.'
+        if ((Read-Value $homeSearch) -ne '') { throw 'The saved-server search should start empty.' }
+        $homeSearch.SetFocus()
+        Wait-Value { if ($homeSearch.Current.HasKeyboardFocus) { $true } } 'The saved-server search did not take keyboard focus.' > $null
+        $focused = @($opened.Element.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.HasKeyboardFocus })
+        if ($focused.Count -ne 1 -or $focused[0].Current.Name -ne 'Search saved servers') {
+            throw "Expected only the saved-server search to hold focus; focused: $($focused.Current.Name -join ' | ')."
+        }
+        Save-Tree $opened.Element (Join-Path $evidence 'home-search-popup.uia.txt') > $null
+
+        $all = @('Lantern Bay, play.example.org:25565, current', 'Creative flat, [::1]:25565')
+        Assert-SavedServers $opened.Element $all 'The unfiltered saved-server list'
+        Set-HomeQuery '25565'
+        Assert-SavedServers $opened.Element $all 'The address filter kept both servers in persisted order'
+        Set-HomeQuery 'creative'
+        Assert-SavedServers $opened.Element @('Creative flat, [::1]:25565') 'The name filter'
+        Set-HomeQuery 'PLAY.EXAMPLE.ORG'
+        Assert-SavedServers $opened.Element @('Lantern Bay, play.example.org:25565, current') 'The address filter is case-insensitive'
+        Set-HomeQuery '  lantern  '
+        Assert-SavedServers $opened.Element @('Lantern Bay, play.example.org:25565, current') 'The trimmed filter'
+        Set-HomeQuery 'no-such-server-probe'
+        $noMatchName = "No saved servers match 'no-such-server-probe'."
+        Wait-Value { Find-Control $opened.Element $noMatchName 'StatusBar' } 'The saved-server no-match status is missing.' > $null
+        $countNoMatch = {
+            @($opened.Element.FindAll($scope::Descendants, $everything) | Where-Object {
+                $_.Current.ControlType.ProgrammaticName -eq 'ControlType.StatusBar' -and $_.Current.Name -eq $noMatchName
+            }).Count
+        }
+        $noMatchCount = Wait-Value {
+            $first = & $countNoMatch
+            Start-Sleep -Milliseconds 150
+            $second = & $countNoMatch
+            if ($first -eq $second) { $first }
+        } 'The saved-server no-match count did not settle.'
+        if ($noMatchCount -ne 1) { throw "Expected one saved-server no-match Status node, found $noMatchCount." }
+        Assert-SavedServers $opened.Element @() 'The non-matching filter'
+        Save-Tree $opened.Element (Join-Path $evidence 'home-search-no-match.uia.txt') > $null
+        Set-HomeQuery ''
+        Assert-SavedServers $opened.Element $all 'Clearing the query restored the persisted order'
+        Wait-Value { $null -eq (Find-Control $opened.Element $noMatchName 'StatusBar') } 'Clearing the query did not remove the no-match status.' > $null
+        'PASS Windows UIA kept saved-server order, selection and focus across search, non-match and clear.'
+
+        # Bound instances keep the existing message and never render search.
+        $bound = Wait-Value {
+            @($opened.Element.FindAll($scope::Descendants, $everything) | Where-Object {
+                $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' -and $_.Current.Name -like 'Bound server*'
+            }) | Select-Object -First 1
+        } 'The Bound server instance row is missing from the Home switcher.'
+        Invoke-Control $bound
+        Start-Sleep -Milliseconds 400
+        if (![GpuiTestWindows]::IsWindow($opened.Hwnd)) { $opened = Open-HomeSwitcher }
+        if ($null -ne (Named-Control $opened.Element 'Search saved servers')) { throw 'A bound instance rendered the saved-server search.' }
+        $boundMessage = 'This instance uses its saved server address. Destinations are not used.'
+        Wait-Value { Find-Control $opened.Element $boundMessage 'Text' } 'The bound-instance message is missing.' > $null
+        if ((Get-SavedServerRows $opened.Element).Count -ne 0) { throw 'A bound instance rendered saved-server rows.' }
+        if ($null -ne (Named-Control $opened.Element 'Import saved servers from a Minecraft servers file')) { throw 'A bound instance rendered the import action.' }
+        Save-Tree $opened.Element (Join-Path $evidence 'home-search-bound.uia.txt') > $null
+        'PASS Windows UIA kept the bound instance free of search, saved-server rows and import.'
+
+        Invoke-PopupClose $opened @('Close') 'escape' > $null
+        Test-PopupReleased $searchProcess $searchMain $opened 'HomeTargets' 'escape' > $null
+        'PASS Windows UIA restored focus to the Home destination picker after closing the search.'
+    } finally {
+        if (!$searchProcess.HasExited) {
+            $searchProcess.Kill()
+            $searchProcess.WaitForExit()
+        }
+    }
 } finally {
     if (!$process.HasExited) {
         $process.Kill()
