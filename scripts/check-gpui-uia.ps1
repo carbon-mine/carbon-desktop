@@ -939,6 +939,14 @@ try {
         if ($focused.Count -ne 1 -or $focused[0].Current.Name -ne 'Search saved servers') {
             throw "Expected only the saved-server search to hold focus; focused: $($focused.Current.Name -join ' | ')."
         }
+        # The search sits inside the switcher scroller. ScrollItemPattern is the
+        # accessibility scroll action that focus reveal relies on when many
+        # saves push the search below the fold, so assert the wiring itself and
+        # not only that focus landed.
+        $scrollItem = $null
+        if (-not $homeSearch.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scrollItem)) {
+            throw 'The saved-server search does not expose ScrollItemPattern; a focused search could stay hidden below the fold.'
+        }
         Save-Tree $opened.Element (Join-Path $evidence 'home-search-popup.uia.txt') > $null
 
         $all = @('Lantern Bay, play.example.org:25565, current', 'Creative flat, [::1]:25565')

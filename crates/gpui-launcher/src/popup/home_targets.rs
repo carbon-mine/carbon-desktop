@@ -706,14 +706,18 @@ impl Popup {
                 // or storage; clearing it restores the persisted order.
                 let query = dialog.search.read(cx).value();
                 let shown = filtered_saved_servers(list, &query);
-                section = section.child(self.accessibility.input(
-                    Input::new(&dialog.search).small().bordered(true),
-                    "Search saved servers",
-                    Role::SearchInput,
-                    &dialog.search,
-                    false,
-                    cx,
-                ));
+                section = section.child(
+                    self.accessibility
+                        .input(
+                            Input::new(&dialog.search).small().bordered(true),
+                            "Search saved servers",
+                            Role::SearchInput,
+                            &dialog.search,
+                            false,
+                            cx,
+                        )
+                        .within_scroller(&dialog.scroll),
+                );
                 if list.servers.is_empty() {
                     section =
                         section.child(self.home_muted(
