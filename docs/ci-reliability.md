@@ -352,12 +352,12 @@ inferring it.
 
 | Measurement | Definition | Latest recorded value | Status |
 | --- | --- | --- | --- |
-| Uncached job duration | Job start to completion on a run with no Actions cache. Includes checkout, toolchain install, dependency fetch, build, tests and lint. | 2026-12-01 run 46545952905: Linux x64 5m40s; Linux ARM64 8m27s; Windows x64 11m46s; Windows ARM64 15m56s; macOS Apple Silicon 7m48s; macOS Intel 22m35s. The macOS Intel value was queue-contended. | First snapshot; not a controlled baseline |
-| Queue time | Run creation to job start, and last platform completion to gate start. | Same run: jobs started within 5m01s; gate started 33m54s after creation and 9m44s after the last platform job. | Observed |
+| Uncached job duration | Job start to completion on a run with no Actions cache. Includes checkout, toolchain install, dependency fetch, build, tests and lint. | 2026-12-08 five-run median (47965492345, 47969918869, 47975897212, 47985606652, 47989747413; workflow blob `ec6b572`): Linux x64 6m48s; Linux ARM64 9m29s; Windows x64 11m32s; Windows ARM64 16m36s; macOS Apple Silicon 9m31s; macOS Intel 13m31s. | Five uncached runs per target; meets the no-cache sample count |
+| Queue time | Run creation to job start, and last platform completion to gate start. | Same five runs: platform queue median 0:24-0:31, maximum 13:40 (macOS Apple Silicon, 47965492345); gate wait median 2s, maximum 3s; gate duration 2-5s. | Observed |
 | Disk use | Peak workspace and toolchain disk per target, measured on the runner. | Not measured. | `Pending` |
 | Flake rate | Same-SHA failures that pass on one rerun, divided by completed platform jobs in the review window. Designed cancellations are excluded from the denominator. | The window 2026-11-28 to 2026-12-02 contains two decode-worker failures (R-001, R-005) and one rustup DNS failure (R-002). The denominator has not been computed. | `Pending`; formula defined below |
 | Unexplained cancellations | Job cancellations not explained by a superseding push or merge-queue removal. | Three macOS Apple Silicon cancellations across R-003 and R-006. | Open triage |
-| Reproducibility | `Cargo.lock` digest, pinned toolchain, runner image and build command compared across two runs. | `Cargo.lock` and the Rust toolchain are pinned and CI verifies that build inputs stayed unchanged. No second-run hash comparison has been recorded. | `Pending` |
+| Reproducibility | `Cargo.lock` digest, pinned toolchain, runner image and build command compared across two runs. | Five 2026-12-08 runs share workflow blob `ec6b572` and one actual runner image version per target; `Cargo.lock` has three blobs across them (`51b3092` x3, `6b8abae`, `2552bf0`). No same-revision hash comparison has been recorded. | Partial |
 
 Flake-rate formula for the monthly review:
 
@@ -370,6 +370,98 @@ Record the numerator and denominator in the review row. Do not call a failure a
 flake before the same-revision rerun result is known. A merge-group retry on a
 new synthetic revision is not a same-SHA rerun and cannot by itself classify a
 failure.
+
+### 2026-12-08 uncached five-run baseline
+
+Five successful first-attempt `push` runs on `main` on 2026-12-08 (01:47-05:08
+UTC) give five observations for every platform target and for **Desktop CI
+Gate**:
+
+| Run | Created (UTC) | Revision | `Cargo.lock` | Last platform | Longest platform queue | Gate wait | Gate duration | Creation to gate completion |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| [47965492345](https://github.com/carbon-mine/carbon-desktop/actions/runs/47965492345) | 01:47:21 | `531115a` | `51b3092` | macOS Intel | 13:40 | 0:02 | 0:02 | 22:27 |
+| [47969918869](https://github.com/carbon-mine/carbon-desktop/actions/runs/47969918869) | 02:19:53 | `80e01bd` | `51b3092` | macOS Intel | 0:11 | 0:02 | 0:04 | 12:18 |
+| [47975897212](https://github.com/carbon-mine/carbon-desktop/actions/runs/47975897212) | 03:04:31 | `831ed6e` | `51b3092` | Windows ARM64 | 0:33 | 0:02 | 0:03 | 18:30 |
+| [47985606652](https://github.com/carbon-mine/carbon-desktop/actions/runs/47985606652) | 04:19:00 | `9698b5f` | `2552bf0` | macOS Intel | 0:05 | 0:02 | 0:04 | 18:19 |
+| [47989747413](https://github.com/carbon-mine/carbon-desktop/actions/runs/47989747413) | 04:51:35 | `07345b6` | `6b8abae` | Windows ARM64 | 0:31 | 0:03 | 0:05 | 17:12 |
+
+Conditions: all five used workflow blob `ec6b572`, and the workflow has no
+`actions/cache` step; preinstalled runner tools and Cargo reuse within one job
+are still part of the measurement. Each target used one actual runner image
+version (Linux x64 `20261129.29.1`, Linux ARM64 `20261129.199.1`, Windows x64
+`20261129.326.1`, Windows ARM64 `20261127.230.1`, macOS Intel `20260824.0482.1`,
+macOS Apple Silicon `20261130.0572.1`; the gate ran on `20261129.29.1`). Three
+runs share `Cargo.lock` `51b3092`; `6b8abae` and `2552bf0` are later additions.
+All five revisions are ancestors of `main`. This is an operating baseline with
+one long queue event, not a controlled same-revision experiment.
+
+Medians over the five runs (min-max in brackets):
+
+| Target | Queue median [min-max] | Job median [min-max] | setup | build | test | lint | other |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Linux x64 | 0:24 [0:02-0:30] | 6:48 [6:43-7:03] | 0:51 | 2:49 | 1:10 | 1:34 | 0:24 |
+| Linux ARM64 | 0:27 [0:05-0:33] | 9:29 [6:06-10:25] | 0:48 | 4:04 | 2:11 | 2:11 | 0:12 |
+| Windows x64 | 0:24 [0:02-0:30] | 11:32 [8:56-13:00] | 0:22 | 5:02 | 2:56 | 2:35 | 0:35 |
+| Windows ARM64 | 0:24 [0:02-0:30] | 16:36 [9:55-17:55] | 0:19 | 6:43 | 4:23 | 4:26 | 0:41 |
+| macOS Intel | 0:31 [0:03-8:52] | 13:31 [12:09-18:09] | 0:17 | 6:45 | 2:42 | 3:06 | 0:15 |
+| macOS Apple Silicon | 0:29 [0:02-13:40] | 9:31 [7:20-9:53] | 0:10 | 3:59 | 2:44 | 1:59 | 0:21 |
+
+Medians do not add across columns; the per-job residual is 0-5 s. `setup` covers
+OS packages, the Rust toolchain, the Windows fixture JDK and Xcode selection.
+`build` is the initial GPUI launcher build. `test` and `lint` are the three test
+and three lint commands. `other` covers checkout, job setup and teardown,
+workflow and design-seed checks, formatting, native smoke and accessibility
+steps, the staging self-test, scenery decode timing and evidence upload. Buckets
+are elapsed costs of the named commands, not pure compile or test time; the
+step timestamps cannot separate dependency fetch, compilation and test
+execution.
+
+Gate and phase split: the gate cannot start before the last platform finishes.
+Gate wait was 2 s in four runs and 3 s in 47989747413 (median 2 s); gate duration
+was 2-5 s (median 4 s), of which the decision step itself took 0-2 s. The gate's
+run-creation-to-start time (734-1345 s) is the matrix span plus that wait, not a
+gate queue measurement. Creation to gate completion was 12:18-22:27, dominated
+by the slowest platform.
+
+Censored queue evidence: queue is run creation to job start, so it includes
+workflow scheduling and stops at the observed start. Two limits apply. The gate
+job cannot start before the matrix finishes, so its queue observation is
+right-censored by that dependency: only the 2-3 s tail is attributable to the
+gate, and any longer gate wait would appear only as a longer tail. The sample is
+also truncated to successful first-attempt `push` runs; runs cancelled while
+queued (for example the R-003 and R-006 macOS Apple Silicon cancellations) are
+not in it, so the medians describe queue behavior conditional on success, not
+the full queue distribution. The one long queue event is included: in
+47965492345 macOS Apple Silicon waited 13:40 and macOS Intel 8:52, and Intel was
+the critical path. Do not merge separate queue-stall observations into these
+medians.
+
+Reproduce (read-only; GitHub GET requests only):
+
+```powershell
+$runs = '47965492345','47969918869','47975897212','47985606652','47989747413'
+$rows = foreach ($r in $runs) {
+  $run = gh api "repos/carbon-mine/carbon-desktop/actions/runs/$r" | ConvertFrom-Json
+  gh api "repos/carbon-mine/carbon-desktop/actions/runs/$r/jobs?per_page=100" | ConvertFrom-Json |
+    Select-Object -ExpandProperty jobs |
+    Where-Object { $_.name -like 'Build and test*' } |
+    ForEach-Object {
+      [pscustomobject]@{
+        target = $_.name
+        queue_s = ([datetime]$_.started_at - [datetime]$run.created_at).TotalSeconds
+        duration_s = ([datetime]$_.completed_at - [datetime]$_.started_at).TotalSeconds
+      }
+    }
+}
+$rows | Group-Object target | ForEach-Object {
+  '{0}: queue median {1:N0}s, duration median {2:N0}s' -f $_.Name,
+    ($_.Group.queue_s | Sort-Object)[2], ($_.Group.duration_s | Sort-Object)[2]
+}
+```
+
+The `Image:` and `Version:` pair in each job's Runner Image header gives the
+runner image version, for example
+`gh run view 47975897212 --log | Select-String 'Image:|Version: 2026'`.
 
 ## Flake policy
 
