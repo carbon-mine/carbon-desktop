@@ -571,34 +571,30 @@ fn duplicate_corpus_revision_digests_are_rejected() {
             "legacyRevisions": legacy_revisions,
         })
     };
-    let error = corpus::validate_revisions(
-        &serde_json::from_value(vec![entry(json!([
-            {
-                "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
-                "sha256": "c6507ef0176af6ab8a572d20b44f6f9818f0094c2c26ec99cbd20893941d1172",
-                "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
-            }
-        ]))])
-        .unwrap(),
-    )
-    .unwrap_err();
+    let repeated_sha256: Vec<corpus::CorpusEntry> = serde_json::from_value(vec![entry(json!([
+        {
+            "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
+            "sha256": "c6507ef0176af6ab8a572d20b44f6f9818f0094c2c26ec99cbd20893941d1172",
+            "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
+        }
+    ]))])
+    .unwrap();
+    let error = corpus::validate_revisions(&repeated_sha256).unwrap_err();
     assert!(error.contains("SHA-256"), "{error}");
-    let error = corpus::validate_revisions(
-        &serde_json::from_value(vec![entry(json!([
-            {
-                "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
-                "sha256": "e2bdba52ed09b3681040b804b8fcccd1ba2c60273428831d99c7f5e6800c1f29",
-                "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
-            },
-            {
-                "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
-                "sha256": "e2bdba52ed09b3681040b804b8fcccd1ba2c60273428831d99c7f5e6800c1f29",
-                "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
-            }
-        ]))])
-        .unwrap(),
-    )
-    .unwrap_err();
+    let duplicate_legacy: Vec<corpus::CorpusEntry> = serde_json::from_value(vec![entry(json!([
+        {
+            "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
+            "sha256": "e2bdba52ed09b3681040b804b8fcccd1ba2c60273428831d99c7f5e6800c1f29",
+            "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
+        },
+        {
+            "sha1": "8696584e8d2da5726487597e6c5777480387ec22",
+            "sha256": "e2bdba52ed09b3681040b804b8fcccd1ba2c60273428831d99c7f5e6800c1f29",
+            "assetIndexSha1": "7b1c46ecb5292e80d36be4ccd18118f3d7b555aa"
+        }
+    ]))])
+    .unwrap();
+    let error = corpus::validate_revisions(&duplicate_legacy).unwrap_err();
     assert!(error.contains("SHA-256"), "{error}");
 }
 

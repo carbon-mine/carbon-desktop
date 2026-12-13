@@ -154,7 +154,7 @@ pub(super) fn validate_revisions(entries: &[CorpusEntry]) -> Result<(), String> 
             );
             let pin = Pin {
                 id: entry.version.id().into(),
-                kind: revision_kind(entry.version),
+                kind: revision_kind(entry.version).into(),
                 sha1: revision.sha1.clone(),
                 url,
             };
