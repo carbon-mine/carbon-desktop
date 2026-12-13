@@ -588,27 +588,94 @@ try {
     if (!$instances.Current.IsSelected -or $worlds.Current.IsSelected) { throw 'App settings did not expose the seeded Instances selection.' }
     # CDESK-132: AccessKit maps a control description to UIA FullDescription
     # (30159); HelpText (30013) comes from placeholder and must not carry it.
-    # The managed UIA client registers no static field for 30159, so build the
-    # property through its non-public (id, name) constructor.
-    $fullDescription = [System.Windows.Automation.AutomationProperty]::LookupById(30159)
-    if (!$fullDescription) {
-        $constructor = [System.Windows.Automation.AutomationProperty].GetConstructor(
-            [System.Reflection.BindingFlags]'NonPublic,Instance',
-            $null,
-            [Type[]]@([int], [string]),
-            $null)
-        if (!$constructor) { throw 'The UIA client cannot construct FullDescription (30159).' }
-        $fullDescription = $constructor.Invoke(@(30159, 'UIA_FullDescriptionPropertyId'))
+    # The managed UIA client rejects properties it has no schema entry for
+    # before asking the provider, so read 30159 through the UIA COM client.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class GpuiTestUia
+{
+    private const int NamePropertyId = 30005;
+    private const int ControlTypePropertyId = 30003;
+    private const int FullDescriptionPropertyId = 30159;
+    private const int DescendantsScope = 4;
+
+    [ComImport, Guid("FF48DBA4-60EF-4201-AA87-54103EEF594E")]
+    private class CUIAutomation { }
+
+    [ComImport, Guid("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomation
+    {
+        // CompareElements, CompareRuntimeIds, GetRootElement.
+        void _VtblGap1_3();
+        IUIAutomationElement ElementFromHandle(IntPtr window);
+        // ElementFromPoint through CreateFalseCondition.
+        void _VtblGap2_16();
+        IUIAutomationCondition CreatePropertyCondition(int propertyId, [MarshalAs(UnmanagedType.Struct)] object value);
+        // CreatePropertyConditionEx.
+        void _VtblGap3_1();
+        IUIAutomationCondition CreateAndCondition(IUIAutomationCondition first, IUIAutomationCondition second);
     }
+
+    [ComImport, Guid("D22108AA-8AC5-49A5-837B-37BBB3D7591E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationElement
+    {
+        // SetFocus, GetRuntimeId.
+        void _VtblGap1_2();
+        IUIAutomationElement FindFirst(int scope, IUIAutomationCondition condition);
+        // FindAll, FindFirstBuildCache, FindAllBuildCache, BuildUpdatedCache.
+        void _VtblGap2_4();
+        void GetCurrentPropertyValue(int propertyId, [MarshalAs(UnmanagedType.Struct)] out object value);
+    }
+
+    [ComImport, Guid("352FFBA8-0973-437C-A61F-F64CAFD81DF9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IUIAutomationCondition { }
+
+    public static object FullDescription(IntPtr window, string name, int controlType)
+    {
+        var automation = (IUIAutomation)new CUIAutomation();
+        IUIAutomationElement root = null;
+        IUIAutomationElement element = null;
+        IUIAutomationCondition nameCondition = null;
+        IUIAutomationCondition controlTypeCondition = null;
+        IUIAutomationCondition condition = null;
+        try
+        {
+            root = automation.ElementFromHandle(window);
+            if (root == null) return null;
+            nameCondition = automation.CreatePropertyCondition(NamePropertyId, name);
+            controlTypeCondition = automation.CreatePropertyCondition(ControlTypePropertyId, controlType);
+            condition = automation.CreateAndCondition(nameCondition, controlTypeCondition);
+            element = root.FindFirst(DescendantsScope, condition);
+            if (element == null) return null;
+            object value;
+            element.GetCurrentPropertyValue(FullDescriptionPropertyId, out value);
+            return value;
+        }
+        finally
+        {
+            if (element != null) Marshal.ReleaseComObject(element);
+            if (condition != null) Marshal.ReleaseComObject(condition);
+            if (controlTypeCondition != null) Marshal.ReleaseComObject(controlTypeCondition);
+            if (nameCondition != null) Marshal.ReleaseComObject(nameCondition);
+            if (root != null) Marshal.ReleaseComObject(root);
+            Marshal.ReleaseComObject(automation);
+        }
+    }
+}
+'@
+    $settingsWindow = [IntPtr]::new($settings.Current.NativeWindowHandle)
+    if ($settingsWindow -eq [IntPtr]::Zero) { throw 'App settings did not expose a native window handle.' }
     foreach ($radio in @(
         @{ Name = 'Instances'; Guidance = 'List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance.' },
         @{ Name = 'Worlds'; Guidance = 'Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified.' }
     )) {
         $element = Find-Control $settings $radio.Name 'RadioButton'
         if (!$element) { throw "App settings is missing the $($radio.Name) mode radio." }
-        $description = $element.GetCurrentPropertyValue($fullDescription)
+        $description = [GpuiTestUia]::FullDescription($settingsWindow, $radio.Name, [System.Windows.Automation.ControlType]::RadioButton.Id)
         if ($description -isnot [string] -or $description -cne $radio.Guidance) {
-            throw "The $($radio.Name) mode radio FullDescription was [$description]."
+            throw "The $($radio.Name) mode radio FullDescription was [$description], expected [$($radio.Guidance)]."
         }
         if ($element.Current.HelpText) { throw "The $($radio.Name) mode radio exposed HelpText [$($element.Current.HelpText)] instead of FullDescription." }
     }
