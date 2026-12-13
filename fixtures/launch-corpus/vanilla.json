@@ -56,5 +56,16 @@
     "assetIndexSha1": "52cf7c68811a1743536f7b01630ae8d069800e4d",
     "windowsClasspath": 65,
     "linuxClasspath": 53
+  },
+  {
+    "version": "1.20.1",
+    "sha1": "da2429a8f122eb71e48cf7f70a996536fba55088",
+    "sha256": "38b9d056dcfde60030f4cfebf168b76e1ad873366fdb03b715bb94ae0bb2fb1d",
+    "url": "https://piston-meta.mojang.com/v1/packages/da2429a8f122eb71e48cf7f70a996536fba55088/1.20.1.json",
+    "javaMajor": 17,
+    "assetIndex": "5",
+    "assetIndexSha1": "2becc3593e315ccce95cded204d1527bdd2d1a8e",
+    "windowsClasspath": 65,
+    "linuxClasspath": 53
   }
 ]
