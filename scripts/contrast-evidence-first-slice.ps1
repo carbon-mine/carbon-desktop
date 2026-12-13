@@ -169,8 +169,8 @@ public static class CarbonContrastNative {
     public const int SW_RESTORE = 9;
     public const int SM_CXSCREEN = 0;
     public const int SM_CYSCREEN = 1;
-    public const int SM_CXMAXTRACK = 43;
-    public const int SM_CYMAXTRACK = 44;
+    public const int SM_CXMAXTRACK = 59;
+    public const int SM_CYMAXTRACK = 60;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
     public const int GWL_STYLE = -16;
     public const int WS_THICKFRAME = 0x00040000;
