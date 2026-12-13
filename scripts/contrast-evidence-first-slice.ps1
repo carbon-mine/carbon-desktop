@@ -87,6 +87,9 @@ public static class CarbonContrastNative {
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct BITMAPINFOHEADER {
         public uint biSize;
         public int biWidth;
@@ -134,6 +137,7 @@ public static class CarbonContrastNative {
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT rect, int size);
     [DllImport("user32.dll")] public static extern IntPtr GetWindowDC(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
@@ -852,6 +856,19 @@ function Get-ClientRectObject {
     return [pscustomobject]@{ width = $rect.Right - $rect.Left; height = $rect.Bottom - $rect.Top }
 }
 
+function Get-ClientScreenRect {
+    param([IntPtr]$Hwnd)
+    $rect = [CarbonContrastNative+RECT]::new()
+    [void][CarbonContrastNative]::GetClientRect($Hwnd, [ref]$rect)
+    $origin = [CarbonContrastNative+POINT]::new()
+    [void][CarbonContrastNative]::ClientToScreen($Hwnd, [ref]$origin)
+    return [pscustomobject]@{
+        left = $origin.X + $rect.Left; top = $origin.Y + $rect.Top
+        right = $origin.X + $rect.Right; bottom = $origin.Y + $rect.Bottom
+        width = $rect.Right - $rect.Left; height = $rect.Bottom - $rect.Top
+    }
+}
+
 function Get-RootDelta {
     param($UiaRect, $FrameRect)
     return [ordered]@{
@@ -863,10 +880,20 @@ function Get-RootDelta {
 }
 
 function Resolve-CaptureOffset {
-    param($Delta)
+    param($Delta, $ClientDelta)
     $maxEdge = [Math]::Max([Math]::Max([Math]::Abs($Delta.left), [Math]::Abs($Delta.top)), [Math]::Max([Math]::Abs($Delta.right), [Math]::Abs($Delta.bottom)))
     if ($maxEdge -le 2) {
         return [pscustomobject]@{ mode = 'direct'; offset = [ordered]@{ left = 0; top = 0 } }
+    }
+    # The UIA root can describe the client area instead of the DWM frame. The capture
+    # origin is the frame, which already includes the caption/border, so a root that
+    # matches the client screen rect needs no offset: the caption/border delta is a
+    # diagnostic only and is never applied as an offset.
+    if ($null -ne $ClientDelta) {
+        $clientMaxEdge = [Math]::Max([Math]::Max([Math]::Abs($ClientDelta.left), [Math]::Abs($ClientDelta.top)), [Math]::Max([Math]::Abs($ClientDelta.right), [Math]::Abs($ClientDelta.bottom)))
+        if ($clientMaxEdge -le 2) {
+            return [pscustomobject]@{ mode = 'client-area'; offset = [ordered]@{ left = 0; top = 0 } }
+        }
     }
     # A constant offset means the two rects describe the same window with a fixed
     # frame translation: all edges equal (pure translation) or left/right and
@@ -1887,16 +1914,22 @@ try {
 
     $initialUiaRootRect = (Get-UiaElementInfo $root).rect
     $initialFrameRect = Get-DwmFrameRect -Hwnd $hwnd
+    $initialClientScreenRect = Get-ClientScreenRect -Hwnd $hwnd
     $initialDelta = Get-RootDelta -UiaRect $initialUiaRootRect -FrameRect $initialFrameRect
-    $initialOffset = Resolve-CaptureOffset -Delta $initialDelta
+    $initialClientDelta = Get-RootDelta -UiaRect $initialUiaRootRect -FrameRect $initialClientScreenRect
+    $initialOffset = Resolve-CaptureOffset -Delta $initialDelta -ClientDelta $initialClientDelta
+    # Diagnostic only: the definitive geometry check runs after Set-WindowSize below,
+    # so this pre-resize record never stops the run. The caption/border delta is
+    # recorded for diagnosis and is not applied as an offset.
     $manifest['capture']['initialRootCheck'] = [ordered]@{
-        uiaRootRect    = $initialUiaRootRect
-        frameRect      = $initialFrameRect
-        rootDelta      = $initialDelta
-        resolution     = $initialOffset.mode
-    }
-    if ($initialOffset.mode -eq 'barrier') {
-        Stop-WithBarrier 'UIA root rect and DWM frame rect differ by a non-constant delta' @{ uiaRootRect = $initialUiaRootRect; frameRect = $initialFrameRect; delta = $initialDelta }
+        uiaRootRect      = $initialUiaRootRect
+        frameRect        = $initialFrameRect
+        clientScreenRect = $initialClientScreenRect
+        rootDelta        = $initialDelta
+        clientDelta      = $initialClientDelta
+        resolution       = $initialOffset.mode
+        appliedOffset    = $initialOffset.offset
+        diagnosticOnly   = $true
     }
 
     # Step 3: ensure a profile is selected (Library -> Vanilla survival -> Home).
@@ -2036,11 +2069,22 @@ try {
     # Step 8: conversion, known control, measurements.
     $uiaRootRect = (Get-UiaElementInfo $root).rect
     $frameRect = Get-DwmFrameRect -Hwnd $hwnd
+    $clientScreenRect = Get-ClientScreenRect -Hwnd $hwnd
     $rootDelta = Get-RootDelta -UiaRect $uiaRootRect -FrameRect $frameRect
-    $offsetResolution = Resolve-CaptureOffset -Delta $rootDelta
+    $clientDelta = Get-RootDelta -UiaRect $uiaRootRect -FrameRect $clientScreenRect
+    $offsetResolution = Resolve-CaptureOffset -Delta $rootDelta -ClientDelta $clientDelta
     $appliedOffset = $offsetResolution.offset
+    $manifest['capture']['rootCheck'] = [ordered]@{
+        uiaRootRect      = $uiaRootRect
+        frameRect        = $frameRect
+        clientScreenRect = $clientScreenRect
+        rootDelta        = $rootDelta
+        clientDelta      = $clientDelta
+        resolution       = $offsetResolution.mode
+        appliedOffset    = $appliedOffset
+    }
     if ($offsetResolution.mode -eq 'barrier') {
-        Stop-WithBarrier 'UIA root rect and DWM frame rect differ by a non-constant delta at capture time' @{ uiaRootRect = $uiaRootRect; frameRect = $frameRect; delta = $rootDelta }
+        Stop-WithBarrier 'UIA root rect matches neither the DWM frame (constant relation) nor the client screen rect' @{ uiaRootRect = $uiaRootRect; frameRect = $frameRect; clientScreenRect = $clientScreenRect; delta = $rootDelta; clientDelta = $clientDelta }
     }
 
     $bitmapF = [System.Drawing.Bitmap]::FromFile($frameF.path)
@@ -2083,7 +2127,9 @@ try {
     $manifest['capture']['originRectSource'] = $frameF.originRectSource
     $manifest['capture']['uiaRootRect'] = $uiaRootRect
     $manifest['capture']['dwmFrameRect'] = $frameRect
+    $manifest['capture']['clientScreenRect'] = $clientScreenRect
     $manifest['capture']['rootDelta'] = $rootDelta
+    $manifest['capture']['clientDelta'] = $clientDelta
     $manifest['capture']['offsetResolution'] = $offsetResolution.mode
     $manifest['capture']['appliedOffset'] = $appliedOffset
     $manifest['capture']['fallbackOrigin'] = $frameF.fallbackOrigin
