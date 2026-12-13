@@ -65,7 +65,7 @@ Carbon reads the requirement from the **verified Mojang version document** (`jav
 | `26.3` | release | 25 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 25`). |
 | `24w14a` | snapshot | 21 | Pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 21`). |
 | `1.21.1` | release | 21 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 21`, SHA-256 `c777c905…`, asset index `17`). |
-| `1.20.4` | release | 17 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 17`, SHA-256 `f341db0c…`, asset index `12`). |
+| `1.20.4` | release | 17 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 17`, canonical SHA-256 `dcc77d74…` with the still-accepted legacy revision `f341db0c…`, asset index `12`). |
 | `26.4-pre-1` | prerelease | 25 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); not a selectable profile in this checkout. |
 | `1.20.1` | release | 17 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 17`, SHA-256 `38b9d056…`, asset index `5`). |
 

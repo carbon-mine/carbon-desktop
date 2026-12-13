@@ -170,7 +170,7 @@ pub(super) fn validate_revisions(entries: &[CorpusEntry]) -> Result<(), String> 
         (VanillaVersion::Release26_3, 1),
         (VanillaVersion::Snapshot24w14a, 1),
         (VanillaVersion::Release1_21_1, 0),
-        (VanillaVersion::Release1_20_4, 0),
+        (VanillaVersion::Release1_20_4, 1),
         (VanillaVersion::Release1_20_1, 0),
     ] {
         let actual = entries
