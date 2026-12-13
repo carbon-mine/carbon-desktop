@@ -586,6 +586,32 @@ try {
     $instances = (Find-Control $settings 'Instances' 'RadioButton').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
     $worlds = (Find-Control $settings 'Worlds' 'RadioButton').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
     if (!$instances.Current.IsSelected -or $worlds.Current.IsSelected) { throw 'App settings did not expose the seeded Instances selection.' }
+    # CDESK-132: AccessKit maps a control description to UIA FullDescription
+    # (30159); HelpText (30013) comes from placeholder and must not carry it.
+    # The managed UIA client registers no static field for 30159, so build the
+    # property through its non-public (id, name) constructor.
+    $fullDescription = [System.Windows.Automation.AutomationProperty]::LookupById(30159)
+    if (!$fullDescription) {
+        $constructor = [System.Windows.Automation.AutomationProperty].GetConstructor(
+            [System.Reflection.BindingFlags]'NonPublic,Instance',
+            $null,
+            [Type[]]@([int], [string]),
+            $null)
+        if (!$constructor) { throw 'The UIA client cannot construct FullDescription (30159).' }
+        $fullDescription = $constructor.Invoke(@(30159, 'UIA_FullDescriptionPropertyId'))
+    }
+    foreach ($radio in @(
+        @{ Name = 'Instances'; Guidance = 'List and create instances, keep imported and server-bound instances, and manage worlds inside the selected instance.' },
+        @{ Name = 'Worlds'; Guidance = 'Foreground named local worlds and recommend one on Home. Create, copy, delete and direct launch remain unavailable until those operations are qualified.' }
+    )) {
+        $element = Find-Control $settings $radio.Name 'RadioButton'
+        if (!$element) { throw "App settings is missing the $($radio.Name) mode radio." }
+        $description = $element.GetCurrentPropertyValue($fullDescription)
+        if ($description -isnot [string] -or $description -cne $radio.Guidance) {
+            throw "The $($radio.Name) mode radio FullDescription was [$description]."
+        }
+        if ($element.Current.HelpText) { throw "The $($radio.Name) mode radio exposed HelpText [$($element.Current.HelpText)] instead of FullDescription." }
+    }
     $worlds.Select()
     Wait-Value { $worlds.Current.IsSelected -and !$instances.Current.IsSelected } 'App settings did not expose the new Worlds selection.' > $null
     $instances.Select()
