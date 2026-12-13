@@ -1300,4 +1300,81 @@ mod tests {
         assert_eq!(list.servers.len(), 3);
         assert_eq!(list.selected, Some(TargetKey::Server(mango)));
     }
+
+    #[test]
+    fn large_saved_server_search_keeps_persisted_order_and_selection() {
+        // 100 saved servers in a deliberately non-sorted persisted order
+        // (099 first, 000 last), so any incidental sort in the filter is
+        // visible in the results. Row 007 matches "mango" by name and the
+        // earlier-persisted row 042 matches it by address, witnessing the
+        // combined name-or-address contract with one query.
+        let mut targets = snapshot(Uuid::new_v4());
+        targets.destinations = (0..100)
+            .rev()
+            .map(|index| {
+                let name = if index == 7 {
+                    "Mango patch".to_owned()
+                } else {
+                    format!("Saved server {index:03}")
+                };
+                let address = if index == 42 {
+                    "mango.example.net:25565".to_owned()
+                } else {
+                    format!("server-{index:03}.example.net:25565")
+                };
+                SavedDestination {
+                    id: Uuid::new_v4(),
+                    name,
+                    address: ServerAddress::parse(&address).unwrap(),
+                }
+            })
+            .collect();
+        let selected = targets
+            .destinations
+            .iter()
+            .find(|destination| destination.name == "Saved server 050")
+            .map(|destination| TargetKey::Server(destination.id))
+            .unwrap();
+        targets.selected = Some(selected.clone());
+
+        let list = TargetList::from(&targets);
+        assert_eq!(list.servers.len(), 100);
+        assert_eq!(list.servers.first().unwrap().1, "Saved server 099");
+        assert_eq!(list.servers.last().unwrap().1, "Saved server 000");
+
+        // Empty query: every row, same IDs, same persisted order.
+        let all = filtered_saved_servers(&list, "");
+        assert_eq!(
+            all.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            list.servers
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>()
+        );
+
+        // Address match at scale: every row, still in persisted order.
+        let by_address = filtered_saved_servers(&list, "example.net");
+        assert_eq!(
+            by_address.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            list.servers
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>()
+        );
+
+        // Combined match: 042 by address precedes 007 by name in persisted
+        // order; a name sort would put "Mango patch" first.
+        let combined = filtered_saved_servers(&list, "mango");
+        assert_eq!(
+            combined
+                .iter()
+                .map(|(_, name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Saved server 042", "Mango patch"]
+        );
+
+        assert!(filtered_saved_servers(&list, "no-such-server").is_empty());
+        assert_eq!(list.selected, Some(selected));
+        assert_eq!(list.servers.len(), 100);
+    }
 }
