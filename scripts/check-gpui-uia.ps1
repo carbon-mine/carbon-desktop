@@ -924,7 +924,7 @@ try {
                     $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' -and $_.Current.Name -like 'Targets · mixed*'
                 }) | Select-Object -First 1
             } 'The Targets · mixed instance row is missing from the Home switcher.'
-            Invoke-Control $mixed
+            Select-Control $mixed
             # Choosing an instance dismisses the switcher. Wait for that exact
             # transition instead of racing a fixed sleep, then reopen.
             [void](Wait-Value { -not [GpuiTestWindows]::IsWindow($opened.Hwnd) } 'The Home switcher stayed open after choosing the Targets · mixed instance.')
@@ -979,7 +979,7 @@ try {
                 $_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' -and $_.Current.Name -like 'Bound server*'
             }) | Select-Object -First 1
         } 'The Bound server instance row is missing from the Home switcher.'
-        Invoke-Control $bound
+        Select-Control $bound
         [void](Wait-Value { -not [GpuiTestWindows]::IsWindow($opened.Hwnd) } 'The Home switcher stayed open after choosing the Bound server instance.')
         $opened = Open-HomeSwitcher
         if ($null -ne (Named-Control $opened.Element 'Search saved servers')) { throw 'A bound instance rendered the saved-server search.' }
