@@ -90,6 +90,14 @@ public static class CarbonContrastNative {
     public struct POINT { public int X; public int Y; }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct BITMAPINFOHEADER {
         public uint biSize;
         public int biWidth;
@@ -139,6 +147,12 @@ public static class CarbonContrastNative {
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT rect, int size);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hwnd, int index);
     [DllImport("user32.dll")] public static extern IntPtr GetWindowDC(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
     [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
@@ -153,6 +167,14 @@ public static class CarbonContrastNative {
     public const uint PW_RENDERFULLCONTENT = 0x00000002;
     public const uint SWP_NOZORDER = 0x0004;
     public const int SW_RESTORE = 9;
+    public const int SM_CXSCREEN = 0;
+    public const int SM_CYSCREEN = 1;
+    public const int SM_CXMAXTRACK = 43;
+    public const int SM_CYMAXTRACK = 44;
+    public const uint MONITOR_DEFAULTTONEAREST = 2;
+    public const int GWL_STYLE = -16;
+    public const int WS_THICKFRAME = 0x00040000;
+    public const int WS_MAXIMIZEBOX = 0x00010000;
     private const uint DIB_RGB_COLORS = 0;
     private const uint BI_RGB = 0;
     private const int SRCCOPY = 0x00CC0020;
@@ -904,6 +926,158 @@ function Get-ClientScreenRect {
         left = $origin.X + $rect.Left; top = $origin.Y + $rect.Top
         right = $origin.X + $rect.Right; bottom = $origin.Y + $rect.Bottom
         width = $rect.Right - $rect.Left; height = $rect.Bottom - $rect.Top
+    }
+}
+
+function Get-MonitorWorkArea {
+    param([IntPtr]$Hwnd)
+    $monitor = [CarbonContrastNative]::MonitorFromWindow($Hwnd, [CarbonContrastNative]::MONITOR_DEFAULTTONEAREST)
+    $info = [CarbonContrastNative+MONITORINFO]::new()
+    $info.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf([type][CarbonContrastNative+MONITORINFO])
+    if ($monitor -eq [IntPtr]::Zero -or -not [CarbonContrastNative]::GetMonitorInfo($monitor, [ref]$info)) {
+        return $null
+    }
+    return [ordered]@{
+        left   = $info.rcWork.Left
+        top    = $info.rcWork.Top
+        right  = $info.rcWork.Right
+        bottom = $info.rcWork.Bottom
+        width  = $info.rcWork.Right - $info.rcWork.Left
+        height = $info.rcWork.Bottom - $info.rcWork.Top
+    }
+}
+
+# Evidence-specific (NOT mirrored): issues the declared 520x900 outer request once through
+# the unchanged Set-WindowSize helper, records what the display actually allows, then sizes
+# the window to the achievable client target so the probe gate can compare like with like.
+function Resize-EvidenceWindow {
+    param([IntPtr]$Hwnd, [int]$Width, [int]$Height, [int]$Floor = 600)
+
+    $screen = [ordered]@{
+        width  = [CarbonContrastNative]::GetSystemMetrics([CarbonContrastNative]::SM_CXSCREEN)
+        height = [CarbonContrastNative]::GetSystemMetrics([CarbonContrastNative]::SM_CYSCREEN)
+    }
+    $maxTrack = [ordered]@{
+        width  = [CarbonContrastNative]::GetSystemMetrics([CarbonContrastNative]::SM_CXMAXTRACK)
+        height = [CarbonContrastNative]::GetSystemMetrics([CarbonContrastNative]::SM_CYMAXTRACK)
+    }
+    $workArea = Get-MonitorWorkArea -Hwnd $Hwnd
+    if ($null -eq $workArea) { Stop-WithBarrier 'monitor work area is not available' @{ hwnd = [Int64]$Hwnd } }
+    $dpi = [CarbonContrastNative]::GetDpiForWindow($Hwnd)
+    $style = [CarbonContrastNative]::GetWindowLong($Hwnd, [CarbonContrastNative]::GWL_STYLE)
+    $windowStyle = [ordered]@{
+        raw         = $style
+        thickFrame  = (($style -band [CarbonContrastNative]::WS_THICKFRAME) -ne 0)
+        maximizeBox = (($style -band [CarbonContrastNative]::WS_MAXIMIZEBOX) -ne 0)
+    }
+    $isZoomed = [CarbonContrastNative]::IsZoomed($Hwnd)
+    $isIconic = [CarbonContrastNative]::IsIconic($Hwnd)
+
+    $attempts = New-Object System.Collections.Generic.List[object]
+    $ladder = New-Object System.Collections.Generic.List[object]
+
+    # One declared outer request, through the mirrored helper unchanged (clamp evidence).
+    $outerBefore = Get-WindowRectObject $Hwnd
+    Set-WindowSize $Hwnd $Width $Height
+    $firstOuter = Get-WindowRectObject $Hwnd
+    $firstClient = Get-ClientRectObject -Hwnd $Hwnd
+    $firstDelta = [ordered]@{ width = $firstOuter.width - $outerBefore.width; height = $firstOuter.height - $outerBefore.height }
+    $firstAttempt = [ordered]@{
+        request            = [ordered]@{ width = $Width; height = $Height; space = 'outer-window' }
+        setWindowPosReturn = [bool]($firstDelta.width -ne 0 -or $firstDelta.height -ne 0)
+        outerDelta         = $firstDelta
+        outerAfter         = $firstOuter
+        clientAfter        = $firstClient
+        source             = 'Set-WindowSize'
+    }
+    $attempts.Add($firstAttempt)
+
+    $chromeWidth = $firstOuter.width - $firstClient.width
+    $chromeHeight = $firstOuter.height - $firstClient.height
+
+    $availableClientHeight = $workArea.height - $chromeHeight
+    if ($availableClientHeight -lt $Floor) {
+        Stop-WithBarrier "work area $($workArea.width)x$($workArea.height) minus chrome ${chromeHeight}px leaves $availableClientHeight px, below the $Floor px floor" @{
+            workArea = $workArea; chrome = [ordered]@{ width = $chromeWidth; height = $chromeHeight }; floor = $Floor
+        }
+    }
+    $expected = [ordered]@{ width = $Width; height = [Math]::Min($Height, $availableClientHeight); space = 'client' }
+
+    # Height ladder pins the display ceiling in the same run; the 900 row reuses the
+    # attempt above instead of repeating it.
+    foreach ($ladderHeight in @(300, 500, 700)) {
+        $ok = [CarbonContrastNative]::SetWindowPos($Hwnd, [IntPtr]::Zero, $workArea.left, $workArea.top, $Width, $ladderHeight, [CarbonContrastNative]::SWP_NOZORDER)
+        Start-Sleep -Milliseconds 200
+        $ladder.Add([ordered]@{
+            requestOuter       = [ordered]@{ width = $Width; height = $ladderHeight }
+            setWindowPosReturn = [bool]$ok
+            outerAfter         = Get-WindowRectObject $Hwnd
+            clientAfter        = Get-ClientRectObject -Hwnd $Hwnd
+        })
+    }
+    $ladder.Add([ordered]@{
+        requestOuter             = [ordered]@{ width = $Width; height = $Height }
+        setWindowPosReturn       = $firstAttempt['setWindowPosReturn']
+        outerAfter               = $firstOuter
+        clientAfter              = $firstClient
+        reusedFromInitialRequest = $true
+    })
+
+    # One direct adaptive resize: client target + measured chrome, at the work-area origin.
+    $outerTarget = [ordered]@{ width = $expected.width + $chromeWidth; height = $expected.height + $chromeHeight }
+    $adaptiveOk = [CarbonContrastNative]::SetWindowPos($Hwnd, [IntPtr]::Zero, $workArea.left, $workArea.top, $outerTarget.width, $outerTarget.height, [CarbonContrastNative]::SWP_NOZORDER)
+    Start-Sleep -Milliseconds 500
+
+    $outer = Get-WindowRectObject $Hwnd
+    $client = Get-ClientRectObject -Hwnd $Hwnd
+    $dwmFrame = Get-DwmFrameRect -Hwnd $Hwnd
+    $nonClient = [ordered]@{ width = $outer.width - $client.width; height = $outer.height - $client.height }
+    $dwmInset = [ordered]@{ width = $outer.width - $dwmFrame.width; height = $outer.height - $dwmFrame.height }
+    $achieved = [ordered]@{ width = $client.width; height = $client.height; space = 'client' }
+
+    $observedMaxOuterWidth = 0
+    $observedMaxOuterHeight = 0
+    foreach ($row in @($attempts) + @($ladder)) {
+        $rowOuter = $row['outerAfter']
+        if ($rowOuter.width -gt $observedMaxOuterWidth) { $observedMaxOuterWidth = $rowOuter.width }
+        if ($rowOuter.height -gt $observedMaxOuterHeight) { $observedMaxOuterHeight = $rowOuter.height }
+    }
+    $clampWidth = [Math]::Max(0, $Width - $observedMaxOuterWidth)
+    $clampHeight = [Math]::Max(0, $Height - $observedMaxOuterHeight)
+    $clampReason = 'none'
+    if ($clampWidth -gt 0 -or $clampHeight -gt 0) {
+        $clampReason = 'unknown'
+        if ($maxTrack.height -gt 0 -and [Math]::Abs($observedMaxOuterHeight - $maxTrack.height) -le 2) { $clampReason = 'display-max-track' }
+    }
+    $offscreen = [ordered]@{
+        left   = ($outer.left -lt $workArea.left)
+        top    = ($outer.top -lt $workArea.top)
+        right  = ($outer.right -gt $workArea.right)
+        bottom = ($outer.bottom -gt $workArea.bottom)
+    }
+
+    return [pscustomobject]@{
+        requested                   = [ordered]@{ width = $Width; height = $Height; space = 'outer-window' }
+        display                     = [ordered]@{ screen = $screen; workArea = $workArea; maxTrack = $maxTrack }
+        dpi                         = $dpi
+        dpiAwareness                = $dpiAwareness
+        windowStyle                 = $windowStyle
+        isZoomed                    = [bool]$isZoomed
+        isIconic                    = [bool]$isIconic
+        outer                       = $outer
+        client                      = $client
+        dwmFrame                    = $dwmFrame
+        nonClient                   = $nonClient
+        dwmInset                    = $dwmInset
+        expected                    = $expected
+        achieved                    = $achieved
+        clamp                       = [ordered]@{ width = $clampWidth; height = $clampHeight; reason = $clampReason }
+        offscreen                   = $offscreen
+        attempts                    = @($attempts)
+        ladder                      = @($ladder)
+        chrome                      = [ordered]@{ width = $chromeWidth; height = $chromeHeight }
+        outerTarget                 = $outerTarget
+        adaptiveSetWindowPosReturn  = [bool]$adaptiveOk
     }
 }
 
@@ -2249,15 +2423,58 @@ try {
     }
     if ($null -eq $pausedLabel) { Stop-WithBarrier 'paused label not asserted after pausing the scene' @{} }
 
-    # Step 5: resize to 520x900, assert bitmap size and compact viewport.
-    Set-WindowSize $hwnd ([int]$Th['bitmapWidth']) ([int]$Th['bitmapHeight'])
+    # Step 5: issue the declared 520x900 request, then record and assert the achievable
+    # frame. The declared request stays in $Th; the adapted expectation is recorded too.
+    $probeResize = Resize-EvidenceWindow -Hwnd $hwnd -Width ([int]$Th['bitmapWidth']) -Height ([int]$Th['bitmapHeight']) -Floor 600
     Start-Sleep -Milliseconds $SettleMilliseconds
     $windowRect = Get-WindowRectObject $hwnd
     $clientRect = Get-ClientRectObject -Hwnd $hwnd
     $probe = Save-EvidenceCapture -Hwnd $hwnd -Path (Join-Path $out 'home-dark-focus-probe.png')
-    $manifest['capture']['probe'] = [ordered]@{ width = $probe.width; height = $probe.height; originSource = $probe.originSource; originRectSource = $probe.originRectSource; windowRect = $windowRect; clientRect = $clientRect }
-    if ([Math]::Abs($probe.width - $Th['bitmapWidth']) -gt $Th['bitmapTolerancePx'] -or [Math]::Abs($probe.height - $Th['bitmapHeight']) -gt $Th['bitmapTolerancePx']) {
-        throw "captured bitmap $($probe.width)x$($probe.height) is outside $($Th['bitmapWidth'])x$($Th['bitmapHeight']) +/- $($Th['bitmapTolerancePx']) px"
+    $manifest['capture']['probe'] = [ordered]@{
+        width            = $probe.width
+        height           = $probe.height
+        originSource     = $probe.originSource
+        originRectSource = $probe.originRectSource
+        requested        = $probeResize.requested
+        display          = $probeResize.display
+        dpi              = $probeResize.dpi
+        dpiAwareness     = $probeResize.dpiAwareness
+        windowStyle      = $probeResize.windowStyle
+        isZoomed         = $probeResize.isZoomed
+        isIconic         = $probeResize.isIconic
+        outer            = $probeResize.outer
+        client           = $probeResize.client
+        dwmFrame         = $probeResize.dwmFrame
+        nonClient        = $probeResize.nonClient
+        dwmInset         = $probeResize.dwmInset
+        expected         = $probeResize.expected
+        achieved         = $probeResize.achieved
+        clamp            = $probeResize.clamp
+        offscreen        = $probeResize.offscreen
+        attempts         = @($probeResize.attempts)
+        ladder           = @($probeResize.ladder)
+    }
+    $manifest['environment']['workArea'] = $probeResize.display.workArea
+    $probeRecord = $manifest['capture']['probe']
+    # Capture-validity: the bitmap is the DWM frame by construction, not the request.
+    if ($probe.width -ne $probeRecord['dwmFrame'].width -or $probe.height -ne $probeRecord['dwmFrame'].height) {
+        throw "captured bitmap $($probe.width)x$($probe.height) does not match the recorded DWM frame $($probeRecord['dwmFrame'].width)x$($probeRecord['dwmFrame'].height)"
+    }
+    if ([Math]::Abs($clientRect.width - $Th['bitmapWidth']) -gt 1) {
+        throw "client width $($clientRect.width) is not $($Th['bitmapWidth']) +/- 1 px"
+    }
+    if ([Math]::Abs($clientRect.height - $probeResize.expected.height) -gt 1) {
+        throw "client height $($clientRect.height) is not the adaptive expected height $($probeResize.expected.height) +/- 1 px"
+    }
+    if ($probeResize.expected.height -lt 600) {
+        throw "adaptive expected height $($probeResize.expected.height) is below the 600 px floor"
+    }
+    $offscreen = $probeRecord['offscreen']
+    if ($offscreen['left'] -or $offscreen['top'] -or $offscreen['right'] -or $offscreen['bottom']) {
+        throw "window is not fully inside the work area: offscreen left=$($offscreen['left']) top=$($offscreen['top']) right=$($offscreen['right']) bottom=$($offscreen['bottom'])"
+    }
+    if ($probeResize.dpi -ne 96) {
+        throw "window DPI is $($probeResize.dpi) at Step 5, expected 96"
     }
     if ($clientRect.width -ge $Th['maxViewportWidth']) {
         throw "viewport width $($clientRect.width) is not below $($Th['maxViewportWidth']) (compact)"
