@@ -35,7 +35,7 @@
   {
     "version": "1.20.4",
     "sha1": "829b544d7c453c4d86ee106f0ee2eef16ba90b74",
-    "sha256": "f341db0c65c322a3f774f24b0643bf8c72c07c88ab4d41c3a001dc1cc5ec2481",
+    "sha256": "f341db0c65a322a3f774f24b0643bf8c72c07c88ab4d41c3a001dc1cc5ec2481",
     "url": "https://piston-meta.mojang.com/v1/packages/829b544d7c453c4d86ee106f0ee2eef16ba90b74/1.20.4.json",
     "javaMajor": 17,
     "assetIndex": "12",
