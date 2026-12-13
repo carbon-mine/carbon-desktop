@@ -22,6 +22,7 @@ $progressCondition = [System.Windows.Automation.PropertyCondition]::new(
     $controlType::ProgressBar
 )
 $invariant = [Globalization.CultureInfo]::InvariantCulture
+$cancelTerminalMessage = 'Synthetic fixture activity cancelled. No game files, packages, runtime or network were used.'
 
 Add-Type -TypeDefinition @'
 using System;
@@ -187,6 +188,21 @@ function Find-Progress($Root) {
         if (!$bar.Current.IsOffscreen) { return $bar }
     }
     return $null
+}
+
+function Count-Progress($Root) {
+    $nodes = @($Root.FindAll($scope::Descendants, $everything))
+    $count = 0
+    foreach ($item in $nodes) {
+        if ($item.Current.IsOffscreen) { continue }
+        if ($item.Current.ControlType.ProgrammaticName -eq 'ControlType.ProgressBar') { $count++ }
+    }
+    return $count
+}
+
+function Count-Named-Control($Root, [string]$Name) {
+    $condition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $Name)
+    return @($Root.FindAll($scope::Descendants, $condition)).Count
 }
 
 function Get-ProgressValue($Root) {
@@ -524,6 +540,13 @@ function Invoke-CancelSample([int]$Round, [int]$Sample) {
         $button = Named-Control $script:main 'Cancel'
         if ($button -and $button.Current.IsEnabled -and !$button.Current.IsOffscreen) { $button }
     } 'Cancel is unavailable while the synthetic activity is running.' 5000
+    # Negative control: the progress indicator and Cancel are unique while the
+    # activity runs, and the settled predicates are not already satisfied, so
+    # the zeros asserted after the marker cannot pass vacuously.
+    Wait-Value { (Count-Progress $script:main) -eq 1 } 'The running activity did not expose exactly one progress indicator.' 5000 > $null
+    Wait-Value { (Count-Named-Control $script:main 'Cancel') -eq 1 } 'The running activity did not expose exactly one Cancel command.' 5000 > $null
+    $preAck = Get-CancelTerminalFailure $script:main
+    if (!$preAck) { throw 'The running activity already satisfied the terminal cancel predicates.' }
     $null = Clear-Markers 'cancel-ack'
     $actionWatch = [Diagnostics.Stopwatch]::StartNew()
     Invoke-Control $cancel
@@ -537,7 +560,70 @@ function Invoke-CancelSample([int]$Round, [int]$Sample) {
     } 'Cancel did not restore the Start synthetic activity command.' 10000 > $null
     $uiaMilliseconds = $uiaWatch.Elapsed.TotalMilliseconds
     $marker = Wait-Marker 'cancel-ack' 10000
+    Assert-CancelTerminalState $script:main
     Add-Sample 'cancel-ack' $Round $Sample $marker $actionMilliseconds $uiaMilliseconds 'Cancel command returned and Start is available' 'acknowledged cancellation'
+}
+
+function Get-CancelTerminalFailure($Root) {
+    if ((Count-Named-Control $Root $cancelTerminalMessage) -ne 1) { return 'terminal message missing or duplicated' }
+    if ((Count-Progress $Root) -ne 0) { return 'progress indicator survived' }
+    if ((Count-Named-Control $Root 'Cancel') -ne 0) { return 'Cancel command survived' }
+    return $null
+}
+
+function Assert-CancelTerminalState($Root) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $failure = Get-CancelTerminalFailure $Root
+        if (!$failure) { return }
+        Start-Sleep -Milliseconds 40
+    } while ($watch.ElapsedMilliseconds -lt 5000)
+    throw "The cancelled activity did not reach its terminal UIA state: $failure"
+}
+
+function New-StubUiaRoot([string[]]$Names, [int]$Progress) {
+    $nodes = [Collections.ArrayList]::new()
+    foreach ($name in $Names) {
+        $nodes.Add([pscustomobject]@{ Current = [pscustomobject]@{
+            Name = $name
+            IsOffscreen = $false
+            ControlType = [pscustomobject]@{ ProgrammaticName = 'ControlType.Button' }
+        } }) > $null
+    }
+    for ($i = 0; $i -lt $Progress; $i++) {
+        $nodes.Add([pscustomobject]@{ Current = [pscustomobject]@{
+            Name = ''
+            IsOffscreen = $false
+            ControlType = [pscustomobject]@{ ProgrammaticName = 'ControlType.ProgressBar' }
+        } }) > $null
+    }
+    $root = [pscustomobject]@{ Nodes = $nodes }
+    $root | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
+        param($TreeScope, $Condition)
+        if ($Condition -is [System.Windows.Automation.PropertyCondition]) {
+            return @($this.Nodes | Where-Object { $_.Current.Name -eq $Condition.Value })
+        }
+        return @($this.Nodes)
+    }
+    return $root
+}
+
+function Test-CancelTerminalWitnessStub {
+    $cases = @(
+        [pscustomobject]@{ Label = 'settled surface'; Names = @($cancelTerminalMessage); Progress = 0; Expected = $null },
+        [pscustomobject]@{ Label = 'missing terminal message'; Names = @(); Progress = 0; Expected = 'terminal message' },
+        [pscustomobject]@{ Label = 'residual progress indicator'; Names = @($cancelTerminalMessage); Progress = 1; Expected = 'progress indicator' },
+        [pscustomobject]@{ Label = 'residual Cancel command'; Names = @($cancelTerminalMessage, 'Cancel'); Progress = 0; Expected = 'Cancel command' }
+    )
+    foreach ($case in $cases) {
+        $failure = Get-CancelTerminalFailure (New-StubUiaRoot $case.Names $case.Progress)
+        if ($null -eq $case.Expected) {
+            if ($failure) { throw "Cancel terminal witness stub control: the settled surface was rejected with '$failure'." }
+        } elseif (!$failure -or $failure -notlike "*$($case.Expected)*") {
+            throw "Cancel terminal witness stub control: '$($case.Label)' was not rejected as '$($case.Expected)' (got '$failure')."
+        }
+    }
+    Write-Output 'PASS cancel terminal witness stub controls: settled surface accepted; missing message, residual progress and residual Cancel rejected.'
 }
 
 function Get-Percentile([double[]]$Values, [double]$Percentile) {
@@ -592,6 +678,8 @@ $script:main = $null
 $script:stdoutPath = $stdoutPath
 $script:stderrPath = $stderrPath
 $script:runWatch = [Diagnostics.Stopwatch]::StartNew()
+
+Test-CancelTerminalWitnessStub
 
 $seedArguments = @(
     '--seed-fixtures', 'large',
