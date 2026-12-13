@@ -1611,7 +1611,7 @@ function Get-SceneryWindowInventory {
         if ($null -ne $proc) { $proc.Dispose() }
     }
     return [ordered]@{
-        windows           = @($windows)
+        windows           = $windows.ToArray()
         count             = $windows.Count
         mainWindowEnabled = [bool][CarbonCaptureNative]::IsWindowEnabled($MainHwnd)
         processExited     = $processExited
@@ -1694,7 +1694,7 @@ function Wait-SceneryPopup {
         firstSeenMs       = $firstSeenMs
         maxCount          = $maxCount
         distinctWindows   = @($seen.Values)
-        samples           = @($samples)
+        samples           = $samples.ToArray()
         sampleCount       = $pollCount
         mainWindowEnabled = $mainEnabled
         processExited     = [bool]$processExited
