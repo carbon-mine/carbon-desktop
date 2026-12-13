@@ -1,0 +1,79 @@
+name: CDESK-25 hosted corpus proof
+
+on:
+  push:
+    branches: [cdesk25-hosted-corpus-proof-20261213]
+
+permissions:
+  contents: read
+
+jobs:
+  corpus:
+    name: Pinned official corpus at 423c7cd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the exact draft head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 423c7cd30d8397c6438236016f40a4dafeb549ae
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm the exact commit
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "423c7cd30d8397c6438236016f40a4dafeb549ae"
+          git rev-parse HEAD
+
+      - name: Install native development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends pkg-config libssl-dev
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1-x86_64-unknown-linux-gnu --profile minimal
+          rustup default 1.99.1-x86_64-unknown-linux-gnu
+          rustc --version --verbose
+          cargo --version
+
+      - name: Materialize the pinned official metadata
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import urllib.request
+
+          pins = json.loads(pathlib.Path("fixtures/launch-corpus/vanilla.json").read_bytes())
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "launch-corpus"
+          out.mkdir(parents=True, exist_ok=True)
+          for pin in pins:
+              with urllib.request.urlopen(pin["url"], timeout=60) as response:
+                  data = response.read()
+              actual = hashlib.sha256(data).hexdigest()
+              if actual != pin["sha256"]:
+                  raise SystemExit(f"{pin['version']}: unexpected SHA-256 {actual}")
+              (out / f"{pin['version']}.json").write_bytes(data)
+              print(f"{pin['version']}: {len(data)} bytes, SHA-256 verified")
+          PY
+
+      - name: Check the pinned official JSON
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import runpy
+
+          namespace = runpy.run_path("scripts/verify-launch-corpus.py", run_name="verify_launch_corpus")
+          pins = json.loads(pathlib.Path("fixtures/launch-corpus/vanilla.json").read_bytes())
+          namespace["check_vanilla"](pathlib.Path(os.environ["RUNNER_TEMP"]) / "launch-corpus", pins)
+          PY
+
+      - name: Run the ignored pinned-corpus Rust test
+        env:
+          CARBON_LAUNCH_CORPUS_INPUT: ${{ runner.temp }}/launch-corpus
+        run: cargo test --locked -p carbon-vanilla --lib pinned_official_corpus_is_offline_deterministic -- --ignored --exact --nocapture
