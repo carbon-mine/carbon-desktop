@@ -864,6 +864,12 @@ try {
     New-Item -ItemType Directory -Path $fixtureRoot -Force | Out-Null
     $seed = Start-Process -FilePath $exe -ArgumentList @('--seed-fixtures', 'default', '--fixture-root', "`"$fixtureRoot`"", '--seed-only') -Wait -PassThru
     if ($seed.ExitCode -ne 0) { throw "Seeding the Home search fixture failed with exit code $($seed.ExitCode)." }
+    # A fresh fixture root keeps the default Worlds library mode, and Home only
+    # renders the instance/destination picker in Instances mode. Persist the mode
+    # the same way the App settings control does before the disposable app starts.
+    $modeDir = Join-Path $fixtureRoot 'personal'
+    New-Item -ItemType Directory -Path $modeDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $modeDir 'library-mode.json'), '{"version":1,"mode":"instances"}', [Text.UTF8Encoding]::new($false))
     $searchTemp = Join-Path $evidence 'home-search-temp'
     New-Item -ItemType Directory -Path $searchTemp -Force | Out-Null
     $searchStart = [System.Diagnostics.ProcessStartInfo]::new($exe)
