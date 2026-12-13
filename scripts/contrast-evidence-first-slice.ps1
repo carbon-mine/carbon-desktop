@@ -323,6 +323,15 @@ public static class CarbonCaptureNative {
         public byte[] Bgra;
     }
 
+    public sealed class ProcessWindowRow {
+        public long Hwnd;
+        public string Title;
+        public string ClassName;
+        public long Owner;
+        public bool Visible;
+        public RECT Rect;
+    }
+
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
@@ -334,6 +343,9 @@ public static class CarbonCaptureNative {
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -349,6 +361,7 @@ public static class CarbonCaptureNative {
     public const uint SWP_NOACTIVATE = 0x0010;
     public const int SW_RESTORE = 9;
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    public const uint GW_OWNER = 0x0004;
     public const uint PW_RENDERFULLCONTENT = 0x00000002;
     private const uint DIB_RGB_COLORS = 0;
     private const uint BI_RGB = 0;
@@ -372,6 +385,31 @@ public static class CarbonCaptureNative {
             return true;
         }, IntPtr.Zero);
         return found;
+    }
+
+    public static ProcessWindowRow[] ListProcessWindows(uint processId) {
+        var rows = new System.Collections.Generic.List<ProcessWindowRow>();
+        EnumWindows((hwnd, lParam) => {
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid != processId) return true;
+            var title = new StringBuilder(512);
+            GetWindowText(hwnd, title, title.Capacity);
+            var className = new StringBuilder(256);
+            GetClassName(hwnd, className, className.Capacity);
+            RECT rect;
+            GetWindowRect(hwnd, out rect);
+            rows.Add(new ProcessWindowRow {
+                Hwnd = hwnd.ToInt64(),
+                Title = title.ToString(),
+                ClassName = className.ToString(),
+                Owner = GetWindow(hwnd, GW_OWNER).ToInt64(),
+                Visible = IsWindowVisible(hwnd),
+                Rect = rect
+            });
+            return true;
+        }, IntPtr.Zero);
+        return rows.ToArray();
     }
 
     public static CaptureData Capture(IntPtr hwnd) {
@@ -1521,6 +1559,149 @@ function Get-TopLevelWindows {
     return $result
 }
 
+function Get-SceneryWindowInventory {
+    param([int]$ProcessId, [IntPtr]$MainHwnd)
+    $windows = New-Object System.Collections.Generic.List[object]
+    foreach ($native in [CarbonCaptureNative]::ListProcessWindows([uint32]$ProcessId)) {
+        $hwnd = [IntPtr]$native.Hwnd
+        $uiaInfo = $null
+        try {
+            $element = $uia::FromHandle($hwnd)
+            if ($null -ne $element) {
+                $current = $element.Current
+                $uiaInfo = [ordered]@{
+                    name         = [string]$current.Name
+                    automationId = [string]$current.AutomationId
+                    className    = [string]$current.ClassName
+                    controlType  = [string]$current.ControlType.ProgrammaticName
+                    isOffscreen  = [bool]$current.IsOffscreen
+                    rect         = (Get-UiaRectFromElement $element)
+                }
+            }
+        } catch { $uiaInfo = $null }
+        $windows.Add([ordered]@{
+            hwnd      = ('0x{0:X}' -f $native.Hwnd)
+            hwndValue = [long]$native.Hwnd
+            title     = [string]$native.Title
+            className = [string]$native.ClassName
+            owner     = ('0x{0:X}' -f $native.Owner)
+            visible   = [bool]$native.Visible
+            isMain    = $hwnd.Equals($MainHwnd)
+            rect      = [ordered]@{
+                left   = [int]$native.Rect.Left
+                top    = [int]$native.Rect.Top
+                right  = [int]$native.Rect.Right
+                bottom = [int]$native.Rect.Bottom
+                width  = [Math]::Max(0, $native.Rect.Right - $native.Rect.Left)
+                height = [Math]::Max(0, $native.Rect.Bottom - $native.Rect.Top)
+            }
+            uia       = $uiaInfo
+        })
+    }
+    $processExited = $false
+    $processExitCode = $null
+    $proc = $null
+    try {
+        $proc = [System.Diagnostics.Process]::GetProcessById($ProcessId)
+        $processExited = [bool]$proc.HasExited
+        if ($processExited) { $processExitCode = $proc.ExitCode }
+    } catch {
+        $processExited = $true
+    } finally {
+        if ($null -ne $proc) { $proc.Dispose() }
+    }
+    return [ordered]@{
+        windows           = @($windows)
+        count             = $windows.Count
+        mainWindowEnabled = [bool][CarbonCaptureNative]::IsWindowEnabled($MainHwnd)
+        processExited     = $processExited
+        processExitCode   = $processExitCode
+    }
+}
+
+function Wait-SceneryPopup {
+    param([System.Diagnostics.Process]$Process, [IntPtr]$MainHwnd, [int]$TimeoutSeconds = 30)
+    $start = [DateTime]::UtcNow
+    $deadline = $start.AddSeconds($TimeoutSeconds)
+    $samples = New-Object System.Collections.Generic.List[object]
+    $seen = [ordered]@{}
+    $maxCount = 0
+    $firstSeenMs = $null
+    $lastFingerprint = $null
+    $pollCount = 0
+    $lastInventory = $null
+    $outcome = 'timeout'
+    $processExited = $false
+    $processExitCode = $null
+    while ($true) {
+        $inventory = Get-SceneryWindowInventory -ProcessId $Process.Id -MainHwnd $MainHwnd
+        $lastInventory = $inventory
+        $pollCount++
+        try {
+            $processExited = [bool]$Process.HasExited
+            if ($processExited) { try { $processExitCode = $Process.ExitCode } catch { } }
+        } catch { $processExited = $true }
+        $elapsedMs = [int](([DateTime]::UtcNow - $start).TotalMilliseconds)
+        $extra = @($inventory.windows | Where-Object { -not $_.isMain })
+        if ($extra.Count -gt $maxCount) { $maxCount = $extra.Count }
+        $titles = @($extra | ForEach-Object { $_.title })
+        $classes = @($extra | ForEach-Object { $_.className })
+        $hwnds = @($extra | ForEach-Object { $_.hwnd })
+        $visibleFlags = @($extra | ForEach-Object { $_.visible })
+        foreach ($window in $extra) {
+            if (-not $seen.Contains($window.hwnd)) {
+                $seen[$window.hwnd] = [ordered]@{
+                    hwnd        = $window.hwnd
+                    hwndValue   = $window.hwndValue
+                    title       = $window.title
+                    className   = $window.className
+                    visible     = $window.visible
+                    firstSeenMs = $elapsedMs
+                    lastSeenMs  = $elapsedMs
+                }
+            } else {
+                $entry = $seen[$window.hwnd]
+                $entry.lastSeenMs = $elapsedMs
+                if ($window.visible) { $entry.visible = $true }
+                if ($window.title) { $entry.title = $window.title }
+            }
+        }
+        $popupSeen = @($extra | Where-Object { $_.title -ieq 'Home scenery' }).Count -gt 0
+        if ($popupSeen -and $null -eq $firstSeenMs) { $firstSeenMs = $elapsedMs }
+        $fingerprint = ('{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $extra.Count, ($titles -join '~'), ($classes -join '~'), ($hwnds -join '~'), ($visibleFlags -join '~'), [bool]$inventory.mainWindowEnabled, [bool]$processExited)
+        if ($fingerprint -ne $lastFingerprint) {
+            $samples.Add([ordered]@{
+                atMs              = $elapsedMs
+                count             = $extra.Count
+                titles            = $titles
+                classes           = $classes
+                hwnds             = $hwnds
+                visible           = $visibleFlags
+                mainWindowEnabled = [bool]$inventory.mainWindowEnabled
+                exited            = [bool]$processExited
+            })
+            $lastFingerprint = $fingerprint
+        }
+        if ($processExited) { $outcome = 'exited'; break }
+        if ($popupSeen) { $outcome = 'found'; break }
+        if ([DateTime]::UtcNow -ge $deadline) { $outcome = 'timeout'; break }
+        Start-Sleep -Milliseconds 250
+    }
+    $mainEnabled = $null
+    if ($null -ne $lastInventory) { $mainEnabled = [bool]$lastInventory.mainWindowEnabled }
+    return [ordered]@{
+        outcome           = $outcome
+        firstSeenMs       = $firstSeenMs
+        maxCount          = $maxCount
+        distinctWindows   = @($seen.Values)
+        samples           = @($samples)
+        sampleCount       = $pollCount
+        mainWindowEnabled = $mainEnabled
+        processExited     = [bool]$processExited
+        processExitCode   = $processExitCode
+    }
+}
+
 function Get-CoverCroppedBitmap {
     param([System.Drawing.Bitmap]$Source, [int]$Width, [int]$Height)
     $scale = [Math]::Max($Width / [double]$Source.Width, $Height / [double]$Source.Height)
@@ -1962,15 +2143,59 @@ try {
     $sceneryControl = Find-UiaElement $root 'Scenery'
     if ($null -eq $sceneryControl) { $sceneryControl = Find-UiaElementLike $root 'Scenery*' }
     if ($null -eq $sceneryControl) { Stop-WithBarrier 'Scenery control not found' @{} }
+    $sceneryInvokeRef = $null
+    $scenerySelectionRef = $null
+    $sceneryInvokeAvailable = $sceneryControl.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$sceneryInvokeRef)
+    $scenerySelectionAvailable = $sceneryControl.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$scenerySelectionRef)
+    $sceneryInfo = Get-UiaElementInfo $sceneryControl
+    $manifest['capture']['sceneryStage'] = [ordered]@{
+        control = [ordered]@{
+            name                 = $sceneryInfo.name
+            automationId         = $sceneryInfo.automationId
+            enabled              = [bool]$sceneryControl.Current.IsEnabled
+            rect                 = $sceneryInfo.rect
+            invokePattern        = [bool]$sceneryInvokeAvailable
+            selectionItemPattern = [bool]$scenerySelectionAvailable
+        }
+    }
     Invoke-UiaElement $sceneryControl
     Start-Sleep -Milliseconds 800
-    $popup = Wait-Until {
-        $windows = @(Get-TopLevelWindows -ProcessId $process.Id -MainHwnd $hwnd)
-        if ($windows.Count -eq 1) { $windows[0] } else { $null }
-    } 'scenery popup window not found' 20
-    if ($popup.name -ne 'Home scenery') {
-        Stop-WithBarrier "extra window title is '$($popup.name)', expected 'Home scenery'" @{ observed = $popup.name }
+    $popup = Wait-SceneryPopup -Process $process -MainHwnd $hwnd -TimeoutSeconds 30
+    $manifest['capture']['sceneryStage']['popup'] = [ordered]@{
+        outcome           = $popup.outcome
+        firstSeenMs       = $popup.firstSeenMs
+        maxCount          = $popup.maxCount
+        sampleCount       = $popup.sampleCount
+        distinctWindows   = $popup.distinctWindows
+        samples           = $popup.samples
+        mainWindowEnabled = $popup.mainWindowEnabled
+        processExited     = $popup.processExited
+        processExitCode   = $popup.processExitCode
     }
+    if ($popup.outcome -ne 'found') {
+        $extraWindows = @($popup.distinctWindows)
+        if ($popup.maxCount -eq 1 -and $extraWindows.Count -eq 1 -and $extraWindows[0].title -and $extraWindows[0].title -ine 'Home scenery') {
+            Stop-WithBarrier "extra window title is '$($extraWindows[0].title)', expected 'Home scenery'" @{ observed = $extraWindows[0].title }
+        }
+        Stop-WithBarrier 'scenery popup window not found' @{
+            outcome           = $popup.outcome
+            maxCount          = $popup.maxCount
+            distinctWindows   = $popup.distinctWindows
+            mainWindowEnabled = $popup.mainWindowEnabled
+            processExited     = $popup.processExited
+            processExitCode   = $popup.processExitCode
+        }
+    }
+    $popupWindow = $null
+    foreach ($window in @($popup.distinctWindows)) { if ($window.title -ieq 'Home scenery') { $popupWindow = $window; break } }
+    $popupElement = $null
+    if ($null -ne $popupWindow) { try { $popupElement = $uia::FromHandle([IntPtr]$popupWindow.hwndValue) } catch { $popupElement = $null } }
+    if ($null -eq $popupElement) {
+        $popupDetail = @{}
+        if ($null -ne $popupWindow) { $popupDetail = @{ hwnd = $popupWindow.hwnd; title = $popupWindow.title; className = $popupWindow.className } }
+        Stop-WithBarrier 'scenery popup window has no UIA element' $popupDetail
+    }
+    $popup = [pscustomobject]@{ element = $popupElement; name = $popupWindow.title; hwnd = [IntPtr]$popupWindow.hwndValue; rect = (Get-UiaRectFromElement $popupElement) }
     $pauseControl = Find-UiaElement $popup.element 'Pause motion'
     if ($null -ne $pauseControl) {
         Invoke-UiaElement $pauseControl
