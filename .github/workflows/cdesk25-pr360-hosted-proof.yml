@@ -32,10 +32,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "c2543ef96dbccefd902f501b7ac27b2a3fd9e93d"
           git show -s --format='%H %s' HEAD
           echo "PR fixture: $(sha256sum fixtures/launch-corpus/vanilla.json)"
-          test "$(sha256sum fixtures/launch-corpus/vanilla.json | cut -d' ' -f1)" = "28bcbe05ae9fe282f62926bf7eade207c84f852c304b8f5c35bc4f82b6458d4e"
+          test "$(sha256sum fixtures/launch-corpus/vanilla.json | cut -d' ' -f1)" = "666185b0cf67542b459276a2fb40982ddd5828b5a117956445b6f3a6124427b0"
           git fetch --no-tags --depth=1 origin da8f582e59c0ad1f48fa53fb064f5d6bca28b573
           echo "main fixture: $(git show FETCH_HEAD:fixtures/launch-corpus/vanilla.json | sha256sum)"
-          test "$(git show FETCH_HEAD:fixtures/launch-corpus/vanilla.json | sha256sum | cut -d' ' -f1)" = "571458a6d17b8709eb7fc09b67335d82a5c41c76818307cc52b9400dcc82f577"
+          test "$(git show FETCH_HEAD:fixtures/launch-corpus/vanilla.json | sha256sum | cut -d' ' -f1)" = "3ac1743439a49fcda2e58e50192a3a57aa4e157f5dd1ae8cc5643b37674c2800"
 
       - name: Install native development dependencies
         run: |
