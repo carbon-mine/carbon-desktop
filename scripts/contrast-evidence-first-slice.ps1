@@ -1788,7 +1788,7 @@ $manifest = [ordered]@{
     seed        = [ordered]@{ fixtures = 'default'; fixtureRoot = [string]$fixtureRoot; readyFile = [string]$readyFile; readyMarker = 'CARBON_LIBRARY_READY' }
     helperDrift = $null
     capture     = [ordered]@{}
-    bands       = [ordered]@{ ring = @(-1 * [int]$Th['ringInsidePx'], [int]$Th['ringOutsidePx']); boundaryBackdrop = @([int]$Th['boundaryBackdropInner'], [int]$Th['boundaryBackdropOuter']); ringBackdrop = @([int]$Th['ringBackdropInner'], [int]$Th['ringBackdropOuter']); textRect = $null }
+    bands       = [ordered]@{ ring = @((-1 * [int]$Th['ringInsidePx']), [int]$Th['ringOutsidePx']); boundaryBackdrop = @([int]$Th['boundaryBackdropInner'], [int]$Th['boundaryBackdropOuter']); ringBackdrop = @([int]$Th['ringBackdropInner'], [int]$Th['ringBackdropOuter']); textRect = $null }
     targets     = @()
     scene       = [ordered]@{}
     deferred    = [ordered]@{
