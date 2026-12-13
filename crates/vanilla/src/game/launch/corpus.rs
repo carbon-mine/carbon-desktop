@@ -171,6 +171,7 @@ pub(super) fn validate_revisions(entries: &[CorpusEntry]) -> Result<(), String> 
         (VanillaVersion::Snapshot24w14a, 1),
         (VanillaVersion::Release1_21_1, 0),
         (VanillaVersion::Release1_20_4, 0),
+        (VanillaVersion::Release1_20_1, 0),
     ] {
         let actual = entries
             .iter()
@@ -208,9 +209,8 @@ mod tests {
         // requires corpus::reviewed(). This test makes the agreement/gap explicit so adding a
         // selectable version cannot silently create a prepare-then-UnsupportedVersion path.
         //
-        // Reviewed today (launch admission allowed after manifest hash match): 26.3, 24w14a,
-        // 1.21.1, 1.20.4. Selectable but NOT yet corpus-reviewed (would fail at launch admission):
-        // 1.20.1.
+        // Reviewed today (launch admission allowed after manifest hash match): every selectable
+        // version (26.3, 24w14a, 1.21.1, 1.20.4, 1.20.1).
         // Do not remove versions; extend the reviewed corpus with pinned evidence before moving an
         // id from the unreviewed list to the reviewed list.
         let reviewed: Vec<_> = VanillaVersion::ALL
@@ -233,15 +233,18 @@ mod tests {
             })
             .map(|version| version.id())
             .collect();
-        assert_eq!(reviewed, vec!["26.3", "1.21.1", "1.20.4", "24w14a"]);
-        assert_eq!(unreviewed, vec!["1.20.1"]);
+        assert_eq!(
+            reviewed,
+            vec!["26.3", "1.21.1", "1.20.4", "1.20.1", "24w14a"]
+        );
+        assert!(unreviewed.is_empty());
     }
 
     #[test]
-    fn unreviewed_version_fails_closed_as_unsupported() {
+    fn unverified_manifest_bytes_fail_closed_as_unreviewed() {
         assert_eq!(
             reviewed(VanillaVersion::Release1_20_1, b"{}").err(),
-            Some(PlanError::UnsupportedVersion)
+            Some(PlanError::UnreviewedManifest)
         );
     }
 

@@ -67,7 +67,7 @@ Carbon reads the requirement from the **verified Mojang version document** (`jav
 | `1.21.1` | release | 21 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 21`, SHA-256 `c777c905…`, asset index `17`). |
 | `1.20.4` | release | 17 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 17`, SHA-256 `f341db0c…`, asset index `12`). |
 | `26.4-pre-1` | prerelease | 25 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); not a selectable profile in this checkout. |
-| `1.20.1` | release | 17* | Selectable in `VanillaVersion`; this desk review did not re-pin its version document, so preparation must read the major from its own verified metadata before claiming coverage. |
+| `1.20.1` | release | 17 | [Discovery manifest note](README.md#initial-game-dependency-and-provider-matrix); pinned [vanilla corpus](../../fixtures/launch-corpus/vanilla.json) (`javaMajor: 17`, SHA-256 `38b9d056…`, asset index `5`). |
 
 An instance whose metadata declares no supported major (`0`) is `CannotValidate` in CDESK-30 and fails before a launch plan in the vanilla planner. Managed Java is published only for majors 17, 21 and 25 on Windows x64 and Linux x64; a version requiring any other major leaves Managed `Unsupported` and requires a user-selected, matching, ordinary Java home. Selecting a Java 17 home for a Java 21 instance is reported as an invalid override naming both majors, never silently accepted.
 

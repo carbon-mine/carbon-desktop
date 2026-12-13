@@ -107,7 +107,7 @@ On 26 November 2026 the native Windows library fetched the official listing and 
 | 26.3 | release | 25 | 41,483,720 | 597,235 | 114 | `8696584e8d2da5726487597e6c5777480387ec22` |
 | 24w14a | snapshot | 21 | 26,340,437 | 446,764 | 96 | `a19842623bd07c282b13f4f651adc4136f7694cf` |
 
-## Current corpus pins on 13 December 2026
+## Current corpus pins on 14 December 2026
 
 On 10 December 2026 Mojang republished the `26.3` and `24w14a` version JSON with only a new asset-index revision: same index id and byte size, new SHA-1, language-file objects only; client JAR, libraries, arguments, Java major, `id`, `type` and the version document's `time` and `releaseTime` are unchanged. The launch corpus now admits the new revision as canonical and keeps the previously pinned revision accepted by its exact SHA-256 while Mojang still serves it. Every revision is admitted by exact digest and planned with the canonical Java major. The 26 November 2026 table above records the historical live check against the revisions pinned then and is not rewritten by this note.
 
@@ -117,6 +117,7 @@ On 10 December 2026 Mojang republished the `26.3` and `24w14a` version JSON with
 | 26.3 | `a49f7d618fe9028d0a983d6dc24c8194b0e5dfb7` (`4ae5e74d691076cb661cb15ddcc3f6a29cc231c1`) | `8696584e8d2da5726487597e6c5777480387ec22` (`7b1c46ecb5292e80d36be4ccd18118f3d7b555aa`) |
 | 24w14a | `59e2624af0d5edb24d4cfd25c4120d5f1c45abb6` (`7114568ee622fa29bad9909a6781d63d8990b144`) | `a19842623bd07c282b13f4f651adc4136f7694cf` (`613cfaa34b50b4890e6c5e561de4523627976f11`) |
 | 1.21.1 | `c3450e3aea95635510c29b470bb2b720023876e5` (`8d51ecfd7ea11496c9b5a878e25f9d8ea111a518`) | none |
+| 1.20.1 | `da2429a8f122eb71e48cf7f70a996536fba55088` (`2becc3593e315ccce95cded204d1527bdd2d1a8e`) | none |
 
 A legacy revision is removed only in its own reviewed change after its URL stops serving the pinned bytes.
 
