@@ -72,7 +72,7 @@ jobs:
       - name: Run the ignored pinned-corpus Rust test
         env:
           CARBON_LAUNCH_CORPUS_INPUT: ${{ runner.temp }}/launch-corpus
-        run: cargo test --locked -p carbon-vanilla --lib pinned_official_corpus_is_offline_deterministic -- --ignored --exact --nocapture
+        run: cargo test --locked -p carbon-vanilla --lib pinned_official_corpus_is_offline_deterministic -- --ignored --nocapture
 
       - name: Check the pinned official JSON
         run: |
