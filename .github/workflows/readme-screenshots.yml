@@ -4,6 +4,7 @@ name: README screenshots
 # `/docs/` and owns the single GitHub Pages deployment.
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main]
     paths:
@@ -34,6 +35,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request' ||
       github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_branch == 'main' &&
@@ -98,4 +100,27 @@ jobs:
           name: readme-screenshots-${{ env.CAPTURE_SHA }}
           path: ${{ runner.temp }}/readme-screenshots
           if-no-files-found: error
+          retention-days: 14
+
+      # CDESK-136 contrast evidence (first slice). These steps run after the
+      # README upload so the README artifact is never affected; both use
+      # if: always() so a barrier manifest is still uploaded. Non-required.
+      - name: Capture contrast evidence (first slice)
+        if: always()
+        shell: pwsh
+        env:
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
+          $manifest = Join-Path $out 'manifest.json'
+          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF
+
+      - name: Upload contrast evidence artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: contrast-evidence-${{ env.CAPTURE_SHA }}
+          path: ${{ runner.temp }}/contrast-evidence
+          if-no-files-found: warn
           retention-days: 14
