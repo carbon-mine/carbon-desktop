@@ -985,7 +985,7 @@ try {
         if ($null -ne (Named-Control $opened.Element 'Search saved servers')) { throw 'A bound instance rendered the saved-server search.' }
         $boundMessage = 'This instance uses its saved server address. Destinations are not used.'
         Wait-Value { Find-Control $opened.Element $boundMessage 'Text' } 'The bound-instance message is missing.' > $null
-        if ((Get-SavedServerRows $opened.Element).Count -ne 0) { throw 'A bound instance rendered saved-server rows.' }
+        if (@(Get-SavedServerRows $opened.Element).Count -ne 0) { throw 'A bound instance rendered saved-server rows.' }
         if ($null -ne (Named-Control $opened.Element 'Import saved servers from a Minecraft servers file')) { throw 'A bound instance rendered the import action.' }
         Save-Tree $opened.Element (Join-Path $evidence 'home-search-bound.uia.txt') > $null
         'PASS Windows UIA kept the bound instance free of search, saved-server rows and import.'
