@@ -60,8 +60,8 @@ mod tests {
         // selectable version cannot silently create a prepare-then-UnsupportedVersion path.
         //
         // Reviewed today (launch admission allowed after manifest hash match): 26.3, 24w14a,
-        // 1.21.1. Selectable but NOT yet corpus-reviewed (would fail at launch admission):
-        // 1.20.4, 1.20.1.
+        // 1.21.1, 1.20.4. Selectable but NOT yet corpus-reviewed (would fail at launch admission):
+        // 1.20.1.
         // Do not remove versions; extend the reviewed corpus with pinned evidence before moving an
         // id from the unreviewed list to the reviewed list.
         let reviewed: Vec<_> = VanillaVersion::ALL
@@ -84,8 +84,16 @@ mod tests {
             })
             .map(|version| version.id())
             .collect();
-        assert_eq!(reviewed, vec!["26.3", "1.21.1", "24w14a"]);
-        assert_eq!(unreviewed, vec!["1.20.4", "1.20.1"]);
+        assert_eq!(reviewed, vec!["26.3", "1.21.1", "1.20.4", "24w14a"]);
+        assert_eq!(unreviewed, vec!["1.20.1"]);
+    }
+
+    #[test]
+    fn unreviewed_version_fails_closed_as_unsupported() {
+        assert_eq!(
+            reviewed(VanillaVersion::Release1_20_1, b"{}").err(),
+            Some(PlanError::UnsupportedVersion)
+        );
     }
 
     #[test]

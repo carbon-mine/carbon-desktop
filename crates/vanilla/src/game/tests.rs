@@ -2664,9 +2664,9 @@ fn launch_admission_rechecks_selection_and_activation_before_any_runtime_use() {
             .err()
     };
 
-    // The synthetic fixture pins a version outside the reviewed launch corpus (the corpus carries
-    // 26.3, 24w14a and 1.21.1), so admission stops there instead of consuming a runtime lease.
-    assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
+    // The synthetic fixture reuses 1.20.4, which is now corpus-listed, but its manifest bytes are
+    // synthetic, so admission stops at the hash review instead of consuming a runtime lease.
+    assert_eq!(review(), Some(launch::PlanError::UnreviewedManifest));
 
     let mut other_version = profile.clone();
     other_version.version = VanillaVersion::Snapshot24w14a;
@@ -2711,12 +2711,12 @@ fn launch_admission_rechecks_selection_and_activation_before_any_runtime_use() {
     let mut changed: Receipt = serde_json::from_slice(&raw_receipt).unwrap();
     changed.metadata_sha1 = digest(b"another manifest");
     fs::write(&receipt, serde_json::to_vec(&changed).unwrap()).unwrap();
-    assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
+    assert_eq!(review(), Some(launch::PlanError::UnreviewedManifest));
     // The same damaged activation is still independently denied at the binding recheck.
     assert!(view.verify_current_binding(&profile).is_err());
     fs::write(&receipt, raw_receipt).unwrap();
     view.verify_current_binding(&profile).unwrap();
-    assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
+    assert_eq!(review(), Some(launch::PlanError::UnreviewedManifest));
 
     let mut edited = profile.clone();
     edited.memory_mib += 512;
@@ -2724,7 +2724,7 @@ fn launch_admission_rechecks_selection_and_activation_before_any_runtime_use() {
     assert!(view.verify_current_binding(&profile).is_err());
     carbon_profiles::change(root, ProfileAction::Edit(profile.clone())).unwrap();
     view.verify_current_binding(&profile).unwrap();
-    assert_eq!(review(), Some(launch::PlanError::UnsupportedVersion));
+    assert_eq!(review(), Some(launch::PlanError::UnreviewedManifest));
 }
 
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
