@@ -124,6 +124,64 @@ enum Stage {
     },
 }
 
+impl Stage {
+    /// The control that opened this stage, or `None` on the folder list.
+    fn opener(&self) -> Option<StageTarget> {
+        match self {
+            Stage::Browse => None,
+            Stage::Name { id, .. } => Some(StageTarget::for_name(*id)),
+            Stage::Picker { .. } => Some(StageTarget::Picker),
+        }
+    }
+}
+
+/// The control a cancelled folder stage returns focus to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageTarget {
+    Create,
+    Rename,
+    Picker,
+}
+
+impl StageTarget {
+    fn for_name(id: Option<Uuid>) -> Self {
+        if id.is_some() {
+            StageTarget::Rename
+        } else {
+            StageTarget::Create
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            StageTarget::Create => "folders-new",
+            StageTarget::Rename => "folder-rename",
+            StageTarget::Picker => "folder-file",
+        }
+    }
+}
+
+/// Focus is only queued for a control that is still enabled and addressable.
+fn stage_focus(
+    target: StageTarget,
+    pending: bool,
+    issue: bool,
+    has_selection: bool,
+) -> Option<&'static str> {
+    let focusable = !pending && !issue && (target == StageTarget::Create || has_selection);
+    focusable.then_some(target.id())
+}
+
+/// What Escape does in the folder dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StageCancel {
+    /// No stage is open; Escape may close the dialog.
+    CloseDialog,
+    /// A stage was cancelled and the folder list is showing. Focus the opener
+    /// when it can still accept focus; otherwise leave focus on the popup.
+    ReturnToBrowse { focus: Option<&'static str> },
+}
+
 pub(super) struct FolderDialog {
     snapshot: FoldersSnapshot,
     selected: Option<Uuid>,
@@ -263,14 +321,30 @@ impl FolderDialog {
         self.notice = None;
     }
 
-    /// Escape returns to the folder list before it closes the dialog.
-    pub(super) fn cancel_stage(&mut self) -> bool {
-        if matches!(self.stage, Stage::Browse) {
-            return false;
-        }
+    /// The current validation message. The popup renders it in the shared
+    /// alert band above the footer so it stays visible at the minimum height.
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Escape returns to the folder list before it closes the dialog. Only the
+    /// folder list itself closes the dialog: a cancelled stage always returns
+    /// to Browse, and focus is queued separately when its opener still exists.
+    pub(super) fn cancel_stage(&mut self) -> StageCancel {
+        let Some(target) = self.stage.opener() else {
+            return StageCancel::CloseDialog;
+        };
         self.stage = Stage::Browse;
         self.error = None;
-        true
+        StageCancel::ReturnToBrowse {
+            focus: stage_focus(
+                target,
+                self.pending,
+                self.snapshot.issue.is_some(),
+                self.selected
+                    .is_some_and(|id| self.snapshot.folder(id).is_some()),
+            ),
+        }
     }
 
     fn missing_members(&self, id: Uuid) -> Vec<FolderMember> {
@@ -496,9 +570,6 @@ impl Popup {
             Stage::Picker { id, checked } => self.folder_picker(*id, checked, dialog, p, cx),
         };
         content = content.child(stage);
-        if let Some(error) = &dialog.error {
-            content = content.child(self.folders_alert(error.clone(), "folders-error", p));
-        }
         if let Some(notice) = &dialog.notice {
             content = content.child(self.accessibility.text(
                 div().text_sm().text_color(p.muted).child(notice.clone()),
@@ -1041,6 +1112,7 @@ impl Popup {
                     |this, _, cx| {
                         if let Some(dialog) = this.folders.as_mut() {
                             dialog.stage = Stage::Browse;
+                            dialog.error = None;
                         }
                         cx.notify();
                     },
@@ -1057,5 +1129,133 @@ fn member_key(member: &FolderMember) -> String {
             instance,
             directory,
         } => format!("world-{instance}-{directory}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(issue: Option<&str>, known: &[Uuid]) -> FoldersSnapshot {
+        FoldersSnapshot {
+            mode: LibraryMode::Worlds,
+            scope: FolderScope::Worlds,
+            issue: issue.map(str::to_owned),
+            folders: Some(FolderSnapshot {
+                revision: Some(Uuid::new_v4()),
+                folders: known
+                    .iter()
+                    .map(|id| FolderView {
+                        id: *id,
+                        label: format!("Folder {id}"),
+                        scope: FolderScope::Worlds,
+                        members: Vec::new(),
+                    })
+                    .collect(),
+            }),
+            items: Vec::new(),
+        }
+    }
+
+    fn dialog(
+        stage: Stage,
+        selected: Option<Uuid>,
+        known: &[Uuid],
+        pending: bool,
+        issue: Option<&str>,
+    ) -> FolderDialog {
+        FolderDialog {
+            snapshot: snapshot(issue, known),
+            selected,
+            stage,
+            notice: None,
+            error: Some("stale folder error".to_owned()),
+            pending,
+            _changes: None,
+        }
+    }
+
+    fn picker() -> Stage {
+        Stage::Picker {
+            id: Uuid::new_v4(),
+            checked: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn cancel_stage_maps_each_opener_to_its_control() {
+        assert_eq!(Stage::Browse.opener(), None);
+        assert_eq!(
+            StageTarget::for_name(Some(Uuid::new_v4())),
+            StageTarget::Rename
+        );
+        assert_eq!(StageTarget::for_name(None), StageTarget::Create);
+        assert_eq!(picker().opener(), Some(StageTarget::Picker));
+        for (target, id) in [
+            (StageTarget::Create, "folders-new"),
+            (StageTarget::Rename, "folder-rename"),
+            (StageTarget::Picker, "folder-file"),
+        ] {
+            assert_eq!(target.id(), id);
+            assert_eq!(stage_focus(target, false, false, true), Some(id));
+        }
+        // Only Create reaches its control without a selected folder.
+        assert_eq!(
+            stage_focus(StageTarget::Create, false, false, false),
+            Some("folders-new")
+        );
+        assert_eq!(stage_focus(StageTarget::Rename, false, false, false), None);
+        assert_eq!(stage_focus(StageTarget::Picker, false, false, false), None);
+        // A pending change or a snapshot issue disables every control.
+        for target in [
+            StageTarget::Create,
+            StageTarget::Rename,
+            StageTarget::Picker,
+        ] {
+            assert_eq!(stage_focus(target, true, false, true), None);
+            assert_eq!(stage_focus(target, false, true, true), None);
+        }
+    }
+
+    #[test]
+    fn cancel_stage_returns_to_the_list_even_without_a_focus_target() {
+        let id = Uuid::new_v4();
+        for (pending, issue) in [(true, None), (false, Some("needs attention"))] {
+            let mut dialog = dialog(picker(), Some(id), &[id], pending, issue);
+            assert_eq!(
+                dialog.cancel_stage(),
+                StageCancel::ReturnToBrowse { focus: None }
+            );
+            assert!(matches!(dialog.stage, Stage::Browse));
+            assert_eq!(dialog.error, None);
+        }
+    }
+
+    #[test]
+    fn cancel_stage_queues_focus_only_for_a_live_opener() {
+        let id = Uuid::new_v4();
+        let mut live = dialog(picker(), Some(id), &[id], false, None);
+        assert_eq!(
+            live.cancel_stage(),
+            StageCancel::ReturnToBrowse {
+                focus: Some("folder-file")
+            }
+        );
+        assert!(matches!(live.stage, Stage::Browse));
+
+        let mut missing = dialog(picker(), Some(id), &[], false, None);
+        assert_eq!(
+            missing.cancel_stage(),
+            StageCancel::ReturnToBrowse { focus: None }
+        );
+        assert!(matches!(missing.stage, Stage::Browse));
+    }
+
+    #[test]
+    fn cancel_stage_on_the_list_closes_the_dialog() {
+        let mut dialog = dialog(Stage::Browse, None, &[], false, None);
+        assert_eq!(dialog.cancel_stage(), StageCancel::CloseDialog);
+        assert!(matches!(dialog.stage, Stage::Browse));
+        assert_eq!(dialog.error.as_deref(), Some("stale folder error"));
     }
 }
