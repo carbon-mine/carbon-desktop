@@ -6,6 +6,7 @@ mod client;
 mod fault;
 mod game;
 mod provider;
+mod readiness;
 pub use catalog::{
     catalog, version_catalog, CatalogSource, CatalogVersion, GapReason, KnownGap, VersionCatalog,
     VersionKind,
@@ -20,6 +21,10 @@ pub use game::{
     ObjectCounts, ObjectEntry, ObjectStatus, PreparedInstanceView, ProtectedRoot,
     ProtectedRootStatus, ReclaimBuckets, ReclaimReport, ReclaimState, RootCounts, RootReclaim,
     StoreGenerationCounts, StoreObjectCounts, StoreReceiptCounts, RECLAIM_REPORT_SCHEMA_VERSION,
+};
+pub use readiness::{
+    readiness, JavaAccessibility, PlatformQualification, ReadinessReport, ReviewedVersion,
+    SupportFacts, VersionReadiness,
 };
 #[cfg(test)]
 mod tests;

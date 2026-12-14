@@ -397,5 +397,21 @@ pub fn plan_launch<'a>(
     })
 }
 
+/// Test-only adapter: copy the reviewed launch corpus into readiness facts.
+///
+/// S2 promotes this when a production consumer exists; S1 keeps it test-only so the opaque
+/// corpus entry type stays private.
+#[cfg(test)]
+pub(crate) fn reviewed_versions() -> Vec<crate::readiness::ReviewedVersion> {
+    corpus::entries()
+        .expect("the bundled launch corpus must parse")
+        .iter()
+        .map(|entry| crate::readiness::ReviewedVersion {
+            id: entry.version.id(),
+            java_major: entry.java_major,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;
