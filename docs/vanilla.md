@@ -42,6 +42,16 @@ Versions are ordered newest first by `releaseTime`. Entries the listing does not
 
 Only the public listing is requested, under the existing 2 MiB cap. The catalog reports `latestRelease`, `latestSnapshot`, `versions`, `knownGaps`, `fetchedAt` and `source` (`network`, `cache` or `fixture`). Both latest values are the listing's own strings, so an advertised latest that failed validation stays visible there while being absent from `versions` and present in `knownGaps`.
 
+### Version readiness projection
+
+`carbon_vanilla::readiness(catalog, reviewed, support)` is an advisory, listing-only projection of the version catalog. It is not admission, not preparation and not a selection authority, and it has no production consumer in S1: the picker, pack import, setup, play and launch paths do not call it. Exact admission remains `corpus::reviewed(raw)` at launch, where the metadata bytes are hashed.
+
+The projection keeps four levels separate. A row records that the catalog lists the version (borrowing its id, kind, URL and SHA-1), whether the supplied reviewed slice contains the id, the Java accessibility of that reviewed major (`managed`, `unmanaged` or `unknown`), and the qualification of a supplied platform label (`qualified`, `notQualified` or `unknown`). Corpus membership is not admission: the catalog carries only the manifest URL and SHA-1, while admission compares the metadata SHA-256. Java accessibility does not say a runtime is installed or leased, and platform qualification does not say the version is playable.
+
+The projection is pure and total. It reads no host, static corpus, clock, path, provider, cache or environment state; the caller supplies the reviewed facts, the platform label and the managed Java majors. It performs no I/O, returns a report for empty or unknown inputs without panicking, and keeps catalog gaps as a separate ordered list rather than attaching them to a row. A reviewed id the catalog does not list is reported separately.
+
+Fixture entries are not installable metadata. A fixture catalog keeps `source = fixture` on every row and gains no preparation claim. The projection changes no selectable version, no profile and no persisted field.
+
 ## Import an existing vanilla client JAR
 
 After preparing a profile, select its exact vanilla client JAR in the native file dialog. The Rust side opens the chosen regular file and passes a read-only handle to the importer. The importer compares its actual size and SHA-1 with the client descriptor in the reverified version metadata. It stages matching bytes under `vanilla-metadata-v1/clients/`, syncs and atomically publishes the file under its digest, then reads and verifies the published object. An existing healthy cache entry can satisfy multiple profiles. On repeat import, both the selected file and that cached object must verify. An invalid selection leaves the existing copy untouched.

@@ -39,6 +39,14 @@ pub use view::{
 
 pub(super) const RECEIPT_BYTES: u64 = 4096;
 
+/// Whether a launch platform label names a platform the launcher can qualify.
+///
+/// The accepted labels stay single-sourced in `Platform::launch_platform`; callers get only
+/// this boolean, so the private platform type keeps its visibility.
+pub(crate) fn launch_label_supported(label: &str) -> bool {
+    Platform::launch_platform(label).is_some()
+}
+
 /// Test-only diagnostics for game preparation and private-view locks on Linux.
 ///
 /// The user-facing lock message is the same in every build. A Linux witness that cannot tell a
