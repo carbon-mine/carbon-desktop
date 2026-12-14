@@ -197,6 +197,12 @@ impl PreparedInstanceView {
         &self.summary
     }
 
+    /// Test-only access to the view lease so a test can release it explicitly.
+    #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn lease(&self) -> &File {
+        &self._lease
+    }
+
     /// The exact local instance binding this verified view authorizes.
     pub fn binding(&self) -> InstanceBinding {
         InstanceBinding {

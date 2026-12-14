@@ -2530,6 +2530,17 @@ fn release_lock(file: std::fs::File) {
     drop(file);
 }
 
+/// Release a prepared view's lease for the whole open file description.
+///
+/// The view owns its lease, so unlock through it before the handle closes. A child forked by a
+/// concurrent test keeps the description alive until it execs; unlocking first, as
+/// `PreparationGuard` does, releases the lease without waiting for that inherited descriptor.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn release_view(view: PreparedInstanceView) {
+    view.lease().unlock().unwrap();
+    drop(view);
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[test]
 fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
@@ -2538,7 +2549,14 @@ fn exclusive_view_lock_refusal_leaves_player_files_and_tree_untouched() {
     let (store, plan) = f.store_plan();
     let pin = &plan.summary.metadata_sha1;
     prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
-    drop(prepare_instance_view(root, f.profile, pin, |_| true).unwrap());
+    let setup = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    // Release the setup lease explicitly: a child forked by a concurrent test can keep the
+    // open file description alive after this handle closes, and the probe below must observe
+    // a released lock. Unlock acts on the description, so it does not wait for that child.
+    #[cfg(target_os = "linux")]
+    release_view(setup);
+    #[cfg(not(target_os = "linux"))]
+    drop(setup);
 
     let profile = carbon_profiles::existing_profile(root, f.profile)
         .unwrap()
@@ -2602,6 +2620,31 @@ fn release_lock_releases_a_shared_description() {
     assert!(probe.try_lock_shared().is_err());
     release_lock(held);
     probe.try_lock_shared().unwrap();
+    drop(inherited);
+}
+
+/// A duplicated descriptor keeps the view lease alive after the view is released, the way a
+/// forked child does before exec. Releasing the view must not depend on that descriptor closing.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn releasing_a_view_releases_a_shared_description() {
+    let f = Fixture::with_legacy_natives(false);
+    let root = f.temp.path();
+    let (store, plan) = f.store_plan();
+    let pin = &plan.summary.metadata_sha1;
+    prepare_with(root, &store, &plan, false, |_| true, |o| f.fetch(o)).unwrap();
+    let view = prepare_instance_view(root, f.profile, pin, |_| true).unwrap();
+    let owner = root.join("instances-v1").join(f.profile.to_string());
+    let inherited = view.lease().try_clone().unwrap();
+
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(owner.join("view.lock"))
+        .unwrap();
+    assert!(probe.try_lock().is_err());
+    release_view(view);
+    probe.try_lock().unwrap();
     drop(inherited);
 }
 
