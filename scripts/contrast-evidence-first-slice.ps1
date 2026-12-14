@@ -847,6 +847,99 @@ function Get-FocusedElementInfo {
     return $null
 }
 
+function Get-UiaRuntimeIdKey {
+    param([System.Windows.Automation.AutomationElement]$Element)
+    if ($null -eq $Element) { return $null }
+    try {
+        $runtimeId = @($Element.GetRuntimeId())
+        if ($runtimeId.Count -eq 0) { return $null }
+        return ($runtimeId -join '.')
+    } catch {
+        return $null
+    }
+}
+
+function Get-UiaElementSnapshot {
+    param([System.Windows.Automation.AutomationElement]$Element)
+    $snapshot = [ordered]@{
+        name                = $null
+        automationId        = $null
+        controlType         = $null
+        className           = $null
+        runtimeId           = $null
+        rect                = $null
+        isOffscreen         = $null
+        isEnabled           = $null
+        isKeyboardFocusable = $null
+        hasKeyboardFocus    = $null
+    }
+    if ($null -eq $Element) { return $snapshot }
+    $snapshot['runtimeId'] = Get-UiaRuntimeIdKey $Element
+    try {
+        $current = $Element.Current
+        try { $snapshot['name'] = [string]$current.Name } catch { }
+        try { $snapshot['automationId'] = [string]$current.AutomationId } catch { }
+        try { $snapshot['controlType'] = [string]$current.ControlType.ProgrammaticName } catch { }
+        try { $snapshot['className'] = [string]$current.ClassName } catch { }
+        try { $snapshot['isOffscreen'] = [bool]$current.IsOffscreen } catch { }
+        try { $snapshot['isEnabled'] = [bool]$current.IsEnabled } catch { }
+        try { $snapshot['isKeyboardFocusable'] = [bool]$current.IsKeyboardFocusable } catch { }
+        try { $snapshot['hasKeyboardFocus'] = [bool]$current.HasKeyboardFocus } catch { }
+    } catch {
+        # Current is unavailable: keep the recorded nulls instead of crashing the run.
+    }
+    try { $snapshot['rect'] = Get-UiaRectFromElement $Element } catch { }
+    return $snapshot
+}
+
+function Get-FocusedElementSnapshot {
+    param([System.Windows.Automation.AutomationElement]$Root)
+    if ($null -eq $Root) { return $null }
+    $all = $Root.FindAll($scope::Descendants, $conditionTrue)
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        $element = $all.Item($i)
+        $focused = $false
+        try { $focused = [bool]$element.Current.HasKeyboardFocus } catch { $focused = $false }
+        if ($focused) { return (Get-UiaElementSnapshot $element) }
+    }
+    return $null
+}
+
+function Get-UiaTargetWitness {
+    param(
+        [System.Windows.Automation.AutomationElement]$Root,
+        [scriptblock]$IsTarget
+    )
+    $witness = [ordered]@{
+        present             = $false
+        name                = $null
+        automationId        = $null
+        controlType         = $null
+        className           = $null
+        runtimeId           = $null
+        rect                = $null
+        isOffscreen         = $null
+        isEnabled           = $null
+        isKeyboardFocusable = $null
+        hasKeyboardFocus    = $null
+    }
+    if ($null -eq $Root -or $null -eq $IsTarget) { return $witness }
+    $all = $Root.FindAll($scope::Descendants, $conditionTrue)
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        $snapshot = Get-UiaElementSnapshot $all.Item($i)
+        $matches = $false
+        try { $matches = [bool](& $IsTarget $snapshot) } catch { $matches = $false }
+        if ($matches) {
+            $witness['present'] = $true
+            foreach ($key in @('name', 'automationId', 'controlType', 'className', 'runtimeId', 'rect', 'isOffscreen', 'isEnabled', 'isKeyboardFocusable', 'hasKeyboardFocus')) {
+                $witness[$key] = $snapshot[$key]
+            }
+            return $witness
+        }
+    }
+    return $witness
+}
+
 function Get-WindowForeground {
     $foreground = [CarbonContrastNative]::GetForegroundWindow()
     return [IntPtr]$foreground
@@ -875,26 +968,125 @@ function Invoke-TabLoop {
         [IntPtr]$Hwnd,
         [int]$Cap = 40
     )
-    $seen = [System.Collections.Generic.HashSet[string]]::new()
+    # CDESK-136 S4: capture the focus state BEFORE the first TAB and walk the whole
+    # cycle. The barrier key is the UIA runtimeId (element identity), never the
+    # name|automationId pair: two distinct controls may share a name, and one
+    # control may change its name between stops.
+    $initialFocus = Get-FocusedElementSnapshot -Root $Root
+    $runtimeSeen = [ordered]@{}
     $trail = New-Object System.Collections.Generic.List[object]
+    $repeatedKey = $null
+    $repeatOfTab = $null
+    $cycleClosed = $false
+    $target = $null
+    $targetInTrail = $false
     for ($i = 1; $i -le $Cap; $i++) {
         Assert-ForegroundWindow -Hwnd $Hwnd
         [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
         Start-Sleep -Milliseconds 200
-        $focused = Get-FocusedElementInfo -Root $Root
+        $focused = Get-FocusedElementSnapshot -Root $Root
         if ($null -eq $focused) {
-            Stop-WithBarrier "no element reported HasKeyboardFocus after TAB $i ($Label)" @{ tab = $i; trail = $trail }
+            $target = Get-UiaTargetWitness -Root $Root -IsTarget $IsTarget
+            $focus = [ordered]@{
+                label        = $Label
+                cap          = $Cap
+                initialFocus = $initialFocus
+                tabTrail     = $trail.ToArray()
+                repeatedKey  = $repeatedKey
+                repeatOfTab  = $repeatOfTab
+                cycleClosed  = $cycleClosed
+                stopReason   = 'no-focus'
+                targetSeen   = $targetInTrail
+                target       = $target
+            }
+            Stop-WithBarrier "no element reported HasKeyboardFocus after TAB $i ($Label); stop: no focused element; target seen in trail: $targetInTrail" @{ tab = $i; trail = $trail; focus = $focus }
         }
-        $key = $focused.name + '|' + $focused.automationId
-        if (-not $seen.Add($key)) {
-            Stop-WithBarrier "focus cycle detected after TAB $i ($Label): $key" @{ tab = $i; trail = $trail }
+        $repeatOfTab = $null
+        $runtimeId = $focused['runtimeId']
+        if ($null -ne $runtimeId) {
+            if ($runtimeSeen.Contains($runtimeId)) {
+                $repeatOfTab = $runtimeSeen[$runtimeId]
+                $repeatedKey = $runtimeId
+                $cycleClosed = $true
+            } else {
+                $runtimeSeen[$runtimeId] = $i
+            }
         }
-        $trail.Add([ordered]@{ tab = $i; name = $focused.name; automationId = $focused.automationId; controlType = $focused.controlType })
-        if (& $IsTarget $focused) {
-            return [pscustomobject]@{ element = $focused; tabs = $i; trail = $trail }
+        $trail.Add([ordered]@{
+            tab              = $i
+            name             = $focused['name']
+            automationId     = $focused['automationId']
+            controlType      = $focused['controlType']
+            className        = $focused['className']
+            runtimeId        = $runtimeId
+            rect             = $focused['rect']
+            isOffscreen      = $focused['isOffscreen']
+            isEnabled        = $focused['isEnabled']
+            hasKeyboardFocus = $focused['hasKeyboardFocus']
+            repeatOfTab      = $repeatOfTab
+        })
+        $isMatch = $false
+        try { $isMatch = [bool](& $IsTarget $focused) } catch { $isMatch = $false }
+        if ($isMatch) {
+            $target = [ordered]@{ present = $true }
+            foreach ($key in @('name', 'automationId', 'controlType', 'className', 'runtimeId', 'rect', 'isOffscreen', 'isEnabled', 'isKeyboardFocusable', 'hasKeyboardFocus')) {
+                $target[$key] = $focused[$key]
+            }
+            return [pscustomobject]@{
+                element = $focused
+                tabs    = $i
+                trail   = $trail
+                focus   = [ordered]@{
+                    label        = $Label
+                    cap          = $Cap
+                    initialFocus = $initialFocus
+                    tabTrail     = $trail.ToArray()
+                    repeatedKey  = $repeatedKey
+                    repeatOfTab  = $repeatOfTab
+                    cycleClosed  = $cycleClosed
+                    stopReason   = 'target'
+                    targetSeen   = $true
+                    target       = $target
+                }
+            }
+        }
+        if ($cycleClosed) {
+            $target = Get-UiaTargetWitness -Root $Root -IsTarget $IsTarget
+            if ($null -ne $target['runtimeId']) {
+                $targetInTrail = @($trail | Where-Object { $null -ne $_['runtimeId'] -and $_['runtimeId'] -eq $target['runtimeId'] }).Count -gt 0
+            }
+            $focus = [ordered]@{
+                label        = $Label
+                cap          = $Cap
+                initialFocus = $initialFocus
+                tabTrail     = $trail.ToArray()
+                repeatedKey  = $repeatedKey
+                repeatOfTab  = $repeatOfTab
+                cycleClosed  = $true
+                stopReason   = 'runtimeId-repeat'
+                targetSeen   = $targetInTrail
+                target       = $target
+            }
+            Stop-WithBarrier "focus cycle detected after TAB $i ($Label): runtimeId $repeatedKey repeated from TAB $repeatOfTab; stop: runtimeId repeat; target seen in trail: $targetInTrail" @{ tab = $i; trail = $trail; focus = $focus }
         }
     }
-    Stop-WithBarrier "focus target not reached within $Cap TABs ($Label)" @{ trail = $trail }
+    $target = Get-UiaTargetWitness -Root $Root -IsTarget $IsTarget
+    if ($null -ne $target['runtimeId']) {
+        $targetInTrail = @($trail | Where-Object { $null -ne $_['runtimeId'] -and $_['runtimeId'] -eq $target['runtimeId'] }).Count -gt 0
+    }
+    $focus = [ordered]@{
+        label        = $Label
+        cap          = $Cap
+        initialFocus = $initialFocus
+        tabTrail     = $trail.ToArray()
+        repeatedKey  = $repeatedKey
+        repeatOfTab  = $repeatOfTab
+        cycleClosed  = $cycleClosed
+        stopReason   = 'tab-cap'
+        targetSeen   = $targetInTrail
+        target       = $target
+    }
+    Stop-WithBarrier "focus target not reached within $Cap TABs ($Label); stop: tab cap exhausted; target seen in trail: $targetInTrail; cycle closed: $cycleClosed" @{ trail = $trail; focus = $focus }
 }
 
 function Get-DwmFrameRect {
@@ -1872,6 +2064,7 @@ function Wait-SceneryPopup {
                     title          = $window.title
                     className      = $window.className
                     visible        = $window.visible
+                    rect           = $window.rect
                     ownerHwnd      = $window.ownerHwnd
                     ownerTitle     = $window.ownerTitle
                     ownerClassName = $window.ownerClassName
@@ -1884,6 +2077,7 @@ function Wait-SceneryPopup {
                 $entry.lastSeenMs = $elapsedMs
                 if ($window.visible) { $entry.visible = $true }
                 if ($window.title) { $entry.title = $window.title }
+                if ($null -ne $window.rect) { $entry.rect = $window.rect }
                 if ($null -ne $window.ownerHwnd) {
                     $entry.ownerHwnd = $window.ownerHwnd
                     $entry.ownerTitle = $window.ownerTitle
@@ -2202,8 +2396,13 @@ $readyFile = Join-Path $work 'ready.txt'
 $process = $null
 $script:barrier = $null
 
+# Manifest schema v3 (CDESK-136 S4) adds, without changing verdictScope:
+#   focus.<label> = { label, cap, initialFocus, tabTrail[], repeatedKey, repeatOfTab,
+#                     cycleClosed, stopReason, targetSeen, target }
+#   barrier.details.focus = the same focus record at a TAB barrier
+#   capture.sceneryStage.popup.distinctWindows[].rect = popup window rect (N2 completion)
 $manifest = [ordered]@{
-    schema      = 'carbon-home-contrast-evidence/v2'
+    schema      = 'carbon-home-contrast-evidence/v3'
     generatedAt = $null
     commit      = [string]$CommitSha
     sourceRef   = [string]$SourceRef
@@ -2224,6 +2423,7 @@ $manifest = [ordered]@{
     capture     = [ordered]@{}
     bands       = [ordered]@{ ring = @((-1 * [int]$Th['ringInsidePx']), [int]$Th['ringOutsidePx']); boundaryBackdrop = @([int]$Th['boundaryBackdropInner'], [int]$Th['boundaryBackdropOuter']); ringBackdrop = @([int]$Th['ringBackdropInner'], [int]$Th['ringBackdropOuter']); textRect = $null }
     targets     = @()
+    focus       = [ordered]@{}
     scene       = [ordered]@{}
     deferred    = [ordered]@{
         speech          = 'separate qualification (Narrator/NVDA/Orca)'
@@ -2534,6 +2734,9 @@ try {
 
     # Step 5b: capped TAB acquisition of home-pick.
     $acquisition = Invoke-TabLoop -Root $root -Hwnd $hwnd -Label 'home-pick acquisition' -Cap ([int]$Th['tabCap']) -IsTarget { param($focused) $focused.name -like 'Choose an instance*' }
+    # Post-resize witness: the full trail, the cycle key and the target's own UIA
+    # state at acquisition time (or inside barrier.details.focus when the loop stops).
+    $manifest['focus']['homePickAcquisition'] = $acquisition.focus
     if (-not $acquisition.element.hasKeyboardFocus) {
         Stop-WithBarrier 'home-pick was reached but HasKeyboardFocus is false' @{ element = $acquisition.element }
     }
