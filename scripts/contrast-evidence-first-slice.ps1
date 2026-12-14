@@ -1736,13 +1736,33 @@ function Get-TopLevelWindows {
 function Get-SceneryWindowInventory {
     param([int]$ProcessId, [IntPtr]$MainHwnd)
     $windows = New-Object System.Collections.Generic.List[object]
-    foreach ($native in [CarbonCaptureNative]::ListProcessWindows([uint32]$ProcessId)) {
+    $nativeRows = @([CarbonCaptureNative]::ListProcessWindows([uint32]$ProcessId))
+    $ownerLabels = @{}
+    foreach ($nativeRow in $nativeRows) {
+        $ownerLabels[[long]$nativeRow.Hwnd] = [ordered]@{
+            title     = [string]$nativeRow.Title
+            className = [string]$nativeRow.ClassName
+        }
+    }
+    foreach ($native in $nativeRows) {
         $hwnd = [IntPtr]$native.Hwnd
+        $ownerHwnd = $null
+        $ownerTitle = $null
+        $ownerClassName = $null
+        if ($native.Owner -ne 0) {
+            $ownerHwnd = [long]$native.Owner
+            if ($ownerLabels.ContainsKey($ownerHwnd)) {
+                $ownerTitle = $ownerLabels[$ownerHwnd].title
+                $ownerClassName = $ownerLabels[$ownerHwnd].className
+            }
+        }
         $uiaInfo = $null
+        $uiaEnabled = $null
         try {
             $element = $uia::FromHandle($hwnd)
             if ($null -ne $element) {
                 $current = $element.Current
+                $uiaEnabled = [bool]$current.IsEnabled
                 $uiaInfo = [ordered]@{
                     name         = [string]$current.Name
                     automationId = [string]$current.AutomationId
@@ -1752,16 +1772,37 @@ function Get-SceneryWindowInventory {
                     rect         = (Get-UiaRectFromElement $element)
                 }
             }
-        } catch { $uiaInfo = $null }
+        } catch {
+            $uiaInfo = $null
+            $uiaEnabled = $null
+        }
+        $uiaFields = $null
+        if ([string]$native.Title -ieq 'Home scenery') {
+            $uiaFields = [ordered]@{
+                controlType  = $null
+                automationId = $null
+                name         = $null
+                enabled      = $null
+            }
+            if ($null -ne $uiaInfo) {
+                $uiaFields.controlType = $uiaInfo.controlType
+                $uiaFields.automationId = $uiaInfo.automationId
+                $uiaFields.name = $uiaInfo.name
+                $uiaFields.enabled = $uiaEnabled
+            }
+        }
         $windows.Add([ordered]@{
-            hwnd      = ('0x{0:X}' -f $native.Hwnd)
-            hwndValue = [long]$native.Hwnd
-            title     = [string]$native.Title
-            className = [string]$native.ClassName
-            owner     = ('0x{0:X}' -f $native.Owner)
-            visible   = [bool]$native.Visible
-            isMain    = $hwnd.Equals($MainHwnd)
-            rect      = [ordered]@{
+            hwnd           = ('0x{0:X}' -f $native.Hwnd)
+            hwndValue      = [long]$native.Hwnd
+            title          = [string]$native.Title
+            className      = [string]$native.ClassName
+            owner          = ('0x{0:X}' -f $native.Owner)
+            ownerHwnd      = $ownerHwnd
+            ownerTitle     = $ownerTitle
+            ownerClassName = $ownerClassName
+            visible        = [bool]$native.Visible
+            isMain         = $hwnd.Equals($MainHwnd)
+            rect           = [ordered]@{
                 left   = [int]$native.Rect.Left
                 top    = [int]$native.Rect.Top
                 right  = [int]$native.Rect.Right
@@ -1769,7 +1810,8 @@ function Get-SceneryWindowInventory {
                 width  = [Math]::Max(0, $native.Rect.Right - $native.Rect.Left)
                 height = [Math]::Max(0, $native.Rect.Bottom - $native.Rect.Top)
             }
-            uia       = $uiaInfo
+            uia           = $uiaInfo
+            uiaFields     = $uiaFields
         })
     }
     $processExited = $false
@@ -1825,19 +1867,29 @@ function Wait-SceneryPopup {
         foreach ($window in $extra) {
             if (-not $seen.Contains($window.hwnd)) {
                 $seen[$window.hwnd] = [ordered]@{
-                    hwnd        = $window.hwnd
-                    hwndValue   = $window.hwndValue
-                    title       = $window.title
-                    className   = $window.className
-                    visible     = $window.visible
-                    firstSeenMs = $elapsedMs
-                    lastSeenMs  = $elapsedMs
+                    hwnd           = $window.hwnd
+                    hwndValue      = $window.hwndValue
+                    title          = $window.title
+                    className      = $window.className
+                    visible        = $window.visible
+                    ownerHwnd      = $window.ownerHwnd
+                    ownerTitle     = $window.ownerTitle
+                    ownerClassName = $window.ownerClassName
+                    uiaFields      = $window.uiaFields
+                    firstSeenMs    = $elapsedMs
+                    lastSeenMs     = $elapsedMs
                 }
             } else {
                 $entry = $seen[$window.hwnd]
                 $entry.lastSeenMs = $elapsedMs
                 if ($window.visible) { $entry.visible = $true }
                 if ($window.title) { $entry.title = $window.title }
+                if ($null -ne $window.ownerHwnd) {
+                    $entry.ownerHwnd = $window.ownerHwnd
+                    $entry.ownerTitle = $window.ownerTitle
+                    $entry.ownerClassName = $window.ownerClassName
+                }
+                if ($null -ne $window.uiaFields) { $entry.uiaFields = $window.uiaFields }
             }
         }
         $popupSeen = @($extra | Where-Object { $_.title -ieq 'Home scenery' }).Count -gt 0
