@@ -1,0 +1,6 @@
+{
+  "id": "quilt-loader-0.27.1-beta.1-1.21.1",
+  "inheritsFrom": "1.21.1",
+  "mainClass": "org.quiltmc.loader.impl.launch.knot.QLaunch",
+  "libraries": []
+}

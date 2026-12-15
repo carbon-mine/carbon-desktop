@@ -114,6 +114,36 @@ loader plan, not authority to write or run.
 - Resolved metadata for one family is never reused to satisfy the other family,
   even where version numbers or library names coincide.
 
+### Offline loader-profile witness (Q08/Q09)
+
+`crates/setup/src/loader_profile.rs` adds the metadata-resolution half of Q08/Q09
+without a network call or filesystem write. It consumes only a
+`VerifiedLoaderMetadata` (the pin fixes the exact game version and loader
+family/build; the bytes already matched the pinned length, SHA-1 and SHA-512)
+and normalizes one document into a bounded `LoaderProfilePlan`.
+
+- The document is read through the existing strict JSON reader in
+  `forge_family_plan`, promoted to `pub(crate)` visibility only: no parser,
+  depth or duplicate-key behavior changed.
+- Bounds are reviewed policy ceilings, not measurements of live documents: a
+  256 KiB document, 512 libraries, a 256-byte main class and 512-byte Maven
+  names, with each library origin one exact HTTPS `FileOrigin`.
+- Only `id`, `inheritsFrom`, `mainClass`, `arguments.game`/`arguments.jvm`,
+  `libraries` (`name`, `url`, `sha1`, `size`) and the inert `releaseTime`,
+  `time` and `type` fields are accepted. Processors, `data`, `installer` and
+  any unreviewed field are refused.
+- Argument text is never retained. The plan keeps counts and recognized
+  placeholder names only; no value is resolved and no account token is stored.
+- The plan is not a qualification: it converts to no `LoaderTarget`,
+  `LoaderQualification` or `CarbonQualification`, exposes no launch-admission
+  path and grants no write, install or launch authority. Doctests witness those
+  absences as compile failures.
+
+Synthetic fixtures under `crates/setup/fixtures/loader_profile/` cover two
+accepted profiles (Fabric, Quilt) and sixteen rejection cases, all with
+`example.invalid` origins. They are synthetic; they are not provider documents
+and do not advance Q01/Q02.
+
 ### 3. Launch-adapter integration
 
 The loader plan feeds the audited vanilla planner rather than replacing it.
@@ -190,6 +220,12 @@ or crash result has been observed for this contract.
 | Q18 | WSL/filesystem comparison only | Filesystem observations reported separately from native gameplay | Pending (Not Run) |
 | Q19 | Mod-inventory gate (CDESK-36 consumer) | Mod operations recheck the qualified loader identity before apply | Pending (Not Run) |
 | Q20 | Content-scope gate (CDESK-37 consumer) | Scope and restart/world-reload signaling verified on a qualified loader instance | Pending (Not Run) |
+
+**Q08/Q09 offline witness:** the synthetic `loader_profile` fixtures and tests
+exercise pinned-input acceptance, fail-closed rejection and normalized plan
+identity offline. They do not fetch provider metadata, verify a live artifact,
+install anything or launch a game, so Q08/Q09 remain Pending (Not Run) until the
+live and native cells are recorded.
 
 ## Evidence discipline
 

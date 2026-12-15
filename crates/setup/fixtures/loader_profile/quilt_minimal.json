@@ -1,0 +1,30 @@
+{
+  "id": "quilt-loader-0.27.1-beta.1-1.21.1",
+  "inheritsFrom": "1.21.1",
+  "mainClass": "org.quiltmc.loader.impl.launch.knot.QLaunch",
+  "arguments": {
+    "game": [
+      "--username",
+      "${auth_player_name}",
+      "--uuid",
+      "${auth_uuid}"
+    ]
+  },
+  "libraries": [
+    {
+      "name": "org.example:gamma:3.0",
+      "url": "https://example.invalid/maven/gamma-3.0.jar",
+      "sha1": "2222222222222222222222222222222222222222",
+      "size": 4096
+    },
+    {
+      "name": "org.example:delta:4.0",
+      "url": "https://example.invalid/maven/delta-4.0.jar",
+      "sha1": "3333333333333333333333333333333333333333",
+      "size": 8192
+    }
+  ],
+  "releaseTime": "2024-01-01T00:00:00+00:00",
+  "time": "2024-01-01T00:00:00+00:00",
+  "type": "release"
+}
