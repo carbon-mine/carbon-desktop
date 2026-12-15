@@ -346,6 +346,75 @@ function Invoke-FolderEscapeWitness($Opened) {
     [pscustomobject]@{ Route = 'escape'; Attempts = 2 }
 }
 
+# CDESK-133: the launch targets dialog stages Escape the same way. A rejected
+# save must keep one pinned alert above the footer with the address focused, the
+# first Escape must return the editor to the list and focus Add destination, and
+# only the second Escape may close the dialog.
+function Invoke-TargetsEscapeWitness($Opened) {
+    $alertText = 'Enter a DNS name, IPv4 address, or bracketed IPv6 address. A port must be from 1 to 65535.'
+    Invoke-Control (Wait-Value {
+        $button = Find-Control $Opened.Element 'Add destination' 'Button'
+        if ($button -and $button.Current.IsEnabled) { $button }
+    } 'The targets list did not expose an enabled Add destination control.')
+    Wait-Value {
+        $edit = Find-Control $Opened.Element 'Destination name' 'Edit'
+        if ($edit -and $edit.Current.HasKeyboardFocus) { $edit }
+    } 'Add destination did not open the editor with its name focused.' > $null
+
+    $name = Find-Control $Opened.Element 'Destination name' 'Edit'
+    Set-Value $name 'Targets witness'
+    Wait-Value {
+        $edit = Find-Control $Opened.Element 'Destination name' 'Edit'
+        $edit -and (Read-Value $edit) -eq 'Targets witness'
+    } 'The destination name did not reach the form.' > $null
+    $address = Find-Control $Opened.Element 'Server address' 'Edit'
+    Set-Value $address 'bad:99999'
+    Wait-Value {
+        $edit = Find-Control $Opened.Element 'Server address' 'Edit'
+        $edit -and (Read-Value $edit) -eq 'bad:99999'
+    } 'The invalid server address did not reach the form.' > $null
+    $address = Find-Control $Opened.Element 'Server address' 'Edit'
+    $address.SetFocus()
+    Wait-Value { $address.Current.HasKeyboardFocus } 'UIA focus did not reach the server address.' > $null
+    [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x0D)
+    Wait-Value {
+        $found = @()
+        $nodes = $Opened.Element.FindAll($scope::Descendants, $everything)
+        for ($i = 0; $i -lt $nodes.Count; $i++) {
+            $node = $nodes.Item($i)
+            if ($node.Current.ControlType.ProgrammaticName -ne 'ControlType.Alert') { continue }
+            if ($node.Current.Name -ne $alertText) { continue }
+            $found += $node
+        }
+        if ($found.Count -ne 1) { return $false }
+        $bounds = $found[0].Current.BoundingRectangle
+        $client = $Opened.Element.Current.BoundingRectangle
+        $save = Find-Control $Opened.Element 'Save destination' 'Button'
+        if ($bounds.IsEmpty -or !$save -or !$client.Contains($bounds)) { return $false }
+        if ($bounds.Bottom -gt $save.Current.BoundingRectangle.Top) { return $false }
+        $found[0]
+    } 'The rejected target save did not pin exactly one alert above the footer.' > $null
+    Wait-Value {
+        $edit = Find-Control $Opened.Element 'Server address' 'Edit'
+        if ($edit -and $edit.Current.HasKeyboardFocus -and $edit.Current.BoundingRectangle.Height -gt 0) { $edit }
+    } 'The rejected save moved focus off the server address.' > $null
+
+    [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x1B)
+    Wait-Value {
+        if (![GpuiTestWindows]::IsWindow($Opened.Hwnd)) { throw 'The first Escape closed the targets dialog instead of returning to its list.' }
+        $Opened.Element = $uia::FromHandle($Opened.Hwnd)
+        if ((-not (Find-Control $Opened.Element 'Destination name' 'Edit')) -and (Find-Control $Opened.Element 'Add destination' 'Button')) { $true }
+    } 'The first Escape did not return the targets dialog to its list.' > $null
+    Wait-Value {
+        $button = Find-Control $Opened.Element 'Add destination' 'Button'
+        if ($button -and $button.Current.HasKeyboardFocus) { $button }
+    } 'The first Escape did not focus the Add destination opener.' > $null
+
+    [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x1B)
+    if (!(Wait-PopupGone $Opened)) { throw 'The second Escape did not close the targets dialog.' }
+    [pscustomobject]@{ Route = 'escape'; Attempts = 2 }
+}
+
 function Save-Tree($Element, [string]$Path) {
     $nodes = $Element.FindAll($scope::Descendants, $everything)
     $lines = for ($i = 0; $i -lt $nodes.Count; $i++) {
@@ -570,6 +639,34 @@ try {
     if ($folderClosed.Attempts -ne 2) { throw "The folder Escape witness expected two presses, got $($folderClosed.Attempts)." }
     Test-PopupReleased $process $main $folderDialog 'Folders' 'escape,escape' > $null
     'PASS Windows folder dialog two-stage Escape: the first press returned to the list and focused the New folder opener; the second closed it and restored the main opener.'
+
+    # CDESK-133: Targets stages its editor the same way. Show task left the
+    # created instance open, so its Overview detail tab still reaches Targets….
+    Select-Surface $main 'Library'
+    if (!(Find-Tab $main 'Overview')) {
+        $instance = Wait-Value {
+            $nodes = $main.FindAll($scope::Descendants, $everything)
+            for ($i = 0; $i -lt $nodes.Count; $i++) {
+                $candidate = $nodes.Item($i)
+                if ($candidate.Current.ControlType.ProgrammaticName -ne 'ControlType.ListItem') { continue }
+                if (!$candidate.Current.IsEnabled) { continue }
+                $pattern = $null
+                if ($candidate.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { return $candidate }
+            }
+        } 'No selectable library instance is listed for the Targets witness.'
+        $instance.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Start-Sleep -Milliseconds 300
+    }
+    Select-DetailTab $main 'Overview'
+    $targetsOpener = Open-Popup {
+        $b = Find-ControlPrefix $main 'Targets' 'Button'
+        if ($b -and $b.Current.IsEnabled) { $b }
+    } 'Missing the launch targets action.'
+    $targetsDialog = Get-OwnedPopup $process $main 'Launch targets' 'Targets' $targetsOpener
+    $targetsClosed = Invoke-TargetsEscapeWitness $targetsDialog
+    if ($targetsClosed.Attempts -ne 2) { throw "The targets Escape witness expected two presses, got $($targetsClosed.Attempts)." }
+    Test-PopupReleased $process $main $targetsDialog 'Targets' 'escape,escape' > $null
+    'PASS Windows targets dialog: a rejected save kept one pinned alert above the footer with the address focused; the first Escape returned to the list and focused Add destination; the second closed it and restored the main opener.'
 
     $appSettings = Wait-Invokable $main 'App settings'
     Invoke-Control $appSettings
