@@ -119,6 +119,7 @@ public static class GpuiTestWindows {
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
     [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFO info, uint usage, out IntPtr bits, IntPtr section, uint offset);
     [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height, IntPtr source, int sourceX, int sourceY, int rop);
+    [DllImport("gdi32.dll")] private static extern bool GdiFlush();
     // Hashes one region of the window's own rendered surface so callers can
     // observe painting changes, such as a keyboard scroll, without reading the
     // desktop. The region uses screen coordinates, as UIA reports them.
@@ -156,17 +157,24 @@ public static class GpuiTestWindows {
                 x = 0;
                 y = 0;
             }
+            if (!GdiFlush()) throw new InvalidOperationException("GDI flush failed after capture");
             var pixels = new byte[windowWidth * windowHeight * 4];
             Marshal.Copy(bits, pixels, 0, pixels.Length);
             ulong hash = 14695981039346656037UL;
-            byte first = pixels[(y * windowWidth + x) * 4];
+            int firstOffset = (y * windowWidth + x) * 4;
+            byte firstBlue = pixels[firstOffset];
+            byte firstGreen = pixels[firstOffset + 1];
+            byte firstRed = pixels[firstOffset + 2];
             bool uniform = true;
             for (int row = 0; row < height; row++) {
                 int start = ((y + row) * windowWidth + x) * 4;
-                for (int column = 0; column < width * 4; column++) {
-                    byte value = pixels[start + column];
-                    if (value != first) uniform = false;
-                    hash = (hash ^ value) * 1099511628211UL;
+                for (int column = 0; column < width; column++) {
+                    int offset = start + column * 4;
+                    if (pixels[offset] != firstBlue || pixels[offset + 1] != firstGreen || pixels[offset + 2] != firstRed) uniform = false;
+                    hash = (hash ^ pixels[offset]) * 1099511628211UL;
+                    hash = (hash ^ pixels[offset + 1]) * 1099511628211UL;
+                    hash = (hash ^ pixels[offset + 2]) * 1099511628211UL;
+                    hash = (hash ^ pixels[offset + 3]) * 1099511628211UL;
                 }
             }
             if (uniform) throw new InvalidOperationException("The captured region is a single color; the window surface was not rendered.");
