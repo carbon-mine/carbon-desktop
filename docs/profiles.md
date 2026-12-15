@@ -80,6 +80,23 @@ observed. Display labels are direct entry names bounded to 120 characters,
 with path separators, control characters and directional formatting marks
 omitted. Results contain no directory path.
 
+`skipped` counts entries that were observed but are not reported because their
+name or kind is unsupported: non-UTF8 names, links, reparse points, special
+files, and names the display bound cannot represent. `is_complete()` is true only
+for a `missing`, `empty` or fully listed folder with nothing omitted,
+scan-limited or skipped. A non-zero `skipped` means absence from `entries`
+proves nothing.
+
+`carbon_profiles::review_additional_content_install` is the shared read-only
+review for a resource pack, shader pack or world datapack from a catalog match.
+It compares one validated catalog file name with an existing inventory: an
+exact name, ASCII-case alias or directory/archive pack identity is a conflict;
+an incomplete or unavailable listing is a review, never a ready result; and a
+datapack target is an exact `WorldId`, never a label or caller-resolved path.
+The review creates no folder, writes no file, enables or disables nothing, and
+launches nothing. `Ready` is a point-in-time eligibility statement, not install
+authority and not a support claim.
+
 ## Validation
 
 `carbon_profiles::validation::validate(profile)` performs pure static checks over one saved profile snapshot: the version-4 identity and normalized name rules, the inclusive memory and window bounds, and imported-pack and server-binding constraints. `carbon_setup::validate_settings(root, id, required_java_major)` adds passive runtime observation: the selected Java source, resolved version, Java major and declared architecture, ordinary-file readability of the selected Java home, the Carbon-managed runtime state, and the version-to-Java requirement. `SetupReport.validation` carries the same result on every explicit `report`, `inspect` and `select_java_home` review.

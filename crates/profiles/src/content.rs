@@ -8,6 +8,7 @@
 use crate::WorldId;
 use cap_fs_ext::DirExt;
 use cap_std::fs::{Dir, Metadata};
+use carbon_compat::ContentKind;
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsStr, io, path::Path};
 use uuid::Uuid;
@@ -39,7 +40,19 @@ impl ContentCategory {
         }
     }
 
-    fn folder_name(self) -> &'static str {
+    /// The destination category for an additional catalog kind, if any.
+    ///
+    /// Mods, modpacks and plugins have no folder in this inventory.
+    pub fn for_kind(kind: ContentKind) -> Option<Self> {
+        match kind {
+            ContentKind::ResourcePack => Some(Self::ResourcePacks),
+            ContentKind::ShaderPack => Some(Self::ShaderPacks),
+            ContentKind::DataPack => Some(Self::DataPacks),
+            ContentKind::Mod | ContentKind::Modpack | ContentKind::Plugin => None,
+        }
+    }
+
+    pub(crate) fn folder_name(self) -> &'static str {
         match self {
             Self::ResourcePacks => "resourcepacks",
             Self::ShaderPacks => "shaderpacks",
@@ -87,6 +100,11 @@ pub struct ContentFolder {
     pub omitted: bool,
     /// The scan stopped at its observation limit, so the folder may hold more.
     pub scan_limited: bool,
+    /// Entries observed but not reported because their name or kind is unsupported.
+    ///
+    /// A non-zero count means absence from `entries` proves nothing.
+    #[serde(default)]
+    pub skipped: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -113,6 +131,13 @@ impl ContentInventory {
                 .collect(),
         }
     }
+
+    /// The one folder for a category, if this inventory contains it.
+    pub fn folder(&self, category: ContentCategory) -> Option<&ContentFolder> {
+        self.folders
+            .iter()
+            .find(|folder| folder.category == category)
+    }
 }
 
 impl ContentFolder {
@@ -123,7 +148,21 @@ impl ContentFolder {
             entries: Vec::new(),
             omitted: false,
             scan_limited: false,
+            skipped: 0,
         }
+    }
+
+    /// Whether this listing is a complete record of the folder's entries.
+    ///
+    /// `Missing` and `Empty` are complete. `Listed` is complete only when nothing
+    /// was omitted, truncated or skipped. `Unavailable` is never complete.
+    pub fn is_complete(&self) -> bool {
+        matches!(
+            self.state,
+            ContentFolderState::Listed | ContentFolderState::Empty | ContentFolderState::Missing
+        ) && !self.omitted
+            && !self.scan_limited
+            && self.skipped == 0
     }
 }
 
@@ -243,6 +282,7 @@ fn scan_folder(dir: &Dir, category: ContentCategory) -> ContentFolder {
     };
     let mut items = Vec::new();
     let mut observed = 0usize;
+    let mut skipped = 0usize;
     let mut scan_limited = false;
     for entry in entries {
         if observed == MAX_CONTENT_SCAN {
@@ -254,6 +294,7 @@ fn scan_folder(dir: &Dir, category: ContentCategory) -> ContentFolder {
         };
         observed += 1;
         let Ok(name) = entry.file_name().into_string() else {
+            skipped += 1;
             continue;
         };
         let Ok(metadata) = entry.metadata() else {
@@ -262,6 +303,7 @@ fn scan_folder(dir: &Dir, category: ContentCategory) -> ContentFolder {
         if !ordinary(&metadata) {
             // Links, reparse points and special files are skipped without being
             // followed. They never become display entries.
+            skipped += 1;
             continue;
         }
         let kind = if metadata.is_dir() {
@@ -276,9 +318,11 @@ fn scan_folder(dir: &Dir, category: ContentCategory) -> ContentFolder {
                 ContentEntryKind::File
             }
         } else {
+            skipped += 1;
             continue;
         };
         let Some(name) = display_name(&name) else {
+            skipped += 1;
             continue;
         };
         items.push(ContentEntry {
@@ -301,12 +345,13 @@ fn scan_folder(dir: &Dir, category: ContentCategory) -> ContentFolder {
         entries: items,
         omitted,
         scan_limited,
+        skipped,
     }
 }
 
 /// A display label is the direct entry name, bounded and free of path
 /// separators, control characters and directional formatting marks.
-fn display_name(name: &str) -> Option<&str> {
+pub(crate) fn display_name(name: &str) -> Option<&str> {
     if name == "." || name == ".." || name.contains(['/', '\\']) {
         return None;
     }
@@ -791,5 +836,96 @@ mod tests {
             .collect();
         assert!(kinds.contains(&ContentEntryKind::Zip));
         assert!(kinds.contains(&ContentEntryKind::File));
+    }
+
+    #[test]
+    fn additional_kinds_map_to_their_existing_folder_vocabulary() {
+        assert_eq!(
+            ContentCategory::for_kind(ContentKind::ResourcePack),
+            Some(ContentCategory::ResourcePacks)
+        );
+        assert_eq!(
+            ContentCategory::for_kind(ContentKind::ShaderPack),
+            Some(ContentCategory::ShaderPacks)
+        );
+        assert_eq!(
+            ContentCategory::for_kind(ContentKind::DataPack),
+            Some(ContentCategory::DataPacks)
+        );
+        for kind in [ContentKind::Mod, ContentKind::Modpack, ContentKind::Plugin] {
+            assert_eq!(ContentCategory::for_kind(kind), None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn skipped_entries_are_counted_and_make_the_listing_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = profile(root);
+        let packs = game(root, id).join("resourcepacks");
+        fs::create_dir_all(&packs).unwrap();
+        let long = format!("{}.zip", "n".repeat(MAX_CONTENT_NAME_CHARS));
+        fs::write(packs.join(&long), []).unwrap();
+
+        let inventory = content_inventory(root, id).unwrap();
+        let folder = inventory.folder(ContentCategory::ResourcePacks).unwrap();
+        assert_eq!(folder.state, ContentFolderState::Listed);
+        assert_eq!(folder.skipped, 1);
+        assert!(folder.entries.is_empty());
+        assert!(!folder.omitted);
+        assert!(!folder.scan_limited);
+        assert!(!folder.is_complete());
+        assert_eq!(
+            inventory
+                .folder(ContentCategory::ShaderPacks)
+                .unwrap()
+                .state,
+            ContentFolderState::Missing
+        );
+        assert!(inventory
+            .folder(ContentCategory::ShaderPacks)
+            .unwrap()
+            .is_complete());
+    }
+
+    #[test]
+    fn a_listing_without_skipped_deserializes_and_each_incomplete_flag_is_distinct() {
+        let folder: ContentFolder = serde_json::from_str(
+            r#"{"category":"resourcePacks","state":"listed","entries":[],"omitted":false,"scanLimited":false}"#,
+        )
+        .unwrap();
+        assert_eq!(folder.skipped, 0);
+        assert!(folder.is_complete());
+
+        assert!(ContentFolder {
+            state: ContentFolderState::Empty,
+            ..folder.clone()
+        }
+        .is_complete());
+        assert!(ContentFolder {
+            state: ContentFolderState::Missing,
+            ..folder.clone()
+        }
+        .is_complete());
+        for incomplete in [
+            ContentFolder {
+                state: ContentFolderState::Unavailable,
+                ..folder.clone()
+            },
+            ContentFolder {
+                omitted: true,
+                ..folder.clone()
+            },
+            ContentFolder {
+                scan_limited: true,
+                ..folder.clone()
+            },
+            ContentFolder {
+                skipped: 1,
+                ..folder.clone()
+            },
+        ] {
+            assert!(!incomplete.is_complete(), "{incomplete:?}");
+        }
     }
 }
