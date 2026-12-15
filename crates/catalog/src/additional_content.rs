@@ -67,14 +67,25 @@ impl From<ExactVersionError> for AdditionalContentError {
 /// installation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExactAdditionalContentMatch {
+    kind: ContentKind,
     record: ExactVersionRecord,
     assessment: ContentTargetAssessment,
 }
 
 impl ExactAdditionalContentMatch {
+    /// The caller-supplied kind this match was validated for.
+    pub fn kind(&self) -> ContentKind {
+        self.kind
+    }
+
     /// The validated exact-version metadata.
     pub fn record(&self) -> &ExactVersionRecord {
         &self.record
+    }
+
+    /// The primary file name, already validated as a safe path component.
+    pub fn primary_file_name(&self) -> &str {
+        self.record.primary_file().filename()
     }
 
     /// The routing and target assessment for the caller-supplied kind.
@@ -137,7 +148,11 @@ pub fn match_exact_additional_content(
         ContentTargetAssessment::Unsupported(_)
     ));
 
-    Ok(ExactAdditionalContentMatch { record, assessment })
+    Ok(ExactAdditionalContentMatch {
+        kind,
+        record,
+        assessment,
+    })
 }
 
 #[cfg(test)]
@@ -223,6 +238,12 @@ mod tests {
             )
             .unwrap();
             assert!(matched.is_compatible(), "{kind}");
+            assert_eq!(matched.kind(), kind, "{kind}");
+            assert_eq!(
+                matched.primary_file_name(),
+                matched.record().primary_file().filename(),
+                "{kind}"
+            );
             assert_eq!(matched.scope(), Some(expected_scope), "{kind}");
             assert_eq!(matched.issue(), None, "{kind}");
             assert_eq!(

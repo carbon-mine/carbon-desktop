@@ -91,6 +91,8 @@ The eventual implementation runs under the locked workspace test and strict Clip
 
 The caller supplies the kind explicitly and must bind it to a verified project before matching; the exact-version payload does not establish that binding. Unsupported kinds (`mod`, `modpack`, `plugin`) and malformed or mismatched records fail closed. Provider loader families and unfamiliar loader tags are preserved by the parser but are not consulted, so mod/modpack loader-family matching never applies to these kinds. The result is descriptor metadata and a target assessment only; it asserts no authenticated provider claim, grants no install permission and writes nothing.
 
+The match retains that kind and exposes `kind()` plus `primary_file_name()`, so a caller with a verified project binding can route it without inferring the kind from the assessment. `carbon_profiles::review_additional_content_install` consumes the exact assessment issue and an existing local inventory entry for a read-only eligibility review. That review is still metadata-only: it selects no writable path, performs no download, enable or launch, and grants no install authority.
+
 ## Slices, ownership and gates
 
 | Slice | Scope | Files |
