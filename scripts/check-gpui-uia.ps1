@@ -377,23 +377,30 @@ function Invoke-TargetsEscapeWitness($Opened) {
     $address.SetFocus()
     Wait-Value { $address.Current.HasKeyboardFocus } 'UIA focus did not reach the server address.' > $null
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x0D)
-    Wait-Value {
-        $found = @()
-        $nodes = $Opened.Element.FindAll($scope::Descendants, $everything)
-        for ($i = 0; $i -lt $nodes.Count; $i++) {
-            $node = $nodes.Item($i)
-            if ($node.Current.ControlType.ProgrammaticName -ne 'ControlType.Alert') { continue }
-            if ($node.Current.Name -ne $alertText) { continue }
-            $found += $node
-        }
-        if ($found.Count -ne 1) { return $false }
-        $bounds = $found[0].Current.BoundingRectangle
-        $client = $Opened.Element.Current.BoundingRectangle
-        $save = Find-Control $Opened.Element 'Save destination' 'Button'
-        if ($bounds.IsEmpty -or !$save -or !$client.Contains($bounds)) { return $false }
-        if ($bounds.Bottom -gt $save.Current.BoundingRectangle.Top) { return $false }
-        $found[0]
-    } 'The rejected target save did not pin exactly one alert above the footer.' > $null
+    try {
+        Wait-Value {
+            $found = @()
+            $nodes = $Opened.Element.FindAll($scope::Descendants, $everything)
+            for ($i = 0; $i -lt $nodes.Count; $i++) {
+                $node = $nodes.Item($i)
+                # AccessKit maps Role::Alert to the UIA Text control type
+                # (accesskit_windows node.rs), so the role is matched by name.
+                if ($node.Current.ControlType.ProgrammaticName -ne 'ControlType.Text') { continue }
+                if ($node.Current.Name -ne $alertText) { continue }
+                $found += $node
+            }
+            if ($found.Count -ne 1) { return $false }
+            $bounds = $found[0].Current.BoundingRectangle
+            $client = $Opened.Element.Current.BoundingRectangle
+            $save = Find-Control $Opened.Element 'Save destination' 'Button'
+            if ($bounds.IsEmpty -or !$save -or !$client.Contains($bounds)) { return $false }
+            if ($bounds.Bottom -gt $save.Current.BoundingRectangle.Top) { return $false }
+            $found[0]
+        } 'The rejected target save did not pin exactly one alert above the footer.' > $null
+    } catch {
+        Save-Tree $Opened.Element (Join-Path $evidence 'windows-targets-alert-tree.txt') > $null
+        throw
+    }
     Wait-Value {
         $edit = Find-Control $Opened.Element 'Server address' 'Edit'
         if ($edit -and $edit.Current.HasKeyboardFocus -and $edit.Current.BoundingRectangle.Height -gt 0) { $edit }
