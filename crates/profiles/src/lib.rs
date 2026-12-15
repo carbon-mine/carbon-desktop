@@ -17,7 +17,7 @@ pub use additional_install::{
     review_additional_content_install, ExistingContent, ExistingContentState, InstallReview,
     InstallReviewReason, InstallTarget, NameAlias,
 };
-pub use carbon_compat::{LoaderFamily, LoaderSpec};
+pub use carbon_compat::{ContentKind, LoaderFamily, LoaderSpec};
 pub use content::{
     content_inventory, world_data_packs, ContentCategory, ContentEntry, ContentEntryKind,
     ContentFolder, ContentFolderState, ContentInventory, ContentRootState,
