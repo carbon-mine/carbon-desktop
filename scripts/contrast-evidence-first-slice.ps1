@@ -1798,7 +1798,7 @@ function Measure-Target {
         fill              = $fill
         boundary          = $boundary
         text              = if ($null -ne $textCluster) { $textCluster.color } else { $null }
-        textCluster       = if ($null -ne $textCluster) { [ordered]@{ cluster = $textCluster.cluster; percentilePair = $textCluster.percentilePair; meanLuminance = $textCluster.meanLuminance; distanceFromFill = $textCluster.distanceFromFill; rejections = @($textCluster.rejections); reason = $textCluster.reason } } else { [ordered]@{ reason = 'text sub-rect too small' } }
+        textCluster       = if ($null -ne $textCluster) { [ordered]@{ cluster = $textCluster.cluster; percentilePair = $textCluster.percentilePair; meanLuminance = $textCluster.meanLuminance; distanceFromFill = $textCluster.distanceFromFill; rejections = @($textCluster.rejections | ForEach-Object { $_ }); reason = $textCluster.reason } } else { [ordered]@{ reason = 'text sub-rect too small' } }
         textRect          = [ordered]@{ left = $textRect.left; top = $textRect.top; right = $textRect.right; bottom = $textRect.bottom; width = $textRect.width; height = $textRect.height }
         backdrop          = if ($null -ne $ringBackdrop.median) { $ringBackdrop.median } else { $null }
         backdropDetail    = [ordered]@{ boundary = $boundaryBackdrop; ring = $ringBackdrop }
@@ -2203,7 +2203,7 @@ function Measure-SceneIdentity {
     }
     $result.tiles['exclusionSet'] = [ordered]@{
         controls = $exclusionRects.Count
-        excludedFromSet = @($excludedElements)
+        excludedFromSet = @($excludedElements | ForEach-Object { $_ })
         elements = @($exclusionRects | Select-Object -First 48 | ForEach-Object { [ordered]@{ name = $_.name; automationId = $_.automationId; controlType = $_.controlType; rect = $_.rect } })
         truncated = ($exclusionRects.Count -gt 48)
     }
@@ -2272,7 +2272,7 @@ function Measure-SceneIdentity {
     $result.tiles['selected'] = @($selected | ForEach-Object { [ordered]@{ x = $_.x; y = $_.y; size = $tileSize; gradient = $_.gradient } })
     $result.tiles['candidatesExamined'] = $candidates.Count + $rejectionCounts['controlProximity']
     $result.tiles['rejectedCounts'] = $rejectionCounts
-    $result.tiles['rejectedSamples'] = @($rejected)
+    $result.tiles['rejectedSamples'] = @($rejected | ForEach-Object { $_ })
     if ($selected.Count -lt $Th['minTiles']) {
         $result.tiles['verdict'] = 'insufficient'
         $result.fallback['reason'] = "only $($selected.Count) pure-backdrop tiles qualified, need $($Th['minTiles'])"
@@ -2807,7 +2807,7 @@ try {
         $knownControl = $knownAttempts[$knownAttempts.Count - 1]
     }
     if ($null -eq $knownControl) {
-        Stop-WithBarrier 'no known control was available to validate the capture origin' @{ attempts = @($knownAttempts) }
+        Stop-WithBarrier 'no known control was available to validate the capture origin' @{ attempts = @($knownAttempts | ForEach-Object { $_ }) }
     }
     $conversionValidated = ($knownControl.verdict -eq 'pass')
     if ($knownControl.verdict -ne 'pass') {
