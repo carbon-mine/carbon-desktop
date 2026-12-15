@@ -58,6 +58,17 @@ impl TargetDialog {
     pub(super) fn cancel_edit(&mut self) -> bool {
         self.form.take().is_some()
     }
+
+    /// The list-stage control that opened the current edit stage, if any.
+    /// Focus returns here when the stage is cancelled or saved.
+    pub(super) fn opener(&self) -> Option<SharedString> {
+        let form = self.form.as_ref()?;
+        Some(match &form.kind {
+            EditKind::Destination(Some(id), _) => SharedString::from(format!("edit-{id}")),
+            EditKind::Destination(None, _) => SharedString::from("add-destination"),
+            EditKind::WorldLabel(directory) => SharedString::from(format!("label:{directory}")),
+        })
+    }
 }
 
 impl Popup {
@@ -222,7 +233,13 @@ impl Popup {
             Ok(snapshot) => {
                 dialog.snapshot = snapshot;
                 dialog.message = Some(message);
-                if dialog.cancel_edit() || removing {
+                let opener = dialog.opener();
+                if dialog.cancel_edit() {
+                    if let Some(opener) = opener {
+                        self.accessibility.focus_button_after_paint(opener);
+                    }
+                    self.focus.focus(window);
+                } else if removing {
                     self.focus.focus(window);
                 }
             }

@@ -694,9 +694,13 @@ impl Popup {
             }
             Some(StageCancel::CloseDialog) | None => {}
         }
-        if let Some(targets) = self.targets.as_mut()
-            && targets.cancel_edit()
-        {
+        // A cancelled target edit returns to the list even when its opener
+        // cannot take focus; only the list itself closes the dialog.
+        let opener = self.targets.as_ref().and_then(TargetDialog::opener);
+        if self.targets.as_mut().is_some_and(TargetDialog::cancel_edit) {
+            if let Some(opener) = opener {
+                self.accessibility.focus_button_after_paint(opener);
+            }
             self.refresh_targets(cx);
             self.focus.focus(window);
             cx.notify();
