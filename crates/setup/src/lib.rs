@@ -2,6 +2,7 @@
 mod forge_family_plan;
 mod java;
 mod loader_metadata;
+mod loader_profile;
 mod validate;
 use carbon_diagnostics::{DiagnosticCode, DiagnosticsBuffer};
 use carbon_profiles::{JavaChoice, VanillaVersion};
@@ -14,6 +15,7 @@ pub use java::RuntimeReport;
 pub use loader_metadata::{
     LoaderMetadataDescriptor, LoaderMetadataError, PinnedLoaderMetadata, VerifiedLoaderMetadata,
 };
+pub use loader_profile::{LoaderLibrary, LoaderProfileError, LoaderProfilePlan};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;

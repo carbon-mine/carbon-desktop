@@ -1,0 +1,13 @@
+{
+  "id": "fabric-loader-0.16.10-1.21.1",
+  "inheritsFrom": "1.21.1",
+  "mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient",
+  "libraries": [
+    {
+      "name": "org.example:alpha:1.0",
+      "url": "http://example.invalid/maven/alpha-1.0.jar",
+      "sha1": "0000000000000000000000000000000000000000",
+      "size": 1024
+    }
+  ]
+}

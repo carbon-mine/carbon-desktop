@@ -37,7 +37,7 @@ const MAX_PATH_BYTES: usize = 512;
 /// Longest accepted data token or output template key, in bytes.
 const MAX_TOKEN_BYTES: usize = 128;
 /// Nesting limit for the strict JSON reader.
-const MAX_JSON_DEPTH: usize = 32;
+pub(crate) const MAX_JSON_DEPTH: usize = 32;
 /// Read buffer for streaming digest verification.
 const VERIFY_CHUNK: usize = 64 * 1024;
 
@@ -1964,11 +1964,11 @@ fn as_uint(value: &json::Value, field: &str) -> Result<u64, ForgePlanError> {
 /// hostile-input contract: UTF-8 strings with full escape handling, strict number
 /// grammar, a nesting limit, no trailing bytes, and duplicate object keys
 /// refused rather than resolved last-wins.
-mod json {
+pub(crate) mod json {
     use super::{ForgePlanError, MAX_JSON_DEPTH};
 
     #[derive(Clone, Debug, PartialEq)]
-    pub(super) enum Value {
+    pub(crate) enum Value {
         Null,
         Bool(bool),
         Number(String),
@@ -1977,7 +1977,7 @@ mod json {
         Object(Vec<(String, Value)>),
     }
 
-    pub(super) fn parse(bytes: &[u8]) -> Result<Value, ForgePlanError> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Value, ForgePlanError> {
         let mut parser = Parser { bytes, at: 0 };
         parser.skip_whitespace();
         let value = parser.value(0)?;
