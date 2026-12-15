@@ -546,10 +546,10 @@ function Invoke-TargetsEscapeWitness($Opened) {
     } else {
         if (!$alert.Current.HasKeyboardFocus) { throw 'End moved keyboard focus off the validation band.' }
         [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x24)
-        $home = Wait-RegionChange $Opened.Hwnd $bandBounds $end
-        if ($null -eq $home -or $home -ne $top) { throw 'Home did not restore the validation band to its initial pixels.' }
+        $homeTop = Wait-RegionChange $Opened.Hwnd $bandBounds $end
+        if ($null -eq $homeTop -or $homeTop -ne $top) { throw 'Home did not restore the validation band to its initial pixels.' }
         [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x22)
-        if ($null -eq (Wait-RegionChange $Opened.Hwnd $bandBounds $home)) { throw 'PageDown did not scroll the validation band.' }
+        if ($null -eq (Wait-RegionChange $Opened.Hwnd $bandBounds $homeTop)) { throw 'PageDown did not scroll the validation band.' }
         if (!$alert.Current.HasKeyboardFocus) { throw 'PageDown moved keyboard focus off the validation band.' }
         $band = 'scrolled'
     }
