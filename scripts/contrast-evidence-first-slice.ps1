@@ -1472,7 +1472,7 @@ function Get-Median {
 
 function Get-MedianColor {
     param($Colors)
-    $list = @($Colors)
+    $list = @($Colors | ForEach-Object { $_ })
     if ($list.Count -eq 0) { return $null }
     return [pscustomobject]@{
         r = [int][Math]::Round((Get-Median @($list | ForEach-Object { $_.r })))
