@@ -127,6 +127,8 @@ public static class CarbonContrastNative {
         public string RectSource;
         public int OriginLeft;
         public int OriginTop;
+        public int WindowOriginLeft;
+        public int WindowOriginTop;
         public int FallbackOriginLeft;
         public int FallbackOriginTop;
         public int FallbackWidth;
@@ -199,10 +201,18 @@ public static class CarbonContrastNative {
             int height = Math.Max(1, rect.Bottom - rect.Top);
             CaptureData data = CaptureInto(screenDc, hwnd, width, height, true);
             if (data != null) {
+                // Two candidate origins are recorded, never assumed: the DWM extended
+                // frame that sized the bitmap, and the GetWindowRect origin where
+                // PrintWindow renders the window into the DC. The managed calibration
+                // against a painted control decides which one the pixels follow.
+                RECT wr;
+                GetWindowRect(hwnd, out wr);
                 data.PrintWindowSucceeded = true;
                 data.PixelSource = "printwindow";
                 data.OriginLeft = rect.Left;
                 data.OriginTop = rect.Top;
+                data.WindowOriginLeft = wr.Left;
+                data.WindowOriginTop = wr.Top;
                 data.RectSource = rectSource;
                 return data;
             }
@@ -218,6 +228,8 @@ public static class CarbonContrastNative {
             data.PixelSource = "bitblt-fallback";
             data.OriginLeft = wr.Left;
             data.OriginTop = wr.Top;
+            data.WindowOriginLeft = wr.Left;
+            data.WindowOriginTop = wr.Top;
             data.FallbackOriginLeft = wr.Left;
             data.FallbackOriginTop = wr.Top;
             data.FallbackWidth = fw;
@@ -1353,6 +1365,7 @@ function Save-EvidenceCapture {
         width           = $cap.Width
         height          = $cap.Height
         origin          = [pscustomobject]@{ left = $cap.OriginLeft; top = $cap.OriginTop }
+        windowOrigin    = [pscustomobject]@{ left = $cap.WindowOriginLeft; top = $cap.WindowOriginTop }
         originSource    = $cap.PixelSource
         originRectSource = $cap.RectSource
         fallbackOrigin  = $fallback
@@ -1390,6 +1403,7 @@ function Invoke-EvidenceStableCapture {
         width            = $cap1.width
         height           = $cap1.height
         origin           = $cap1.origin
+        windowOrigin     = $cap1.windowOrigin
         originSource     = $cap1.originSource
         originRectSource = $cap1.originRectSource
         fallbackOrigin   = $cap1.fallbackOrigin
@@ -1628,11 +1642,48 @@ function Measure-FocusDiff {
         }
     }
     $componentCounts = @{}
+    $componentBounds = @{}
+    $componentOffBand = @{}
     foreach ($key in $changedList) {
         $root = $key
         while ($parent[$root] -ne $root) { $root = $parent[$root] }
-        if ($componentCounts.ContainsKey($root)) { $componentCounts[$root] = $componentCounts[$root] + 1 } else { $componentCounts[$root] = 1 }
+        $x = $key % $width
+        $y = [int](($key - $x) / $width)
+        if ($componentCounts.ContainsKey($root)) {
+            $componentCounts[$root] = $componentCounts[$root] + 1
+        } else {
+            $componentCounts[$root] = 1
+            $componentBounds[$root] = [ordered]@{ left = $x; top = $y; right = $x; bottom = $y }
+        }
+        $bounds = $componentBounds[$root]
+        if ($x -lt $bounds['left']) { $bounds['left'] = $x }
+        if ($x -gt $bounds['right']) { $bounds['right'] = $x }
+        if ($y -lt $bounds['top']) { $bounds['top'] = $y }
+        if ($y -gt $bounds['bottom']) { $bounds['bottom'] = $y }
+        $inExpanded = ($x -ge ($Rect.x - $outside)) -and ($x -le ($Rect.right + $outside)) -and ($y -ge ($Rect.y - $outside)) -and ($y -le ($Rect.bottom + $outside))
+        $inInset = ($x -gt ($Rect.x + $inside)) -and ($x -lt ($Rect.right - $inside)) -and ($y -gt ($Rect.y + $inside)) -and ($y -lt ($Rect.bottom - $inside))
+        if (-not ($inExpanded -and -not $inInset)) {
+            if ($componentOffBand.ContainsKey($root)) { $componentOffBand[$root] = $componentOffBand[$root] + 1 } else { $componentOffBand[$root] = 1 }
+        }
     }
+    $components = New-Object System.Collections.Generic.List[object]
+    foreach ($root in @($componentCounts.Keys)) {
+        $bounds = $componentBounds[$root]
+        $offBand = 0
+        if ($componentOffBand.ContainsKey($root)) { $offBand = $componentOffBand[$root] }
+        $components.Add([pscustomobject]@{
+            pixels        = $componentCounts[$root]
+            offBandPixels = $offBand
+            left          = $bounds['left']
+            top           = $bounds['top']
+            right         = $bounds['right']
+            bottom        = $bounds['bottom']
+            width         = ($bounds['right'] - $bounds['left'] + 1)
+            height        = ($bounds['bottom'] - $bounds['top'] + 1)
+        })
+    }
+    $componentsSorted = @($components | Sort-Object -Property { ($_.offBandPixels * 1000000) + $_.pixels } -Descending)
+    $contaminating = @($componentsSorted | Where-Object { $_.offBandPixels -gt 0 })
     $largest = 0
     foreach ($count in $componentCounts.Values) { if ($count -gt $largest) { $largest = $count } }
     $largestShare = 0.0
@@ -1661,7 +1712,225 @@ function Measure-FocusDiff {
         changedSet           = $changed
         ringColor            = $ringColor
         band                 = [ordered]@{ inside = $inside; outside = $outside }
+        components           = @($componentsSorted | Select-Object -First 12)
+        contaminatingComponents = @($contaminating | Select-Object -First 12)
+        contaminatingComponentCount = $contaminating.Count
     }
+}
+
+function Get-MaxChannelDelta {
+    param($ColorA, $ColorB)
+    if ($null -eq $ColorA -or $null -eq $ColorB) { return $null }
+    $dr = [Math]::Abs([int]$ColorA.r - [int]$ColorB.r)
+    $dg = [Math]::Abs([int]$ColorA.g - [int]$ColorB.g)
+    $db = [Math]::Abs([int]$ColorA.b - [int]$ColorB.b)
+    return [double]([Math]::Max($dr, [Math]::Max($dg, $db)))
+}
+
+# Compares the median colour just inside each edge of a converted rect with the median
+# just outside it. A correctly converted rect has a painted control on the inside and
+# its surrounding surface on the outside on all four sides; a mis-translated rect has
+# the same colour on both sides of the offset edges. Pure pixel maths, so it is testable
+# without a launcher, UIA provider or desktop session.
+function Measure-EdgeAlignment {
+    param(
+        $Buffer,
+        $Rect,
+        [int]$InsideThickness = 2,
+        [int]$OutsideGap = 3,
+        [int]$OutsideThickness = 3,
+        [double]$MinSeparation = 8.0
+    )
+    $x1 = [int]$Rect.x
+    $y1 = [int]$Rect.y
+    $x2 = [int]$Rect.right
+    $y2 = [int]$Rect.bottom
+    $padX = [Math]::Max(3, [int](($x2 - $x1 + 1) / 4))
+    $padY = [Math]::Max(3, [int](($y2 - $y1 + 1) / 4))
+    $specs = [ordered]@{
+        left   = @{
+            Inside  = @(($x1 + 1), ($y1 + $padY), ($x1 + $InsideThickness), ($y2 - $padY))
+            Outside = @(($x1 - $OutsideGap - $OutsideThickness + 1), ($y1 + $padY), ($x1 - $OutsideGap), ($y2 - $padY))
+        }
+        right  = @{
+            Inside  = @(($x2 - $InsideThickness + 1), ($y1 + $padY), $x2, ($y2 - $padY))
+            Outside = @(($x2 + $OutsideGap), ($y1 + $padY), ($x2 + $OutsideGap + $OutsideThickness - 1), ($y2 - $padY))
+        }
+        top    = @{
+            Inside  = @(($x1 + $padX), ($y1 + 1), ($x2 - $padX), ($y1 + $InsideThickness))
+            Outside = @(($x1 + $padX), ($y1 - $OutsideGap - $OutsideThickness + 1), ($x2 - $padX), ($y1 - $OutsideGap))
+        }
+        bottom = @{
+            Inside  = @(($x1 + $padX), ($y2 - $InsideThickness + 1), ($x2 - $padX), $y2)
+            Outside = @(($x1 + $padX), ($y2 + $OutsideGap), ($x2 - $padX), ($y2 + $OutsideGap + $OutsideThickness - 1))
+        }
+    }
+    $sides = [ordered]@{}
+    $alignedSides = New-Object System.Collections.Generic.List[string]
+    foreach ($side in @('left', 'right', 'top', 'bottom')) {
+        $spec = $specs[$side]
+        $insideSamples = Get-RectColors $Buffer $spec.Inside[0] $spec.Inside[1] $spec.Inside[2] $spec.Inside[3]
+        $outsideSamples = Get-RectColors $Buffer $spec.Outside[0] $spec.Outside[1] $spec.Outside[2] $spec.Outside[3]
+        # An empty sample list comes back as $null from Get-RectColors; Get-MedianColor
+        # only tolerates an empty list, so a strip with no in-bounds pixels stays null.
+        $inside = $null
+        $outside = $null
+        if ($null -ne $insideSamples) { $inside = Get-MedianColor $insideSamples }
+        if ($null -ne $outsideSamples) { $outside = Get-MedianColor $outsideSamples }
+        $separation = Get-MaxChannelDelta $inside $outside
+        $aligned = ($null -ne $separation) -and ($separation -ge $MinSeparation)
+        if ($aligned) { $alignedSides.Add($side) }
+        $sides[$side] = [ordered]@{
+            inside     = Get-ColorHex $inside
+            outside    = Get-ColorHex $outside
+            separation = if ($null -eq $separation) { $null } else { [Math]::Round([double]$separation, 2) }
+            aligned    = [bool]$aligned
+        }
+    }
+    return [pscustomobject]@{
+        sides        = $sides
+        alignedSides = $alignedSides.ToArray()
+        alignedCount = $alignedSides.Count
+        allAligned   = ($alignedSides.Count -eq 4)
+    }
+}
+
+# Builds the candidate (origin, offset) mappings once. Origins are de-duplicated: the
+# same pixel origin may be described by more than one rect, and a duplicate must not
+# look like a tie. The painted-control calibration chooses among them; no origin is
+# assumed correct.
+function Get-CaptureMappings {
+    param($FrameRect, $WindowRect, $ClientScreenRect, $Offset)
+    $origins = New-Object System.Collections.Generic.List[object]
+    $byOrigin = @{}
+    foreach ($entry in @(
+        @{ name = 'window-rect'; rect = $WindowRect },
+        @{ name = 'dwm-frame'; rect = $FrameRect },
+        @{ name = 'client-screen'; rect = $ClientScreenRect },
+        @{ name = 'screen-zero'; rect = [pscustomobject]@{ left = 0; top = 0 } }
+    )) {
+        $rect = $entry.rect
+        if ($null -eq $rect) { continue }
+        $key = '{0},{1}' -f [int]$rect.left, [int]$rect.top
+        if ($byOrigin.ContainsKey($key)) {
+            $byOrigin[$key].aliases = @($byOrigin[$key].aliases) + @($entry.name)
+            continue
+        }
+        $record = @{
+            name    = $entry.name
+            origin  = [pscustomobject]@{ left = [int]$rect.left; top = [int]$rect.top }
+            aliases = @()
+        }
+        $byOrigin[$key] = $record
+        $origins.Add($record)
+    }
+    $offsets = New-Object System.Collections.Generic.List[object]
+    $offsets.Add([pscustomobject]@{ name = 'none'; offset = [pscustomobject]@{ left = 0; top = 0 } })
+    if ($null -ne $Offset -and (([int]$Offset.left -ne 0) -or ([int]$Offset.top -ne 0))) {
+        $offsets.Add([pscustomobject]@{ name = 'root-resolution'; offset = [pscustomobject]@{ left = [int]$Offset.left; top = [int]$Offset.top } })
+    }
+    $mappings = New-Object System.Collections.Generic.List[object]
+    foreach ($originEntry in $origins) {
+        foreach ($offsetEntry in $offsets) {
+            $mappings.Add([pscustomobject]@{
+                name       = ('{0}+{1}' -f $originEntry.name, $offsetEntry.name)
+                originName = $originEntry.name
+                origin     = $originEntry.origin
+                offsetName = $offsetEntry.name
+                offset     = $offsetEntry.offset
+                aliases    = @($originEntry.aliases)
+            })
+        }
+    }
+    return $mappings.ToArray()
+}
+
+# A mapping is accepted only when it is the unique candidate that aligns all four
+# painted edges of the control. Anything else is a barrier, never a guess.
+function Resolve-BitmapCalibration {
+    param($Buffer, $Rect, $Mappings, [double]$MinSeparation = 8.0)
+    $results = New-Object System.Collections.Generic.List[object]
+    foreach ($mapping in @($Mappings)) {
+        $converted = Convert-UiaRectToBitmap -Rect $Rect -Origin $mapping.origin -Offset $mapping.offset
+        $alignment = Measure-EdgeAlignment -Buffer $Buffer -Rect $converted -MinSeparation $MinSeparation
+        $sides = [ordered]@{}
+        foreach ($side in @('left', 'right', 'top', 'bottom')) { $sides[$side] = $alignment.sides[$side] }
+        $results.Add([pscustomobject]@{
+            name         = $mapping.name
+            originName   = $mapping.originName
+            origin       = $mapping.origin
+            offsetName   = $mapping.offsetName
+            offset       = $mapping.offset
+            rectBitmap   = [ordered]@{ x = $converted.x; y = $converted.y; width = $converted.width; height = $converted.height; right = $converted.right; bottom = $converted.bottom }
+            alignedSides = $alignment.alignedSides
+            alignedCount = $alignment.alignedCount
+            allAligned   = $alignment.allAligned
+            sides        = $sides
+        })
+    }
+    $sorted = @($results | Sort-Object -Property { $_.alignedCount } -Descending)
+    $best = $null
+    if ($sorted.Count -gt 0) { $best = $sorted[0] }
+    $chosen = $null
+    $tied = @()
+    if ($null -ne $best -and $best.allAligned) {
+        $tied = @($sorted | Where-Object { $_.allAligned })
+        if ($tied.Count -eq 1) { $chosen = $best }
+    }
+    return [pscustomobject]@{
+        chosen        = $chosen
+        unique        = ($null -ne $chosen)
+        ambiguous     = ($null -ne $best -and $best.allAligned -and $tied.Count -gt 1)
+        best          = $best
+        tiedCount     = $tied.Count
+        minSeparation = $MinSeparation
+        candidates    = $results.ToArray()
+    }
+}
+
+# Attributes each contaminating focus-diff component to the UIA controls whose bitmap
+# rects it overlaps (with a margin). Pure, so a synthetic component/control set can test it.
+function Get-ContaminationCulprits {
+    param($Components, $Controls, [int]$Margin = 10)
+    $culprits = New-Object System.Collections.Generic.List[object]
+    foreach ($component in @($Components)) {
+        if ($null -eq $component) { continue }
+        $matches = New-Object System.Collections.Generic.List[object]
+        foreach ($control in @($Controls)) {
+            if ($null -eq $control -or $null -eq $control.rect) { continue }
+            $r = $control.rect
+            $intersects = (($r.right + $Margin) -ge $component.left) -and (($r.x - $Margin) -le $component.right) -and
+                          (($r.bottom + $Margin) -ge $component.top) -and (($r.y - $Margin) -le $component.bottom)
+            if ($intersects) {
+                $matches.Add([ordered]@{
+                    name        = [string]$control.name
+                    controlType = [string]$control.controlType
+                    rect        = [ordered]@{ x = $r.x; y = $r.y; width = $r.width; height = $r.height }
+                })
+            }
+        }
+        $culprits.Add([ordered]@{
+            component = [ordered]@{
+                pixels = $component.pixels; offBandPixels = $component.offBandPixels
+                left = $component.left; top = $component.top; right = $component.right; bottom = $component.bottom
+                width = $component.width; height = $component.height
+            }
+            controls  = $matches.ToArray()
+        })
+    }
+    return $culprits.ToArray()
+}
+
+# A neutral control for the unfocused frame is a container (Group/Pane), never an
+# interactive control and never the picker target. Containers do not paint a focus
+# ring; if one does, the focus-diff contamination check fails closed.
+function Test-NeutralFocus {
+    param($Focused)
+    if ($null -eq $Focused) { return $false }
+    $type = [string]$Focused['controlType']
+    $name = [string]$Focused['name']
+    if ($name -like 'Choose an instance*') { return $false }
+    return (($type -like '*Group*') -or ($type -like '*Pane*'))
 }
 
 function Get-TextCluster {
@@ -2743,10 +3012,12 @@ try {
     $homePickName = $acquisition.element.name
     $homePickAutomationId = $acquisition.element.automationId
 
-    # Step 6: unfocused frame U on the far Library tab, then focused frame F.
-    $unfocus = Invoke-TabLoop -Root $root -Hwnd $hwnd -Label 'Library tab (far control)' -Cap ([int]$Th['tabCap']) -IsTarget { param($focused) ($focused.name -like '*Library*') -and ($focused.name -notlike 'Choose an instance*') }
-    if ($unfocus.element.name -like 'Choose an instance*') {
-        Stop-WithBarrier 'unfocused frame would still have home-pick focused' @{ element = $unfocus.element }
+    # Step 6: park focus on a neutral container for the unfocused frame U, then
+    # reacquire home-pick and capture F. A neutral control paints no focus ring, so
+    # the focus diff isolates home-pick's own ring instead of another control's.
+    $unfocus = Invoke-TabLoop -Root $root -Hwnd $hwnd -Label 'neutral control' -Cap ([int]$Th['tabCap']) -IsTarget { param($focused) Test-NeutralFocus $focused }
+    if (-not (Test-NeutralFocus $unfocus.element)) {
+        Stop-WithBarrier 'unfocused frame control is not neutral (expected a Group/Pane, not an interactive control)' @{ element = $unfocus.element }
     }
     $windowRectU = Get-WindowRectObject $hwnd
     $frameU = Invoke-EvidenceStableCapture -Hwnd $hwnd -Path (Join-Path $out 'home-dark-focus-U.png') -Label 'home-dark-focus-U'
@@ -2794,11 +3065,42 @@ try {
         $bitmapU.Dispose()
     }
 
+    # Capture-coordinate calibration: the painted picker decides the bitmap origin.
+    # Every candidate origin (the capture's own DWM origin, the window origin, the
+    # client-screen origin, screen zero) is tested against the painted control; the
+    # mapping is accepted only when it is the unique one aligning all four edges.
+    $calibrationWindowRect = Get-WindowRectObject $hwnd
+    $calibrationMappings = Get-CaptureMappings -FrameRect $frameRect -WindowRect $calibrationWindowRect -ClientScreenRect $clientScreenRect -Offset $appliedOffset
+    $calibration = Resolve-BitmapCalibration -Buffer $bufferF -Rect $refocus.element.rect -Mappings $calibrationMappings
+    $manifest['capture']['calibration'] = [ordered]@{
+        mode          = 'painted-control'
+        rectUia       = $refocus.element.rect
+        minSeparation = $calibration.minSeparation
+        unique        = $calibration.unique
+        ambiguous     = $calibration.ambiguous
+        tiedCount     = $calibration.tiedCount
+        chosen        = $calibration.chosen
+        best          = $calibration.best
+        candidates    = @($calibration.candidates)
+        captureOrigin = $frameF.origin
+        captureOffset = $appliedOffset
+    }
+    if (-not $calibration.unique) {
+        Stop-WithBarrier 'capture coordinate calibration found no unique origin that aligns the painted picker' @{
+            rectUia    = $refocus.element.rect
+            best       = $calibration.best
+            tiedCount  = $calibration.tiedCount
+            candidates = @($calibration.candidates | ForEach-Object { [ordered]@{ name = $_.name; alignedSides = $_.alignedSides; alignedCount = $_.alignedCount; rectBitmap = $_.rectBitmap } })
+        }
+    }
+    $calibratedOrigin = $calibration.chosen.origin
+    $calibratedOffset = $calibration.chosen.offset
+
     $knownCandidates = @(Get-KnownControlCandidates $root)
     $knownControl = $null
     $knownAttempts = New-Object System.Collections.Generic.List[object]
     foreach ($candidate in $knownCandidates) {
-        $check = Test-KnownControl -Candidate $candidate -Buffer $bufferF -Origin $frameF.origin -Offset $appliedOffset
+        $check = Test-KnownControl -Candidate $candidate -Buffer $bufferF -Origin $calibratedOrigin -Offset $calibratedOffset
         $knownAttempts.Add($check)
         if ($check.verdict -eq 'pass') { $knownControl = $check; break }
         if ($null -eq $knownControl -and $check.verdict -eq 'weak') { $knownControl = $check }
@@ -2829,6 +3131,8 @@ try {
     $manifest['capture']['clientDelta'] = $clientDelta
     $manifest['capture']['offsetResolution'] = $offsetResolution.mode
     $manifest['capture']['appliedOffset'] = $appliedOffset
+    $manifest['capture']['calibratedOrigin'] = [ordered]@{ left = $calibratedOrigin.left; top = $calibratedOrigin.top; name = $calibration.chosen.originName; aliases = @($calibration.chosen.aliases) }
+    $manifest['capture']['calibratedOffset'] = [ordered]@{ left = $calibratedOffset.left; top = $calibratedOffset.top; name = $calibration.chosen.offsetName }
     $manifest['capture']['fallbackOrigin'] = $frameF.fallbackOrigin
     $manifest['capture']['knownControl'] = $knownControl
     $manifest['capture']['knownControlAttempts'] = @($knownAttempts | Select-Object -First 8)
@@ -2840,12 +3144,36 @@ try {
     $manifest['capture']['dpiAwareness'] = $dpiAwareness
 
     $focusedRect = $refocus.element.rect
-    $targetRect = Convert-UiaRectToBitmap -Rect $focusedRect -Origin $frameF.origin -Offset $appliedOffset
+    $targetRect = Convert-UiaRectToBitmap -Rect $focusedRect -Origin $calibratedOrigin -Offset $calibratedOffset
     Assert-RectInsideBitmap -Rect $targetRect -BitmapWidth $frameF.width -BitmapHeight $frameF.height -Margin 2
     $manifest['bands']['textRect'] = [ordered]@{ left = $targetRect.x + [int]$Th['textInsetLeft']; top = $targetRect.y + [int]$Th['textInsetY']; right = $targetRect.right - [int]$Th['textInsetRight']; bottom = $targetRect.bottom - [int]$Th['textInsetY'] }
 
     $diff = Measure-FocusDiff -BufferU $bufferU -BufferF $bufferF -Rect $targetRect
     $measure = Measure-Target -Buffer $bufferF -Rect $targetRect -ChangedPixels $diff.changedSet
+
+    # Contamination guard: a neutral unfocused frame changes nothing outside
+    # home-pick's ring band. Attribute every contaminating component to the UIA
+    # controls whose bitmap rects it overlaps, record them, and fail closed.
+    $contaminationControls = New-Object System.Collections.Generic.List[object]
+    foreach ($info in @(Get-DescendantInfos $root)) {
+        $infoRect = Convert-UiaRectToBitmap -Rect $info.rect -Origin $calibratedOrigin -Offset $calibratedOffset
+        $contaminationControls.Add([pscustomobject]@{ name = $info.name; controlType = $info.controlType; rect = $infoRect })
+    }
+    $contaminationCulprits = @(Get-ContaminationCulprits -Components @($diff.contaminatingComponents) -Controls $contaminationControls.ToArray())
+    $manifest['focus']['contamination'] = [ordered]@{
+        bandOutsidePx           = $diff.band.outside
+        changedOutsideBand      = $diff.changedOutsideBand
+        contaminatingComponents = $diff.contaminatingComponentCount
+        components              = @($diff.contaminatingComponents)
+        attributedControls      = $contaminationCulprits
+        marginPx                = 10
+    }
+    if ($diff.changedOutsideBand -gt 0) {
+        Stop-WithBarrier "focus diff is contaminated: $($diff.changedOutsideBand) changed pixels outside the target ring band" @{
+            components = @($diff.contaminatingComponents | ForEach-Object { [ordered]@{ pixels = $_.pixels; offBandPixels = $_.offBandPixels; left = $_.left; top = $_.top; right = $_.right; bottom = $_.bottom } })
+            attributed = $contaminationCulprits
+        }
+    }
 
     $focusOnFill = $null
     $focusOnBackdrop = $null
@@ -2876,7 +3204,7 @@ try {
     if ($belowReasons.Count -gt 0) { $targetVerdict = 'below' }
     elseif ($unprovenReasons.Count -gt 0) { $targetVerdict = 'unproven' }
 
-    $scene = Measure-SceneIdentity -Buffer $bufferF -ControlInfos @(Get-DescendantInfos $root) -Origin $frameF.origin -Offset $appliedOffset -PosterPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'design-system\landscapes\mistral-canyon.jpg') -SceneId 'mistral-canyon'
+    $scene = Measure-SceneIdentity -Buffer $bufferF -ControlInfos @(Get-DescendantInfos $root) -Origin $calibratedOrigin -Offset $calibratedOffset -PosterPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'design-system\landscapes\mistral-canyon.jpg') -SceneId 'mistral-canyon'
     $scene['credit'] = $creditName
     $scene['paused'] = $true
     $scene['pausedLabel'] = $pausedLabel
@@ -2909,7 +3237,7 @@ try {
             uiaHasKeyboardFocus = [bool]$refocus.element.hasKeyboardFocus
             foreground          = $true
             visible             = $true
-            unfocusedControl    = [ordered]@{ name = $unfocus.element.name; automationId = $unfocus.element.automationId }
+            unfocusedControl    = [ordered]@{ name = $unfocus.element.name; automationId = $unfocus.element.automationId; controlType = $unfocus.element.controlType; neutral = [bool](Test-NeutralFocus $unfocus.element) }
             diff                = [ordered]@{
                 changedPixels         = $diff.changedPixels
                 changedOutsideBand    = $diff.changedOutsideBand
