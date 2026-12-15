@@ -1078,8 +1078,7 @@ mod tests {
     #[test]
     fn more_than_the_library_limit_is_refused() {
         let library = r#"{"name":"org.example:alpha:1.0","url":"https://example.invalid/maven/alpha-1.0.jar","sha1":"0000000000000000000000000000000000000000","size":1024}"#;
-        let repeated = std::iter::repeat(library)
-            .take(MAX_LIBRARIES + 1)
+        let repeated = std::iter::repeat_n(library, MAX_LIBRARIES + 1)
             .collect::<Vec<_>>()
             .join(",");
         let document = format!(
