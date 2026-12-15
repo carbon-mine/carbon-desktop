@@ -97,6 +97,87 @@ public static class GpuiTestWindows {
         }, IntPtr.Zero);
         return result;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER {
+        public uint Size; public int Width; public int Height; public ushort Planes;
+        public ushort BitCount; public uint Compression; public uint ImageSize;
+        public int XPelsPerMeter; public int YPelsPerMeter; public uint Used;
+        public uint Important;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFO { public BITMAPINFOHEADER Header; public uint Colors; }
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out RECT rect);
+    [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindowDC(IntPtr window);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFO info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dest, int x, int y, int width, int height, IntPtr source, int sourceX, int sourceY, int rop);
+    // Hashes one region of the window's own rendered surface so callers can
+    // observe painting changes, such as a keyboard scroll, without reading the
+    // desktop. The region uses screen coordinates, as UIA reports them.
+    public static ulong RegionHash(IntPtr window, int left, int top, int width, int height) {
+        RECT rect;
+        if (!GetWindowRect(window, out rect)) throw new InvalidOperationException("GetWindowRect failed");
+        int windowWidth = Math.Max(1, rect.Right - rect.Left);
+        int windowHeight = Math.Max(1, rect.Bottom - rect.Top);
+        int x = Math.Max(0, left - rect.Left);
+        int y = Math.Max(0, top - rect.Top);
+        width = Math.Min(windowWidth, left - rect.Left + width) - x;
+        height = Math.Min(windowHeight, top - rect.Top + height) - y;
+        if (width < 1 || height < 1) throw new InvalidOperationException("The region lies outside the window.");
+        IntPtr windowDc = GetWindowDC(window);
+        if (windowDc == IntPtr.Zero) throw new InvalidOperationException("GetWindowDC failed");
+        IntPtr memoryDc = IntPtr.Zero;
+        IntPtr dib = IntPtr.Zero;
+        IntPtr previous = IntPtr.Zero;
+        IntPtr bits = IntPtr.Zero;
+        try {
+            memoryDc = CreateCompatibleDC(windowDc);
+            if (memoryDc == IntPtr.Zero) throw new InvalidOperationException("CreateCompatibleDC failed");
+            var info = new BITMAPINFO();
+            info.Header.Size = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+            info.Header.Width = windowWidth;
+            info.Header.Height = -windowHeight;
+            info.Header.Planes = 1;
+            info.Header.BitCount = 32;
+            info.Header.ImageSize = (uint)(windowWidth * windowHeight * 4);
+            dib = CreateDIBSection(windowDc, ref info, 0, out bits, IntPtr.Zero, 0);
+            if (dib == IntPtr.Zero || bits == IntPtr.Zero) throw new InvalidOperationException("CreateDIBSection failed");
+            previous = SelectObject(memoryDc, dib);
+            if (!PrintWindow(window, memoryDc, 0x00000002)) {
+                if (!BitBlt(memoryDc, 0, 0, width, height, windowDc, x, y, 0x00CC0020)) throw new InvalidOperationException("PrintWindow and BitBlt capture failed");
+                x = 0;
+                y = 0;
+            }
+            var pixels = new byte[windowWidth * windowHeight * 4];
+            Marshal.Copy(bits, pixels, 0, pixels.Length);
+            ulong hash = 14695981039346656037UL;
+            byte first = pixels[(y * windowWidth + x) * 4];
+            bool uniform = true;
+            for (int row = 0; row < height; row++) {
+                int start = ((y + row) * windowWidth + x) * 4;
+                for (int column = 0; column < width * 4; column++) {
+                    byte value = pixels[start + column];
+                    if (value != first) uniform = false;
+                    hash = (hash ^ value) * 1099511628211UL;
+                }
+            }
+            if (uniform) throw new InvalidOperationException("The captured region is a single color; the window surface was not rendered.");
+            return hash;
+        } finally {
+            if (previous != IntPtr.Zero && memoryDc != IntPtr.Zero) SelectObject(memoryDc, previous);
+            if (dib != IntPtr.Zero) DeleteObject(dib);
+            if (memoryDc != IntPtr.Zero) DeleteDC(memoryDc);
+            ReleaseDC(window, windowDc);
+        }
+    }
 }
 '@
 
@@ -108,6 +189,22 @@ function Wait-Value([scriptblock]$Read, [string]$ErrorText) {
         Start-Sleep -Milliseconds 120
     } while ($elapsed.ElapsedMilliseconds -lt 12000)
     throw $ErrorText
+}
+
+function Get-RegionHash($Hwnd, $Bounds) {
+    [GpuiTestWindows]::RegionHash($Hwnd, [int]$Bounds.Left, [int]$Bounds.Top, [int]$Bounds.Width, [int]$Bounds.Height)
+}
+
+# Returns the first hash that differs from the expected pixels, or $null when the
+# region keeps painting the same pixels for the whole timeout.
+function Wait-RegionChange($Hwnd, $Bounds, [ulong]$From, [int]$TimeoutMilliseconds = 2000) {
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 150
+        $hash = Get-RegionHash $Hwnd $Bounds
+        if ($hash -ne $From) { return $hash }
+    } while ($elapsed.ElapsedMilliseconds -lt $TimeoutMilliseconds)
+    return $null
 }
 
 function Named-Control($Window, [string]$Name) {
@@ -349,7 +446,9 @@ function Invoke-FolderEscapeWitness($Opened) {
 # CDESK-133: the launch targets dialog stages Escape the same way. A rejected
 # save must keep one pinned alert above the footer with the address focused, the
 # first Escape must return the editor to the list and focus Add destination, and
-# only the second Escape may close the dialog.
+# only the second Escape may close the dialog. The rejected save runs at the
+# dialog's minimum size: the address value and focus must survive it, and an
+# alert band that is capped at 35% of the body must scroll from the keyboard.
 function Invoke-TargetsEscapeWitness($Opened) {
     $alertText = 'Enter a DNS name, IPv4 address, or bracketed IPv6 address. A port must be from 1 to 65535.'
     Invoke-Control (Wait-Value {
@@ -373,12 +472,25 @@ function Invoke-TargetsEscapeWitness($Opened) {
         $edit = Find-Control $Opened.Element 'Server address' 'Edit'
         $edit -and (Read-Value $edit) -eq 'bad:99999'
     } 'The invalid server address did not reach the form.' > $null
-    $address = Find-Control $Opened.Element 'Server address' 'Edit'
+
+    # Collapse the dialog so validation, the address and the footer are observed
+    # in the smallest client the native child allows at this DPI.
+    $natural = $Opened.Element.Current.BoundingRectangle
+    if (![GpuiTestWindows]::ShrinkToMinimum($Opened.Hwnd)) { throw 'The targets window refused the minimum-size request.' }
+    $minimum = Wait-Value {
+        $client = $Opened.Element.Current.BoundingRectangle
+        if ($client.Width -lt $natural.Width -and $client.Height -lt $natural.Height) { $client }
+    } 'The targets window did not shrink to a smaller client.'
+
+    $address = Wait-Value {
+        $edit = Find-Control $Opened.Element 'Server address' 'Edit'
+        if ($edit -and $edit.Current.BoundingRectangle.Height -gt 0) { $edit }
+    } 'The server address disappeared at the minimum size.'
     $address.SetFocus()
-    Wait-Value { $address.Current.HasKeyboardFocus } 'UIA focus did not reach the server address.' > $null
+    Wait-Value { $address.Current.HasKeyboardFocus } 'UIA focus did not reach the server address at the minimum size.' > $null
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x0D)
     try {
-        Wait-Value {
+        $alert = Wait-Value {
             $found = @()
             $nodes = $Opened.Element.FindAll($scope::Descendants, $everything)
             for ($i = 0; $i -lt $nodes.Count; $i++) {
@@ -394,17 +506,55 @@ function Invoke-TargetsEscapeWitness($Opened) {
             $client = $Opened.Element.Current.BoundingRectangle
             $save = Find-Control $Opened.Element 'Save destination' 'Button'
             if ($bounds.IsEmpty -or !$save -or !$client.Contains($bounds)) { return $false }
+            if (!$client.Contains($save.Current.BoundingRectangle)) { return $false }
             if ($bounds.Bottom -gt $save.Current.BoundingRectangle.Top) { return $false }
             $found[0]
-        } 'The rejected target save did not pin exactly one alert above the footer.' > $null
+        } 'The rejected target save did not pin exactly one alert above the footer.'
     } catch {
         Save-Tree $Opened.Element (Join-Path $evidence 'windows-targets-alert-tree.txt') > $null
         throw
     }
-    Wait-Value {
+    $address = Wait-Value {
         $edit = Find-Control $Opened.Element 'Server address' 'Edit'
-        if ($edit -and $edit.Current.HasKeyboardFocus -and $edit.Current.BoundingRectangle.Height -gt 0) { $edit }
-    } 'The rejected save moved focus off the server address.' > $null
+        if ($edit -and $edit.Current.HasKeyboardFocus -and $edit.Current.BoundingRectangle.Height -gt 0 -and (Read-Value $edit) -eq 'bad:99999') { $edit }
+    } 'The rejected save moved focus off the server address or lost its value.'
+
+    # The band scrolls from the keyboard only when its text overflows the cap.
+    # Observe the band's own pixels: a capped band must move on End, return on
+    # Home and move again on PageDown, and all of it must keep the band focused.
+    if (!$alert.Current.IsKeyboardFocusable) { throw 'The validation band is not keyboard-focusable in UIA.' }
+    $alert.SetFocus()
+    Wait-Value { $alert.Current.HasKeyboardFocus } 'The validation band did not take keyboard focus.' > $null
+    $bandBounds = $alert.Current.BoundingRectangle
+    # Use a settled baseline so a focus-outline repaint cannot read as a scroll.
+    $top = Get-RegionHash $Opened.Hwnd $bandBounds
+    $stable = 0
+    for ($attempt = 0; $attempt -lt 15 -and $stable -lt 2; $attempt++) {
+        Start-Sleep -Milliseconds 200
+        $next = Get-RegionHash $Opened.Hwnd $bandBounds
+        if ($next -eq $top) { $stable++ } else { $stable = 0; $top = $next }
+    }
+    if ($stable -lt 2) { throw 'The validation band kept repainting, so its scrolled pixels could not be told apart from animation.' }
+    [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x23)
+    $end = Wait-RegionChange $Opened.Hwnd $bandBounds $top
+    if ($null -eq $end) {
+        $client = $Opened.Element.Current.BoundingRectangle
+        if ($bandBounds.Height -ge ([math]::Floor($client.Height * 0.35) - 2)) {
+            throw 'The validation band spans the 35% cap but End did not scroll it.'
+        }
+        $band = 'uncapped'
+    } else {
+        if (!$alert.Current.HasKeyboardFocus) { throw 'End moved keyboard focus off the validation band.' }
+        [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x24)
+        $home = Wait-RegionChange $Opened.Hwnd $bandBounds $end
+        if ($null -eq $home -or $home -ne $top) { throw 'Home did not restore the validation band to its initial pixels.' }
+        [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x22)
+        if ($null -eq (Wait-RegionChange $Opened.Hwnd $bandBounds $home)) { throw 'PageDown did not scroll the validation band.' }
+        if (!$alert.Current.HasKeyboardFocus) { throw 'PageDown moved keyboard focus off the validation band.' }
+        $band = 'scrolled'
+    }
+    $address.SetFocus()
+    Wait-Value { $address.Current.HasKeyboardFocus } 'Focus did not return to the server address after the band check.' > $null
 
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x1B)
     Wait-Value {
@@ -419,7 +569,13 @@ function Invoke-TargetsEscapeWitness($Opened) {
 
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x1B)
     if (!(Wait-PopupGone $Opened)) { throw 'The second Escape did not close the targets dialog.' }
-    [pscustomobject]@{ Route = 'escape'; Attempts = 2 }
+    [pscustomobject]@{
+        Route = 'escape'
+        Attempts = 2
+        Minimum = '{0}x{1}' -f [int]$minimum.Width, [int]$minimum.Height
+        Band = $band
+        BandHeight = [int]$bandBounds.Height
+    }
 }
 
 function Save-Tree($Element, [string]$Path) {
@@ -673,7 +829,11 @@ try {
     $targetsClosed = Invoke-TargetsEscapeWitness $targetsDialog
     if ($targetsClosed.Attempts -ne 2) { throw "The targets Escape witness expected two presses, got $($targetsClosed.Attempts)." }
     Test-PopupReleased $process $main $targetsDialog 'Targets' 'escape,escape' > $null
-    'PASS Windows targets dialog: a rejected save kept one pinned alert above the footer with the address focused; the first Escape returned to the list and focused Add destination; the second closed it and restored the main opener.'
+    'PASS Windows targets dialog at its minimum size ({0}): a rejected save kept one pinned alert above the footer with the address focused and its value preserved; the validation band ({1}, {2} px) {3}; the first Escape returned to the list and focused Add destination; the second closed it and restored the main opener.' -f
+        $targetsClosed.Minimum,
+        $targetsClosed.Band,
+        $targetsClosed.BandHeight,
+        $(if ($targetsClosed.Band -eq 'scrolled') { 'scrolled from End to Home and PageDown with keyboard focus held' } elseif ($targetsClosed.Band -eq 'uncapped') { 'did not overflow its cap, so no scroll was asserted' } else { 'was not measured' })
 
     $appSettings = Wait-Invokable $main 'App settings'
     Invoke-Control $appSettings
