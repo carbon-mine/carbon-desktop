@@ -205,14 +205,14 @@ public static class CarbonContrastNative {
                 // frame that sized the bitmap, and the GetWindowRect origin where
                 // PrintWindow renders the window into the DC. The managed calibration
                 // against a painted control decides which one the pixels follow.
-                RECT wr;
-                GetWindowRect(hwnd, out wr);
+                RECT wrWindow;
+                GetWindowRect(hwnd, out wrWindow);
                 data.PrintWindowSucceeded = true;
                 data.PixelSource = "printwindow";
                 data.OriginLeft = rect.Left;
                 data.OriginTop = rect.Top;
-                data.WindowOriginLeft = wr.Left;
-                data.WindowOriginTop = wr.Top;
+                data.WindowOriginLeft = wrWindow.Left;
+                data.WindowOriginTop = wrWindow.Top;
                 data.RectSource = rectSource;
                 return data;
             }
@@ -1523,7 +1523,7 @@ function Get-BandColors {
             if ($null -ne $color) { $colors.Add($color) }
         }
     }
-    return $colors
+    return ,$colors
 }
 
 function Get-BackdropBand {
@@ -1861,6 +1861,7 @@ function Resolve-BitmapCalibration {
             origin       = $mapping.origin
             offsetName   = $mapping.offsetName
             offset       = $mapping.offset
+            aliases      = @($mapping.aliases)
             rectBitmap   = [ordered]@{ x = $converted.x; y = $converted.y; width = $converted.width; height = $converted.height; right = $converted.right; bottom = $converted.bottom }
             alignedSides = $alignment.alignedSides
             alignedCount = $alignment.alignedCount
@@ -1944,7 +1945,7 @@ function Get-TextCluster {
         }
     }
     if ($pixels.Count -eq 0) {
-        return [pscustomobject]@{ color = $null; cluster = $null; rejections = @(); reason = 'no pixels in text sub-rect' }
+        return [pscustomobject]@{ color = $null; cluster = $null; percentilePair = $null; meanLuminance = $null; distanceFromFill = $null; rejections = @(); reason = 'no pixels in text sub-rect' }
     }
     $fillLum = Get-RelativeLuminance $Fill
     $lumas = @($pixels | ForEach-Object { $_.lum } | Sort-Object)
@@ -1988,7 +1989,7 @@ function Get-TextCluster {
             }
         }
     }
-    return [pscustomobject]@{ color = $null; cluster = $null; rejections = $rejections; reason = 'every candidate cluster touched the text sub-rect border' }
+    return [pscustomobject]@{ color = $null; cluster = $null; percentilePair = $null; meanLuminance = $null; distanceFromFill = $null; rejections = $rejections; reason = 'every candidate cluster touched the text sub-rect border' }
 }
 
 function Measure-Target {
