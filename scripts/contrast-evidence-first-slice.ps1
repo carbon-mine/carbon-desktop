@@ -1861,6 +1861,7 @@ function Resolve-BitmapCalibration {
             origin       = $mapping.origin
             offsetName   = $mapping.offsetName
             offset       = $mapping.offset
+            aliases      = @($mapping.aliases)
             rectBitmap   = [ordered]@{ x = $converted.x; y = $converted.y; width = $converted.width; height = $converted.height; right = $converted.right; bottom = $converted.bottom }
             alignedSides = $alignment.alignedSides
             alignedCount = $alignment.alignedCount
