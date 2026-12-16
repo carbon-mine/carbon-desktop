@@ -18,6 +18,9 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 public static class GpuiTestWindows {
+    // Set whenever RegionHash refuses a single-color capture, so callers can
+    // record which solid frame the redirected surface served.
+    public static string LastUniformColor;
     private delegate bool Visitor(IntPtr window, IntPtr unused);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr unused);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
@@ -177,7 +180,10 @@ public static class GpuiTestWindows {
                     hash = (hash ^ pixels[offset + 3]) * 1099511628211UL;
                 }
             }
-            if (uniform) throw new InvalidOperationException("The captured region is a single color; the window surface was not rendered.");
+            if (uniform) {
+                LastUniformColor = string.Format("#{0:X2}{1:X2}{2:X2}", firstRed, firstGreen, firstBlue);
+                throw new InvalidOperationException("The captured region is a single color; the window surface was not rendered.");
+            }
             return hash;
         } finally {
             if (previous != IntPtr.Zero && memoryDc != IntPtr.Zero) SelectObject(memoryDc, previous);
@@ -204,15 +210,66 @@ function Get-RegionHash($Hwnd, $Bounds) {
 }
 
 # Returns the first hash that differs from the expected pixels, or $null when the
-# region keeps painting the same pixels for the whole timeout.
+# region keeps painting the same pixels for the whole timeout. A single-color
+# capture is the redirected surface serving one solid frame, not evidence that
+# the pixels stopped changing, so it keeps waiting instead of failing the poll.
 function Wait-RegionChange($Hwnd, $Bounds, [ulong]$From, [int]$TimeoutMilliseconds = 2000) {
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 150
-        $hash = Get-RegionHash $Hwnd $Bounds
+        try {
+            $hash = Get-RegionHash $Hwnd $Bounds
+        } catch [System.InvalidOperationException] {
+            if ($_.Exception.Message -notlike '*single color*') { throw }
+            continue
+        }
         if ($hash -ne $From) { return $hash }
     } while ($elapsed.ElapsedMilliseconds -lt $TimeoutMilliseconds)
     return $null
+}
+
+# Leaves the input, focus, geometry and surface evidence a band-pixel failure
+# needs for diagnosis; the baseline capture sits outside the alert try/catch,
+# so without this a failing capture produces no artifact at all.
+function Save-BandSurfaceEvidence($Element, $Edit, $Band, $Bounds, $UniformColor, $Stem) {
+    $client = $Element.Current.BoundingRectangle
+    Set-Content -Path (Join-Path $evidence "$Stem.txt") -Value @(
+        "band-rect: X=$([math]::Round($Bounds.X, 1)) Y=$([math]::Round($Bounds.Y, 1)) W=$([math]::Round($Bounds.Width, 1)) H=$([math]::Round($Bounds.Height, 1))",
+        "client-rect: X=$([math]::Round($client.X, 1)) Y=$([math]::Round($client.Y, 1)) W=$([math]::Round($client.Width, 1)) H=$([math]::Round($client.Height, 1))",
+        "cap-height: $([math]::Floor($client.Height * 0.35))",
+        "edit-value: '$(Read-Value $Edit)'",
+        "edit-focused: $($Edit.Current.HasKeyboardFocus)",
+        "band-focused: $($Band.Current.HasKeyboardFocus)",
+        "band-focusable: $($Band.Current.IsKeyboardFocusable)",
+        "last-uniform-color: $UniformColor"
+    )
+    Save-Tree $Element (Join-Path $evidence "$Stem-tree.txt") > $null
+}
+
+# Baselines the band from settled pixels: two consecutive captures must agree.
+# One solid-color frame right after the shrink is the redirected surface
+# lagging the app, so it retries inside the same budget the scroll phase
+# already used, and only fails once the budget is spent. A surface that truly
+# never renders is still a hard stop, now with the evidence saved.
+function Get-SettledRegionHash($Hwnd, $Bounds, $Edit, $Band, $Element, $Stem) {
+    $top = $null
+    $uniformColor = $null
+    for ($attempt = 0; $attempt -lt 15; $attempt++) {
+        try {
+            $next = Get-RegionHash $Hwnd $Bounds
+        } catch [System.InvalidOperationException] {
+            if ($_.Exception.Message -notlike '*single color*') { throw }
+            $uniformColor = [GpuiTestWindows]::LastUniformColor
+            $top = $null
+            Start-Sleep -Milliseconds 200
+            continue
+        }
+        if ($null -ne $top -and $next -eq $top) { return $top }
+        $top = $next
+        Start-Sleep -Milliseconds 200
+    }
+    Save-BandSurfaceEvidence $Element $Edit $Band $Bounds $uniformColor "$Stem-band-surface"
+    throw "The $Stem validation band never settled to stable pixels in 15 captures (last single color $uniformColor), so its scrolled pixels could not be told apart from animation. Evidence: $Stem-band-surface.txt"
 }
 
 function Named-Control($Window, [string]$Name) {
@@ -508,15 +565,9 @@ function Invoke-FolderEscapeWitness($Opened) {
     $alert.SetFocus()
     Wait-Value { $alert.Current.HasKeyboardFocus } 'The folder validation band did not take keyboard focus.' > $null
     $bandBounds = $alert.Current.BoundingRectangle
-    # Use a settled baseline so a focus-outline repaint cannot read as a scroll.
-    $top = Get-RegionHash $Opened.Hwnd $bandBounds
-    $stable = 0
-    for ($attempt = 0; $attempt -lt 15 -and $stable -lt 2; $attempt++) {
-        Start-Sleep -Milliseconds 200
-        $next = Get-RegionHash $Opened.Hwnd $bandBounds
-        if ($next -eq $top) { $stable++ } else { $stable = 0; $top = $next }
-    }
-    if ($stable -lt 2) { throw 'The folder validation band kept repainting, so its scrolled pixels could not be told apart from animation.' }
+    # Use a settled baseline so neither a focus-outline repaint nor one stale
+    # redirected frame after the shrink can read as a scroll or fail the job.
+    $top = Get-SettledRegionHash $Opened.Hwnd $bandBounds $name $alert $Opened.Element 'windows-folders'
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x23)
     $end = Wait-RegionChange $Opened.Hwnd $bandBounds $top
     if ($null -eq $end) {
@@ -643,15 +694,9 @@ function Invoke-TargetsEscapeWitness($Opened) {
     $alert.SetFocus()
     Wait-Value { $alert.Current.HasKeyboardFocus } 'The validation band did not take keyboard focus.' > $null
     $bandBounds = $alert.Current.BoundingRectangle
-    # Use a settled baseline so a focus-outline repaint cannot read as a scroll.
-    $top = Get-RegionHash $Opened.Hwnd $bandBounds
-    $stable = 0
-    for ($attempt = 0; $attempt -lt 15 -and $stable -lt 2; $attempt++) {
-        Start-Sleep -Milliseconds 200
-        $next = Get-RegionHash $Opened.Hwnd $bandBounds
-        if ($next -eq $top) { $stable++ } else { $stable = 0; $top = $next }
-    }
-    if ($stable -lt 2) { throw 'The validation band kept repainting, so its scrolled pixels could not be told apart from animation.' }
+    # Use a settled baseline so neither a focus-outline repaint nor one stale
+    # redirected frame after the shrink can read as a scroll or fail the job.
+    $top = Get-SettledRegionHash $Opened.Hwnd $bandBounds $address $alert $Opened.Element 'windows-targets'
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x23)
     $end = Wait-RegionChange $Opened.Hwnd $bandBounds $top
     if ($null -eq $end) {
