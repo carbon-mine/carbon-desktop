@@ -205,14 +205,14 @@ public static class CarbonContrastNative {
                 // frame that sized the bitmap, and the GetWindowRect origin where
                 // PrintWindow renders the window into the DC. The managed calibration
                 // against a painted control decides which one the pixels follow.
-                RECT wr;
-                GetWindowRect(hwnd, out wr);
+                RECT wrWindow;
+                GetWindowRect(hwnd, out wrWindow);
                 data.PrintWindowSucceeded = true;
                 data.PixelSource = "printwindow";
                 data.OriginLeft = rect.Left;
                 data.OriginTop = rect.Top;
-                data.WindowOriginLeft = wr.Left;
-                data.WindowOriginTop = wr.Top;
+                data.WindowOriginLeft = wrWindow.Left;
+                data.WindowOriginTop = wrWindow.Top;
                 data.RectSource = rectSource;
                 return data;
             }
