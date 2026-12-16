@@ -1523,7 +1523,7 @@ function Get-BandColors {
             if ($null -ne $color) { $colors.Add($color) }
         }
     }
-    return $colors
+    return ,$colors
 }
 
 function Get-BackdropBand {
@@ -1945,7 +1945,7 @@ function Get-TextCluster {
         }
     }
     if ($pixels.Count -eq 0) {
-        return [pscustomobject]@{ color = $null; cluster = $null; rejections = @(); reason = 'no pixels in text sub-rect' }
+        return [pscustomobject]@{ color = $null; cluster = $null; percentilePair = $null; meanLuminance = $null; distanceFromFill = $null; rejections = @(); reason = 'no pixels in text sub-rect' }
     }
     $fillLum = Get-RelativeLuminance $Fill
     $lumas = @($pixels | ForEach-Object { $_.lum } | Sort-Object)
@@ -1989,7 +1989,7 @@ function Get-TextCluster {
             }
         }
     }
-    return [pscustomobject]@{ color = $null; cluster = $null; rejections = $rejections; reason = 'every candidate cluster touched the text sub-rect border' }
+    return [pscustomobject]@{ color = $null; cluster = $null; percentilePair = $null; meanLuminance = $null; distanceFromFill = $null; rejections = $rejections; reason = 'every candidate cluster touched the text sub-rect border' }
 }
 
 function Measure-Target {
