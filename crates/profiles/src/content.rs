@@ -179,6 +179,16 @@ pub fn content_inventory(root: &Path, id: Uuid) -> Result<ContentInventory, Stri
     if crate::existing_profile(root, id)?.is_none() {
         return Err(PROFILE_UNAVAILABLE.into());
     }
+    content_inventory_locked(root, id)
+}
+
+/// Inventory one instance while the caller already holds the personal-library
+/// writer lock and has validated `id` against that locked index.
+///
+/// This never opens `profiles.lock`, so it is safe inside a writer-locked
+/// scope. It performs no index validation of its own: every caller without the
+/// lock must use [`content_inventory`], which keeps the authoritative guard.
+pub(crate) fn content_inventory_locked(root: &Path, id: Uuid) -> Result<ContentInventory, String> {
     let Some(game) = game_root(root, id)? else {
         return Ok(ContentInventory::missing());
     };
@@ -234,10 +244,24 @@ fn ordinary_child(parent: &Dir, name: &str) -> io::Result<Dir> {
 /// List local entries directly under one existing save's `datapacks` directory.
 /// A label, saved server, or absent world never authorizes a filesystem path.
 pub fn world_data_packs(root: &Path, world: &WorldId) -> Result<ContentFolder, String> {
-    const UNAVAILABLE: &str = "This world is unavailable. Refresh the world library.";
     if crate::existing_profile(root, world.instance)?.is_none() {
         return Err(PROFILE_UNAVAILABLE.into());
     }
+    world_data_packs_locked(root, world)
+}
+
+/// List one world's data packs while the caller already holds the
+/// personal-library writer lock and has validated `world.instance` against
+/// that locked index.
+///
+/// This never opens `profiles.lock`, so it is safe inside a writer-locked
+/// scope. It performs no index validation of its own: every caller without the
+/// lock must use [`world_data_packs`], which keeps the authoritative guard.
+pub(crate) fn world_data_packs_locked(
+    root: &Path,
+    world: &WorldId,
+) -> Result<ContentFolder, String> {
+    const UNAVAILABLE: &str = "This world is unavailable. Refresh the world library.";
     let saves = game_root(root, world.instance)?
         .and_then(|game| ordinary_child(&game, "saves").ok())
         .ok_or(UNAVAILABLE)?;
@@ -385,6 +409,65 @@ mod tests {
         fs::create_dir_all(&save).unwrap();
         fs::write(save.join("level.dat"), b"synthetic save marker").unwrap();
         save
+    }
+
+    #[test]
+    fn locked_instance_inventory_skips_the_lock_but_stays_fresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = profile(root);
+        let packs = game(root, id).join("resourcepacks");
+        fs::create_dir_all(&packs).unwrap();
+        fs::write(packs.join("Forest.zip"), b"inert").unwrap();
+
+        let recorded = content_inventory(root, id).unwrap();
+        let (_lock, _library) = crate::storage::open(root).unwrap();
+
+        // The locked entry point never re-enters profiles.lock.
+        let locked = content_inventory_locked(root, id).unwrap();
+        assert_eq!(locked, recorded);
+
+        // It reads the destination as it is now, not a cached snapshot.
+        fs::write(packs.join("Birch.zip"), b"inert").unwrap();
+        let fresh = content_inventory_locked(root, id).unwrap();
+        assert_ne!(fresh, recorded);
+        assert_eq!(
+            names(fresh.folder(ContentCategory::ResourcePacks).unwrap()),
+            ["Birch.zip", "Forest.zip"]
+        );
+
+        // Callers without the writer lock still meet the authoritative guard.
+        assert_eq!(
+            content_inventory(root, id).unwrap_err(),
+            "The personal library is in use. Try again shortly."
+        );
+    }
+
+    #[test]
+    fn locked_world_inventory_skips_the_lock_but_stays_fresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let instance = profile(root);
+        let world = WorldId::new(instance, "Valley");
+        let packs = save(root, instance, &world.directory).join("datapacks");
+        fs::create_dir(&packs).unwrap();
+        fs::write(packs.join("Forest.zip"), b"inert").unwrap();
+
+        let recorded = world_data_packs(root, &world).unwrap();
+        let (_lock, _library) = crate::storage::open(root).unwrap();
+
+        let locked = world_data_packs_locked(root, &world).unwrap();
+        assert_eq!(locked, recorded);
+
+        fs::write(packs.join("Birch.zip"), b"inert").unwrap();
+        let fresh = world_data_packs_locked(root, &world).unwrap();
+        assert_ne!(fresh, recorded);
+        assert_eq!(names(&fresh), ["Birch.zip", "Forest.zip"]);
+
+        assert_eq!(
+            world_data_packs(root, &world).unwrap_err(),
+            "The personal library is in use. Try again shortly."
+        );
     }
 
     #[test]
