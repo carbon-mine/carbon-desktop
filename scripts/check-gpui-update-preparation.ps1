@@ -318,7 +318,7 @@ function Open-Library($Main) {
             (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)))
         $Main.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
     } 'The Library tab is unavailable.'
-    Invoke-Control $tab
+    Select-Control $tab
     Start-Sleep -Milliseconds 500
 }
 
