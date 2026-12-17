@@ -18,6 +18,9 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 public static class GpuiTestWindows {
+    // Set whenever RegionHash refuses a single-color capture, so callers can
+    // record which solid frame the redirected surface served.
+    public static string LastUniformColor;
     private delegate bool Visitor(IntPtr window, IntPtr unused);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr unused);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
@@ -177,7 +180,10 @@ public static class GpuiTestWindows {
                     hash = (hash ^ pixels[offset + 3]) * 1099511628211UL;
                 }
             }
-            if (uniform) throw new InvalidOperationException("The captured region is a single color; the window surface was not rendered.");
+            if (uniform) {
+                LastUniformColor = string.Format("#{0:X2}{1:X2}{2:X2}", firstRed, firstGreen, firstBlue);
+                throw new InvalidOperationException("The captured region is a single color; the window surface was not rendered.");
+            }
             return hash;
         } finally {
             if (previous != IntPtr.Zero && memoryDc != IntPtr.Zero) SelectObject(memoryDc, previous);
@@ -204,15 +210,66 @@ function Get-RegionHash($Hwnd, $Bounds) {
 }
 
 # Returns the first hash that differs from the expected pixels, or $null when the
-# region keeps painting the same pixels for the whole timeout.
+# region keeps painting the same pixels for the whole timeout. A single-color
+# capture is the redirected surface serving one solid frame, not evidence that
+# the pixels stopped changing, so it keeps waiting instead of failing the poll.
 function Wait-RegionChange($Hwnd, $Bounds, [ulong]$From, [int]$TimeoutMilliseconds = 2000) {
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 150
-        $hash = Get-RegionHash $Hwnd $Bounds
+        try {
+            $hash = Get-RegionHash $Hwnd $Bounds
+        } catch [System.InvalidOperationException] {
+            if ($_.Exception.Message -notlike '*single color*') { throw }
+            continue
+        }
         if ($hash -ne $From) { return $hash }
     } while ($elapsed.ElapsedMilliseconds -lt $TimeoutMilliseconds)
     return $null
+}
+
+# Leaves the input, focus, geometry and surface evidence a band-pixel failure
+# needs for diagnosis; the baseline capture sits outside the alert try/catch,
+# so without this a failing capture produces no artifact at all.
+function Save-BandSurfaceEvidence($Element, $Edit, $Band, $Bounds, $UniformColor, $Stem) {
+    $client = $Element.Current.BoundingRectangle
+    Set-Content -Path (Join-Path $evidence "$Stem.txt") -Value @(
+        "band-rect: X=$([math]::Round($Bounds.X, 1)) Y=$([math]::Round($Bounds.Y, 1)) W=$([math]::Round($Bounds.Width, 1)) H=$([math]::Round($Bounds.Height, 1))",
+        "client-rect: X=$([math]::Round($client.X, 1)) Y=$([math]::Round($client.Y, 1)) W=$([math]::Round($client.Width, 1)) H=$([math]::Round($client.Height, 1))",
+        "cap-height: $([math]::Floor($client.Height * 0.35))",
+        "edit-value: '$(Read-Value $Edit)'",
+        "edit-focused: $($Edit.Current.HasKeyboardFocus)",
+        "band-focused: $($Band.Current.HasKeyboardFocus)",
+        "band-focusable: $($Band.Current.IsKeyboardFocusable)",
+        "last-uniform-color: $UniformColor"
+    )
+    Save-Tree $Element (Join-Path $evidence "$Stem-tree.txt") > $null
+}
+
+# Baselines the band from settled pixels: two consecutive captures must agree.
+# One solid-color frame right after the shrink is the redirected surface
+# lagging the app, so it retries inside the same budget the scroll phase
+# already used, and only fails once the budget is spent. A surface that truly
+# never renders is still a hard stop, now with the evidence saved.
+function Get-SettledRegionHash($Hwnd, $Bounds, $Edit, $Band, $Element, $Stem) {
+    $top = $null
+    $uniformColor = $null
+    for ($attempt = 0; $attempt -lt 15; $attempt++) {
+        try {
+            $next = Get-RegionHash $Hwnd $Bounds
+        } catch [System.InvalidOperationException] {
+            if ($_.Exception.Message -notlike '*single color*') { throw }
+            $uniformColor = [GpuiTestWindows]::LastUniformColor
+            $top = $null
+            Start-Sleep -Milliseconds 200
+            continue
+        }
+        if ($null -ne $top -and $next -eq $top) { return $top }
+        $top = $next
+        Start-Sleep -Milliseconds 200
+    }
+    Save-BandSurfaceEvidence $Element $Edit $Band $Bounds $uniformColor "$Stem-band-surface"
+    throw "The $Stem validation band never settled to stable pixels in 15 captures (last single color $uniformColor), so its scrolled pixels could not be told apart from animation. Evidence: $Stem-band-surface.txt"
 }
 
 function Named-Control($Window, [string]$Name) {
@@ -427,13 +484,110 @@ function Test-PopupReleased($Process, $Main, $Opened, [string]$Kind, [string]$Ro
 # CDESK-133: the folder dialog stages Escape. The first press cancels the name
 # stage back to the folder list and returns focus to the New folder opener;
 # only the second press closes the dialog. Invoke-PopupClose's retry would hide
-# that, so each press is asserted on its own.
+# that, so each press is asserted on its own. The rejected create runs at the
+# dialog's minimum size: the name value and focus must survive it, and the
+# pinned alert band must stay visible above the footer.
 function Invoke-FolderEscapeWitness($Opened) {
+    $alertText = 'Enter a folder name from 1 to 80 characters without control characters.'
     Wait-Value {
         $button = Find-Control $Opened.Element 'Create folder' 'Button'
         if ($button -and $button.Current.IsEnabled) { $button }
     } 'The folder name stage did not expose an enabled Create folder control.' > $null
-    Wait-Value { Find-Control $Opened.Element 'Folder name' 'Edit' } 'The folder name stage did not expose its name edit.' > $null
+    $name = Wait-Value {
+        $edit = Find-Control $Opened.Element 'Folder name' 'Edit'
+        if ($edit -and $edit.Current.HasKeyboardFocus) { $edit }
+    } 'The folder name stage did not expose a focused name edit.'
+
+    $invalid = 'x' * 81
+    Set-Value $name $invalid
+    Wait-Value {
+        $edit = Find-Control $Opened.Element 'Folder name' 'Edit'
+        $edit -and (Read-Value $edit) -eq $invalid
+    } 'The invalid folder name did not reach the form.' > $null
+
+    # Collapse the dialog so validation, the name and the footer are observed in
+    # the smallest client the native child allows at this DPI.
+    $natural = $Opened.Element.Current.BoundingRectangle
+    if (![GpuiTestWindows]::ShrinkToMinimum($Opened.Hwnd)) { throw 'The folders window refused the minimum-size request.' }
+    $minimum = Wait-Value {
+        $client = $Opened.Element.Current.BoundingRectangle
+        if ($client.Width -lt $natural.Width -and $client.Height -lt $natural.Height) { $client }
+    } 'The folders window did not shrink to a smaller client.'
+
+    $name = Wait-Value {
+        $edit = Find-Control $Opened.Element 'Folder name' 'Edit'
+        if ($edit -and $edit.Current.BoundingRectangle.Height -gt 0) { $edit }
+    } 'The folder name disappeared at the minimum size.'
+    $name.SetFocus()
+    Wait-Value { $name.Current.HasKeyboardFocus } 'UIA focus did not reach the folder name at the minimum size.' > $null
+    [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x0D)
+    try {
+        $alert = Wait-Value {
+            $found = @()
+            $close = $null
+            $nodes = $Opened.Element.FindAll($scope::Descendants, $everything)
+            for ($i = 0; $i -lt $nodes.Count; $i++) {
+                $node = $nodes.Item($i)
+                if ($node.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $node.Current.Name -eq 'Close') {
+                    if ($null -eq $close -or $node.Current.BoundingRectangle.Top -gt $close.Current.BoundingRectangle.Top) { $close = $node }
+                    continue
+                }
+                # AccessKit maps Role::Alert to the UIA Text control type
+                # (accesskit_windows node.rs), so the role is matched by name.
+                if ($node.Current.ControlType.ProgrammaticName -ne 'ControlType.Text') { continue }
+                if ($node.Current.Name -ne $alertText) { continue }
+                $found += $node
+            }
+            if ($found.Count -ne 1 -or $null -eq $close) { return $false }
+            $bounds = $found[0].Current.BoundingRectangle
+            $client = $Opened.Element.Current.BoundingRectangle
+            $edit = Find-Control $Opened.Element 'Folder name' 'Edit'
+            if ($bounds.IsEmpty -or !$edit -or $edit.Current.BoundingRectangle.Height -le 0) { return $false }
+            if (!$client.Contains($bounds) -or !$client.Contains($edit.Current.BoundingRectangle)) { return $false }
+            if (!$client.Contains($close.Current.BoundingRectangle)) { return $false }
+            if ($edit.Current.BoundingRectangle.Bottom -gt $bounds.Top) { return $false }
+            if ($bounds.Bottom -gt $close.Current.BoundingRectangle.Top) { return $false }
+            $found[0]
+        } 'The rejected folder create did not pin exactly one alert above the footer.'
+    } catch {
+        Save-Tree $Opened.Element (Join-Path $evidence 'windows-folders-alert-tree.txt') > $null
+        throw
+    }
+    $name = Wait-Value {
+        $edit = Find-Control $Opened.Element 'Folder name' 'Edit'
+        if ($edit -and $edit.Current.HasKeyboardFocus -and $edit.Current.BoundingRectangle.Height -gt 0 -and (Read-Value $edit) -eq $invalid) { $edit }
+    } 'The rejected folder create moved focus off the folder name or lost its value.'
+
+    # The band scrolls from the keyboard only when its text overflows the cap.
+    # Observe the band's own pixels: a capped band must move on End, return on
+    # Home and move again on PageDown, and all of it must keep the band focused.
+    if (!$alert.Current.IsKeyboardFocusable) { throw 'The folder validation band is not keyboard-focusable in UIA.' }
+    $alert.SetFocus()
+    Wait-Value { $alert.Current.HasKeyboardFocus } 'The folder validation band did not take keyboard focus.' > $null
+    $bandBounds = $alert.Current.BoundingRectangle
+    # Use a settled baseline so neither a focus-outline repaint nor one stale
+    # redirected frame after the shrink can read as a scroll or fail the job.
+    $top = Get-SettledRegionHash $Opened.Hwnd $bandBounds $name $alert $Opened.Element 'windows-folders'
+    [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x23)
+    $end = Wait-RegionChange $Opened.Hwnd $bandBounds $top
+    if ($null -eq $end) {
+        $client = $Opened.Element.Current.BoundingRectangle
+        if ($bandBounds.Height -ge ([math]::Floor($client.Height * 0.35) - 2)) {
+            throw 'The folder validation band spans the 35% cap but End did not scroll it.'
+        }
+        $band = 'uncapped'
+    } else {
+        if (!$alert.Current.HasKeyboardFocus) { throw 'End moved keyboard focus off the folder validation band.' }
+        [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x24)
+        $homeTop = Wait-RegionChange $Opened.Hwnd $bandBounds $end
+        if ($null -eq $homeTop -or $homeTop -ne $top) { throw 'Home did not restore the folder validation band to its initial pixels.' }
+        [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x22)
+        if ($null -eq (Wait-RegionChange $Opened.Hwnd $bandBounds $homeTop)) { throw 'PageDown did not scroll the folder validation band.' }
+        if (!$alert.Current.HasKeyboardFocus) { throw 'PageDown moved keyboard focus off the folder validation band.' }
+        $band = 'scrolled'
+    }
+    $name.SetFocus()
+    Wait-Value { $name.Current.HasKeyboardFocus } 'Focus did not return to the folder name after the band check.' > $null
 
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x1B)
     Wait-Value {
@@ -448,7 +602,13 @@ function Invoke-FolderEscapeWitness($Opened) {
 
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x1B)
     if (!(Wait-PopupGone $Opened)) { throw 'The second Escape did not close the folder dialog.' }
-    [pscustomobject]@{ Route = 'escape'; Attempts = 2 }
+    [pscustomobject]@{
+        Route = 'escape'
+        Attempts = 2
+        Minimum = '{0}x{1}' -f [int]$minimum.Width, [int]$minimum.Height
+        Band = $band
+        BandHeight = [int]$bandBounds.Height
+    }
 }
 
 # CDESK-133: the launch targets dialog stages Escape the same way. A rejected
@@ -534,15 +694,9 @@ function Invoke-TargetsEscapeWitness($Opened) {
     $alert.SetFocus()
     Wait-Value { $alert.Current.HasKeyboardFocus } 'The validation band did not take keyboard focus.' > $null
     $bandBounds = $alert.Current.BoundingRectangle
-    # Use a settled baseline so a focus-outline repaint cannot read as a scroll.
-    $top = Get-RegionHash $Opened.Hwnd $bandBounds
-    $stable = 0
-    for ($attempt = 0; $attempt -lt 15 -and $stable -lt 2; $attempt++) {
-        Start-Sleep -Milliseconds 200
-        $next = Get-RegionHash $Opened.Hwnd $bandBounds
-        if ($next -eq $top) { $stable++ } else { $stable = 0; $top = $next }
-    }
-    if ($stable -lt 2) { throw 'The validation band kept repainting, so its scrolled pixels could not be told apart from animation.' }
+    # Use a settled baseline so neither a focus-outline repaint nor one stale
+    # redirected frame after the shrink can read as a scroll or fail the job.
+    $top = Get-SettledRegionHash $Opened.Hwnd $bandBounds $address $alert $Opened.Element 'windows-targets'
     [GpuiTestWindows]::PressInWindow($Opened.Hwnd, 0x23)
     $end = Wait-RegionChange $Opened.Hwnd $bandBounds $top
     if ($null -eq $end) {
@@ -809,7 +963,11 @@ try {
     $folderClosed = Invoke-FolderEscapeWitness $folderDialog
     if ($folderClosed.Attempts -ne 2) { throw "The folder Escape witness expected two presses, got $($folderClosed.Attempts)." }
     Test-PopupReleased $process $main $folderDialog 'Folders' 'escape,escape' > $null
-    'PASS Windows folder dialog two-stage Escape: the first press returned to the list and focused the New folder opener; the second closed it and restored the main opener.'
+    'PASS Windows folder dialog at its minimum size ({0}): a rejected create kept one pinned alert above the footer with the name focused and its value preserved; the validation band ({1}, {2} px) {3}; the first Escape returned to the list and focused the New folder opener; the second closed it and restored the main opener.' -f
+        $folderClosed.Minimum,
+        $folderClosed.Band,
+        $folderClosed.BandHeight,
+        $(if ($folderClosed.Band -eq 'scrolled') { 'scrolled from End to Home and PageDown with keyboard focus held' } elseif ($folderClosed.Band -eq 'uncapped') { 'did not overflow its cap, so no scroll was asserted' } else { 'was not measured' })
 
     # CDESK-133: Targets stages its editor the same way. Show task left the
     # created instance open, so its Overview detail tab still reaches Targets….
