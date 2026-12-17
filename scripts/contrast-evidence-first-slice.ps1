@@ -1737,6 +1737,98 @@ function Get-MaxChannelDelta {
     return [double]([Math]::Max($dr, [Math]::Max($dg, $db)))
 }
 
+# Diagnostic only. Samples the median colour at signed offsets from the converted
+# target rect on all four sides, in the unfocused (U) and focused (F) frames.
+# Offset 0 is the outermost pixel inside the rect, +1 the first pixel outside and
+# -1 one pixel further in, on every side (the right/bottom edges use the same
+# inclusive convention, so the four sides are directly comparable).
+#   static : a narrow-band candidate in U - the sample differs from the fill and
+#            from the U sample two pixels further outward by more than 1.2:1.
+#            This is the only honest border-stroke candidate; a smooth backdrop
+#            gradient does not qualify.
+#   focus  : the F sample differs from the U sample, i.e. paint that appears only
+#            with focus - the ring and its anti-aliasing, not the border.
+# No verdict, threshold, band or ratio uses these values.
+function Get-PaintedEdgeProfile {
+    param($BufferU, $BufferF, $Rect, $Fill, $Backdrop, [int]$Reach = 6)
+    $offsets = New-Object System.Collections.Generic.List[int]
+    for ($d = -$Reach; $d -le $Reach; $d++) { $offsets.Add($d) }
+    $sides = [ordered]@{}
+    foreach ($side in @('left', 'right', 'top', 'bottom')) {
+        $uProfile = [ordered]@{}
+        $fProfile = [ordered]@{}
+        $uColors = @{}
+        $fColors = @{}
+        $static = New-Object System.Collections.Generic.List[object]
+        $focus = New-Object System.Collections.Generic.List[object]
+        $length = 0
+        if ($side -eq 'left' -or $side -eq 'right') { $length = ([int]$Rect.bottom - [int]$Rect.y) + 1 }
+        else { $length = ([int]$Rect.right - [int]$Rect.x) + 1 }
+        $margin = $Reach + 2
+        $span = $length - (2 * $margin)
+        $step = 1
+        if ($span -gt 32) { $step = [int][Math]::Floor($span / 32) }
+        foreach ($d in $offsets) {
+            $us = New-Object System.Collections.Generic.List[object]
+            $fs = New-Object System.Collections.Generic.List[object]
+            if ($side -eq 'left' -or $side -eq 'right') {
+                for ($y = ([int]$Rect.y + $margin); $y -le ([int]$Rect.bottom - $margin); $y += $step) {
+                    if ($side -eq 'left') { $x = [int]$Rect.x - $d } else { $x = [int]$Rect.right + $d }
+                    $cu = Get-PixelAt $BufferU $x $y
+                    $cf = Get-PixelAt $BufferF $x $y
+                    if ($null -ne $cu) { $us.Add($cu) }
+                    if ($null -ne $cf) { $fs.Add($cf) }
+                }
+            } else {
+                for ($x = ([int]$Rect.x + $margin); $x -le ([int]$Rect.right - $margin); $x += $step) {
+                    if ($side -eq 'top') { $y = [int]$Rect.y - $d } else { $y = [int]$Rect.bottom + $d }
+                    $cu = Get-PixelAt $BufferU $x $y
+                    $cf = Get-PixelAt $BufferF $x $y
+                    if ($null -ne $cu) { $us.Add($cu) }
+                    if ($null -ne $cf) { $fs.Add($cf) }
+                }
+            }
+            $uColor = Get-MedianColor $us
+            $fColor = Get-MedianColor $fs
+            $uHex = Get-ColorHex $uColor
+            $fHex = Get-ColorHex $fColor
+            $uProfile["$d"] = $uHex
+            $fProfile["$d"] = $fHex
+            $uColors["$d"] = $uColor
+            $fColors["$d"] = $fColor
+        }
+        foreach ($d in $offsets) {
+            $uColor = $uColors["$d"]
+            $uHex = $uProfile["$d"]
+            $fHex = $fProfile["$d"]
+            if ($null -ne $uColor -and $null -ne $Fill) {
+                $contrastFill = [Math]::Round((Get-ContrastRatio $uColor $Fill), 4)
+                $outwardColor = $uColors["$($d + 2)"]
+                if ($null -ne $outwardColor) {
+                    $contrastOutward = [Math]::Round((Get-ContrastRatio $uColor $outwardColor), 4)
+                    if ($contrastFill -gt 1.2 -and $contrastOutward -gt 1.2) {
+                        $static.Add([ordered]@{ offset = $d; color = $uHex; contrastFill = $contrastFill; contrastOutward = $contrastOutward })
+                    }
+                }
+            }
+            if ($uHex -ne $fHex) {
+                $fColor = $fColors["$d"]
+                $contrastFillF = $null
+                $contrastBackdropF = $null
+                if ($null -ne $Fill) { $contrastFillF = [Math]::Round((Get-ContrastRatio $fColor $Fill), 4) }
+                if ($null -ne $Backdrop) { $contrastBackdropF = [Math]::Round((Get-ContrastRatio $fColor $Backdrop), 4) }
+                $focus.Add([ordered]@{ offset = $d; color = $fHex; contrastFill = $contrastFillF; contrastBackdrop = $contrastBackdropF })
+            }
+        }
+        $sides[$side] = [ordered]@{ u = $uProfile; f = $fProfile; static = $static.ToArray(); focus = $focus.ToArray() }
+    }
+    return [ordered]@{
+        note    = 'diagnostic only; no verdict, threshold, band or ratio uses these values'
+        offsets = $offsets.ToArray()
+        sides   = $sides
+    }
+}
+
 # Compares the median colour just inside each edge of a converted rect with the median
 # just outside it. A correctly converted rect has a painted control on the inside and
 # its surrounding surface on the outside on all four sides; a mis-translated rect has
@@ -3161,6 +3253,9 @@ try {
 
     $diff = Measure-FocusDiff -BufferU $bufferU -BufferF $bufferF -Rect $targetRect
     $measure = Measure-Target -Buffer $bufferF -Rect $targetRect -ChangedPixels $diff.changedSet
+    # Diagnostic only: record where static paint, the focus ring and their
+    # anti-aliasing actually land relative to the UIA rect. Nothing below reads it.
+    $edgeProfile = Get-PaintedEdgeProfile -BufferU $bufferU -BufferF $bufferF -Rect $targetRect -Fill $measure.fill -Backdrop $measure.backdrop
 
     # Contamination guard: a neutral unfocused frame changes nothing outside
     # home-pick's ring band. Attribute every contaminating component to the UIA
@@ -3236,6 +3331,7 @@ try {
             boundary = Get-ColorHex $measure.boundary
         }
         backdropDetail = $measure.backdropDetail
+        paintedEdge = $edgeProfile
         ratios     = [ordered]@{
             textOnFill         = $measure.ratios.textOnFill
             worstInRect        = $measure.ratios.worstInRect

@@ -65,7 +65,8 @@ foreach ($key in $expectedThresholds.Keys) {
 foreach ($name in @(
     'Convert-UiaRectToBitmap', 'Get-PixelBuffer',
     'Get-PixelAt', 'Get-RectColors', 'Get-Median', 'Get-MedianColor', 'Get-ColorHex',
-    'Get-MaxChannelDelta', 'Measure-EdgeAlignment',
+    'ConvertTo-LinearChannel', 'Get-RelativeLuminance', 'Get-ContrastRatio',
+    'Get-MaxChannelDelta', 'Measure-EdgeAlignment', 'Get-PaintedEdgeProfile',
     'Get-CaptureMappings', 'Resolve-BitmapCalibration', 'Get-ContaminationCulprits',
     'Test-NeutralFocus', 'Measure-FocusDiff'
 )) {
@@ -195,6 +196,95 @@ $neutralCases = @(
 )
 foreach ($case in $neutralCases) {
     if ([bool](Test-NeutralFocus $case.Control) -ne $case.Expected) { throw "Test-NeutralFocus returned the wrong answer for $($case.Control.name)." }
+}
+
+# --- Painted-edge profile: static stroke, focus ring and anti-aliasing stay
+# separate, and every side uses the same inclusive offset convention. ---
+$edgeRect = New-RectInfo 10 10 20 20
+$edgeFill = [pscustomobject]@{ r = 75; g = 72; b = 68 }
+$edgeBackdrop = [pscustomobject]@{ r = 31; g = 34; b = 25 }
+$edgeU = New-Buffer 40 40 31 34 25
+$edgeF = New-Buffer 40 40 31 34 25
+Fill-Rect $edgeU 10 10 29 29 75 72 68
+Fill-Rect $edgeF 10 10 29 29 75 72 68
+$plainProfile = Get-PaintedEdgeProfile -BufferU $edgeU -BufferF $edgeF -Rect $edgeRect -Fill $edgeFill -Backdrop $edgeBackdrop
+foreach ($side in @('left', 'right', 'top', 'bottom')) {
+    if (@($plainProfile.sides[$side].static).Count -ne 0) { throw "The plain pill reported a static edge band on $side." }
+    if (@($plainProfile.sides[$side].focus).Count -ne 0) { throw "The plain pill reported a focus band on $side." }
+    if ($plainProfile.sides[$side].u['0'] -ne '#4b4844') { throw "The plain pill offset 0 on $side is $($plainProfile.sides[$side].u['0']) instead of the fill." }
+    if ($plainProfile.sides[$side].u['1'] -ne '#1f2219') { throw "The plain pill offset +1 on $side is $($plainProfile.sides[$side].u['1']) instead of the backdrop." }
+}
+
+# A real 1 px border painted just outside the rect is a static band on every side.
+$strokeU = New-Buffer 40 40 31 34 25
+$strokeF = New-Buffer 40 40 31 34 25
+foreach ($buffer in @($strokeU, $strokeF)) {
+    Fill-Rect $buffer 10 10 29 29 75 72 68
+    for ($i = 10; $i -le 29; $i++) {
+        Set-Pixel $buffer $i 9 200 200 200
+        Set-Pixel $buffer $i 30 200 200 200
+        Set-Pixel $buffer 9 $i 200 200 200
+        Set-Pixel $buffer 30 $i 200 200 200
+    }
+}
+$strokeProfile = Get-PaintedEdgeProfile -BufferU $strokeU -BufferF $strokeF -Rect $edgeRect -Fill $edgeFill -Backdrop $edgeBackdrop
+foreach ($side in @('left', 'right', 'top', 'bottom')) {
+    $bands = @($strokeProfile.sides[$side].static)
+    if ($bands.Count -ne 1 -or $bands[0].offset -ne 1 -or $bands[0].color -ne '#c8c8c8') { throw "The painted 1 px stroke was not reported as one static band at +1 on $side." }
+    if (@($strokeProfile.sides[$side].focus).Count -ne 0) { throw "The painted 1 px stroke was reported as focus paint on $side." }
+}
+
+# A focus ring two pixels thick appears only in F and is not a static band.
+$ringU = New-Buffer 40 40 31 34 25
+$ringF = New-Buffer 40 40 31 34 25
+Fill-Rect $ringU 10 10 29 29 75 72 68
+Fill-Rect $ringF 10 10 29 29 75 72 68
+for ($i = 10; $i -le 29; $i++) {
+    for ($d = 3; $d -le 4; $d++) {
+        Set-Pixel $ringF $i (10 - $d) 144 144 144
+        Set-Pixel $ringF $i (29 + $d) 144 144 144
+        Set-Pixel $ringF (10 - $d) $i 144 144 144
+        Set-Pixel $ringF (29 + $d) $i 144 144 144
+    }
+}
+$ringProfile = Get-PaintedEdgeProfile -BufferU $ringU -BufferF $ringF -Rect $edgeRect -Fill $edgeFill -Backdrop $edgeBackdrop
+foreach ($side in @('left', 'right', 'top', 'bottom')) {
+    $bands = @($ringProfile.sides[$side].focus)
+    if ($bands.Count -ne 2 -or $bands[0].offset -ne 3 -or $bands[1].offset -ne 4) { throw "The 2 px focus ring was not reported at +3..+4 on $side." }
+    if ($bands[0].color -ne '#909090') { throw "The focus ring colour on $side is $($bands[0].color) instead of #909090." }
+    if (@($ringProfile.sides[$side].static).Count -ne 0) { throw "The focus ring was reported as a static band on $side." }
+}
+
+# An anti-aliased ring pixel is still focus paint, but its contrast is lower.
+$aaU = New-Buffer 40 40 31 34 25
+$aaF = New-Buffer 40 40 31 34 25
+Fill-Rect $aaU 10 10 29 29 75 72 68
+Fill-Rect $aaF 10 10 29 29 75 72 68
+for ($i = 10; $i -le 29; $i++) {
+    Set-Pixel $aaF $i 5 87 89 84
+    Set-Pixel $aaF $i 34 87 89 84
+    Set-Pixel $aaF 5 $i 87 89 84
+    Set-Pixel $aaF 34 $i 87 89 84
+}
+$aaProfile = Get-PaintedEdgeProfile -BufferU $aaU -BufferF $aaF -Rect $edgeRect -Fill $edgeFill -Backdrop $edgeBackdrop
+foreach ($side in @('left', 'right', 'top', 'bottom')) {
+    $bands = @($aaProfile.sides[$side].focus)
+    if ($bands.Count -ne 1 -or $bands[0].offset -ne 5 -or $bands[0].color -ne '#575954') { throw "The anti-aliased ring pixel was not reported at +5 as #575954 on $side (count $($bands.Count), first $($bands[0].offset):$($bands[0].color))." }
+    if ($bands[0].contrastFill -ge 3.0) { throw "The anti-aliased ring pixel reported a solid-ring contrast on $side." }
+    if (@($aaProfile.sides[$side].static).Count -ne 0) { throw "The anti-aliased ring pixel was reported as a static band on $side." }
+}
+
+# A ring on one side only must stay on that side: no shared anchor or shift.
+$asymU = New-Buffer 40 40 31 34 25
+$asymF = New-Buffer 40 40 31 34 25
+Fill-Rect $asymU 10 10 29 29 75 72 68
+Fill-Rect $asymF 10 10 29 29 75 72 68
+for ($i = 10; $i -le 29; $i++) { Set-Pixel $asymF 31 $i 144 144 144 }
+$asymProfile = Get-PaintedEdgeProfile -BufferU $asymU -BufferF $asymF -Rect $edgeRect -Fill $edgeFill -Backdrop $edgeBackdrop
+$rightFocus = @($asymProfile.sides.right.focus)
+if ($rightFocus.Count -ne 1 -or $rightFocus[0].offset -ne 2) { throw 'The one-sided ring was not reported at +2 on the right.' }
+foreach ($side in @('left', 'top', 'bottom')) {
+    if (@($asymProfile.sides[$side].focus).Count -ne 0) { throw "The one-sided ring leaked onto $side." }
 }
 
 # --- Optional replay of a real hosted artifact: the painted picker must overrule
