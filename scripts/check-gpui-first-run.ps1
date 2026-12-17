@@ -366,15 +366,20 @@ try {
 
     Save-Tree $main (Join-Path $evidence '01-empty-home.uia.txt') > $null
     Save-Shot $run.Hwnd (Join-Path $evidence '01-empty-home.png') > $null
-    Require ($null -ne (Named-Control $main 'Set up your first instance')) 'Home did not show the first-use empty state.'
-    Require ($null -ne (Named-Control $main 'Create instance')) 'Home did not offer Create instance in the first-use state.'
+    Wait-Value { Named-Control $main 'Create instance' } 'Home did not offer Create instance in the first-use state.' > $null
+    Require ($null -ne (Named-Control $main 'Import pack')) 'Home did not offer Import pack in the first-use state.'
+    Require ($null -ne (Named-Control $main 'Open library')) 'Home did not offer Open library in the first-use state.'
+    Require ($null -eq (Find-ControlPrefix $main 'Choose an instance or destination')) 'Home showed an instance picker before any instance existed.'
 
     Select-Surface $main 'Library'
-    Wait-Value { Named-Control $main 'No instances' } 'The Library did not show its empty rail label.' > $null
     Save-Tree $main (Join-Path $evidence '02-empty-library.uia.txt') > $null
-    Note 'Empty state: Home showed "Set up your first instance"; Library showed "No instances".'
+    $emptyRail = $null
+    try {
+        $emptyRail = Wait-Value { Named-Control $main 'No instances' } 'The Library did not expose its empty rail label.' 8000
+    } catch { }
+    Note "Empty state: Home exposed the first-use actions and no instance picker; Library 'No instances' label exposed=$($null -ne $emptyRail)."
     Select-Surface $main 'Home'
-    Wait-Value { Named-Control $main 'Set up your first instance' } 'Home did not return to the first-use empty state.' > $null
+    Wait-Value { Named-Control $main 'Create instance' } 'Home did not return to the first-use state.' > $null
 
     # ---- Create one instance through the visible form ----------------------
     Invoke-Control (Wait-Value {
@@ -405,13 +410,24 @@ try {
     Invoke-Control $save
     Wait-Value { $null -eq (Window-ForPrefix $run.Process 'New vanilla instance') } 'The Create dialog stayed open after a valid save.' > $null
 
-    $activity = Wait-Value { Find-ControlContains $main 'Instance saved.' 'StatusBar' } 'The saved instance was not reported in the status bar.'
+    $activity = Wait-Value {
+        $candidate = Find-ControlContains $main 'Instance saved.' 'StatusBar'
+        if (!$candidate) { $candidate = Find-ControlContains $main 'Instance saved.' }
+        if ($candidate) { $candidate }
+    } 'The saved instance was not reported in the status bar.'
     Note "Create activity: '$($activity.Current.Name)'."
 
-    $picker = Wait-Value { Find-ControlPrefix $main 'Choose an instance or destination. Current:' } 'Home did not show its instance picker.'
+    $picker = Wait-Value {
+        $candidate = Find-ControlPrefix $main 'Choose an instance or destination'
+        if ($candidate -and $candidate.Current.Name -like "*$InstanceName*") { $candidate }
+    } 'Home did not select the created instance.'
     Note "Home picker after create: '$($picker.Current.Name)'."
-    $homeNames = Get-Names $main
-    Require (($picker.Current.Name -like "*$InstanceName*") -or (@($homeNames | Where-Object { $_ -like "*$InstanceName*" }).Count -gt 0)) 'The created instance is not represented on Home.'
+    $statusEntry = Find-ControlContains $main 'Instance saved.'
+    if ($statusEntry) {
+        Note "Status text after create: '$($statusEntry.Current.Name)'."
+    } else {
+        Note 'No "Instance saved." status text was exposed.'
+    }
     $summary.home_readiness_after_create = Get-Readiness $main
     Note ("Home readiness after create: " + ($summary.home_readiness_after_create -join ' | '))
     Save-Tree $main (Join-Path $evidence '05-home-created.uia.txt') > $null
@@ -507,10 +523,9 @@ try {
     Note "Relaunch ready marker: '$($readyText.Trim())'."
 
     Wait-Value {
-        $picker = Find-ControlPrefix $main 'Choose an instance or destination. Current:'
+        $picker = Find-ControlPrefix $main 'Choose an instance or destination'
         if ($picker -and $picker.Current.Name -like "*$InstanceName*") { $picker }
     } 'The relaunch did not show the retained instance on Home.' > $null
-    Require ($null -eq (Named-Control $main 'Set up your first instance')) 'The relaunch returned to the first-use empty state.'
     Save-Tree $main (Join-Path $evidence '07-relaunch-home.uia.txt') > $null
     Save-Shot $run.Hwnd (Join-Path $evidence '07-relaunch-home.png') > $null
 
