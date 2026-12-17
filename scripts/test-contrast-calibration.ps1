@@ -3,8 +3,8 @@
 # real script (not copied), so this test follows their source. It needs no
 # launcher, UIA provider or desktop session: buffers, mappings and control records
 # are synthetic. With -ArtifactDir it also replays a hosted contrast artifact
-# (manifest.json + home-dark-focus-U/F.png) through the same functions. Runs under
-# both Windows PowerShell 5.1 and PowerShell 7. Not part of the required CI gate.
+# (manifest.json + home-<appearance>-focus-U/F.png) through the same functions.
+# Runs under both Windows PowerShell 5.1 and PowerShell 7. Not part of the required CI gate.
 param([string]$ArtifactDir)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -292,14 +292,18 @@ foreach ($side in @('left', 'top', 'bottom')) {
 # contaminated and attributed to the control that owned its ring. ---
 if ($ArtifactDir) {
     $manifestPath = Join-Path $ArtifactDir 'manifest.json'
-    foreach ($requiredFile in @($manifestPath, (Join-Path $ArtifactDir 'home-dark-focus-U.png'), (Join-Path $ArtifactDir 'home-dark-focus-F.png'))) {
-        if (!(Test-Path -LiteralPath $requiredFile)) { throw "Artifact file is missing: $requiredFile" }
-    }
     Add-Type -AssemblyName System.Drawing
     $artifactManifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+    # Older artifacts predate the appearance field; they are the dark first slice.
+    $artifactAppearance = 'dark'
+    if ($artifactManifest.PSObject.Properties.Name -contains 'appearance' -and $artifactManifest.appearance) { $artifactAppearance = [string]$artifactManifest.appearance }
+    $artifactFrame = "home-$artifactAppearance-focus"
+    foreach ($requiredFile in @($manifestPath, (Join-Path $ArtifactDir "$artifactFrame-U.png"), (Join-Path $ArtifactDir "$artifactFrame-F.png"))) {
+        if (!(Test-Path -LiteralPath $requiredFile)) { throw "Artifact file is missing: $requiredFile" }
+    }
     $artifactTarget = @($artifactManifest.targets)[0]
-    $bitmapF = [System.Drawing.Bitmap]::FromFile((Join-Path $ArtifactDir 'home-dark-focus-F.png'))
-    $bitmapU = [System.Drawing.Bitmap]::FromFile((Join-Path $ArtifactDir 'home-dark-focus-U.png'))
+    $bitmapF = [System.Drawing.Bitmap]::FromFile((Join-Path $ArtifactDir "$artifactFrame-F.png"))
+    $bitmapU = [System.Drawing.Bitmap]::FromFile((Join-Path $ArtifactDir "$artifactFrame-U.png"))
     try {
         $artifactBufferF = Get-PixelBuffer $bitmapF
         $artifactBufferU = Get-PixelBuffer $bitmapU
@@ -316,7 +320,7 @@ if ($ArtifactDir) {
     if ($artifactCalibration.chosen.rectBitmap.x -ne [int]$artifactTarget.rectUia.left) { throw "The calibrated x is $($artifactCalibration.chosen.rectBitmap.x) instead of the UIA x $($artifactTarget.rectUia.left)." }
     $artifactDwm = @($artifactCalibration.candidates | Where-Object { $_.originName -eq 'dwm-frame' })[0]
     if ($artifactDwm.alignedCount -ne 2) { throw "The capture origin aligned $($artifactDwm.alignedCount) sides instead of 2." }
-    if (([int]$artifactTarget.rectUia.left - [int]$artifactOrigin.left) -ne [int]$artifactTarget.rectBitmap.x) { throw 'The artifact is not the 7 px-shifted case this replay documents.' }
+    if (([int]$artifactTarget.rectUia.left - [int]$artifactOrigin.left) -ne [int]$artifactTarget.rectBitmap.x) { throw "The $artifactAppearance artifact is not the 7 px-shifted case this replay documents." }
 
     $artifactRect = $artifactCalibration.chosen.rectBitmap
     $artifactRectInfo = [pscustomobject]@{ left = $artifactRect.x; top = $artifactRect.y; x = $artifactRect.x; y = $artifactRect.y; width = $artifactRect.width; height = $artifactRect.height; right = $artifactRect.right; bottom = $artifactRect.bottom }
