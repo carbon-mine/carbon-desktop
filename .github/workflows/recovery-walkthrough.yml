@@ -1,0 +1,88 @@
+# CDESK-136 scoped synthetic recovery walkthrough.
+#
+# Supporting evidence for the faults fixture -> Repair files -> restart
+# journey. This is not the full Desktop CI matrix and is never an acceptance
+# Pass for the Recovery row in docs/usability-regression-log.md.
+name: Recovery walkthrough
+
+on:
+  workflow_dispatch:
+  # The scoped verification branch runs this lane on push; it is not part of the
+  # full Desktop CI matrix and does not run on main.
+  push:
+    branches:
+      - codex/cdesk136-recovery-walkthrough
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recovery-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    name: Recovery walkthrough (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain
+        run: |
+          # static.rust-lang.org has intermittently failed DNS/connect lookups on
+          # hosted runners. Retry the pinned install only; the check below still
+          # fails the job if the toolchain is wrong.
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::rustup toolchain install failed after $attempt attempts"
+              exit 1
+            fi
+            echo "rustup toolchain install failed (attempt $attempt); retrying in $((attempt * 15))s" >&2
+            sleep $((attempt * 15))
+          done
+          rustc --version --verbose
+          cargo --version
+
+      - name: Build the native GPUI launcher
+        run: cargo build --locked -p carbon-desktop-gpui
+
+      - name: Run the recovery walkthrough
+        shell: pwsh
+        env:
+          GPUI_DISABLE_DIRECT_COMPOSITION: '1'
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP 'recovery-windows'
+          try {
+            ./scripts/check-gpui-recovery.ps1 `
+              -Executable 'target/x86_64-pc-windows-msvc/debug/carbon-desktop-gpui.exe' `
+              -EvidenceDirectory $evidence
+          } finally {
+            if (Test-Path -LiteralPath (Join-Path $evidence 'run-summary.txt') -PathType Leaf) {
+              Get-Content -LiteralPath (Join-Path $evidence 'run-summary.txt')
+            }
+          }
+
+      - name: Upload recovery evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: recovery-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recovery-windows
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
