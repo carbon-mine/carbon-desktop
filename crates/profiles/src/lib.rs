@@ -1,6 +1,7 @@
 //! Personal vanilla launch preferences. Profile display names never become paths.
 mod additional_install;
 mod content;
+mod content_install;
 mod folder;
 mod folders;
 pub mod icons;
@@ -21,6 +22,10 @@ pub use carbon_compat::{ContentKind, LoaderFamily, LoaderSpec};
 pub use content::{
     content_inventory, world_data_packs, ContentCategory, ContentEntry, ContentEntryKind,
     ContentFolder, ContentFolderState, ContentInventory, ContentRootState,
+};
+pub use content_install::{
+    plan_content_install, ContentInstallBlocker, ContentInstallDecision, ContentInstallPlan,
+    ContentTransfer, InstallAuthorization, ProviderConsent,
 };
 pub use folder::open_game_folder;
 pub use folders::{
