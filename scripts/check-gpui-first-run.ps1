@@ -508,6 +508,11 @@ try {
     $row = Wait-Value { Find-InstanceRow $main $InstanceName } 'The created instance row is missing from the Library.'
     Select-Control $row
     Select-DetailTab $main 'Overview'
+    if (!(Named-Control $main 'Check setup') -and !(Named-Control $main 'Recheck setup')) {
+        $diagnostics = Wait-Value { Named-Control $main 'Setup diagnostics' } 'The Overview did not expose the Setup diagnostics disclosure.'
+        Invoke-Control $diagnostics
+        Start-Sleep -Milliseconds 300
+    }
     $check = Wait-Value {
         $button = Named-Control $main 'Check setup'
         if (!$button) { $button = Named-Control $main 'Recheck setup' }
