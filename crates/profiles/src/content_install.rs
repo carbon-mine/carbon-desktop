@@ -329,6 +329,132 @@ mod tests {
         out
     }
 
+    /// A read-only revalidation must leave no transaction artifact behind.
+    fn assert_no_install_artifacts(root: &Path) {
+        for (relative, _) in tree(root) {
+            let name = relative.file_name().unwrap().to_string_lossy();
+            assert!(
+                !name.starts_with(".carbon-")
+                    && !name.ends_with(".stage")
+                    && !name.ends_with(".backup")
+                    && !name.contains("content-install"),
+                "unexpected install artifact: {relative:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn revalidates_a_planned_instance_target_under_the_writer_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = profile(root);
+        let packs = game(root, id).join("resourcepacks");
+        fs::create_dir_all(&packs).unwrap();
+
+        let target = InstallTarget::instance(id, ContentKind::ResourcePack).unwrap();
+        let (_lock, _library) = crate::storage::open(root).unwrap();
+
+        let inventory = crate::content::content_inventory_locked(root, id).unwrap();
+        let content =
+            ExistingContent::from_inventory(&inventory, id, ContentKind::ResourcePack).unwrap();
+        assert_eq!(
+            plan_content_install(
+                ContentKind::ResourcePack,
+                target.clone(),
+                transfer("Forest.zip"),
+                synthetic(),
+                Some(&content),
+            ),
+            ContentInstallDecision::Ready(ContentInstallPlan {
+                target: target.clone(),
+                transfer: transfer("Forest.zip"),
+                authorization: InstallAuthorization::Synthetic,
+            })
+        );
+
+        // A file created while the writer lock is held is seen by the next
+        // inventory, so the plan is re-decided from fresh state.
+        fs::write(packs.join("Forest.zip"), b"inert").unwrap();
+        let inventory = crate::content::content_inventory_locked(root, id).unwrap();
+        let content =
+            ExistingContent::from_inventory(&inventory, id, ContentKind::ResourcePack).unwrap();
+        assert_eq!(
+            plan_content_install(
+                ContentKind::ResourcePack,
+                target.clone(),
+                transfer("Forest.zip"),
+                synthetic(),
+                Some(&content),
+            ),
+            ContentInstallDecision::Conflict {
+                target,
+                file_name: "Forest.zip".into(),
+                existing: ContentEntry {
+                    name: "Forest.zip".into(),
+                    kind: ContentEntryKind::Zip,
+                },
+                alias: NameAlias::ExactName,
+            }
+        );
+        assert_no_install_artifacts(root);
+    }
+
+    #[test]
+    fn revalidates_a_planned_world_target_under_the_writer_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = profile(root);
+        let save = game(root, id).join("saves").join("Valley");
+        fs::create_dir_all(&save).unwrap();
+        fs::write(save.join("level.dat"), b"synthetic save marker").unwrap();
+        let packs = save.join("datapacks");
+        fs::create_dir(&packs).unwrap();
+        let world = WorldId::new(id, "Valley");
+
+        let target = InstallTarget::world(world.clone());
+        let (_lock, _library) = crate::storage::open(root).unwrap();
+
+        let folder = crate::content::world_data_packs_locked(root, &world).unwrap();
+        let content = ExistingContent::from_world(&folder, world.clone());
+        assert_eq!(
+            plan_content_install(
+                ContentKind::DataPack,
+                target.clone(),
+                transfer("Forest.zip"),
+                synthetic(),
+                Some(&content),
+            ),
+            ContentInstallDecision::Ready(ContentInstallPlan {
+                target: target.clone(),
+                transfer: transfer("Forest.zip"),
+                authorization: InstallAuthorization::Synthetic,
+            })
+        );
+
+        fs::write(packs.join("Forest.zip"), b"inert").unwrap();
+        let folder = crate::content::world_data_packs_locked(root, &world).unwrap();
+        let content = ExistingContent::from_world(&folder, world);
+        assert_eq!(
+            plan_content_install(
+                ContentKind::DataPack,
+                target,
+                transfer("Forest.zip"),
+                synthetic(),
+                Some(&content),
+            ),
+            ContentInstallDecision::Conflict {
+                target: InstallTarget::world(WorldId::new(id, "Valley")),
+                file_name: "Forest.zip".into(),
+                existing: ContentEntry {
+                    name: "Forest.zip".into(),
+                    kind: ContentEntryKind::Zip,
+                },
+                alias: NameAlias::ExactName,
+            }
+        );
+        assert_no_install_artifacts(root);
+    }
+
     #[test]
     fn target_shape_is_checked_before_the_review() {
         let temp = tempfile::tempdir().unwrap();
