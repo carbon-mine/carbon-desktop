@@ -7,6 +7,7 @@ mod folders;
 pub mod icons;
 mod library;
 mod media;
+pub mod offline_map;
 mod server;
 mod servers_dat;
 mod storage;
