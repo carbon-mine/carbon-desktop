@@ -852,27 +852,69 @@ try {
         $size = $modal.Current.BoundingRectangle
         $size.Width -lt $originalSize.Width -and $size.Height -lt $originalSize.Height
     } 'The Create window did not reach a compact size.' > $null
-    $heightField = Named-Control $modal 'Window height'
+    $heightField = Wait-Value { Named-Control $modal 'Window height' } 'Window height is missing at the compact size.'
     $validHeight = Read-Value $heightField
+    $compactClient = $modal.Current.BoundingRectangle
+    $beforeReveal = $heightField.Current.BoundingRectangle
+    $visibleBeforeReveal = !$beforeReveal.IsEmpty -and $compactClient.Contains($beforeReveal)
     $heightField.SetFocus()
-    Wait-Value { $heightField.Current.HasKeyboardFocus -and $heightField.Current.BoundingRectangle.Height -gt 0 } 'Window height did not scroll into view.' > $null
+    # Focusing the field is the app's reveal path. Require the field itself (not
+    # just a nonzero UIA height) to end up fully inside the client above the
+    # footer, and only call that a scroll when it was not already visible.
+    $createReveal = Wait-Value {
+        if (!$heightField.Current.HasKeyboardFocus) { return $false }
+        $field = $heightField.Current.BoundingRectangle
+        if ($field.IsEmpty -or !$compactClient.Contains($field)) { return $false }
+        if ($field.Bottom -gt $save.Current.BoundingRectangle.Top) { return $false }
+        if ($visibleBeforeReveal) { 'already-visible' } else { 'scrolled-into-view' }
+    } 'Window height did not scroll fully into view above the footer.'
     $fieldHeight = $heightField.Current.BoundingRectangle.Height
     Set-Value $heightField 'invalid'
     Wait-Value { (Read-Value $heightField) -eq 'invalid' } 'The invalid height did not reach the form.' > $null
     [GpuiTestWindows]::PressInWindow([IntPtr]::new($modal.Current.NativeWindowHandle), 0x0D)
-    Wait-Value {
+    $heightAlert = Wait-Value {
         $errorNode = Named-Control $modal 'Could not save this instance. Window height needs a whole number.'
         if (!$errorNode) { return $false }
         $field = $heightField.Current.BoundingRectangle
         $alert = $errorNode.Current.BoundingRectangle
-        $heightField.Current.HasKeyboardFocus -and $field.Height -ge $fieldHeight -and
-            $alert.Height -ge $save.Current.BoundingRectangle.Height -and
-            $field.Bottom -le $alert.Top -and $alert.Bottom -le $save.Current.BoundingRectangle.Top
-    } 'Keyboard validation hid the focused height field or its error.' > $null
+        $client = $modal.Current.BoundingRectangle
+        if (!$heightField.Current.HasKeyboardFocus -or (Read-Value $heightField) -ne 'invalid') { return $false }
+        if ($field.IsEmpty -or !$client.Contains($field) -or $alert.IsEmpty -or !$client.Contains($alert)) { return $false }
+        if ($field.Height -lt $fieldHeight) { return $false }
+        if ($alert.Height -lt $save.Current.BoundingRectangle.Height) { return $false }
+        if ($field.Bottom -gt $alert.Top -or $alert.Bottom -gt $save.Current.BoundingRectangle.Top) { return $false }
+        $errorNode
+    } 'Keyboard validation hid the focused height field, lost its value or its error.'
+    $heightBand = $heightAlert.Current.BoundingRectangle
+    $heightCap = [math]::Floor($modal.Current.BoundingRectangle.Height * 0.35)
+    if ($heightBand.Height -ge ($heightCap - 2)) {
+        if (!$heightAlert.Current.IsKeyboardFocusable) {
+            throw "The Create validation band spans the $heightCap px cap but is not keyboard-focusable in UIA."
+        }
+        $heightAlert.SetFocus()
+        Wait-Value { $heightAlert.Current.HasKeyboardFocus } 'The Create validation band did not take keyboard focus.' > $null
+        $hwnd = [IntPtr]::new($modal.Current.NativeWindowHandle)
+        $top = Get-SettledRegionHash $hwnd $heightBand $heightField $heightAlert $modal 'windows-create'
+        [GpuiTestWindows]::PressInWindow($hwnd, 0x23)
+        $end = Wait-RegionChange $hwnd $heightBand $top
+        if ($null -eq $end) { throw 'The Create validation band spans the 35% cap but End did not scroll it.' }
+        if (!$heightAlert.Current.HasKeyboardFocus) { throw 'End moved keyboard focus off the Create validation band.' }
+        [GpuiTestWindows]::PressInWindow($hwnd, 0x24)
+        $homeTop = Wait-RegionChange $hwnd $heightBand $end
+        if ($null -eq $homeTop -or $homeTop -ne $top) { throw 'Home did not restore the Create validation band to its initial pixels.' }
+        [GpuiTestWindows]::PressInWindow($hwnd, 0x22)
+        if ($null -eq (Wait-RegionChange $hwnd $heightBand $homeTop)) { throw 'PageDown did not scroll the Create validation band.' }
+        if (!$heightAlert.Current.HasKeyboardFocus) { throw 'PageDown moved keyboard focus off the Create validation band.' }
+        $createBand = 'scrolled'
+    } else {
+        $createBand = 'uncapped'
+    }
+    $createBandHeight = [int]$heightBand.Height
     Set-Value $heightField $validHeight
     Wait-Value { (Read-Value $heightField) -eq $validHeight } 'Could not correct the rejected height.' > $null
     Invoke-Control $save
     Wait-Value {
+        if ((Read-Value $heightField) -ne $validHeight) { return $false }
         $nodes = $modal.FindAll($scope::Descendants, $everything)
         for ($i = 0; $i -lt $nodes.Count; $i++) {
             $node = $nodes.Item($i).Current
@@ -882,7 +924,7 @@ try {
             if (!$alert.IsEmpty -and $alert.Height -ge $save.Current.BoundingRectangle.Height -and $client.Contains($alert) -and
                 $alert.Bottom -le $save.Current.BoundingRectangle.Top) { $true; break }
         }
-    } 'A rejected Create did not show the validation message above its compact footer.' > $null
+    } 'A rejected Create lost the corrected height or did not show the validation message above its compact footer.' > $null
     $name.SetFocus()
     Wait-Value { $name.Current.HasKeyboardFocus } 'UIA focus did not reach the instance name.' > $null
     Set-Value $name 'AccessKit verification fixture'
@@ -952,7 +994,12 @@ try {
     $reset = (Get-Content -LiteralPath $profiles.FullName -Raw | ConvertFrom-Json).profiles | Where-Object id -eq $saved.id
     if ($reset.PSObject.Properties['iconId']) { throw 'Use default did not remove the stored override.' }
     'PASS Windows icon picker keyboard focus, footer isolation, stale-edit recovery and persisted reset.'
-    "PASS Windows UIA main descendants=$mainCount dialog descendants=$modalCount. Search value, focus, filter, selection, dialog, validation and persisted profile verified."
+    "PASS Windows UIA main descendants=$mainCount dialog descendants=$modalCount. Search value, focus, filter, selection, dialog, validation and persisted profile verified. The Create dialog at its minimum size ({0}): the height field {1} and kept its rejected value, and the validation band ({2}, {3} px) {4}." -f
+        ('{0}x{1}' -f [int]$compactClient.Width, [int]$compactClient.Height),
+        $createReveal,
+        $createBand,
+        $createBandHeight,
+        $(if ($createBand -eq 'scrolled') { 'scrolled from End to Home and PageDown with keyboard focus held' } else { 'did not overflow its cap, so no scroll was asserted' })
 
     # CDESK-133: this runs in the default flow because the hosted UIA lane does
     # not pass -AssertOwnerModality. After Show task the launcher is out of
