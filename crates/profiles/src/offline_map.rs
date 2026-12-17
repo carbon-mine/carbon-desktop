@@ -1353,6 +1353,70 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_entry_supplies_instance_and_dimension_but_not_root_or_world_directory() {
+        let a = instance(10);
+        let projected = WorldId::new(a, "save-folder");
+        let confirmed = entry(a, "overworld");
+
+        // The entry supplies the same instance identity as a projected world.
+        assert_eq!(
+            WorldKey::for_entry(&confirmed, RootKind::Sp, "world-alpha").unwrap(),
+            WorldKey::for_world(&projected, RootKind::Sp, "world-alpha").unwrap()
+        );
+
+        // The entry's dimension is carried exactly; a namespaced value is refused.
+        assert_eq!(
+            DimensionKey::from_entry(&confirmed),
+            Ok(DimensionKey::Overworld)
+        );
+        assert_eq!(
+            DimensionKey::from_entry(&entry(a, "minecraft:overworld")),
+            Err(SourceError::UnknownDimension)
+        );
+
+        // Sequence and destination are not world-key inputs. A later entry and a
+        // multiplayer entry for the same instance/root/directory keep the same key,
+        // so neither can disambiguate the root or the opaque world directory.
+        let later = EntryKey {
+            sequence: 2,
+            ..confirmed.clone()
+        };
+        let server = EntryKey {
+            destination: Destination::Multiplayer(
+                crate::ServerAddress::parse("play.example.org").unwrap(),
+            ),
+            ..confirmed.clone()
+        };
+        let sp = WorldKey::for_entry(&confirmed, RootKind::Sp, "world-alpha").unwrap();
+        assert_eq!(
+            WorldKey::for_entry(&later, RootKind::Sp, "world-alpha").unwrap(),
+            sp
+        );
+        assert_eq!(
+            WorldKey::for_entry(&server, RootKind::Sp, "world-alpha").unwrap(),
+            sp
+        );
+
+        // Root comes from the provider layout, never from the entry: `mp` and the
+        // reserved `mp/offline` are distinct, and `offline` is refused under `mp`.
+        let mp = WorldKey::for_entry(&confirmed, RootKind::Mp, "world-alpha").unwrap();
+        let mp_offline =
+            WorldKey::for_entry(&confirmed, RootKind::MpOffline, "world-alpha").unwrap();
+        assert_ne!(mp, mp_offline);
+        assert_ne!(mp_offline, sp);
+        assert_eq!(
+            WorldKey::for_entry(&confirmed, RootKind::Mp, "offline"),
+            Err(SourceError::ReservedWorldDirectory)
+        );
+
+        // Case variants stay distinct until 85-B reconciles them with a listing.
+        assert_ne!(
+            WorldKey::for_entry(&confirmed, RootKind::Sp, "World-Alpha").unwrap(),
+            sp
+        );
+    }
+
+    #[test]
     fn budget_has_no_default_and_covers_every_tile_under_the_decode_ceiling() {
         assert_eq!(
             TileBudget::new(0, 2048, TileBudget::TILE_PIXELS),
