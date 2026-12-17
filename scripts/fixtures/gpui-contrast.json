@@ -18,7 +18,7 @@
       "shelf_tint": "#f3f4f8b8",
       "source": {
         "path": "crates/gpui-launcher/src/home.rs",
-        "line": 1626,
+        "line": 1631,
         "literal": "0xf3f4f8b8"
       }
     },
@@ -27,7 +27,7 @@
       "shelf_tint": "#141518cc",
       "source": {
         "path": "crates/gpui-launcher/src/home.rs",
-        "line": 1603,
+        "line": 1608,
         "literal": "0x141518cc"
       }
     }
