@@ -311,6 +311,17 @@ function Open-ReviewTools($Main) {
     Start-Sleep -Milliseconds 300
 }
 
+function Open-Library($Main) {
+    $tab = Wait-Value {
+        $condition = New-Object System.Windows.Automation.AndCondition(
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, 'Library')),
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)))
+        $Main.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    } 'The Library tab is unavailable.'
+    Invoke-Control $tab
+    Start-Sleep -Milliseconds 500
+}
+
 function Select-Fixture($Main, [string]$Name) {
     $row = Wait-Value { Find-InstanceRow $Main $Name } "The '$Name' fixture row is missing from Review tools."
     Select-Control $row
@@ -435,6 +446,7 @@ try {
     Save-Tree $main (Join-Path $evidence '01-library-before-review.uia.txt') > $null
     Save-Shot $run.Hwnd (Join-Path $evidence '01-library-before-review.png') > $null
 
+    Open-Library $main
     Open-ReviewTools $main
     $null = Select-Fixture $main $fixtureName
     $summary.before_row = Read-FixtureRow $main $fixtureName
@@ -491,6 +503,7 @@ try {
     Require ($null -ne $readyText -and $readyText.Trim().Length -gt 0) 'The restart launch did not write a non-empty readiness marker.'
     Note "Restart ready marker: '$($summary.restart_ready_marker)'."
 
+    Open-Library $main
     Open-ReviewTools $main
     $null = Select-Fixture $main $fixtureName
     $summary.restart_row = Wait-Value {
