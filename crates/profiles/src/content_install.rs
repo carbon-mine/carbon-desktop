@@ -21,8 +21,14 @@ use crate::additional_install::{
     InstallTarget, NameAlias,
 };
 use crate::content::{ContentCategory, ContentEntry};
+use crate::{targets, WorldId};
 use carbon_compat::content_target::{ContentScope, ContentTargetIssue};
-use carbon_compat::{ContentKind, FileOrigin, Sha512Digest};
+use carbon_compat::{
+    is_safe_path_component, paths, ContentKind, FileOrigin, Sha1Digest, Sha512Digest,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use uuid::Uuid;
 
 /// Exact-version file identity for one additional-content transfer.
 ///
@@ -253,6 +259,393 @@ fn zip_archive(name: &str) -> bool {
     std::path::Path::new(name)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+}
+
+/// The fixed personal-library document that records one pending install.
+///
+/// The name is shared with the executor so the codec and the publisher cannot
+/// drift apart. `profile_bootstrap::publish` accepts this stem and requires the
+/// sibling next name to be the stem plus `.next`.
+pub const CONTENT_INSTALL_INDEX: &str = "content-install.json";
+/// The staged sibling of [`CONTENT_INSTALL_INDEX`].
+pub const CONTENT_INSTALL_NEXT: &str = "content-install.next";
+/// Upper bound for one encoded journal.
+///
+/// A worst-case display name of 120 characters costs at most 720 bytes when
+/// JSON-escaped. The target (a UUID plus a category or a bounded directory
+/// label), the keys, the transaction UUID and a SHA-512 plus optional SHA-1
+/// stay well below 1 KiB, so 8 KiB leaves several KiB of headroom while staying
+/// far below the publisher's own 4 MiB index cap.
+pub const MAX_CONTENT_INSTALL_BYTES: usize = 8192;
+
+/// The journal version this codec reads and writes.
+const CONTENT_INSTALL_VERSION: u32 = 1;
+
+/// The target shape recorded in a journal.
+///
+/// The wire form is one flat object so an unknown key is always refused rather
+/// than silently accepted by a nested alternative. Which optional fields are
+/// legal is decided in [`ContentInstallTarget::install_target`], not by serde.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentInstallTarget {
+    pub kind: ContentInstallTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<ContentCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+}
+
+/// The two additional-content destinations a journal can name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContentInstallTargetKind {
+    Instance,
+    World,
+}
+
+impl ContentInstallTarget {
+    /// The validated install target, or a refusal for any other shape.
+    ///
+    /// An instance target carries exactly a profile and a resource-pack or
+    /// shader-pack category; the datapacks instance folder is never a valid
+    /// destination. A world target carries exactly an instance and a bounded
+    /// save directory. Both reuse the target types the planner already uses.
+    pub fn install_target(&self) -> Result<InstallTarget, ContentInstallJournalError> {
+        match self.kind {
+            ContentInstallTargetKind::Instance => {
+                if self.instance.is_some() || self.directory.is_some() {
+                    return Err(ContentInstallJournalError::InvalidTarget);
+                }
+                let profile = self
+                    .profile
+                    .ok_or(ContentInstallJournalError::InvalidTarget)?;
+                let category = self
+                    .category
+                    .ok_or(ContentInstallJournalError::InvalidTarget)?;
+                let kind = match category {
+                    ContentCategory::ResourcePacks => ContentKind::ResourcePack,
+                    ContentCategory::ShaderPacks => ContentKind::ShaderPack,
+                    ContentCategory::DataPacks => {
+                        return Err(ContentInstallJournalError::InvalidTarget);
+                    }
+                };
+                let target = InstallTarget::Instance { profile, category };
+                target_accepts(kind, &target)
+                    .then_some(target)
+                    .ok_or(ContentInstallJournalError::InvalidTarget)
+            }
+            ContentInstallTargetKind::World => {
+                if self.profile.is_some() || self.category.is_some() {
+                    return Err(ContentInstallJournalError::InvalidTarget);
+                }
+                let instance = self
+                    .instance
+                    .ok_or(ContentInstallJournalError::InvalidTarget)?;
+                let directory = self
+                    .directory
+                    .as_deref()
+                    .ok_or(ContentInstallJournalError::InvalidTarget)?;
+                if !valid_world_directory(directory) {
+                    return Err(ContentInstallJournalError::InvalidTarget);
+                }
+                Ok(InstallTarget::world(WorldId::new(instance, directory)))
+            }
+        }
+    }
+}
+
+/// A world directory is a bounded label that is one path component.
+///
+/// This mirrors [`crate::content::world_data_packs`], which matches the label
+/// against one save entry, and additionally refuses separators so a journal can
+/// never point outside the saves directory.
+fn valid_world_directory(directory: &str) -> bool {
+    targets::valid_label(directory, 255)
+        && directory != "."
+        && directory != ".."
+        && !directory.contains(['/', '\\'])
+}
+
+/// The exact bytes a journal expects at its destination.
+///
+/// This is a wire DTO, not [`carbon_compat::FileIdentity`]: the digest text is
+/// kept so an absent or malformed digest stays representable as a refusal, and
+/// the catalog type stays in memory. The executor hashes the destination and
+/// compares it with this record; a name match alone is never a match.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentIdentity {
+    pub size: u64,
+    /// Required SHA-512, lowercase hexadecimal.
+    pub sha512: String,
+    /// Optional SHA-1, lowercase hexadecimal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha1: Option<String>,
+}
+
+impl ContentIdentity {
+    /// Whether two identities describe the same exact bytes.
+    ///
+    /// Size and SHA-512 must agree. A recorded SHA-1 must agree too; if only
+    /// one side records SHA-1 the identities are not proven equal, so the
+    /// classifier keeps the ambiguity instead of guessing.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.sha512 == other.sha512
+            && match (&self.sha1, &other.sha1) {
+                (Some(left), Some(right)) => left == right,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// One bounded, offline recovery record for a pending additional-content
+/// install.
+///
+/// It deliberately carries no origin, provider, source, offer, generation,
+/// consent or authorization: those are in-memory planner inputs and recovery
+/// never re-derives rights. It also carries no absolute path, display label,
+/// timestamp or profile name. The destination path is derived by the executor
+/// from [`ContentInstallTarget::install_target`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContentInstallJournal {
+    pub version: u32,
+    pub transaction: Uuid,
+    pub target: ContentInstallTarget,
+    pub file_name: String,
+    pub identity: ContentIdentity,
+}
+
+impl ContentInstallJournal {
+    /// The validated install target this journal names.
+    pub fn target(&self) -> Result<InstallTarget, ContentInstallJournalError> {
+        self.target.install_target()
+    }
+
+    /// Check every field without touching the filesystem.
+    pub fn validate(&self) -> Result<(), ContentInstallJournalError> {
+        if self.version != CONTENT_INSTALL_VERSION {
+            return Err(ContentInstallJournalError::UnsupportedVersion);
+        }
+        if self.transaction.get_version() != Some(uuid::Version::Random) {
+            return Err(ContentInstallJournalError::InvalidTransaction);
+        }
+        let target = self.target()?;
+        let file_name = &self.file_name;
+        if crate::content::display_name(file_name).is_none()
+            || !is_safe_path_component(file_name)
+            || !zip_archive(file_name)
+            || !paths::valid_path(&format!("{}/{}", target.folder(), file_name))
+        {
+            return Err(ContentInstallJournalError::InvalidFileName);
+        }
+        if Sha512Digest::parse(&self.identity.sha512).is_err()
+            || self
+                .identity
+                .sha1
+                .as_deref()
+                .is_some_and(|sha1| Sha1Digest::parse(sha1).is_err())
+        {
+            return Err(ContentInstallJournalError::InvalidDigest);
+        }
+        Ok(())
+    }
+
+    /// Encode this journal, refusing anything that is not a valid record or
+    /// that would exceed [`MAX_CONTENT_INSTALL_BYTES`].
+    pub fn encode(&self) -> Result<Vec<u8>, ContentInstallJournalError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self).map_err(|_| ContentInstallJournalError::Malformed)?;
+        if bytes.len() > MAX_CONTENT_INSTALL_BYTES {
+            return Err(ContentInstallJournalError::TooLarge);
+        }
+        Ok(bytes)
+    }
+
+    /// Decode one bounded journal.
+    ///
+    /// The bound is checked before parsing, so an oversized document is
+    /// refused without being interpreted.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ContentInstallJournalError> {
+        if bytes.len() > MAX_CONTENT_INSTALL_BYTES {
+            return Err(ContentInstallJournalError::TooLarge);
+        }
+        let journal: Self =
+            serde_json::from_slice(bytes).map_err(|_| ContentInstallJournalError::Malformed)?;
+        journal.validate()?;
+        Ok(journal)
+    }
+}
+
+/// An explicit reason a journal is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContentInstallJournalError {
+    /// The encoded document exceeds [`MAX_CONTENT_INSTALL_BYTES`].
+    TooLarge,
+    /// The bytes are not the exact journal JSON shape.
+    Malformed,
+    /// `version` is not the supported journal version (1).
+    UnsupportedVersion,
+    /// `transaction` is not a v4 UUID.
+    InvalidTransaction,
+    /// The target fields do not form one accepted destination.
+    InvalidTarget,
+    /// The file name is unsafe, unbounded or not a `.zip`.
+    InvalidFileName,
+    /// The SHA-512 is missing or malformed, or a recorded SHA-1 is malformed.
+    InvalidDigest,
+}
+
+impl fmt::Display for ContentInstallJournalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::TooLarge => "The content install journal is too large.",
+            Self::Malformed => "The content install journal is malformed.",
+            Self::UnsupportedVersion => "The content install journal version is unsupported.",
+            Self::InvalidTransaction => "The content install journal transaction is invalid.",
+            Self::InvalidTarget => "The content install journal target is invalid.",
+            Self::InvalidFileName => "The content install journal file name is invalid.",
+            Self::InvalidDigest => "The content install journal digest is invalid.",
+        })
+    }
+}
+
+impl std::error::Error for ContentInstallJournalError {}
+
+/// What the executor observed at the target directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetPresence {
+    /// The target directory exists and is usable.
+    Present,
+    /// The target directory does not exist.
+    Missing,
+    /// The target exists but is not a usable directory (a link, a file or an
+    /// unreadable path).
+    Invalid,
+}
+
+/// What the executor observed at the destination or stage path.
+///
+/// `Exact` and `Different` are the caller's comparison with the journal
+/// identity; the carried identity is retained so the classifier can compare
+/// stage and destination itself. `Unsafe` covers a link, a special file or an
+/// unreadable path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContentPresence {
+    Absent,
+    Exact(ContentIdentity),
+    Different(ContentIdentity),
+    Unsafe,
+}
+
+/// Why recovery cannot complete without a human or a later retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryReason {
+    /// The journal target or the observed target is not usable.
+    InvalidTarget,
+    /// The journal target directory is gone.
+    MissingTarget,
+    /// The destination is unsafe to inspect or touch.
+    UnsafeDestination,
+    /// The destination changed and must not be replaced or deleted.
+    DifferentDestination,
+    /// The destination claims to be exact but does not match the journal.
+    DestinationDiffers,
+    /// The stage does not hold the journal's exact bytes.
+    StageDiffers,
+    /// The stage is unsafe to inspect or remove.
+    UnsafeStage,
+}
+
+/// The pure recovery decision.
+///
+/// No variant removes or replaces a destination. `Completed { remove_stage:
+/// true }` is the only cleanup this contract allows, and only when both the
+/// destination and the stage hold the journal's exact identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryDecision {
+    /// The transaction is already settled. Remove the stage only when asked.
+    Completed { remove_stage: bool },
+    /// The destination is absent and the stage holds the exact bytes, so a
+    /// no-replace commit may proceed.
+    ReadyToCommit,
+    /// Neither destination nor stage exists; nothing is left to do.
+    RolledBack,
+    /// Preserve the journal and every artifact; never retry with a replace.
+    NeedsAttention(RecoveryReason),
+    /// The target or the destination cannot be safely handled now.
+    Unavailable(RecoveryReason),
+}
+
+/// Classify one observed recovery state without touching the filesystem.
+///
+/// The table is ordered: an unusable target or destination wins over a stage
+/// observation, and a different destination always wins over the stage. The
+/// journal's identity anchors every comparison, so a caller label alone never
+/// proves that the destination or stage is the expected file.
+pub fn classify_content_install_recovery(
+    journal: &ContentInstallJournal,
+    target: TargetPresence,
+    destination: ContentPresence,
+    stage: ContentPresence,
+) -> RecoveryDecision {
+    if journal.target().is_err() {
+        return RecoveryDecision::Unavailable(RecoveryReason::InvalidTarget);
+    }
+    match target {
+        TargetPresence::Invalid => {
+            return RecoveryDecision::Unavailable(RecoveryReason::InvalidTarget);
+        }
+        TargetPresence::Missing => {
+            return RecoveryDecision::Unavailable(RecoveryReason::MissingTarget);
+        }
+        TargetPresence::Present => {}
+    }
+    match destination {
+        ContentPresence::Unsafe => {
+            return RecoveryDecision::Unavailable(RecoveryReason::UnsafeDestination);
+        }
+        ContentPresence::Different(_) => {
+            return RecoveryDecision::NeedsAttention(RecoveryReason::DifferentDestination);
+        }
+        ContentPresence::Exact(identity) => {
+            if !identity.matches(&journal.identity) {
+                return RecoveryDecision::NeedsAttention(RecoveryReason::DestinationDiffers);
+            }
+            return match stage {
+                ContentPresence::Absent => RecoveryDecision::Completed {
+                    remove_stage: false,
+                },
+                ContentPresence::Exact(staged) if staged.matches(&journal.identity) => {
+                    RecoveryDecision::Completed { remove_stage: true }
+                }
+                ContentPresence::Exact(_) | ContentPresence::Different(_) => {
+                    RecoveryDecision::NeedsAttention(RecoveryReason::StageDiffers)
+                }
+                ContentPresence::Unsafe => {
+                    RecoveryDecision::NeedsAttention(RecoveryReason::UnsafeStage)
+                }
+            };
+        }
+        ContentPresence::Absent => {}
+    }
+    match stage {
+        ContentPresence::Absent => RecoveryDecision::RolledBack,
+        ContentPresence::Exact(staged) if staged.matches(&journal.identity) => {
+            RecoveryDecision::ReadyToCommit
+        }
+        ContentPresence::Exact(_) | ContentPresence::Different(_) => {
+            RecoveryDecision::NeedsAttention(RecoveryReason::StageDiffers)
+        }
+        ContentPresence::Unsafe => RecoveryDecision::Unavailable(RecoveryReason::UnsafeStage),
+    }
 }
 
 #[cfg(test)]
@@ -1019,5 +1412,483 @@ mod tests {
             );
         }
         assert_eq!(tree(root), before);
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    fn profile() -> Uuid {
+        Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()
+    }
+
+    fn world_instance() -> Uuid {
+        Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap()
+    }
+
+    fn transaction() -> Uuid {
+        Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap()
+    }
+
+    fn instance_target() -> ContentInstallTarget {
+        ContentInstallTarget {
+            kind: ContentInstallTargetKind::Instance,
+            profile: Some(profile()),
+            category: Some(ContentCategory::ResourcePacks),
+            instance: None,
+            directory: None,
+        }
+    }
+
+    fn world_target() -> ContentInstallTarget {
+        ContentInstallTarget {
+            kind: ContentInstallTargetKind::World,
+            profile: None,
+            category: None,
+            instance: Some(world_instance()),
+            directory: Some("Valley".into()),
+        }
+    }
+
+    fn identity() -> ContentIdentity {
+        ContentIdentity {
+            size: 12345,
+            sha512: "a".repeat(128),
+            sha1: Some("b".repeat(40)),
+        }
+    }
+
+    fn journal() -> ContentInstallJournal {
+        ContentInstallJournal {
+            version: 1,
+            transaction: transaction(),
+            target: instance_target(),
+            file_name: "Forest.zip".into(),
+            identity: identity(),
+        }
+    }
+
+    fn value(journal: &ContentInstallJournal) -> serde_json::Value {
+        serde_json::to_value(journal).unwrap()
+    }
+
+    fn decode_value(
+        value: serde_json::Value,
+    ) -> Result<ContentInstallJournal, ContentInstallJournalError> {
+        ContentInstallJournal::decode(&serde_json::to_vec(&value).unwrap())
+    }
+
+    #[test]
+    fn journal_round_trips_and_stays_below_the_bound() {
+        let mut instance = journal();
+        assert_eq!(
+            instance.target().unwrap(),
+            InstallTarget::Instance {
+                profile: profile(),
+                category: ContentCategory::ResourcePacks,
+            }
+        );
+        let bytes = instance.encode().unwrap();
+        assert!(bytes.len() <= MAX_CONTENT_INSTALL_BYTES);
+        assert_eq!(ContentInstallJournal::decode(&bytes).unwrap(), instance);
+
+        instance.target = world_target();
+        instance.identity.sha1 = None;
+        assert_eq!(
+            instance.target().unwrap(),
+            InstallTarget::world(WorldId::new(world_instance(), "Valley"))
+        );
+        let bytes = instance.encode().unwrap();
+        assert!(bytes.len() <= MAX_CONTENT_INSTALL_BYTES);
+        assert_eq!(ContentInstallJournal::decode(&bytes).unwrap(), instance);
+
+        // A 120-character display name is the worst case the inventory allows.
+        let mut longest = journal();
+        longest.file_name = format!("{}.zip", "a".repeat(116));
+        assert_eq!(longest.file_name.len(), 120);
+        assert!(longest.encode().unwrap().len() <= MAX_CONTENT_INSTALL_BYTES);
+    }
+
+    #[test]
+    fn journal_wire_shape_is_exact_and_carries_no_authorization() {
+        let text = String::from_utf8(journal().encode().unwrap()).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                concat!(
+                    "{{\"version\":1,\"transaction\":\"{}\",",
+                    "\"target\":{{\"kind\":\"instance\",\"profile\":\"{}\",",
+                    "\"category\":\"resourcePacks\"}},",
+                    "\"fileName\":\"Forest.zip\",",
+                    "\"identity\":{{\"size\":12345,\"sha512\":\"{}\",\"sha1\":\"{}\"}}}}"
+                ),
+                transaction(),
+                profile(),
+                identity().sha512,
+                identity().sha1.unwrap(),
+            )
+        );
+        // No planner authorization or acquisition record leaks into the wire.
+        for forbidden in [
+            "origin",
+            "authorization",
+            "provider",
+            "consent",
+            "source",
+            "offer",
+            "generation",
+        ] {
+            let key = format!("\"{forbidden}\"");
+            assert!(!text.contains(&key), "unexpected field: {forbidden}");
+        }
+    }
+
+    #[test]
+    fn journal_rejects_unknown_fields_and_wrong_shapes() {
+        let mut unknown = value(&journal());
+        unknown["origin"] = "https://cdn.example.test/content.zip".into();
+        assert_eq!(
+            decode_value(unknown),
+            Err(ContentInstallJournalError::Malformed)
+        );
+
+        let mut unknown_target = value(&journal());
+        unknown_target["target"]["folder"] = "resourcepacks".into();
+        assert_eq!(
+            decode_value(unknown_target),
+            Err(ContentInstallJournalError::Malformed)
+        );
+
+        let mut unknown_identity = value(&journal());
+        unknown_identity["identity"]["sha256"] = "c".repeat(64).into();
+        assert_eq!(
+            decode_value(unknown_identity),
+            Err(ContentInstallJournalError::Malformed)
+        );
+
+        // An instance target carries no world fields.
+        let mut instance_with_directory = value(&journal());
+        instance_with_directory["target"]["directory"] = "Valley".into();
+        assert_eq!(
+            decode_value(instance_with_directory),
+            Err(ContentInstallJournalError::InvalidTarget)
+        );
+
+        // The instance datapacks folder is never an additional-content target.
+        let mut instance_datapacks = value(&journal());
+        instance_datapacks["target"]["category"] = "dataPacks".into();
+        assert_eq!(
+            decode_value(instance_datapacks),
+            Err(ContentInstallJournalError::InvalidTarget)
+        );
+
+        let mut missing_category = value(&journal());
+        missing_category["target"]
+            .as_object_mut()
+            .unwrap()
+            .remove("category");
+        assert_eq!(
+            decode_value(missing_category),
+            Err(ContentInstallJournalError::InvalidTarget)
+        );
+
+        // A world target carries no instance category.
+        let mut world = journal();
+        world.target = world_target();
+        world.identity.sha1 = None;
+        let mut world_with_category = value(&world);
+        world_with_category["target"]["category"] = "dataPacks".into();
+        assert_eq!(
+            decode_value(world_with_category),
+            Err(ContentInstallJournalError::InvalidTarget)
+        );
+
+        let mut world_missing_directory = value(&world);
+        world_missing_directory["target"]
+            .as_object_mut()
+            .unwrap()
+            .remove("directory");
+        assert_eq!(
+            decode_value(world_missing_directory),
+            Err(ContentInstallJournalError::InvalidTarget)
+        );
+
+        for directory in ["..", ".", "a/b", "a\\b"] {
+            let mut escaped = value(&world);
+            escaped["target"]["directory"] = directory.into();
+            assert_eq!(
+                decode_value(escaped),
+                Err(ContentInstallJournalError::InvalidTarget),
+                "{directory}"
+            );
+        }
+
+        let mut unknown_kind = value(&journal());
+        unknown_kind["target"]["kind"] = "mod".into();
+        assert_eq!(
+            decode_value(unknown_kind),
+            Err(ContentInstallJournalError::Malformed)
+        );
+
+        let mut missing_sha512 = value(&journal());
+        missing_sha512["identity"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sha512");
+        assert_eq!(
+            decode_value(missing_sha512),
+            Err(ContentInstallJournalError::Malformed)
+        );
+    }
+
+    #[test]
+    fn journal_rejects_bad_names_digests_version_and_transaction() {
+        let mut version = value(&journal());
+        version["version"] = 2.into();
+        assert_eq!(
+            decode_value(version),
+            Err(ContentInstallJournalError::UnsupportedVersion)
+        );
+
+        let mut transaction = value(&journal());
+        transaction["transaction"] = "33333333-3333-1333-8333-333333333333".into();
+        assert_eq!(
+            decode_value(transaction),
+            Err(ContentInstallJournalError::InvalidTransaction)
+        );
+
+        for name in [
+            "Forest.jar",
+            "Forest",
+            ".zip",
+            "../Forest.zip",
+            "Forest/zip",
+            "CON.zip",
+        ] {
+            let mut bad_name = value(&journal());
+            bad_name["fileName"] = name.into();
+            assert_eq!(
+                decode_value(bad_name),
+                Err(ContentInstallJournalError::InvalidFileName),
+                "{name}"
+            );
+        }
+
+        for sha512 in ["", "abc", &"z".repeat(128)] {
+            let mut bad_digest = value(&journal());
+            bad_digest["identity"]["sha512"] = sha512.into();
+            assert_eq!(
+                decode_value(bad_digest),
+                Err(ContentInstallJournalError::InvalidDigest),
+                "{sha512}"
+            );
+        }
+
+        for sha1 in ["", "abc", &"z".repeat(40)] {
+            let mut bad_digest = value(&journal());
+            bad_digest["identity"]["sha1"] = sha1.into();
+            assert_eq!(
+                decode_value(bad_digest),
+                Err(ContentInstallJournalError::InvalidDigest),
+                "{sha1}"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_decode_refuses_oversized_bytes() {
+        assert_eq!(
+            ContentInstallJournal::decode(&vec![b' '; MAX_CONTENT_INSTALL_BYTES + 1]),
+            Err(ContentInstallJournalError::TooLarge)
+        );
+        let mut padded = journal().encode().unwrap();
+        padded.resize(MAX_CONTENT_INSTALL_BYTES + 1, b' ');
+        assert_eq!(
+            ContentInstallJournal::decode(&padded),
+            Err(ContentInstallJournalError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn journal_names_are_publishable() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = journal().encode().unwrap();
+        carbon_profile_bootstrap::publish(
+            temp.path(),
+            CONTENT_INSTALL_INDEX,
+            CONTENT_INSTALL_NEXT,
+            &bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join(CONTENT_INSTALL_INDEX)).unwrap(),
+            bytes
+        );
+        assert!(!temp.path().join(CONTENT_INSTALL_NEXT).exists());
+    }
+
+    #[test]
+    fn decision_table_preserves_ambiguity_and_never_replaces() {
+        let journal = journal();
+        let expected = journal.identity.clone();
+        let other = ContentIdentity {
+            size: expected.size + 1,
+            ..expected.clone()
+        };
+        let no_sha1 = ContentIdentity {
+            sha1: None,
+            ..expected.clone()
+        };
+        let present = TargetPresence::Present;
+        let exact = || ContentPresence::Exact(expected.clone());
+        let different = || ContentPresence::Different(other.clone());
+        let absent = || ContentPresence::Absent;
+        let unsafe_presence = || ContentPresence::Unsafe;
+
+        assert_eq!(
+            classify_content_install_recovery(
+                &journal,
+                TargetPresence::Invalid,
+                absent(),
+                absent()
+            ),
+            RecoveryDecision::Unavailable(RecoveryReason::InvalidTarget)
+        );
+        assert_eq!(
+            classify_content_install_recovery(
+                &journal,
+                TargetPresence::Missing,
+                absent(),
+                absent()
+            ),
+            RecoveryDecision::Unavailable(RecoveryReason::MissingTarget)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, unsafe_presence(), absent()),
+            RecoveryDecision::Unavailable(RecoveryReason::UnsafeDestination)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, different(), absent()),
+            RecoveryDecision::NeedsAttention(RecoveryReason::DifferentDestination)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, exact(), absent()),
+            RecoveryDecision::Completed {
+                remove_stage: false
+            }
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, exact(), exact()),
+            RecoveryDecision::Completed { remove_stage: true }
+        );
+        assert_eq!(
+            classify_content_install_recovery(
+                &journal,
+                present,
+                exact(),
+                ContentPresence::Exact(other.clone())
+            ),
+            RecoveryDecision::NeedsAttention(RecoveryReason::StageDiffers)
+        );
+        // A missing SHA-1 on one side is not proof of sameness.
+        assert_eq!(
+            classify_content_install_recovery(
+                &journal,
+                present,
+                exact(),
+                ContentPresence::Exact(no_sha1)
+            ),
+            RecoveryDecision::NeedsAttention(RecoveryReason::StageDiffers)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, exact(), different()),
+            RecoveryDecision::NeedsAttention(RecoveryReason::StageDiffers)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, exact(), unsafe_presence()),
+            RecoveryDecision::NeedsAttention(RecoveryReason::UnsafeStage)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, absent(), exact()),
+            RecoveryDecision::ReadyToCommit
+        );
+        assert_eq!(
+            classify_content_install_recovery(
+                &journal,
+                present,
+                absent(),
+                ContentPresence::Exact(other.clone())
+            ),
+            RecoveryDecision::NeedsAttention(RecoveryReason::StageDiffers)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, absent(), different()),
+            RecoveryDecision::NeedsAttention(RecoveryReason::StageDiffers)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, absent(), unsafe_presence()),
+            RecoveryDecision::Unavailable(RecoveryReason::UnsafeStage)
+        );
+        assert_eq!(
+            classify_content_install_recovery(&journal, present, absent(), absent()),
+            RecoveryDecision::RolledBack
+        );
+        assert_eq!(
+            classify_content_install_recovery(
+                &journal,
+                present,
+                ContentPresence::Exact(other.clone()),
+                absent()
+            ),
+            RecoveryDecision::NeedsAttention(RecoveryReason::DestinationDiffers)
+        );
+
+        // An invalid journal target is unavailable even if the observation lies.
+        let mut invalid = journal.clone();
+        invalid.target.category = Some(ContentCategory::DataPacks);
+        assert_eq!(
+            classify_content_install_recovery(&invalid, present, exact(), exact()),
+            RecoveryDecision::Unavailable(RecoveryReason::InvalidTarget)
+        );
+
+        // Exhaustive invariant: a stage is removed only after both paths were
+        // proven to be the journal's exact bytes. No branch touches a different
+        // destination, and no branch removes a destination at all.
+        let destinations = [
+            absent(),
+            exact(),
+            ContentPresence::Exact(other.clone()),
+            different(),
+            unsafe_presence(),
+        ];
+        let stages = [
+            absent(),
+            exact(),
+            ContentPresence::Exact(other.clone()),
+            different(),
+            unsafe_presence(),
+        ];
+        for target in [
+            TargetPresence::Present,
+            TargetPresence::Missing,
+            TargetPresence::Invalid,
+        ] {
+            for destination in &destinations {
+                for stage in &stages {
+                    if let RecoveryDecision::Completed { remove_stage } =
+                        classify_content_install_recovery(
+                            &journal,
+                            target,
+                            destination.clone(),
+                            stage.clone(),
+                        )
+                    {
+                        assert!(matches!(destination, ContentPresence::Exact(_)));
+                        assert_eq!(remove_stage, matches!(stage, ContentPresence::Exact(_)));
+                    }
+                }
+            }
+        }
     }
 }
