@@ -146,6 +146,18 @@ function Select-Surface($Main, [string]$Name) {
     Start-Sleep -Milliseconds 150
 }
 
+function Show-InstancesMode($Main) {
+    $switch = $null
+    try {
+        $switch = Wait-Value { Named-Control $Main 'Switch to Instances mode' } 'The Library is already in Instances mode.' 5000
+    } catch { }
+    if ($switch) {
+        Note 'Library was in Worlds mode; switched to Instances.'
+        Invoke-Control $switch
+        Start-Sleep -Milliseconds 300
+    }
+}
+
 function Select-DetailTab($Main, [string]$Name) {
     $tab = Wait-Value {
         $candidate = Find-Tab $Main $Name
@@ -457,6 +469,7 @@ try {
 
     # ---- Readiness response ------------------------------------------------
     Select-Surface $main 'Library'
+    Show-InstancesMode $main
     $row = Wait-Value {
         $candidate = Find-ControlPrefix $main "$InstanceName,"
         if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
@@ -530,6 +543,7 @@ try {
     Save-Shot $run.Hwnd (Join-Path $evidence '07-relaunch-home.png') > $null
 
     Select-Surface $main 'Library'
+    Show-InstancesMode $main
     $row = Wait-Value {
         $candidate = Find-ControlPrefix $main "$InstanceName,"
         if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
