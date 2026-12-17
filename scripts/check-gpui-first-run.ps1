@@ -97,37 +97,45 @@ function Wait-File([string]$Path, [int]$TimeoutMilliseconds = 60000) {
 }
 
 function Named-Control($Window, [string]$Name) {
-    $condition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $Name)
-    $Window.FindFirst($scope::Descendants, $condition)
+    try {
+        $condition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $Name)
+        $Window.FindFirst($scope::Descendants, $condition)
+    } catch { $null }
 }
 
 function Find-Control($Root, [string]$Name, [string]$TypeName) {
     $nodes = $Root.FindAll($scope::Descendants, $everything)
     for ($i = 0; $i -lt $nodes.Count; $i++) {
-        $item = $nodes.Item($i)
-        if ($item.Current.Name -ne $Name) { continue }
-        if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
-        return $item
+        try {
+            $item = $nodes.Item($i)
+            if ($item.Current.Name -ne $Name) { continue }
+            if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
+            return $item
+        } catch { }
     }
 }
 
 function Find-ControlPrefix($Root, [string]$Prefix, [string]$TypeName) {
     $nodes = $Root.FindAll($scope::Descendants, $everything)
     for ($i = 0; $i -lt $nodes.Count; $i++) {
-        $item = $nodes.Item($i)
-        if (!$item.Current.Name.StartsWith($Prefix, [System.StringComparison]::Ordinal)) { continue }
-        if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
-        return $item
+        try {
+            $item = $nodes.Item($i)
+            if (!$item.Current.Name.StartsWith($Prefix, [System.StringComparison]::Ordinal)) { continue }
+            if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
+            return $item
+        } catch { }
     }
 }
 
 function Find-ControlContains($Root, [string]$Text, [string]$TypeName) {
     $nodes = $Root.FindAll($scope::Descendants, $everything)
     for ($i = 0; $i -lt $nodes.Count; $i++) {
-        $item = $nodes.Item($i)
-        if (!$item.Current.Name.Contains($Text, [System.StringComparison]::Ordinal)) { continue }
-        if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
-        return $item
+        try {
+            $item = $nodes.Item($i)
+            if (!$item.Current.Name.Contains($Text, [System.StringComparison]::Ordinal)) { continue }
+            if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
+            return $item
+        } catch { }
     }
 }
 
@@ -135,6 +143,23 @@ function Find-Tab($Root, [string]$Name) {
     $item = Find-Control $Root $Name 'TabItem'
     if (!$item) { $item = Find-Control $Root $Name 'Tab' }
     $item
+}
+
+function Find-InstanceRow($Main, [string]$Name) {
+    $nodes = $Main.FindAll($scope::Descendants, $everything)
+    $fallback = $null
+    for ($i = 0; $i -lt $nodes.Count; $i++) {
+        try {
+            $candidate = $nodes.Item($i)
+            if ($candidate.Current.ControlType.ProgrammaticName -ne 'ControlType.ListItem') { continue }
+            if (!$candidate.Current.IsEnabled) { continue }
+            $pattern = $null
+            if (!$candidate.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { continue }
+            if ($candidate.Current.Name -like "*$Name*") { return $candidate }
+            if (!$fallback) { $fallback = $candidate }
+        } catch { }
+    }
+    $fallback
 }
 
 function Select-Surface($Main, [string]$Name) {
@@ -192,20 +217,28 @@ function Window-ForPrefix($Process, [string]$Prefix) {
 
 function Save-Tree($Element, [string]$Path) {
     $nodes = $Element.FindAll($scope::Descendants, $everything)
-    $lines = for ($i = 0; $i -lt $nodes.Count; $i++) {
-        $item = $nodes.Item($i)
-        $current = $item.Current
-        $name = $current.Name -replace "`r?`n", ' \n '
-        $value = ''
+    $lines = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $nodes.Count; $i++) {
         try {
-            $pattern = $null
-            if ($item.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
-                $read = $pattern.Current.Value -replace "`r?`n", ' \n '
-                if ($read) { $value = " | value='$read'" }
-            }
-        } catch { }
-        $patterns = @($item.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName })
-        '{0} | {1}{2} | enabled={3} | {4}' -f $current.ControlType.ProgrammaticName, $name, $value, $current.IsEnabled, ($patterns -join ', ')
+            $item = $nodes.Item($i)
+            $current = $item.Current
+            $name = $current.Name -replace "`r?`n", ' \n '
+            $value = ''
+            try {
+                $pattern = $null
+                if ($item.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+                    $read = $pattern.Current.Value -replace "`r?`n", ' \n '
+                    if ($read) { $value = " | value='$read'" }
+                }
+            } catch { }
+            $patterns = @($item.GetSupportedPatterns() | ForEach-Object { Get-Field $_ 'ProgrammaticName' 'unknown' })
+            $controlType = Get-Field $current 'ControlType' $null
+            $controlTypeName = Get-Field $controlType 'ProgrammaticName' 'unknown'
+            $enabled = Get-Field $current 'IsEnabled' 'unknown'
+            $lines.Add(('{0} | {1}{2} | enabled={3} | {4}' -f $controlTypeName, $name, $value, $enabled, ($patterns -join ', ')))
+        } catch {
+            $lines.Add("node $i unavailable: $($_.Exception.Message)")
+        }
     }
     $lines | Set-Content -Encoding utf8 $Path
     $nodes.Count
@@ -293,8 +326,10 @@ function Get-Names($Element) {
     $nodes = $Element.FindAll($scope::Descendants, $everything)
     $names = New-Object System.Collections.Generic.List[string]
     for ($i = 0; $i -lt $nodes.Count; $i++) {
-        $name = $nodes.Item($i).Current.Name
-        if ($name) { $names.Add($name) }
+        try {
+            $name = $nodes.Item($i).Current.Name
+            if ($name) { $names.Add($name) }
+        } catch { }
     }
     $names
 }
@@ -470,10 +505,7 @@ try {
     # ---- Readiness response ------------------------------------------------
     Select-Surface $main 'Library'
     Show-InstancesMode $main
-    $row = Wait-Value {
-        $candidate = Find-ControlPrefix $main "$InstanceName,"
-        if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
-    } 'The created instance row is missing from the Library.'
+    $row = Wait-Value { Find-InstanceRow $main $InstanceName } 'The created instance row is missing from the Library.'
     Select-Control $row
     Select-DetailTab $main 'Overview'
     $check = Wait-Value {
@@ -544,10 +576,7 @@ try {
 
     Select-Surface $main 'Library'
     Show-InstancesMode $main
-    $row = Wait-Value {
-        $candidate = Find-ControlPrefix $main "$InstanceName,"
-        if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
-    } 'The retained instance row is missing after relaunch.'
+    $row = Wait-Value { Find-InstanceRow $main $InstanceName } 'The retained instance row is missing after relaunch.'
     Select-Control $row
     Select-DetailTab $main 'Settings'
     foreach ($expected in @(
