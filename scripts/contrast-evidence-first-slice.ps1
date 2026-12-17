@@ -1613,11 +1613,21 @@ function Measure-FocusDiff {
     $rightCount = @($rightOccupancy | Where-Object { $_ }).Count
     $topCount = @($topOccupancy | Where-Object { $_ }).Count
     $bottomCount = @($bottomOccupancy | Where-Object { $_ }).Count
+    # Perimeter coverage is the fraction of the control's own side extent the ring
+    # occupies: left/right normalize by the control height, top/bottom by the
+    # control width, clamped to 1. The full bitmap dimensions are never the
+    # denominator - occupancy can only light inside the band around the control,
+    # so a complete ring on a 462x40 picker read as 43/713 = 0.0603 per vertical
+    # side and failed minPerimeterCoverage against a genuinely closed ring
+    # (CDESK-135). A confined diff cannot exceed the side extent: any changed
+    # pixel outside the band already fails the contamination guard.
+    $verticalSideSpan = if ($Rect.height -gt 0) { [double]$Rect.height } else { 0 }
+    $horizontalSideSpan = if ($Rect.width -gt 0) { [double]$Rect.width } else { 0 }
     $sideCoverage = [ordered]@{
-        left   = if ($height -gt 0) { [Math]::Round($leftCount / [double]$height, 4) } else { 0 }
-        right  = if ($height -gt 0) { [Math]::Round($rightCount / [double]$height, 4) } else { 0 }
-        top    = if ($width -gt 0) { [Math]::Round($topCount / [double]$width, 4) } else { 0 }
-        bottom = if ($width -gt 0) { [Math]::Round($bottomCount / [double]$width, 4) } else { 0 }
+        left   = if ($verticalSideSpan -gt 0) { [Math]::Round([Math]::Min(1.0, $leftCount / $verticalSideSpan), 4) } else { 0 }
+        right  = if ($verticalSideSpan -gt 0) { [Math]::Round([Math]::Min(1.0, $rightCount / $verticalSideSpan), 4) } else { 0 }
+        top    = if ($horizontalSideSpan -gt 0) { [Math]::Round([Math]::Min(1.0, $topCount / $horizontalSideSpan), 4) } else { 0 }
+        bottom = if ($horizontalSideSpan -gt 0) { [Math]::Round([Math]::Min(1.0, $bottomCount / $horizontalSideSpan), 4) } else { 0 }
     }
     $perimeterCoverage = [Math]::Round(($sideCoverage.left + $sideCoverage.right + $sideCoverage.top + $sideCoverage.bottom) / 4.0, 4)
     $allSidesPresent = ($leftCount -gt 0) -and ($rightCount -gt 0) -and ($topCount -gt 0) -and ($bottomCount -gt 0)
@@ -3242,6 +3252,7 @@ try {
             diff                = [ordered]@{
                 changedPixels         = $diff.changedPixels
                 changedOutsideBand    = $diff.changedOutsideBand
+                sideCoverageBasis     = 'control-side-extent'
                 perimeterCoverage     = $diff.perimeterCoverage
                 sideCoverage          = $diff.sideCoverage
                 allSidesPresent       = $diff.allSidesPresent
