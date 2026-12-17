@@ -716,9 +716,7 @@ impl Launcher {
             .w_full()
             .h(px(40.))
             .when(!busy, |button| {
-                button
-                    .border_color(glass.card_control_border)
-                    .cursor_pointer()
+                button.border_color(p.control_line).cursor_pointer()
             })
             .justify_start()
             .gap_2()
@@ -752,16 +750,23 @@ impl Launcher {
                         div()
                             .relative()
                             .w_full()
-                            .child(self.control(
-                                picker,
-                                "home-pick",
-                                &pick_label,
-                                Role::Button,
-                                busy,
-                                None,
-                                cx,
-                                |this, window, cx| this.open_home_switcher(window, cx),
-                            ))
+                            .child({
+                                let control = self.control(
+                                    picker,
+                                    "home-pick",
+                                    &pick_label,
+                                    Role::Button,
+                                    busy,
+                                    None,
+                                    cx,
+                                    |this, window, cx| this.open_home_switcher(window, cx),
+                                );
+                                if busy {
+                                    control
+                                } else {
+                                    control.with_focus_outline(p.control_line.into())
+                                }
+                            })
                             .child(
                                 div()
                                     .absolute()
