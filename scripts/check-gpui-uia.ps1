@@ -1571,6 +1571,34 @@ public static class GpuiTestUia
         Invoke-PopupClose $opened @('Close') 'escape' > $null
         Test-PopupReleased $searchProcess $searchMain $opened 'HomeTargets' 'escape' > $null
         'PASS Windows UIA restored focus to the Home destination picker after closing the search.'
+
+        # CDESK-134: imported pack rows and the pending pack launch requirement.
+        # The default fixture documents one fully imported row and one row with
+        # a loader plus pending files (docs/dev-fixtures.md: "Modpack label and
+        # no pack blocker" / "Pack requirements blocker"), but no UIA check has
+        # asserted either state. The Play status is the launch readiness the
+        # usability review asks a person to read for a pack instance.
+        Select-Surface $searchMain 'Library'
+        $packQualified = Wait-Value {
+            Named-Control $searchMain 'Pine Hills pack, Modpack · Minecraft 1.21.1'
+        } 'The fully imported pack row is missing from the library.'
+        Select-Control $packQualified
+        Wait-Value { Named-Control $searchMain 'Pine Hills pack' } 'Selecting the imported pack did not update the detail pane.' > $null
+        if (Named-Control $searchMain 'Pack requirements') {
+            throw 'A pack with no loader or pending files was blocked by Pack requirements.'
+        }
+        $packPending = Wait-Value {
+            Named-Control $searchMain 'Fabric dev pack, Modpack · Minecraft 1.21.1'
+        } 'The pending pack row is missing from the library.'
+        Select-Control $packPending
+        foreach ($expected in @(
+            'Modpack requirements',
+            'Fabric dev pack · Loader fabric-loader 0.16.10 required · 3 remote files pending',
+            'Pack requirements'
+        )) {
+            Wait-Value { Named-Control $searchMain $expected } "Missing pending-pack detail '$expected'." > $null
+        }
+        'PASS Windows UIA exposed imported pack rows and the pending pack launch requirement.'
     } finally {
         if (!$searchProcess.HasExited) {
             $searchProcess.Kill()
