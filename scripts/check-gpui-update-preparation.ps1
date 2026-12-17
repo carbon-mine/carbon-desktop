@@ -191,7 +191,7 @@ function Save-Tree($Element, [string]$Path) {
 
 function Save-Shot($Hwnd, [string]$Path) {
     if ($Hwnd -eq [IntPtr]::Zero) { return $false }
-    $rect = [RecoveryWindows+RECT]::new()
+    $rect = [UpdateWindows+RECT]::new()
     if (![UpdateWindows]::GetWindowRect($Hwnd, [ref]$rect)) { return $false }
     $width = [Math]::Max(1, $rect.Right - $rect.Left)
     $height = [Math]::Max(1, $rect.Bottom - $rect.Top)
