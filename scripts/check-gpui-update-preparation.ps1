@@ -410,7 +410,7 @@ try {
     $marker = Get-Content -LiteralPath $markerFile -Raw | ConvertFrom-Json
     Require ($marker.set -eq 'default') "Expected the default fixture set, got '$($marker.set)'."
     $summary.seeded_marker_set = $marker.set
-    $summary.seeded_store_instances = @(Get-Field $marker 'store_instances' @()).Count
+    $summary.seeded_store_instances = [int](Get-Field $marker 'store_instances' 0)
     Require ($summary.seeded_store_instances -eq 3) "Expected three seeded store instances, found $($summary.seeded_store_instances)."
     $library = Get-Content -LiteralPath $profilesFile -Raw | ConvertFrom-Json
     $summary.seeded_profiles = @($library.profiles).Count
