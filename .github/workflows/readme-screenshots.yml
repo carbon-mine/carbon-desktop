@@ -104,22 +104,37 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # CDESK-136 contrast evidence (first slice). These steps run after the
-      # README upload so the README artifact is never affected; both use
-      # if: always() so a barrier manifest is still uploaded. Non-required.
-      - name: Capture contrast evidence (first slice)
-        if: always()
-        # Non-required evidence: a contrast failure must never fail this run or
-        # block the Documentation site deployment that consumes this artifact.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
-        run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF
+      # CDESK-135 contrast evidence (paired dark/light). These steps run after the
+      # README upload so the README artifact is never affected; both use
+      # if: always() so a barrier manifest is still uploaded. Non-required.
+      # The dark run keeps the artifact root layout and the light pairing is
+      # written to the light/ subdirectory of the same stable artifact name.
+      - name: Capture contrast evidence (dark, paired)
+        if: always()
+        # Non-required evidence: a contrast failure must never fail this run or
+        # block the Documentation site deployment that consumes this artifact.
+        continue-on-error: true
+        shell: pwsh
+        env:
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
+          $manifest = Join-Path $out 'manifest.json'
+          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance dark
+
+      - name: Capture contrast evidence (light, paired)
+        if: always()
+        # Same non-required contract as the dark run: record evidence, never gate.
+        continue-on-error: true
+        shell: pwsh
+        env:
+          SOURCE_REF: ${{ github.ref }}
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
+          $out = Join-Path (Join-Path $env:RUNNER_TEMP 'contrast-evidence') 'light'
+          $manifest = Join-Path $out 'manifest.json'
+          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance light
 
       - name: Upload contrast evidence artifact
         if: always()

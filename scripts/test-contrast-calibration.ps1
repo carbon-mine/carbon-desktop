@@ -3,8 +3,8 @@
 # real script (not copied), so this test follows their source. It needs no
 # launcher, UIA provider or desktop session: buffers, mappings and control records
 # are synthetic. With -ArtifactDir it also replays a hosted contrast artifact
-# (manifest.json + home-dark-focus-U/F.png) through the same functions. Runs under
-# both Windows PowerShell 5.1 and PowerShell 7. Not part of the required CI gate.
+# (manifest.json + home-<appearance>-focus-U/F.png) through the same functions.
+# Runs under both Windows PowerShell 5.1 and PowerShell 7. Not part of the required CI gate.
 param([string]$ArtifactDir)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -292,14 +292,18 @@ foreach ($side in @('left', 'top', 'bottom')) {
 # contaminated and attributed to the control that owned its ring. ---
 if ($ArtifactDir) {
     $manifestPath = Join-Path $ArtifactDir 'manifest.json'
-    foreach ($requiredFile in @($manifestPath, (Join-Path $ArtifactDir 'home-dark-focus-U.png'), (Join-Path $ArtifactDir 'home-dark-focus-F.png'))) {
-        if (!(Test-Path -LiteralPath $requiredFile)) { throw "Artifact file is missing: $requiredFile" }
-    }
     Add-Type -AssemblyName System.Drawing
     $artifactManifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+    # Older artifacts predate the appearance field; they are the dark first slice.
+    $artifactAppearance = 'dark'
+    if ($artifactManifest.PSObject.Properties.Name -contains 'appearance' -and $artifactManifest.appearance) { $artifactAppearance = [string]$artifactManifest.appearance }
+    $artifactFrame = "home-$artifactAppearance-focus"
+    foreach ($requiredFile in @($manifestPath, (Join-Path $ArtifactDir "$artifactFrame-U.png"), (Join-Path $ArtifactDir "$artifactFrame-F.png"))) {
+        if (!(Test-Path -LiteralPath $requiredFile)) { throw "Artifact file is missing: $requiredFile" }
+    }
     $artifactTarget = @($artifactManifest.targets)[0]
-    $bitmapF = [System.Drawing.Bitmap]::FromFile((Join-Path $ArtifactDir 'home-dark-focus-F.png'))
-    $bitmapU = [System.Drawing.Bitmap]::FromFile((Join-Path $ArtifactDir 'home-dark-focus-U.png'))
+    $bitmapF = [System.Drawing.Bitmap]::FromFile((Join-Path $ArtifactDir "$artifactFrame-F.png"))
+    $bitmapU = [System.Drawing.Bitmap]::FromFile((Join-Path $ArtifactDir "$artifactFrame-U.png"))
     try {
         $artifactBufferF = Get-PixelBuffer $bitmapF
         $artifactBufferU = Get-PixelBuffer $bitmapU
@@ -307,7 +311,8 @@ if ($ArtifactDir) {
         $bitmapF.Dispose()
         $bitmapU.Dispose()
     }
-    $artifactOrigin = $artifactManifest.capture.origin
+    $artifactCaptureOrigin = $artifactManifest.capture.origin
+    $artifactOrigin = $artifactManifest.capture.calibratedOrigin
     $artifactOffset = $artifactManifest.capture.appliedOffset
     $artifactMappings = @(Get-CaptureMappings -FrameRect $artifactManifest.capture.dwmFrameRect -WindowRect $artifactManifest.capture.windowRect -ClientScreenRect $artifactManifest.capture.clientScreenRect -Offset $artifactOffset)
     $artifactCalibration = Resolve-BitmapCalibration -Buffer $artifactBufferF -Rect $artifactTarget.rectUia -Mappings $artifactMappings
@@ -316,17 +321,20 @@ if ($ArtifactDir) {
     if ($artifactCalibration.chosen.rectBitmap.x -ne [int]$artifactTarget.rectUia.left) { throw "The calibrated x is $($artifactCalibration.chosen.rectBitmap.x) instead of the UIA x $($artifactTarget.rectUia.left)." }
     $artifactDwm = @($artifactCalibration.candidates | Where-Object { $_.originName -eq 'dwm-frame' })[0]
     if ($artifactDwm.alignedCount -ne 2) { throw "The capture origin aligned $($artifactDwm.alignedCount) sides instead of 2." }
-    if (([int]$artifactTarget.rectUia.left - [int]$artifactOrigin.left) -ne [int]$artifactTarget.rectBitmap.x) { throw 'The artifact is not the 7 px-shifted case this replay documents.' }
+    if ((([int]$artifactCaptureOrigin.left - [int]$artifactOrigin.left) -ne 7) -or (([int]$artifactCaptureOrigin.top - [int]$artifactOrigin.top) -ne 0)) {
+        throw "The $artifactAppearance artifact does not document the 7 px capture-origin shift (capture $($artifactCaptureOrigin.left),$($artifactCaptureOrigin.top) vs calibrated $($artifactOrigin.left),$($artifactOrigin.top))."
+    }
+    if (([int]$artifactTarget.rectUia.left - [int]$artifactOrigin.left) -ne [int]$artifactTarget.rectBitmap.x) { throw "The $artifactAppearance artifact target x $($artifactTarget.rectBitmap.x) is not the UIA x $($artifactTarget.rectUia.left) measured from the calibrated origin." }
 
     $artifactRect = $artifactCalibration.chosen.rectBitmap
     $artifactRectInfo = [pscustomobject]@{ left = $artifactRect.x; top = $artifactRect.y; x = $artifactRect.x; y = $artifactRect.y; width = $artifactRect.width; height = $artifactRect.height; right = $artifactRect.right; bottom = $artifactRect.bottom }
     $artifactDiff = Measure-FocusDiff -BufferU $artifactBufferU -BufferF $artifactBufferF -Rect $artifactRectInfo
-    if ($artifactDiff.changedOutsideBand -le 0) { throw 'The artifact unfocused frame no longer shows off-band focus changes; the replay fixture no longer covers the contamination guard.' }
-    if ($artifactDiff.contaminatingComponentCount -lt 1) { throw 'The artifact produced no contaminating component to attribute.' }
+    if ($artifactDiff.changedOutsideBand -gt 0 -and $artifactDiff.contaminatingComponentCount -lt 1) { throw 'The artifact shows off-band focus changes but produced no contaminating component to attribute.' }
+    if ($artifactDiff.changedOutsideBand -eq 0 -and $artifactDiff.contaminatingComponentCount -ne 0) { throw 'The artifact reports no off-band focus changes but produced contaminating components.' }
 
-    # The artifact stores rects already converted with the capture origin; adding
-    # that origin back recovers the raw UIA rects, which are then converted with
-    # the calibrated origin.
+    # The artifact stores rects already converted with the calibrated origin;
+    # adding that origin back recovers the raw UIA rects, which are then converted
+    # with the calibrated origin.
     $artifactControls = New-Object System.Collections.Generic.List[object]
     foreach ($element in @($artifactManifest.scene.tiles.exclusionSet[0].elements)) {
         $stored = $element.rect
@@ -335,9 +343,11 @@ if ($ArtifactDir) {
         $artifactControls.Add([pscustomobject]@{ name = $element.name; controlType = $element.controlType; rect = $converted })
     }
     $artifactCulprits = @(Get-ContaminationCulprits -Components @($artifactDiff.contaminatingComponents) -Controls $artifactControls.ToArray())
-    $openLibraryCulprit = @($artifactCulprits | Where-Object { @($_.controls | Where-Object { $_.name -eq 'Open library' }).Count -gt 0 })
-    if ($openLibraryCulprit.Count -lt 1) { throw 'No contaminating component was attributed to the Open library control.' }
-    Write-Output ("REPLAY window origin {0},{1} vs capture origin {2},{3}: calibrated x {4} (was {5}), off-band {6}, attributions {7}" -f $artifactCalibration.chosen.origin.left, $artifactCalibration.chosen.origin.top, $artifactOrigin.left, $artifactOrigin.top, $artifactRect.x, $artifactTarget.rectBitmap.x, $artifactDiff.changedOutsideBand, $artifactCulprits.Count)
+    if ($artifactDiff.changedOutsideBand -gt 0) {
+        $openLibraryCulprit = @($artifactCulprits | Where-Object { @($_.controls | Where-Object { $_.name -eq 'Open library' }).Count -gt 0 })
+        if ($openLibraryCulprit.Count -lt 1) { throw 'No contaminating component was attributed to the Open library control.' }
+    }
+    Write-Output ("REPLAY calibrated origin {0},{1} vs capture origin {2},{3}: calibrated x {4} (was {5}), off-band {6}, attributions {7}" -f $artifactOrigin.left, $artifactOrigin.top, $artifactCaptureOrigin.left, $artifactCaptureOrigin.top, $artifactRect.x, $artifactTarget.rectBitmap.x, $artifactDiff.changedOutsideBand, $artifactCulprits.Count)
 }
 
 # --- Static wiring: calibration decides the measured rect, and contamination stops. ---

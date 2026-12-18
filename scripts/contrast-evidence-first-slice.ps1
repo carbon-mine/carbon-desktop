@@ -4,8 +4,10 @@
 Captures the first-slice contrast evidence frame for the Carbon Desktop GPUI Home surface.
 
 .DESCRIPTION
-CDESK-136 first slice: one launch, one appearance (dark), one scene (mistral-canyon), one
+CDESK-136 first slice: one launch, one appearance, one scene (mistral-canyon), one
 target (home-pick, crates/gpui-launcher/src/home.rs:715) and one window size (520x900).
+The appearance is a parameter with the dark default preserved; `light` runs the same
+capture and measurement geometry for the paired light evidence.
 
 The script RECORDS contrast, focus and scene-identity measurements; it never enforces a
 contrast verdict. A `below` result is evidence, not failure. Every barrier condition from
@@ -30,6 +32,8 @@ param(
     [Parameter(Mandatory)][string]$ManifestPath,
     [string]$CommitSha = '',
     [string]$SourceRef = '',
+    [ValidateSet('dark', 'light')]
+    [string]$Appearance = 'dark',
     [int]$ReadyTimeoutSeconds = 120,
     [int]$SettleMilliseconds = 1500
 )
@@ -73,6 +77,11 @@ $Th = @{
     contrastTextMin          = 4.5
     contrastNonTextMin       = 3.0
 }
+
+# The appearance parameter changes only the seeded preference, the frame/file
+# labels and the manifest provenance. Thresholds, bands, calibration and
+# comparison geometry are shared with the default dark run.
+$frameName = "home-$Appearance-focus"
 
 # ---------------------------------------------------------------------------
 # Native interop. This class is evidence-specific; the README harness class is
@@ -2779,14 +2788,14 @@ $manifest = [ordered]@{
     commit      = [string]$CommitSha
     sourceRef   = [string]$SourceRef
     repository  = 'carbon-mine/carbon-desktop'
-    frame       = 'home-dark-focus'
-    appearance  = 'dark'
+    frame       = $frameName
+    appearance  = $Appearance
     executable  = if ($null -ne $exe) { [string]$exe } else { [string]$Executable }
     environment = [ordered]@{
         os            = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
         dpi           = $null
         dpiAwareness  = $dpiAwareness
-        appearance    = 'dark'
+        appearance    = $Appearance
         windowSize    = '520x900'
     }
     thresholds  = $Th
@@ -2801,7 +2810,7 @@ $manifest = [ordered]@{
         speech          = 'separate qualification (Narrator/NVDA/Orca)'
         classicNative   = 'separate surface (historical non-GPUI shell)'
         highContrast200 = 'excluded (machine-wide settings)'
-        lightPairing    = 'open (home-light-focus not run in the first slice)'
+        lightPairing    = if ($Appearance -eq 'light') { 'covered (this run is the paired light evidence)' } else { 'open (home-light-focus not run in the first slice)' }
     }
     verdict     = 'barrier'
     verdictScope = [ordered]@{
@@ -2822,7 +2831,7 @@ try {
     # Plan 2.9: verify the mirrored helpers before any launch and record the result.
     $manifest['helperDrift'] = Assert-HelperDrift
 
-    # Step 1: seed fixtures into a fresh GUID root, force dark appearance, launch.
+    # Step 1: seed fixtures into a fresh GUID root, set the requested appearance, launch.
     $seedPsi = [Diagnostics.ProcessStartInfo]::new($exe)
     $seedPsi.UseShellExecute = $false
     $seedPsi.WorkingDirectory = Split-Path -Parent $exe
@@ -2837,7 +2846,7 @@ try {
     if ($seedProc.ExitCode -ne 0) {
         throw "Fixture seed failed with exit code $($seedProc.ExitCode)"
     }
-    Set-Content -LiteralPath (Join-Path $fixtureRoot 'shell-appearance.json') -Value '"dark"' -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $fixtureRoot 'shell-appearance.json') -Value ('"{0}"' -f $Appearance) -Encoding utf8
 
     $psi = [Diagnostics.ProcessStartInfo]::new($exe)
     $psi.UseShellExecute = $false
@@ -3053,7 +3062,7 @@ try {
     Start-Sleep -Milliseconds $SettleMilliseconds
     $windowRect = Get-WindowRectObject $hwnd
     $clientRect = Get-ClientRectObject -Hwnd $hwnd
-    $probe = Save-EvidenceCapture -Hwnd $hwnd -Path (Join-Path $out 'home-dark-focus-probe.png')
+    $probe = Save-EvidenceCapture -Hwnd $hwnd -Path (Join-Path $out "$frameName-probe.png")
     $manifest['capture']['probe'] = [ordered]@{
         width            = $probe.width
         height           = $probe.height
@@ -3123,13 +3132,13 @@ try {
         Stop-WithBarrier 'unfocused frame control is not neutral (expected a Group/Pane, not an interactive control)' @{ element = $unfocus.element }
     }
     $windowRectU = Get-WindowRectObject $hwnd
-    $frameU = Invoke-EvidenceStableCapture -Hwnd $hwnd -Path (Join-Path $out 'home-dark-focus-U.png') -Label 'home-dark-focus-U'
+    $frameU = Invoke-EvidenceStableCapture -Hwnd $hwnd -Path (Join-Path $out "$frameName-U.png") -Label "$frameName-U"
     $refocus = Invoke-TabLoop -Root $root -Hwnd $hwnd -Label 'home-pick reacquisition' -Cap ([int]$Th['tabCap']) -IsTarget { param($focused) $focused.name -like 'Choose an instance*' }
     if (-not $refocus.element.hasKeyboardFocus) {
         Stop-WithBarrier 'home-pick was re-reached but HasKeyboardFocus is false' @{ element = $refocus.element }
     }
     $windowRectF = Get-WindowRectObject $hwnd
-    $frameF = Invoke-EvidenceStableCapture -Hwnd $hwnd -Path (Join-Path $out 'home-dark-focus-F.png') -Label 'home-dark-focus-F'
+    $frameF = Invoke-EvidenceStableCapture -Hwnd $hwnd -Path (Join-Path $out "$frameName-F.png") -Label "$frameName-F"
     if (-not (Test-WindowRectEqual $windowRectU $windowRectF)) {
         Stop-WithBarrier 'window rect changed between the unfocused and focused frames' @{ unfocused = $windowRectU; focused = $windowRectF }
     }
