@@ -7,6 +7,7 @@ mod folders;
 pub mod icons;
 mod library;
 mod media;
+pub mod migration;
 pub mod offline_map;
 mod server;
 mod servers_dat;
@@ -42,6 +43,7 @@ pub use library::{
     WorldId, WorldIssue, WorldLaunch, WorldLibrary,
 };
 pub use media::{screenshot_inventory, MediaEntry, MediaInventory, MediaKind};
+pub use migration::{publish_migration, source_digest, MigrationTree, MAX_MIGRATION_ENTRIES};
 pub use server::{
     server_profile, set_server_address, ServerAddress, ServerBindingUpdate, ServerJoinReadiness,
 };
@@ -50,6 +52,8 @@ pub use targets::{
     change_instance_targets, instance_targets, validate_target_label, InstanceTargets, LocalWorld,
     SavedDestination, TargetAction, TargetKey,
 };
+#[cfg(test)]
+mod migration_tests;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
@@ -205,7 +209,8 @@ pub enum ProfileAction {
     },
 }
 
-fn normalized_name(name: &str) -> Result<&str, String> {
+/// Trim and validate one player-visible instance name.
+pub fn normalized_name(name: &str) -> Result<&str, String> {
     if name.chars().any(|c| c.is_control() || matches!(c,
         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
     )) {

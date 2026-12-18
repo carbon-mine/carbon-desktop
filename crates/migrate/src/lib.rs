@@ -29,7 +29,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod plan;
 pub mod source;
+pub use plan::{plan, Decision, MigrationPlan, PlanField, PlanOptions, PlanReason, PlanRow};
 
 pub use source::{
     discover, CaseCollision, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape,

@@ -33,7 +33,7 @@ const MAX_SCAN_ENTRIES: usize = 65_536;
 const MAX_WORLDS: usize = 4_096;
 
 /// Component identifier that carries the declared game version.
-const MINECRAFT_UID: &str = "net.minecraft";
+pub(crate) const MINECRAFT_UID: &str = "net.minecraft";
 
 /// Instance settings file written by Prism and MultiMC.
 const INSTANCE_CONFIG: &str = "instance.cfg";
