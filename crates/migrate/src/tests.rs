@@ -76,6 +76,10 @@ fn discovers_the_prism_layout() {
         vec!["mods/fabric.jar".to_owned(), "mods/other.jar".to_owned()]
     );
     assert_eq!(
+        instance.world_names,
+        vec!["Alpha".to_owned(), "Beta".to_owned()]
+    );
+    assert_eq!(
         instance.settings,
         SourceSettings {
             memory_mib: Some(4096),
@@ -1060,8 +1064,8 @@ fn fixture(game: &str) -> TempDir {
     write(base, &inside("config/forest.json"), "c");
     write(base, &inside("config/nested/deep.json"), "d");
     write(base, &inside("resourcepacks/forest/pack.mcmeta"), "e");
-    write(base, &inside("saves/world one/level.dat"), "f");
-    write(base, &inside("saves/world two/level.dat"), "g");
+    write(base, &inside("saves/Alpha/level.dat"), "f");
+    write(base, &inside("saves/Beta/level.dat"), "g");
     write(base, &inside("screenshots/one.png"), "h");
     write(base, &inside("options.txt"), "i");
     write(base, &inside("logs/latest.log"), "j");
@@ -1453,7 +1457,7 @@ fn personal_data_defaults_omit_and_opt_ins_copy() {
     assert!(!defaults
         .trees
         .iter()
-        .any(|tree| tree.destination == "saves" || tree.destination == "screenshots"));
+        .any(|tree| tree.destination.starts_with("saves") || tree.destination == "screenshots"));
     assert_eq!(
         defaults.row(PlanField::Worlds).unwrap().reason,
         PlanReason::OptInNotSelected
@@ -1470,7 +1474,7 @@ fn personal_data_defaults_omit_and_opt_ins_copy() {
     let opted = plan_migration(
         &source,
         PlanOptions {
-            include_worlds: true,
+            worlds: vec!["Alpha".into(), "Beta".into()],
             include_screenshots: true,
             include_server_address: true,
         },
@@ -1488,12 +1492,78 @@ fn personal_data_defaults_omit_and_opt_ins_copy() {
         opted.row(PlanField::Screenshots).unwrap().decision,
         Decision::Mapped
     );
-    assert!(opted.trees.iter().any(|tree| tree.destination == "saves"));
+    for world in ["Alpha", "Beta"] {
+        assert!(opted
+            .trees
+            .iter()
+            .any(|tree| tree.destination == format!("saves/{world}")));
+    }
+    assert!(!opted.trees.iter().any(|tree| tree.destination == "saves"));
     assert!(opted
         .trees
         .iter()
         .any(|tree| tree.destination == "screenshots"));
     assert_eq!(opted.refused, 0);
+}
+
+#[test]
+fn m6_selects_one_world_and_the_address_without_the_other_world() {
+    let source = fixture("minecraft");
+    let source = discover(source.path()).unwrap();
+    assert_eq!(
+        source.world_names,
+        vec!["Alpha".to_owned(), "Beta".to_owned()]
+    );
+
+    let plan = plan_migration(
+        &source,
+        PlanOptions {
+            worlds: vec!["Alpha".into()],
+            include_server_address: true,
+            ..PlanOptions::default()
+        },
+    );
+
+    let record = plan.record.as_ref().unwrap();
+    assert_eq!(
+        record.server_address.as_ref().unwrap().as_str(),
+        "play.example.test"
+    );
+    let saves: Vec<&str> = plan
+        .trees
+        .iter()
+        .filter(|tree| tree.destination.starts_with("saves/"))
+        .map(|tree| tree.destination.as_str())
+        .collect();
+    assert_eq!(saves, vec!["saves/Alpha"]);
+    assert_eq!(
+        plan.row(PlanField::Worlds).unwrap().effective,
+        "1 of 2 folders"
+    );
+}
+
+#[test]
+fn a_world_selection_the_source_does_not_contain_refuses_the_plan() {
+    let source = fixture("minecraft");
+    let source = discover(source.path()).unwrap();
+
+    let plan = plan_migration(
+        &source,
+        PlanOptions {
+            worlds: vec!["Gamma".into()],
+            ..PlanOptions::default()
+        },
+    );
+
+    assert_eq!(plan.record, None);
+    assert!(plan.trees.is_empty());
+    assert_eq!(plan.refused, 1);
+    assert_eq!(
+        plan.row(PlanField::Worlds).unwrap().reason,
+        PlanReason::WorldMissing {
+            names: vec!["Gamma".into()]
+        }
+    );
 }
 
 #[test]

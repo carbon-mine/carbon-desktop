@@ -41,8 +41,18 @@ const NOT_UTF8: &str = "The migration source contains a path that is not valid U
 const UNSAFE_DESTINATION: &str = "The migration destination is not a safe instance path.";
 const CHANGED: &str =
     "The migration source changed while it was being copied. Nothing was published; try again.";
+const CHANGED_SINCE_REVIEW: &str =
+    "The migration source changed since it was reviewed. Nothing was published; review it again.";
+const MISSING_SELECTED: &str =
+    "The migration source is missing a selected directory. Nothing was published; review it again.";
 
 /// Publish one migrated instance and return its saved profile.
+///
+/// `reviewed_digest` is [`source_digest`] of `source` taken when the preview
+/// that the player confirmed was shown. Publication refuses when the source no
+/// longer matches it, so a file added, removed or changed after review is never
+/// copied silently. Every selected tree must also still exist; a missing one
+/// refuses before staging instead of publishing a smaller instance.
 ///
 /// A fresh version-4 identity is always allocated: any identity carried by
 /// `record` is ignored, so a source identity can never be adopted. Content is
@@ -54,8 +64,9 @@ pub fn publish_migration(
     record: NewProfile,
     source: &Path,
     trees: &[MigrationTree],
+    reviewed_digest: &str,
 ) -> Result<Profile, String> {
-    publish_migration_with(root, record, source, trees, |_| Ok(()))
+    publish_migration_with(root, record, source, trees, reviewed_digest, |_| Ok(()))
 }
 
 /// Publication with one in-crate observation point between the copy and the
@@ -66,15 +77,22 @@ pub(crate) fn publish_migration_with(
     mut record: NewProfile,
     source: &Path,
     trees: &[MigrationTree],
+    reviewed_digest: &str,
     after_copy: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<Profile, String> {
-    let before = source_digest(source)?;
-
     let mut destinations = BTreeMap::new();
     let mut files = Vec::new();
     let mut entries = 0;
     for tree in trees {
         collect_tree(source, tree, &mut destinations, &mut files, &mut entries)?;
+    }
+
+    // The digest is taken now but compared with the review-time value, so it
+    // binds this publication to the inventory the player saw. The same value is
+    // the baseline for the mid-copy check below.
+    let before = source_digest(source)?;
+    if before != reviewed_digest {
+        return Err(CHANGED_SINCE_REVIEW.into());
     }
 
     // The migration always owns the identity it publishes.
@@ -188,7 +206,9 @@ fn collect_tree(
     let root = source_root.join(join_relative(&tree.source));
     let metadata = match fs::symlink_metadata(&root) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(MISSING_SELECTED.into());
+        }
         Err(_) => return Err(UNAVAILABLE.into()),
     };
     if is_link(&metadata) {

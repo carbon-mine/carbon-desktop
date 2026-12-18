@@ -104,6 +104,7 @@ fn migration_publishes_a_fresh_confined_instance_and_leaves_the_source_unchanged
             tree("minecraft/mods", "mods"),
             tree("minecraft/saves", "saves"),
         ],
+        &before,
     )
     .unwrap();
 
@@ -151,11 +152,12 @@ fn migration_retry_creates_an_independent_instance() {
     build_source(&source);
     let record = || NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1);
     let trees = [tree("minecraft/mods", "mods")];
+    let reviewed = source_digest(&source).unwrap();
 
-    let first = publish_migration(&root, record(), &source, &trees).unwrap();
+    let first = publish_migration(&root, record(), &source, &trees, &reviewed).unwrap();
     let first_file = game_dir(&root, &first).join("mods/alpha.jar");
     let first_bytes = fs::read(&first_file).unwrap();
-    let second = publish_migration(&root, record(), &source, &trees).unwrap();
+    let second = publish_migration(&root, record(), &source, &trees, &reviewed).unwrap();
 
     assert_ne!(first.id, second.id);
     assert_eq!(fs::read(&first_file).unwrap(), first_bytes);
@@ -172,11 +174,13 @@ fn migration_refuses_a_source_that_changes_during_copy() {
     let root = temp.path().join("library");
     let source = temp.path().join("source");
     build_source(&source);
+    let reviewed = source_digest(&source).unwrap();
     let error = publish_migration_with(
         &root,
         NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1),
         &source,
         &[tree("minecraft/mods", "mods")],
+        &reviewed,
         |_| {
             fs::write(source.join("instance.cfg"), b"changed during copy").unwrap();
             Ok(())
@@ -191,6 +195,86 @@ fn migration_refuses_a_source_that_changes_during_copy() {
 }
 
 #[test]
+fn migration_refuses_a_missing_selected_tree_before_staging() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let source = temp.path().join("source");
+    build_source(&source);
+    let reviewed = source_digest(&source).unwrap();
+
+    let error = publish_migration(
+        &root,
+        NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1),
+        &source,
+        &[tree("minecraft/absent", "absent")],
+        &reviewed,
+    )
+    .unwrap_err();
+
+    assert!(error.contains("missing a selected directory"), "{error}");
+    // The refusal happened before any staging or library directory existed.
+    assert!(!root.exists());
+}
+
+#[test]
+fn migration_refuses_a_source_that_changed_since_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let source = temp.path().join("source");
+    build_source(&source);
+    let reviewed = source_digest(&source).unwrap();
+    // `options.txt` is not in the selected tree, so only the reviewed-inventory
+    // binding can notice it; the mid-copy hash alone would not.
+    fs::write(
+        source.join("minecraft/options.txt"),
+        b"changed after review",
+    )
+    .unwrap();
+
+    let error = publish_migration(
+        &root,
+        NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1),
+        &source,
+        &[tree("minecraft/mods", "mods")],
+        &reviewed,
+    )
+    .unwrap_err();
+
+    assert!(error.contains("changed since it was reviewed"), "{error}");
+    assert!(!root.exists());
+}
+
+#[test]
+fn migration_copies_only_the_selected_world() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let source = temp.path().join("source");
+    build_source(&source);
+    fs::create_dir_all(source.join("minecraft/saves/Beta")).unwrap();
+    fs::write(source.join("minecraft/saves/Beta/level.dat"), b"beta").unwrap();
+    let reviewed = source_digest(&source).unwrap();
+
+    let profile = publish_migration(
+        &root,
+        NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1),
+        &source,
+        &[
+            tree("minecraft/mods", "mods"),
+            tree("minecraft/saves/Alpha", "saves/Alpha"),
+        ],
+        &reviewed,
+    )
+    .unwrap();
+
+    let game = game_dir(&root, &profile);
+    assert_eq!(
+        fs::read(game.join("saves/Alpha/level.dat")).unwrap(),
+        b"synthetic level"
+    );
+    assert!(!game.join("saves/Beta").exists());
+}
+
+#[test]
 fn migration_refuses_unsafe_and_colliding_destinations_before_copy() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("library");
@@ -198,16 +282,19 @@ fn migration_refuses_unsafe_and_colliding_destinations_before_copy() {
     build_source(&source);
     let record = || NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1);
 
+    let reviewed = source_digest(&source).unwrap();
     let error = publish_migration(
         &root,
         record(),
         &source,
         &[tree("minecraft/mods", "../escape")],
+        &reviewed,
     )
     .unwrap_err();
     assert!(error.contains("safe instance path"), "{error}");
 
     fs::write(source.join("minecraft/config/alpha.jar"), b"collides").unwrap();
+    let reviewed = source_digest(&source).unwrap();
     let error = publish_migration(
         &root,
         record(),
@@ -216,13 +303,21 @@ fn migration_refuses_unsafe_and_colliding_destinations_before_copy() {
             tree("minecraft/mods", "mods"),
             tree("minecraft/config", "mods"),
         ],
+        &reviewed,
     )
     .unwrap_err();
     assert!(error.contains("collide"), "{error}");
 
     fs::write(source.join("minecraft/mods/CON.jar"), b"device").unwrap();
-    let error =
-        publish_migration(&root, record(), &source, &[tree("minecraft/mods", "mods")]).unwrap_err();
+    let reviewed = source_digest(&source).unwrap();
+    let error = publish_migration(
+        &root,
+        record(),
+        &source,
+        &[tree("minecraft/mods", "mods")],
+        &reviewed,
+    )
+    .unwrap_err();
     assert!(error.contains("safe instance path"), "{error}");
 
     // Every refusal happened before the library or a staging directory existed.
@@ -238,6 +333,7 @@ fn migration_refuses_a_link_in_the_source() {
     let source = temp.path().join("source");
     let outside = temp.path().join("outside");
     build_source(&source);
+    let reviewed = source_digest(&source).unwrap();
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("keep"), b"outside data").unwrap();
     symlink(&outside, source.join("minecraft/mods/linked")).unwrap();
@@ -247,7 +343,8 @@ fn migration_refuses_a_link_in_the_source() {
         &root,
         NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1),
         &source,
-        &[tree("minecraft/mods", "mods")]
+        &[tree("minecraft/mods", "mods")],
+        &reviewed,
     )
     .unwrap_err()
     .contains("linked"));
@@ -262,11 +359,13 @@ fn process_migration_interruption_helper() {
     };
     let source = std::env::var_os("CARBON_PROFILE_TEST_MIGRATION_SOURCE").unwrap();
     let trees = [tree("minecraft/mods", "mods")];
+    let reviewed = source_digest(Path::new(&source)).unwrap();
     let _ = publish_migration_with(
         Path::new(&root),
         NewProfile::new("Interrupted migration", VanillaVersion::Release1_20_1),
         Path::new(&source),
         &trees,
+        &reviewed,
         |_| std::process::exit(41),
     );
 }
@@ -324,11 +423,13 @@ fn interrupted_migration_recovers_the_previous_library_and_a_retry_is_independen
     assert!(!root.join("personal/pack-import.json").exists());
     assert_eq!(fs::read(&save).unwrap(), b"keep");
 
+    let reviewed = source_digest(&source).unwrap();
     let retried = publish_migration(
         &root,
         NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1),
         &source,
         &[tree("minecraft/mods", "mods")],
+        &reviewed,
     )
     .unwrap();
     assert_ne!(retried.id, existing.id);

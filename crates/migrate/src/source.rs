@@ -179,6 +179,13 @@ pub struct SourceInstance {
     /// so it can list a refused mod by name and reconcile `categories.mods`
     /// with what publication accepts without reopening the source.
     pub mod_files: Vec<String>,
+    /// World folders directly under `saves`, as rendered names in sorted order.
+    ///
+    /// The preview offers these names for per-world opt-in: a selected name is
+    /// copied as its own tree instead of the whole `saves` directory. Names are
+    /// rendered like [`SourceInstance::mod_files`], so a name that is not valid
+    /// UTF-8 is escaped rather than collapsed.
+    pub world_names: Vec<String>,
     /// Sibling entries that differ only by letter case.
     ///
     /// Recorded during the scan so the pure preview can list the collisions the
@@ -552,6 +559,7 @@ pub fn discover(root: &Path) -> Result<SourceInstance, DiscoveryError> {
         game_directory,
         categories: scanned.categories,
         mod_files: scanned.mod_files,
+        world_names: scanned.world_names,
         case_collisions: scanned.case_collisions,
         settings,
     })
@@ -928,6 +936,8 @@ pub(crate) struct Scanned {
     pub(crate) case_collisions: Vec<CaseCollision>,
     /// Regular files under `mods`, as rendered relative paths in sorted order.
     pub(crate) mod_files: Vec<String>,
+    /// World folders directly under `saves`, as rendered names in sorted order.
+    pub(crate) world_names: Vec<String>,
 }
 
 /// Collect at most `limit` entries, refusing as soon as one more is pulled.
@@ -960,6 +970,7 @@ pub(crate) fn scan_bounded(
     let mut options_file = false;
     let mut case_collisions = Vec::new();
     let mut mod_files = Vec::new();
+    let mut world_names = Vec::new();
     let mut visited = 0usize;
     let mut stack = vec![game.to_path_buf()];
 
@@ -1048,6 +1059,12 @@ pub(crate) fn scan_bounded(
                     if counts.worlds > max_worlds {
                         return Err(DiscoveryError::TooManyWorlds);
                     }
+                    world_names.push(
+                        relative
+                            .strip_prefix("saves/")
+                            .unwrap_or(&relative)
+                            .to_owned(),
+                    );
                 }
                 stack.push(path);
                 continue;
@@ -1079,11 +1096,13 @@ pub(crate) fn scan_bounded(
     }
 
     mod_files.sort();
+    world_names.sort();
     Ok(Scanned {
         categories: counts,
         options_file,
         case_collisions,
         mod_files,
+        world_names,
     })
 }
 

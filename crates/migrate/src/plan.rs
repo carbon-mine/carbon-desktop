@@ -21,11 +21,14 @@ use carbon_profiles::{
 /// Personal data and requirement choices made in the preview.
 ///
 /// Worlds, screenshots and the saved server address are private data and stay
-/// with the source unless the player opts in. Options and the maximize request
-/// are never carried in this slice.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// with the source unless the player opts in. Worlds are selected one at a time
+/// by the names discovery recorded in [`SourceInstance::world_names`]; an empty
+/// list copies no world and a name the source does not contain refuses the
+/// plan. Options and the maximize request are never carried in this slice.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PlanOptions {
-    pub include_worlds: bool,
+    /// World folders under `saves` the player selected, by name.
+    pub worlds: Vec<String>,
     pub include_screenshots: bool,
     pub include_server_address: bool,
 }
@@ -90,6 +93,8 @@ pub enum PlanReason {
     AddressRejected { detail: String },
     /// Sibling entries differ only by letter case.
     CaseCollision { paths: Vec<String> },
+    /// A selected world is not one of the world folders discovery recorded.
+    WorldMissing { names: Vec<String> },
 }
 
 /// One typed row of the migration preview.
@@ -380,6 +385,16 @@ pub fn plan(source: &SourceInstance, options: PlanOptions) -> MigrationPlan {
     }
 
     let counts = source.categories;
+    // A selection the discovered inventory does not contain is refused rather
+    // than copied from a guessed path: the plan never widens what the user saw.
+    let mut unknown_worlds: Vec<String> = options
+        .worlds
+        .iter()
+        .filter(|name| !source.world_names.contains(*name))
+        .cloned()
+        .collect();
+    unknown_worlds.sort();
+    unknown_worlds.dedup();
     let categories = [
         (PlanField::Mods, "mods", counts.mods, true, "files"),
         (PlanField::Config, "config", counts.config, true, "files"),
@@ -409,7 +424,7 @@ pub fn plan(source: &SourceInstance, options: PlanOptions) -> MigrationPlan {
             PlanField::Worlds,
             "saves",
             counts.worlds,
-            options.include_worlds,
+            !options.worlds.is_empty(),
             "folders",
         ),
         (
@@ -428,7 +443,18 @@ pub fn plan(source: &SourceInstance, options: PlanOptions) -> MigrationPlan {
         } else {
             format!("{count} {unit}")
         };
-        if count == 0 {
+        if field == PlanField::Worlds && !unknown_worlds.is_empty() {
+            publishable = false;
+            rows.push(PlanRow::new(
+                field,
+                Decision::Refused,
+                unknown_worlds.join(", "),
+                "select only worlds the source contains",
+                PlanReason::WorldMissing {
+                    names: unknown_worlds.clone(),
+                },
+            ));
+        } else if count == 0 {
             rows.push(PlanRow::new(
                 field,
                 Decision::Omitted,
@@ -444,6 +470,31 @@ pub fn plan(source: &SourceInstance, options: PlanOptions) -> MigrationPlan {
                 "not copied",
                 PlanReason::OptInNotSelected,
             ));
+        } else if field == PlanField::Worlds {
+            let chosen = source
+                .world_names
+                .iter()
+                .filter(|world| options.worlds.contains(*world))
+                .count();
+            rows.push(PlanRow::new(
+                field,
+                Decision::Mapped,
+                options.worlds.join(", "),
+                if chosen == count {
+                    selected
+                } else {
+                    format!("{chosen} of {count} folders")
+                },
+                PlanReason::Mapped,
+            ));
+            for world in &source.world_names {
+                if options.worlds.contains(world) {
+                    trees.push(MigrationTree {
+                        source: format!("{game}/{directory}/{world}"),
+                        destination: format!("{directory}/{world}"),
+                    });
+                }
+            }
         } else {
             rows.push(PlanRow::new(
                 field,
