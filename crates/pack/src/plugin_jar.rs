@@ -671,7 +671,7 @@ fn parse_yaml(text: &str, label: &'static str) -> Result<YamlMetadata, PluginJar
             "loadbefore" => {
                 metadata.loadbefore = consume_list(label, &rows, &mut index, rest, line)?;
             }
-            "dependencies" => {
+            "dependencies" if label == PAPER_DESCRIPTOR => {
                 let (server, bootstrap) =
                     parse_paper_dependencies(label, &rows, &mut index, rest, line)?;
                 metadata.server_dependencies = server;
@@ -802,21 +802,28 @@ fn parse_paper_dependencies(
                             }
                             let options = options.trim_start();
                             if !options.is_empty() {
-                                let _ = parse_scalar(label, block_line, options)?;
+                                return Err(unsupported(label, block_line));
                             }
                             let mut required = RequiredDeclaration::Omitted;
                             let mut required_declared = false;
+                            let mut option_indent: Option<usize> = None;
                             *index += 1;
                             while *index < rows.len() {
-                                let (option_line, option_indent, option_raw) = rows[*index];
+                                let (option_line, indent, option_raw) = rows[*index];
                                 match classify_row(option_raw) {
                                     RowKind::Blank | RowKind::Comment => *index += 1,
                                     RowKind::Sequence => {
                                         return Err(unsupported(label, option_line));
                                     }
-                                    RowKind::Entry if option_indent > 4 => {
-                                        let content =
-                                            strip_comment(&option_raw[option_indent..]).trim();
+                                    RowKind::Entry if indent > 4 => {
+                                        match option_indent {
+                                            Some(expected) if expected != indent => {
+                                                return Err(unsupported(label, option_line));
+                                            }
+                                            Some(_) => {}
+                                            None => option_indent = Some(indent),
+                                        }
+                                        let content = strip_comment(&option_raw[indent..]).trim();
                                         let (option, value) = split_entry(content)
                                             .ok_or_else(|| unsupported(label, option_line))?;
                                         let option = validate_key(label, option_line, option)?;
@@ -1522,6 +1529,94 @@ mod tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn uneven_paper_dependency_option_indentation_is_refused() {
+        // Both orders: the first option is deeper than the second, then the
+        // reverse. A later option at a different width could be nested under
+        // the first one or be its sibling, so it is ambiguous.
+        let cases: &[&[u8]] = &[
+            b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault:\n        required: true\n      required: false\n",
+            b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault:\n      required: true\n        required: false\n",
+        ];
+        for paper in cases {
+            assert!(
+                matches!(
+                    inspect_jar_bytes(&jar(&[("paper-plugin.yml", paper)])),
+                    Err(PluginJarError::UnsupportedDescriptorSyntax(
+                        "paper-plugin.yml",
+                        8
+                    ))
+                ),
+                "uneven option indentation was accepted: {}",
+                String::from_utf8_lossy(paper)
+            );
+        }
+    }
+
+    #[test]
+    fn paper_dependency_scalar_with_options_is_refused() {
+        // A scalar RHS is not a supported dependency body, with or without
+        // child options; only an empty RHS maps to an omitted declaration.
+        let cases: &[&[u8]] = &[
+            b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault: eager\n      required: true\n",
+            b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault: eager\n",
+        ];
+        for paper in cases {
+            assert!(
+                matches!(
+                    inspect_jar_bytes(&jar(&[("paper-plugin.yml", paper)])),
+                    Err(PluginJarError::UnsupportedDescriptorSyntax(
+                        "paper-plugin.yml",
+                        6
+                    ))
+                ),
+                "scalar dependency body was accepted: {}",
+                String::from_utf8_lossy(paper)
+            );
+        }
+    }
+
+    #[test]
+    fn paper_dependency_options_accept_consistent_alternate_indent() {
+        // Any consistent option width is accepted, learned per dependency
+        // after comments, and does not leak into the next dependency.
+        let paper: &[u8] = b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault:\n        # eight spaces\n        load: BEFORE\n        required: true\n    Spark:\n      required: false\n";
+        let metadata = inspect_jar_bytes(&jar(&[("paper-plugin.yml", paper)])).unwrap();
+        let paper = metadata.paper.unwrap();
+
+        assert_eq!(
+            paper.server_dependencies,
+            vec![
+                PaperDependency {
+                    name: "Vault".to_owned(),
+                    required: RequiredDeclaration::True,
+                },
+                PaperDependency {
+                    name: "Spark".to_owned(),
+                    required: RequiredDeclaration::False,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bukkit_dependencies_metadata_is_not_parsed_as_paper() {
+        // `dependencies` is Paper-only. In `plugin.yml` it stays an unknown
+        // block even when its contents would be refused as Paper syntax, and
+        // the legacy lists keep their existing meaning.
+        let yaml: &[u8] = b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndepend:\n  - Vault\n  - PlaceholderAPI\nsoftdepend: [WorldEdit]\nloadbefore:\n- Core\ndependencies:\n  server:\n    Strangely: eager\n      required: maybe\n";
+        let metadata = inspect_jar_bytes(&jar(&[("plugin.yml", yaml)])).unwrap();
+        assert!(metadata.paper.is_none());
+        let bukkit = metadata.bukkit.unwrap();
+
+        assert_eq!(
+            bukkit.depend,
+            vec!["Vault".to_owned(), "PlaceholderAPI".to_owned()]
+        );
+        assert_eq!(bukkit.softdepend, vec!["WorldEdit".to_owned()]);
+        assert_eq!(bukkit.loadbefore, vec!["Core".to_owned()]);
     }
 
     #[test]
