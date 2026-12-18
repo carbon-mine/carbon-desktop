@@ -24,6 +24,7 @@ futures = "0.3"
 carbon-account = { path = "../account" }
 carbon-content = { path = "../content" }
 carbon-diagnostics = { path = "../diagnostics" }
+carbon-migrate = { path = "../migrate" }
 carbon-profiles = { path = "../profiles" }
 carbon-pack = { path = "../pack" }
 carbon-store = { path = "../store" }
@@ -57,10 +58,6 @@ accesskit_unix = "=0.24.1"
 ashpd = { version = "=0.11.1", default-features = false, features = ["async-std"] }
 raw-window-handle = "0.6"
 x11rb = { version = "=0.13.2", features = ["randr"] }
-
-
-[dev-dependencies]
-carbon-migrate = { path = "../migrate" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"

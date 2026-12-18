@@ -107,6 +107,7 @@ struct HistoryEntry {
 #[derive(Clone, Copy)]
 enum Picker {
     Pack,
+    Migration,
     Client,
     Java,
 }
@@ -2696,9 +2697,11 @@ impl Launcher {
         }
         let profile = match kind {
             Picker::Client | Picker::Java => self.selected_profile().cloned(),
-            Picker::Pack => None,
+            Picker::Pack | Picker::Migration => None,
         };
-        if !matches!(kind, Picker::Pack) && profile.as_ref().is_none_or(pack_has_requirements) {
+        if !matches!(kind, Picker::Pack | Picker::Migration)
+            && profile.as_ref().is_none_or(pack_has_requirements)
+        {
             return;
         }
         let digest = profile
@@ -2711,6 +2714,7 @@ impl Launcher {
         }
         let (title, suffix) = match kind {
             Picker::Pack => ("Import a local Minecraft pack", Some("mrpack")),
+            Picker::Migration => ("Import a Prism or MultiMC instance", None),
             Picker::Client => ("Import the selected Minecraft client JAR", Some("jar")),
             Picker::Java => ("Choose the Java home folder", None),
         };
@@ -2759,6 +2763,7 @@ impl Launcher {
                 if let Some(path) = selected {
                     match kind {
                         Picker::Pack => this.review_pack(path, window, cx),
+                        Picker::Migration => this.review_migration(path, window, cx),
                         Picker::Client => {
                             let profile = profile.expect("client picker has an owning profile");
                             let id = profile.id;
@@ -2814,6 +2819,27 @@ impl Launcher {
                     Err(error) => {
                         this.message = error;
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn review_migration(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let work = cx
+            .background_executor()
+            .spawn(async move { popup::MigrationDialog::review(path) });
+        self.picker_open = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, move |this, window, cx| {
+                this.picker_open = false;
+                match result {
+                    Ok(dialog) => {
+                        popup::open(this, popup::Kind::Migration(Box::new(dialog)), window, cx)
+                    }
+                    Err(error) => this.message = error,
                 }
                 cx.notify();
             });
@@ -3003,6 +3029,30 @@ impl Launcher {
                 self.choose_personal(id, cx);
                 self.profile_issue = Some(error);
                 self.message = "Pack imported. Reload the library to resume editing.".into();
+            }
+        }
+    }
+
+    fn migration_imported(
+        &mut self,
+        profile: Profile,
+        profiles: Result<Vec<Profile>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = profile.id;
+        match profiles {
+            Ok(profiles) => {
+                self.set_profiles(profiles, id, cx);
+                self.message =
+                    "Instance imported. Review the instance's remaining requirements.".into();
+            }
+            Err(error) => {
+                if !self.profiles.iter().any(|profile| profile.id == id) {
+                    self.profiles.push(profile);
+                }
+                self.choose_personal(id, cx);
+                self.profile_issue = Some(error);
+                self.message = "Instance imported. Reload the library to resume editing.".into();
             }
         }
     }

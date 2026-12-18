@@ -23,7 +23,35 @@ public static class GpuiTestWindows {
     public static string LastUniformColor;
     private delegate bool Visitor(IntPtr window, IntPtr unused);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr unused);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, Visitor visitor, IntPtr unused);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr child);
+    [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr child);
+    [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent, IntPtr child);
+    public static IntPtr[] PickerChildren(IntPtr dialog) {
+        // EnumChildWindows(NULL, ...) would enumerate unrelated top-level windows.
+        if (dialog == IntPtr.Zero || !IsWindow(dialog)) throw new InvalidOperationException("Picker unavailable");
+        var children = new System.Collections.Generic.List<IntPtr>();
+        EnumChildWindows(dialog, (child, unused) => { children.Add(child); return true; }, IntPtr.Zero);
+        return children.ToArray();
+    }
+    public static int[] RelativeBounds(IntPtr dialog, IntPtr child) {
+        RECT origin, bounds;
+        if (!GetWindowRect(dialog, out origin) || !GetWindowRect(child, out bounds)) return null;
+        return new[] { bounds.Left - origin.Left, bounds.Top - origin.Top,
+            bounds.Right - bounds.Left, bounds.Bottom - bounds.Top };
+    }
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int max);
+    public static string WindowClass(IntPtr window) {
+        var name = new StringBuilder(256);
+        GetClassName(window, name, name.Capacity);
+        return name.ToString();
+    }
+    public static bool HasProcess(IntPtr window, uint expected) {
+        uint pid;
+        return GetWindowThreadProcessId(window, out pid) != 0 && pid == expected;
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
@@ -51,6 +79,78 @@ public static class GpuiTestWindows {
         var text = new StringBuilder(512);
         GetWindowText(window, text, text.Capacity);
         return text.ToString();
+    }
+    // Hosted Windows artifact 17241986157: the native picker exposes edt1
+    // and IDOK as panes without UIA Value/Invoke. Only this verified pair
+    // may receive the fixture path or the button click.
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr SetPickerText(IntPtr control, uint message, UIntPtr size, string text, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr ReadPickerText(IntPtr control, uint message, UIntPtr size, [Out] StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true)]
+    private static extern IntPtr ClickPickerButton(IntPtr control, uint message, UIntPtr w, IntPtr l, uint flags, uint timeout, out UIntPtr result);
+
+    public sealed class FolderPicker {
+        private const uint WM_SETTEXT = 0x000C, WM_GETTEXT = 0x000D, BM_CLICK = 0x00F5;
+        private const uint AbortIfHung = 2, TimeoutMs = 3000;
+        private readonly IntPtr dialog, main, edit, ok;
+        private readonly uint pid;
+        private readonly string title;
+
+        public FolderPicker(IntPtr dialog, IntPtr main, uint pid, string title, IntPtr edit, IntPtr ok) {
+            this.dialog = dialog;
+            this.main = main;
+            this.pid = pid;
+            this.title = title;
+            this.edit = edit;
+            this.ok = ok;
+        }
+        private bool Matches(IntPtr child, int id, string kind) {
+            return child != IntPtr.Zero && IsChild(dialog, child) && GetParent(child) == dialog &&
+                GetDlgItem(dialog, id) == child && GetDlgCtrlID(child) == id && WindowClass(child) == kind &&
+                HasProcess(child, pid) && IsWindowVisible(child) && IsWindowEnabled(child);
+        }
+        public bool Ready() {
+            if (dialog == IntPtr.Zero || main == IntPtr.Zero || !HasProcess(main, pid) ||
+                !HasProcess(dialog, pid) || Owner(dialog) != main || WindowClass(dialog) != "#32770" ||
+                Title(dialog) != title || !IsWindowVisible(dialog) || !IsWindowEnabled(dialog) ||
+                GetForegroundWindow() != dialog) return false;
+            int edits = 0, buttons = 0;
+            foreach (IntPtr child in PickerChildren(dialog)) {
+                if (GetParent(child) != dialog) continue;
+                int id = GetDlgCtrlID(child);
+                if (id == 1152) edits++;
+                if (id == 1) buttons++;
+            }
+            if (edits > 1 || buttons > 1) throw new InvalidOperationException("Ambiguous native folder controls.");
+            return edits == 1 && buttons == 1 && Matches(edit, 1152, "Edit") && Matches(ok, 1, "Button");
+        }
+        private void RequireReady() {
+            if (!Ready()) throw new InvalidOperationException("The native folder picker changed or lost foreground.");
+        }
+        private void VerifyPath(string path) {
+            // Read one extra character so an exact prefix cannot pass by truncation.
+            var echo = new StringBuilder(path.Length + 2);
+            UIntPtr count;
+            RequireReady();
+            if (ReadPickerText(edit, WM_GETTEXT, (UIntPtr)echo.Capacity, echo, AbortIfHung, TimeoutMs, out count) == IntPtr.Zero ||
+                count.ToUInt64() != (ulong)path.Length || !String.Equals(echo.ToString(), path, StringComparison.Ordinal))
+                throw new InvalidOperationException("The native folder edit did not echo the exact fixture path.");
+        }
+        public void ConfirmFixture(string path) {
+            UIntPtr result;
+            RequireReady();
+            if (SetPickerText(edit, WM_SETTEXT, UIntPtr.Zero, path, AbortIfHung, TimeoutMs, out result) == IntPtr.Zero ||
+                result == UIntPtr.Zero) throw new InvalidOperationException("The native folder edit did not accept the fixture path.");
+            VerifyPath(path);
+            // Check again with a fresh identity/foreground check before clicking.
+            VerifyPath(path);
+            RequireReady();
+            // BM_CLICK has no message result. Closure and the actual Carbon
+            // preview are checked separately by the caller.
+            if (ClickPickerButton(ok, BM_CLICK, UIntPtr.Zero, IntPtr.Zero, AbortIfHung, TimeoutMs, out result) == IntPtr.Zero)
+                throw new InvalidOperationException("The native folder confirmation failed or timed out.");
+        }
     }
     public static string[] VisibleTitles(uint process) {
         var titles = new System.Collections.Generic.List<string>();
@@ -1626,6 +1726,501 @@ public static class GpuiTestUia
         if (!$searchProcess.HasExited) {
             $searchProcess.Kill()
             $searchProcess.WaitForExit()
+        }
+    }
+    # CDESK-136 / slice-2 migration preview. Home's Import instance entry is the
+    # only route to the dialog: it opens the platform folder picker and previews
+    # the chosen directory. The picker is a platform control, so the witness
+    # supplies only the verified fixture path through its writable folder field
+    # and confirms with its 'Select Folder' button (AutomationId 1,
+    # ControlType Button; the bare id also matches shell list items). Everything
+    # inside the Carbon preview is asserted through UIA.
+    $migrationRoot = Join-Path $private 'migration-fixture'
+    New-Item -ItemType Directory -Path $migrationRoot | Out-Null
+    $migrationSeed = Start-Process -FilePath $exe -ArgumentList @('--seed-fixtures', 'migration', '--fixture-root', "`"$migrationRoot`"", '--seed-only') -Wait -PassThru
+    if ($migrationSeed.ExitCode -ne 0) { throw "Seeding the migration fixture failed with exit code $($migrationSeed.ExitCode)." }
+
+    # The pristine Prism twin is the happy path. A copy with an out-of-range
+    # heap and window is the refusal path: both rows must refuse and the record
+    # must stay unpublishable.
+    $prismSource = Join-Path $migrationRoot 'source\forest-prism'
+    $refusedSource = Join-Path $migrationRoot 'source\forest-refused'
+    Copy-Item -LiteralPath $prismSource -Destination $refusedSource -Recurse
+    $refusedConfig = Join-Path $refusedSource 'instance.cfg'
+    $configText = [IO.File]::ReadAllText($refusedConfig)
+    foreach ($swap in @(
+            @('MaxMemAlloc=4096', 'MaxMemAlloc=128'),
+            @('MinecraftWinWidth=1280', 'MinecraftWinWidth=8000'),
+            @('MinecraftWinHeight=720', 'MinecraftWinHeight=300')
+        )) {
+        if (-not $configText.Contains($swap[0])) { throw "The migration fixture config no longer contains '$($swap[0])'." }
+        $configText = $configText.Replace($swap[0], $swap[1])
+    }
+    [IO.File]::WriteAllText($refusedConfig, $configText, [Text.UTF8Encoding]::new($false))
+
+    # A fresh fixture root starts in Worlds mode; Home only renders the
+    # first-instance launchbox commands in Instances mode.
+    $migrationModeDir = Join-Path $migrationRoot 'personal'
+    New-Item -ItemType Directory -Path $migrationModeDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $migrationModeDir 'library-mode.json'), '{"version":1,"mode":"instances"}', [Text.UTF8Encoding]::new($false))
+
+    function Get-TreeDigest([string]$Root) {
+        $lines = foreach ($file in (Get-ChildItem -LiteralPath $Root -Recurse -Force | Sort-Object FullName)) {
+            $relative = $file.FullName.Substring($Root.Length).TrimStart('\')
+            if ($file.PSIsContainer) { "directory $relative"; continue }
+            "$relative $((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)"
+        }
+        @($lines) -join "`n"
+    }
+    function Get-InstancesState([string]$Root) {
+        if (-not (Test-Path -LiteralPath $Root)) { return '<absent>' }
+        Get-TreeDigest $Root
+    }
+    $prismDigest = Get-TreeDigest $prismSource
+    $refusedDigest = Get-TreeDigest $refusedSource
+    $instancesPath = Join-Path $migrationRoot 'instances-v1'
+
+    function Test-FolderFieldIdentity($Field) {
+        # The SDK's Dlgs.h defines edt1 (1152) and cmb13 (1148). The
+        # Common Item Dialog may instead expose the Folder label through UIA.
+        $current = $Field.Current
+        if ($current.AutomationId -in @('1152', '1148', 'FileNameControlHost')) { return $true }
+        $label = $current.LabeledBy
+        $folderName = '^(Folder( name)?|File name)\s*:?$'
+        return ($current.Name -match $folderName -or ($label -and $label.Current.Name -match $folderName))
+    }
+
+    function Test-WritablePickerValue($Field) {
+        $pattern = $null
+        return ($Field.Current.IsEnabled -and !$Field.Current.IsOffscreen -and
+            $Field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern) -and
+            !$pattern.Current.IsReadOnly)
+    }
+
+    function Find-NativeFolderField($Dialog) {
+        $editType = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+        $comboType = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)
+        $inputs = $Dialog.FindAll($scope::Descendants, [System.Windows.Automation.OrCondition]::new($editType, $comboType))
+        $candidates = @{}
+        foreach ($field in $inputs) {
+            if (!(Test-FolderFieldIdentity $field)) { continue }
+            $target = $field
+            if ($field.Current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) {
+                # A labelled combo and its edit represent a single input.
+                $children = @($field.FindAll($scope::Descendants, $editType) | Where-Object { Test-WritablePickerValue $_ })
+                if ($children.Count -gt 1) { throw 'The native folder combo has multiple writable edits.' }
+                if ($children.Count -eq 1) { $target = $children[0] }
+            }
+            if (Test-WritablePickerValue $target) {
+                $candidates[($target.GetRuntimeId() -join '.')] = $target
+            }
+        }
+        if ($candidates.Count -gt 1) { throw 'The native folder picker exposed ambiguous folder inputs.' }
+        if ($candidates.Count -eq 1) { return @($candidates.Values)[0] }
+    }
+
+    function Find-FolderConfirmation($Dialog) {
+        $condition = [System.Windows.Automation.PropertyCondition]::new($uia::AutomationIdProperty, '1')
+        $buttons = @($Dialog.FindAll($scope::Descendants, $condition) | Where-Object {
+                $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+                $_.Current.IsEnabled -and !$_.Current.IsOffscreen
+            })
+        if ($buttons.Count -gt 1) { throw 'The native folder picker has multiple confirmation buttons.' }
+        if ($buttons.Count -eq 1) { return $buttons[0] }
+    }
+
+    # Failure evidence only. Emit fixed UI vocabulary and small numeric control
+    # IDs. Unknown identifiers get per-report aliases, never their raw contents.
+    function Get-PickerStructureToken([string]$Text, [hashtable]$Aliases) {
+        if (!$Text) { return 'empty' }
+        if ($Text -cmatch '\A[0-9]{1,5}\z' -or $Text -cin @(
+                '#32770', 'DirectUIHWND', 'DUIViewWndClassName', 'DUIListView',
+                'ComboBox', 'ComboBoxEx32', 'Edit', 'Button', 'Static', 'ToolbarWindow32',
+                'FileNameControlHost', 'FileNameControl', 'FileNameEdit', 'FileNameCombo',
+                'Address Band Root', 'AddressEditBox', 'Breadcrumb Parent', 'SearchEditBox',
+                'SearchBox', 'SearchBoxControl', 'CtrlNotifySink', 'NamespaceTreeControl',
+                'SHELLDLL_DefView', 'ShellTabWindowClass', 'ExplorerBrowserControl',
+                'AppControlHost', 'CommandModule', 'ItemsView', 'FolderView',
+                'DropDownButton', 'OkButton', 'CancelButton', 'FileTypeControlHost',
+                'WorkerW', 'ReBarWindow32', 'SysTreeView32', 'SysListView32', 'RichEdit20W'
+            )) { return $Text }
+        if (!$Aliases.ContainsKey($Text)) { $Aliases[$Text] = "other-$($Aliases.Count + 1)" }
+        return $Aliases[$Text]
+    }
+
+    function Get-PickerStaticLabel($Element) {
+        if (!$Element) { return $null }
+        $name = $Element.Current.Name
+        if ($name -cin @('Folder', 'Folder:', 'Folder name:', 'File name:', 'File name',
+                'Select Folder', 'Choose Folder', 'Open', 'Select', 'OK', 'Cancel',
+                'Address', 'Address:', 'Search', 'New folder', 'Up', 'Back', 'Forward')) {
+            return $name
+        }
+        return $null
+    }
+
+    # Diagnostic only. UIA can omit child HWNDs. Correlate direct IDOK and
+    # nested controls by report-local indices without reading text or values.
+    function Get-NativePickerStructure([IntPtr]$DialogHwnd, $Process, [hashtable]$Aliases) {
+        $children = [GpuiTestWindows]::PickerChildren($DialogHwnd)
+        $idOk = [GpuiTestWindows]::GetDlgItem($DialogHwnd, 1)
+        $snapshot = [ordered]@{
+            idOkFound = $idOk -ne [IntPtr]::Zero
+            idOkIndex = [array]::IndexOf($children, $idOk)
+            dialogBounds = [GpuiTestWindows]::RelativeBounds($DialogHwnd, $DialogHwnd)
+            children = @()
+            unavailable = 0
+        }
+        for ($i = 0; $i -lt $children.Length; $i++) {
+            $child = $children[$i]
+            if (![GpuiTestWindows]::IsChild($DialogHwnd, $child) -or
+                ![GpuiTestWindows]::HasProcess($child, $Process.Id)) {
+                $snapshot.unavailable++
+                continue
+            }
+            $parent = [GpuiTestWindows]::GetParent($child)
+            $class = Get-PickerStructureToken ([GpuiTestWindows]::WindowClass($child)) $Aliases
+            $id = [GpuiTestWindows]::GetDlgCtrlID($child)
+            $row = [ordered]@{
+                index = $i
+                parentIndex = [array]::IndexOf($children, $parent)
+                directChild = $parent -eq $DialogHwnd
+                ownerIsPicker = [GpuiTestWindows]::Owner($child) -eq $DialogHwnd
+                class = $class
+                controlId = if ($id -ge -1 -and $id -le 65535) { $id } else { 'other' }
+                isIdOk = $child -eq $idOk
+                visible = [GpuiTestWindows]::IsWindowVisible($child)
+                enabled = [GpuiTestWindows]::IsWindowEnabled($child)
+                relativeXYWH = [GpuiTestWindows]::RelativeBounds($DialogHwnd, $child)
+            }
+            if ($child -eq $idOk -or $class -in @('Edit', 'ComboBox', 'ComboBoxEx32', 'Button')) {
+                try {
+                    $element = $uia::FromHandle($child)
+                    $row.uiaType = $element.Current.ControlType.ProgrammaticName
+                    $row.uiaId = Get-PickerStructureToken $element.Current.AutomationId $Aliases
+                    $row.uiaHandleMatches = [IntPtr]::new($element.Current.NativeWindowHandle) -eq $child
+                    $row.valuePattern = $element.GetCurrentPropertyValue($uia::IsValuePatternAvailableProperty) -eq $true
+                    $row.invokePattern = $element.GetCurrentPropertyValue($uia::IsInvokePatternAvailableProperty) -eq $true
+                } catch { $row.uiaUnavailable = $true }
+            }
+            $snapshot.children += $row
+        }
+        return $snapshot
+    }
+
+    function Write-FolderPickerDiagnostics($Dialog, $Process, [string]$Title, $Main) {
+        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+        $hwnd = [IntPtr]::new($Dialog.Current.NativeWindowHandle)
+        $origin = $Dialog.Current.BoundingRectangle
+        $aliases = @{}
+        $report = [ordered]@{
+            windowClass = Get-PickerStructureToken ([GpuiTestWindows]::WindowClass($hwnd)) $aliases
+            expectedOwner = [GpuiTestWindows]::Owner($hwnd) -eq [IntPtr]::new($Main.Current.NativeWindowHandle)
+            expectedProcess = [GpuiTestWindows]::HasProcess($hwnd, $Process.Id)
+            expectedTitle = [GpuiTestWindows]::Title($hwnd) -ceq $Title
+            confirmationCount = 0
+            unavailable = 0
+            controls = @()
+        }
+        if ($report.windowClass -eq '#32770' -and $report.expectedOwner -and $report.expectedProcess -and $report.expectedTitle) {
+            try { $report.native = Get-NativePickerStructure $hwnd $Process $aliases }
+            catch { $report.nativeUnavailable = $true }
+        }
+        foreach ($field in $Dialog.FindAll($scope::Descendants, $everything)) {
+            try {
+                $current = $field.Current
+                $type = $current.ControlType.ProgrammaticName
+                if ($type -notin @('ControlType.Edit', 'ControlType.ComboBox', 'ControlType.Button')) { continue }
+                $confirmation = $type -eq 'ControlType.Button' -and $current.AutomationId -eq '1' -and
+                    $current.IsEnabled -and !$current.IsOffscreen
+                if ($confirmation) { $report.confirmationCount++ }
+                $pattern = $null
+                $hasValue = $field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)
+                $path = @()
+                $node = $field
+                for ($depth = 0; $node -and $depth -lt 16; $depth++) {
+                    $info = $node.Current
+                    $bounds = $info.BoundingRectangle
+                    $native = [IntPtr]::new($info.NativeWindowHandle)
+                    $path += [ordered]@{
+                        type = $info.ControlType.ProgrammaticName
+                        id = Get-PickerStructureToken $info.AutomationId $aliases
+                        class = Get-PickerStructureToken $info.ClassName $aliases
+                        hwndClass = if ($native -ne [IntPtr]::Zero) {
+                            Get-PickerStructureToken ([GpuiTestWindows]::WindowClass($native)) $aliases
+                        }
+                        label = Get-PickerStaticLabel $node
+                        labelledBy = Get-PickerStaticLabel $info.LabeledBy
+                        relativeXYWH = if (!$bounds.IsEmpty -and !$origin.IsEmpty) {
+                            [int]($bounds.X - $origin.X), [int]($bounds.Y - $origin.Y), [int]$bounds.Width, [int]$bounds.Height
+                        }
+                    }
+                    if ([System.Windows.Automation.Automation]::Compare($node, $Dialog)) { break }
+                    $node = $walker.GetParent($node)
+                }
+                $report.controls += [ordered]@{
+                    enabled = $current.IsEnabled
+                    offscreen = $current.IsOffscreen
+                    valuePattern = $hasValue
+                    readOnly = if ($hasValue) { $pattern.Current.IsReadOnly }
+                    folderIdentity = Test-FolderFieldIdentity $field
+                    confirmation = $confirmation
+                    rawAncestorsFromSelf = $path
+                }
+            } catch { $report.unavailable++ }
+        }
+        $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'migration-picker-structure.json') -Encoding utf8
+        Write-Host "Picker structure saved for $($report.controls.Count) controls, $($report.confirmationCount) confirmation matches, $($report.unavailable) unavailable."
+    }
+
+    # Supply the one folder path a person would choose and confirm it with the
+    # picker's own button. The dialog may either return the typed folder or
+    # navigate into it first, so the confirm is retried while the dialog lives.
+    function Select-NativeFolder($Process, [string]$Title, [string]$Path) {
+        if ($Path -cnotin @($prismSource, $refusedSource) -or !(Test-Path -LiteralPath $Path -PathType Container)) {
+            throw 'Folder selection requires one of the two seeded migration fixtures.'
+        }
+        $dialog = Wait-Value { Window-For $Process $Title } "The native folder picker '$Title' did not appear."
+        $dialogHwnd = [IntPtr]::new($dialog.Current.NativeWindowHandle)
+        $mainHwnd = [IntPtr]::new($migrationMain.Current.NativeWindowHandle)
+        try {
+            $confirmed = $false
+            for ($attempt = 0; $attempt -lt 3 -and -not $confirmed; $attempt++) {
+                $route = Wait-Value {
+                    $edit = Find-NativeFolderField $dialog
+                    if ($edit) { return $edit }
+                    if (Find-FolderConfirmation $dialog) { return }
+                    $edt1 = [GpuiTestWindows]::GetDlgItem($dialogHwnd, 1152)
+                    $idOk = [GpuiTestWindows]::GetDlgItem($dialogHwnd, 1)
+                    $pair = [GpuiTestWindows+FolderPicker]::new($dialogHwnd, $mainHwnd, $Process.Id, $Title, $edt1, $idOk)
+                    if (!$pair.Ready()) { return }
+                    foreach ($child in @($edt1, $idOk)) {
+                        $pane = $uia::FromHandle($child)
+                        if ([IntPtr]::new($pane.Current.NativeWindowHandle) -ne $child -or
+                            $pane.Current.ControlType -ne [System.Windows.Automation.ControlType]::Pane -or
+                            $pane.GetCurrentPropertyValue($uia::IsValuePatternAvailableProperty) -ne $false -or
+                            $pane.GetCurrentPropertyValue($uia::IsInvokePatternAvailableProperty) -ne $false) { return }
+                    }
+                    $pair
+                } 'The folder picker did not expose a verified folder input and confirmation route.'
+                if ($route -is [GpuiTestWindows+FolderPicker]) {
+                    $route.ConfirmFixture($Path)
+                } else {
+                    Set-Value $route $Path
+                    Wait-Value { (Read-Value $route) -ceq $Path } 'The native folder field did not echo the full fixture path.' > $null
+                    $ok = Wait-Value { Find-FolderConfirmation $dialog } 'The native folder picker did not enable its OK button.'
+                    if ((Read-Value $route) -cne $Path) { throw 'The selected folder changed before confirmation.' }
+                    try { Invoke-Control $ok } catch [System.Windows.Automation.ElementNotAvailableException] { }
+                }
+                $deadline = [DateTime]::UtcNow.AddSeconds(3)
+                while ([DateTime]::UtcNow -lt $deadline -and [GpuiTestWindows]::IsWindow($dialogHwnd)) {
+                    Start-Sleep -Milliseconds 150
+                }
+                $confirmed = -not [GpuiTestWindows]::IsWindow($dialogHwnd)
+            }
+            if (-not $confirmed) { throw 'The native folder picker did not return the selected fixture.' }
+        } catch {
+            try { Write-FolderPickerDiagnostics $dialog $Process $Title $migrationMain } catch { Write-Host 'Picker diagnostics unavailable.' }
+            throw
+        } finally {
+            if ([GpuiTestWindows]::IsWindow($dialogHwnd)) {
+                [GpuiTestWindows]::Close($dialogHwnd)
+            }
+        }
+    }
+
+    $migrationTemp = Join-Path $private 'migration-temp'
+    New-Item -ItemType Directory -Path $migrationTemp -Force | Out-Null
+    $migrationStart = [System.Diagnostics.ProcessStartInfo]::new($exe)
+    $migrationStart.Arguments = "--fixture-root `"$migrationRoot`""
+    $migrationStart.UseShellExecute = $false
+    $migrationStart.EnvironmentVariables['TEMP'] = $migrationTemp
+    $migrationStart.EnvironmentVariables['TMP'] = $migrationTemp
+    $migrationProcess = [System.Diagnostics.Process]::Start($migrationStart)
+    try {
+        $migrationMain = Wait-Value { Window-ForPrefix $migrationProcess 'Carbon Desktop' } 'The migration fixture window did not appear.'
+        Select-Surface $migrationMain 'Home'
+        Save-Tree $migrationMain (Join-Path $evidence 'migration-home.uia.txt') > $null
+        $instancesBefore = Get-InstancesState $instancesPath
+        $migrationIndex = Join-Path $migrationModeDir 'profiles.json'
+        $migrationIndexBefore = (Get-FileHash -LiteralPath $migrationIndex -Algorithm SHA256).Hash
+        $pickerTitle = 'Import a Prism or MultiMC instance'
+        $migrationFields = @(
+            'Instance name', 'Minecraft version', 'Maximum memory', 'Window size',
+            'Launch maximized', 'Server address', 'Loader requirement', 'Mods',
+            'Config', 'Default configs', 'KubeJS', 'Resource packs', 'Shader packs',
+            'Worlds', 'Screenshots', 'options.txt', 'Source files'
+        )
+        function Get-MigrationRowPattern {
+            '^(' + (($migrationFields | ForEach-Object { [regex]::Escape($_) }) -join '|') + '): '
+        }
+        function Get-MigrationRows($Root) {
+            $pattern = Get-MigrationRowPattern
+            @($Root.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.Name -match $pattern })
+        }
+        function Get-MigrationSummary($Root) {
+            @($Root.FindAll($scope::Descendants, $everything) | Where-Object {
+                    $_.Current.Name -match '^\d+ mapped · \d+ omitted · \d+ refused$'
+                }) | Select-Object -First 1
+        }
+        function Read-ToggleState($Element) {
+            $pattern = $null
+            if ($Element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+                return $pattern.Current.ToggleState
+            }
+            $selection = $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            if ($selection.Current.IsSelected) { [System.Windows.Automation.ToggleState]::On } else { [System.Windows.Automation.ToggleState]::Off }
+        }
+        function Toggle-Control($Element) {
+            $pattern = $null
+            if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                $pattern.Invoke()
+            } elseif ($Element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+                $pattern.Toggle()
+            } else {
+                $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            }
+        }
+        function Wait-MigrationToggle($Root, [string]$Name, $Expected) {
+            Wait-Value {
+                try {
+                    $candidate = Find-Control $Root $Name 'CheckBox'
+                    if ($candidate -and (Read-ToggleState $candidate) -eq $Expected) { $candidate }
+                } catch [System.Windows.Automation.ElementNotAvailableException] { }
+            } "The migration option '$Name' did not become $Expected."
+        }
+        function Open-Migration([string]$Source) {
+            $opener = Wait-Value {
+                $candidate = Find-Control $migrationMain 'Import instance' 'Button'
+                if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
+            } 'The Home Import instance entry is missing or disabled.'
+            [void](Open-Popup { $opener } 'The Home Import instance entry is missing.')
+            Select-NativeFolder $migrationProcess $pickerTitle $Source
+            $routed = Wait-Value {
+                $candidate = Find-Control $migrationMain 'Import instance' 'Button'
+                if ($candidate -and -not $candidate.Current.IsEnabled) { $candidate }
+            } 'The Home Import instance entry did not disable while the preview opened.'
+            Get-OwnedPopup $migrationProcess $migrationMain 'Import instance' 'Migration' $routed
+        }
+
+        $opened = Open-Migration $prismSource
+        Save-Tree $opened.Element (Join-Path $evidence 'migration-preview.uia.txt') > $null
+        Wait-Value { Find-Control $opened.Element 'Forest Migration' } 'The migration preview is missing its source name.' > $null
+        Wait-Value { Find-Control $opened.Element 'Prism instance · 1.20.1' } 'The migration preview is missing its typed source shape.' > $null
+        Wait-Value { Find-Control $opened.Element 'Preview only. The source instance is read and copied, never changed. Choose Import instance to create a separate Carbon instance.' } 'The migration preview is missing its scope.' > $null
+        Wait-Value { Find-Control $opened.Element 'Personal data' } 'The migration preview is missing the Personal data heading.' > $null
+        Wait-Value { Find-Control $opened.Element 'Plan' } 'The migration preview is missing the Plan heading.' > $null
+
+        $rows = Wait-Value {
+            $found = @(Get-MigrationRows $opened.Element)
+            if ($found.Count -eq $migrationFields.Count) { $found }
+        } "The migration plan did not expose $($migrationFields.Count) typed rows."
+        foreach ($field in $migrationFields) {
+            $rowMatches = @($rows | Where-Object { $_.Current.Name.StartsWith("${field}: ", [StringComparison]::Ordinal) })
+            if ($rowMatches.Count -ne 1) { throw "Expected one migration row for '$field', found $($rowMatches.Count)." }
+        }
+        foreach ($expected in @(
+                'Instance name: Forest Migration. Mapped exactly.',
+                'Minecraft version: 1.20.1. Mapped exactly.',
+                'Maximum memory: 4096 MiB. Mapped exactly.',
+                'Window size: 1280x720. Mapped exactly.',
+                'Server address: play.example.invalid → not imported. Not imported; opt in to include it.',
+                'Loader requirement: net.fabricmc.fabric-loader 0.15.11 → recorded as an imported-pack requirement. Mapped exactly.',
+                'Mods: 2 files. Mapped exactly.',
+                'Worlds: 2 folders → not copied. Not imported; opt in to include it.',
+                'Screenshots: 1 file → not copied. Not imported; opt in to include it.',
+                'options.txt: options.txt → kept with the source. Not carried in this slice.',
+                'Source files: no case-only aliases → accepted. Mapped exactly.'
+            )) {
+            Wait-Value { Find-Control $opened.Element $expected } "The migration plan is missing the row '$expected'." > $null
+        }
+
+        $summary = Wait-Value { Get-MigrationSummary $opened.Element } 'The migration summary is missing.'
+        if ($summary.Current.Name -ne '12 mapped · 5 omitted · 0 refused') {
+            throw "The migration summary read '$($summary.Current.Name)'; expected '12 mapped · 5 omitted · 0 refused' for the seeded Prism twin."
+        }
+        # Each discovered world is its own checkbox. Capture the exact names, drive
+        # Alpha alone, and keep Beta and the address opt-in out of the plan.
+        function Get-MigrationOptions($Root, [string]$Prefix) {
+            @($Root.FindAll($scope::Descendants, $everything) | Where-Object {
+                    $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::CheckBox -and
+                    $_.Current.Name.StartsWith($Prefix, [StringComparison]::Ordinal)
+                })
+        }
+        $worldOptions = Wait-Value {
+            $found = @(Get-MigrationOptions $opened.Element 'Include world ')
+            if ($found.Count -eq 2) { $found }
+        } 'The migration preview did not expose one checkbox per discovered world.'
+        $worldNames = @($worldOptions | ForEach-Object { $_.Current.Name } | Sort-Object)
+        if (($worldNames -join ', ') -cne 'Include world Alpha, Include world Beta') {
+            throw "The migration world checkboxes read '$($worldNames -join ', ')'; expected 'Include world Alpha, Include world Beta'."
+        }
+        $alpha = Wait-MigrationToggle $opened.Element 'Include world Alpha' ([System.Windows.Automation.ToggleState]::Off)
+        Wait-MigrationToggle $opened.Element 'Include world Beta' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-MigrationToggle $opened.Element 'Include screenshots (1 file)' ([System.Windows.Automation.ToggleState]::Off) > $null
+        $addressOption = Wait-MigrationToggle $opened.Element 'Include server address (play.example.invalid)' ([System.Windows.Automation.ToggleState]::Off)
+        if ($addressOption.Current.Name -ne 'Include server address (play.example.invalid)') {
+            throw "The migration address checkbox read '$($addressOption.Current.Name)'."
+        }
+        # Preview only. Do not confirm publication in this witness.
+        $alpha.SetFocus()
+        Wait-Value { $alpha.Current.HasKeyboardFocus } 'UIA focus did not reach the Include world Alpha checkbox.' > $null
+        Toggle-Control $alpha
+        $alpha = Wait-MigrationToggle $opened.Element 'Include world Alpha' ([System.Windows.Automation.ToggleState]::On)
+        Wait-MigrationToggle $opened.Element 'Include world Beta' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-MigrationToggle $opened.Element 'Include server address (play.example.invalid)' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-Value {
+            $candidate = Get-MigrationSummary $opened.Element
+            if ($candidate -and $candidate.Current.Name -eq '13 mapped · 4 omitted · 0 refused') { $candidate }
+        } 'The migration summary did not account for the one opted-in world.' > $null
+        Wait-Value { Find-Control $opened.Element 'Worlds: Alpha → 1 of 2 folders. Mapped exactly.' } 'The Worlds row did not map exactly the selected world.' > $null
+        Save-Tree $opened.Element (Join-Path $evidence 'migration-preview-alpha.uia.txt') > $null
+        Toggle-Control $alpha
+        Wait-MigrationToggle $opened.Element 'Include world Alpha' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-MigrationToggle $opened.Element 'Include world Beta' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-Value {
+            $candidate = Get-MigrationSummary $opened.Element
+            if ($candidate -and $candidate.Current.Name -eq '12 mapped · 5 omitted · 0 refused') { $candidate }
+        } 'The migration summary did not return after clearing the world.' > $null
+        Wait-Value { Find-Control $opened.Element 'Worlds: 2 folders → not copied. Not imported; opt in to include it.' } 'The Worlds row did not return to the opt-in state.' > $null
+        Wait-Value {
+            $candidate = Find-Control $opened.Element 'Import instance' 'Button'
+            if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
+        } 'The migration preview did not expose an enabled Import instance action.' > $null
+        'PASS Windows UIA typed the migration plan rows and counts, drove world Alpha and left world Beta and the server address out of the plan.'
+
+        Invoke-PopupClose $opened @('Cancel') 'dismiss' > $null
+        Test-PopupReleased $migrationProcess $migrationMain $opened 'Migration' 'dismiss' > $null
+        if ((Get-TreeDigest $prismSource) -cne $prismDigest) { throw 'Cancelling the migration preview changed the source fixture.' }
+        if ((Get-InstancesState $instancesPath) -cne $instancesBefore) { throw 'Cancelling the migration preview wrote a destination instance.' }
+        if ((Get-FileHash -LiteralPath $migrationIndex -Algorithm SHA256).Hash -ne $migrationIndexBefore) { throw 'Cancelling the migration preview changed the profile index.' }
+        'PASS Windows UIA returned focus to the Home Import instance entry after Cancel and left the source and destination untouched.'
+
+        $opened = Open-Migration $refusedSource
+        Save-Tree $opened.Element (Join-Path $evidence 'migration-refused.uia.txt') > $null
+        foreach ($expected in @(
+                'Maximum memory: 128 MiB → 512 to 16384 MiB. 128 MiB is outside 512 to 16384 MiB.',
+                'Window size: 8000x300 → width 320 to 7680, height 240 to 4320 pixels. 8000x300 is outside width 320 to 7680, height 240 to 4320.'
+            )) {
+            Wait-Value { Find-Control $opened.Element $expected } "The refused migration plan is missing '$expected'." > $null
+        }
+        Wait-Value { Find-Control $opened.Element 'Import is unavailable until the refused rows are resolved. Cancel keeps the source unchanged.' } 'The refused migration preview is missing its blocked alert.' > $null
+        $refusedSummary = Wait-Value {
+            $candidate = Get-MigrationSummary $opened.Element
+            if ($candidate -and $candidate.Current.Name -eq '10 mapped · 5 omitted · 2 refused') { $candidate }
+        } 'The refused migration summary did not read 10 mapped · 5 omitted · 2 refused.'
+        $importAction = Wait-Value { Find-Control $opened.Element 'Import instance' 'Button' } 'The refused migration preview is missing the Import instance action.'
+        if ($importAction.Current.IsEnabled) { throw 'The refused migration preview left Import instance enabled.' }
+        Invoke-PopupClose $opened @('Cancel') 'escape' > $null
+        Test-PopupReleased $migrationProcess $migrationMain $opened 'Migration' 'escape' > $null
+        if ((Get-TreeDigest $refusedSource) -cne $refusedDigest) { throw 'Dismissing the refused migration preview changed the source fixture.' }
+        if ((Get-InstancesState $instancesPath) -cne $instancesBefore) { throw 'Dismissing the refused migration preview wrote a destination instance.' }
+        if ((Get-FileHash -LiteralPath $migrationIndex -Algorithm SHA256).Hash -ne $migrationIndexBefore) { throw 'Dismissing the refused migration preview changed the profile index.' }
+        'PASS Windows UIA refused the out-of-range migration rows, disabled Import instance, and closed with Escape back to Home.'
+    } finally {
+        if (!$migrationProcess.HasExited) {
+            $migrationProcess.Kill()
+            $migrationProcess.WaitForExit()
         }
     }
 } finally {
