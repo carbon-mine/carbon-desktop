@@ -23,6 +23,24 @@ public static class GpuiTestWindows {
     public static string LastUniformColor;
     private delegate bool Visitor(IntPtr window, IntPtr unused);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr unused);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, Visitor visitor, IntPtr unused);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr child);
+    [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr child);
+    [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent, IntPtr child);
+    public static IntPtr[] PickerChildren(IntPtr dialog) {
+        // EnumChildWindows(NULL, ...) would enumerate unrelated top-level windows.
+        if (dialog == IntPtr.Zero || !IsWindow(dialog)) throw new InvalidOperationException("Picker unavailable");
+        var children = new System.Collections.Generic.List<IntPtr>();
+        EnumChildWindows(dialog, (child, unused) => { children.Add(child); return true; }, IntPtr.Zero);
+        return children.ToArray();
+    }
+    public static int[] RelativeBounds(IntPtr dialog, IntPtr child) {
+        RECT origin, bounds;
+        if (!GetWindowRect(dialog, out origin) || !GetWindowRect(child, out bounds)) return null;
+        return new[] { bounds.Left - origin.Left, bounds.Top - origin.Top,
+            bounds.Right - bounds.Left, bounds.Bottom - bounds.Top };
+    }
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int max);
     public static string WindowClass(IntPtr window) {
@@ -1751,7 +1769,8 @@ public static class GpuiTestUia
                 'SearchBox', 'SearchBoxControl', 'CtrlNotifySink', 'NamespaceTreeControl',
                 'SHELLDLL_DefView', 'ShellTabWindowClass', 'ExplorerBrowserControl',
                 'AppControlHost', 'CommandModule', 'ItemsView', 'FolderView',
-                'DropDownButton', 'OkButton', 'CancelButton', 'FileTypeControlHost'
+                'DropDownButton', 'OkButton', 'CancelButton', 'FileTypeControlHost',
+                'WorkerW', 'ReBarWindow32', 'SysTreeView32', 'SysListView32', 'RichEdit20W'
             )) { return $Text }
         if (!$Aliases.ContainsKey($Text)) { $Aliases[$Text] = "other-$($Aliases.Count + 1)" }
         return $Aliases[$Text]
@@ -1768,6 +1787,55 @@ public static class GpuiTestUia
         return $null
     }
 
+    # Diagnostic only. UIA can omit child HWNDs. Correlate direct IDOK and
+    # nested controls by report-local indices without reading text or values.
+    function Get-NativePickerStructure([IntPtr]$DialogHwnd, $Process, [hashtable]$Aliases) {
+        $children = [GpuiTestWindows]::PickerChildren($DialogHwnd)
+        $idOk = [GpuiTestWindows]::GetDlgItem($DialogHwnd, 1)
+        $snapshot = [ordered]@{
+            idOkFound = $idOk -ne [IntPtr]::Zero
+            idOkIndex = [array]::IndexOf($children, $idOk)
+            dialogBounds = [GpuiTestWindows]::RelativeBounds($DialogHwnd, $DialogHwnd)
+            children = @()
+            unavailable = 0
+        }
+        for ($i = 0; $i -lt $children.Length; $i++) {
+            $child = $children[$i]
+            if (![GpuiTestWindows]::IsChild($DialogHwnd, $child) -or
+                ![GpuiTestWindows]::HasProcess($child, $Process.Id)) {
+                $snapshot.unavailable++
+                continue
+            }
+            $parent = [GpuiTestWindows]::GetParent($child)
+            $class = Get-PickerStructureToken ([GpuiTestWindows]::WindowClass($child)) $Aliases
+            $id = [GpuiTestWindows]::GetDlgCtrlID($child)
+            $row = [ordered]@{
+                index = $i
+                parentIndex = [array]::IndexOf($children, $parent)
+                directChild = $parent -eq $DialogHwnd
+                ownerIsPicker = [GpuiTestWindows]::Owner($child) -eq $DialogHwnd
+                class = $class
+                controlId = if ($id -ge -1 -and $id -le 65535) { $id } else { 'other' }
+                isIdOk = $child -eq $idOk
+                visible = [GpuiTestWindows]::IsWindowVisible($child)
+                enabled = [GpuiTestWindows]::IsWindowEnabled($child)
+                relativeXYWH = [GpuiTestWindows]::RelativeBounds($DialogHwnd, $child)
+            }
+            if ($child -eq $idOk -or $class -in @('Edit', 'ComboBox', 'ComboBoxEx32', 'Button')) {
+                try {
+                    $element = $uia::FromHandle($child)
+                    $row.uiaType = $element.Current.ControlType.ProgrammaticName
+                    $row.uiaId = Get-PickerStructureToken $element.Current.AutomationId $Aliases
+                    $row.uiaHandleMatches = [IntPtr]::new($element.Current.NativeWindowHandle) -eq $child
+                    $row.valuePattern = $element.GetCurrentPropertyValue($uia::IsValuePatternAvailableProperty) -eq $true
+                    $row.invokePattern = $element.GetCurrentPropertyValue($uia::IsInvokePatternAvailableProperty) -eq $true
+                } catch { $row.uiaUnavailable = $true }
+            }
+            $snapshot.children += $row
+        }
+        return $snapshot
+    }
+
     function Write-FolderPickerDiagnostics($Dialog, $Process, [string]$Title, $Main) {
         $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
         $hwnd = [IntPtr]::new($Dialog.Current.NativeWindowHandle)
@@ -1781,6 +1849,10 @@ public static class GpuiTestUia
             confirmationCount = 0
             unavailable = 0
             controls = @()
+        }
+        if ($report.windowClass -eq '#32770' -and $report.expectedOwner -and $report.expectedProcess -and $report.expectedTitle) {
+            try { $report.native = Get-NativePickerStructure $hwnd $Process $aliases }
+            catch { $report.nativeUnavailable = $true }
         }
         foreach ($field in $Dialog.FindAll($scope::Descendants, $everything)) {
             try {
