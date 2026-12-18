@@ -21,17 +21,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     fs::OpenOptions,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Seek},
     path::Path,
 };
 use zip::{read::ZipFile, ZipArchive};
 
 /// Largest jar accepted, in bytes.
 pub const MAX_JAR_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest archive entry accepted, in bytes.
+pub const MAX_ENTRY_BYTES: u64 = 1024 * 1024;
 /// Largest metadata descriptor accepted, in bytes.
-pub const MAX_DESCRIPTOR_BYTES: u64 = 1024 * 1024;
+pub const MAX_DESCRIPTOR_BYTES: u64 = MAX_ENTRY_BYTES;
 /// Largest number of entries an archive may record.
-pub const MAX_ARCHIVE_ENTRIES: usize = 16_384;
+pub const MAX_ARCHIVE_ENTRIES: usize = 64;
 /// Largest number of metadata-looking entries an archive may contain.
 pub const MAX_METADATA_DESCRIPTORS: usize = 64;
 
@@ -135,6 +137,8 @@ pub enum PluginJarError {
     JarTooLarge,
     /// The archive records more than [`MAX_ARCHIVE_ENTRIES`] entries.
     ArchiveEntryCountExceeded,
+    /// An archive entry is larger than [`MAX_ENTRY_BYTES`].
+    EntryTooLarge,
     /// More than [`MAX_METADATA_DESCRIPTORS`] entries look like metadata.
     MetadataDescriptorCountExceeded,
     /// Two entries share a name, ignoring ASCII case.
@@ -184,6 +188,11 @@ impl fmt::Display for PluginJarError {
             Self::ArchiveEntryCountExceeded => write!(
                 formatter,
                 "plugin jar records more than {MAX_ARCHIVE_ENTRIES} entries"
+            ),
+            Self::EntryTooLarge => write!(
+                formatter,
+                "plugin jar contains an entry larger than {} MiB",
+                MAX_ENTRY_BYTES / (1024 * 1024)
             ),
             Self::MetadataDescriptorCountExceeded => write!(
                 formatter,
@@ -305,6 +314,7 @@ pub fn inspect_jar_file(path: &Path) -> Result<PluginJarMetadata, PluginJarError
 
 /// Inspects plugin jar bytes already in memory.
 pub fn inspect_jar_bytes(data: &[u8]) -> Result<PluginJarMetadata, PluginJarError> {
+    ensure_jar_size(data.len() as u64)?;
     inspect(data, hex::encode(Sha256::digest(data)))
 }
 
@@ -381,6 +391,14 @@ fn open_archive(data: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>, PluginJarError
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(PluginJarError::ArchiveEntryCountExceeded);
     }
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|_| PluginJarError::InvalidArchive)?;
+        if entry.size() > MAX_ENTRY_BYTES {
+            return Err(PluginJarError::EntryTooLarge);
+        }
+    }
     if archive.has_duplicate_names() {
         return Err(PluginJarError::DuplicateEntryName);
     }
@@ -444,7 +462,7 @@ fn archive_entry_name<R: Read + ?Sized>(entry: &ZipFile<'_, R>) -> Result<String
     Ok(name.to_owned())
 }
 
-fn read_descriptor<R: Read + ?Sized>(
+fn read_descriptor<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
     label: &'static str,
@@ -600,29 +618,29 @@ fn parse_yaml(text: &str, label: &'static str) -> Result<YamlMetadata, PluginJar
         let rest = rest.trim_start();
 
         match key {
-            "name" => metadata.name = take_scalar(rows, &mut index, rest, label, line)?,
-            "version" => metadata.version = take_scalar(rows, &mut index, rest, label, line)?,
+            "name" => metadata.name = take_scalar(&rows, &mut index, rest, label, line)?,
+            "version" => metadata.version = take_scalar(&rows, &mut index, rest, label, line)?,
             "api-version" => {
-                metadata.api_version = take_scalar(rows, &mut index, rest, label, line)?;
+                metadata.api_version = take_scalar(&rows, &mut index, rest, label, line)?;
             }
-            "main" => metadata.main = take_scalar(rows, &mut index, rest, label, line)?,
+            "main" => metadata.main = take_scalar(&rows, &mut index, rest, label, line)?,
             "bootstrapper" => {
-                metadata.bootstrapper = take_scalar(rows, &mut index, rest, label, line)?;
+                metadata.bootstrapper = take_scalar(&rows, &mut index, rest, label, line)?;
             }
-            "depend" => metadata.depend = consume_list(label, rows, &mut index, rest, line)?,
+            "depend" => metadata.depend = consume_list(label, &rows, &mut index, rest, line)?,
             "softdepend" => {
-                metadata.softdepend = consume_list(label, rows, &mut index, rest, line)?;
+                metadata.softdepend = consume_list(label, &rows, &mut index, rest, line)?;
             }
             "loadbefore" => {
-                metadata.loadbefore = consume_list(label, rows, &mut index, rest, line)?;
+                metadata.loadbefore = consume_list(label, &rows, &mut index, rest, line)?;
             }
             "dependencies" => {
                 let (server, bootstrap) =
-                    parse_paper_dependencies(label, rows, &mut index, rest, line)?;
+                    parse_paper_dependencies(label, &rows, &mut index, rest, line)?;
                 metadata.server_dependencies = server;
                 metadata.bootstrap_dependencies = bootstrap;
             }
-            _ => skip_block(rows, &mut index, rest.is_empty()),
+            _ => skip_block(&rows, &mut index, rest.is_empty()),
         }
     }
 
@@ -845,7 +863,24 @@ struct FabricMetadata {
     name: Option<String>,
     entrypoints: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default)]
-    depends: BTreeMap<String, Vec<String>>,
+    depends: BTreeMap<String, FabricRange>,
+}
+
+/// A Fabric dependency range is either one string or an array of strings.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FabricRange {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl FabricRange {
+    fn values(&self) -> &[String] {
+        match self {
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Multiple(values) => values,
+        }
+    }
 }
 
 fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
@@ -897,16 +932,22 @@ fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
     }
     for (kind, values) in &metadata.depends {
         validate_plugin_id(FABRIC_DESCRIPTOR, "depends", kind)?;
-        if values.len() > MAX_LIST_ITEMS {
+        if values.values().len() > MAX_LIST_ITEMS {
             return Err(PluginJarError::InvalidDescriptorValue(
                 FABRIC_DESCRIPTOR,
                 "depends",
             ));
         }
-        for value in values {
+        for value in values.values() {
             validate_version(FABRIC_DESCRIPTOR, "depends", value)?;
         }
     }
+
+    let depends = metadata
+        .depends
+        .into_iter()
+        .map(|(kind, values)| (kind, values.values().to_vec()))
+        .collect();
 
     Ok(FabricModDescriptor {
         schema_version: metadata.schema_version,
@@ -914,7 +955,7 @@ fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
         version: metadata.version,
         name: metadata.name,
         entrypoints,
-        depends: metadata.depends,
+        depends,
     })
 }
 
@@ -1071,7 +1112,7 @@ fn split_entry(content: &str) -> Option<(&str, &str)> {
                     let rest = &content[index + 1..];
                     if rest.is_empty() || rest.starts_with(' ') {
                         let key = content[..index].trim_end();
-                        return (!key.is_empty()).then(|| (key, rest));
+                        return (!key.is_empty()).then_some((key, rest));
                     }
                 }
                 _ => {}
@@ -1415,11 +1456,15 @@ mod tests {
     }
 
     #[test]
-    fn oversized_descriptor_is_refused() {
-        let oversized = vec![b'#'; MAX_DESCRIPTOR_BYTES as usize + 1];
+    fn oversized_entry_is_refused() {
+        let oversized = vec![b'#'; MAX_ENTRY_BYTES as usize + 1];
         assert!(matches!(
             inspect_jar_bytes(&jar(&[("plugin.yml", oversized.as_slice())])),
-            Err(PluginJarError::DescriptorTooLarge("plugin.yml"))
+            Err(PluginJarError::EntryTooLarge)
+        ));
+        assert!(matches!(
+            inspect_jar_bytes(&jar(&[("assets/blob.bin", oversized.as_slice())])),
+            Err(PluginJarError::EntryTooLarge)
         ));
     }
 
@@ -1430,17 +1475,19 @@ mod tests {
             .collect();
         entries.push((BUKKIT_DESCRIPTOR.to_owned(), BUKKIT.to_vec()));
 
+        // Every entry is metadata-looking and the archive cap is the outer bound.
         assert!(matches!(
             inspect_jar_bytes(&jar_owned(&entries)),
-            Err(PluginJarError::MetadataDescriptorCountExceeded)
+            Err(PluginJarError::ArchiveEntryCountExceeded)
         ));
     }
 
     #[test]
     fn declared_limits_are_enforced() {
         assert_eq!(MAX_JAR_BYTES, 64 * 1024 * 1024);
-        assert_eq!(MAX_ARCHIVE_ENTRIES, 16_384);
+        assert_eq!(MAX_ARCHIVE_ENTRIES, 64);
         assert_eq!(MAX_METADATA_DESCRIPTORS, 64);
+        assert_eq!(MAX_ENTRY_BYTES, 1024 * 1024);
         assert_eq!(MAX_DESCRIPTOR_BYTES, 1024 * 1024);
         assert!(ensure_jar_size(MAX_JAR_BYTES).is_ok());
         assert!(matches!(
@@ -1613,13 +1660,15 @@ mod tests {
             .map(|index| (format!("d{index}.yml"), Vec::new()))
             .collect();
         at_limit.push((BUKKIT_DESCRIPTOR.to_owned(), BUKKIT.to_vec()));
+        assert_eq!(at_limit.len(), MAX_ARCHIVE_ENTRIES);
         assert!(inspect_jar_bytes(&jar_owned(&at_limit)).is_ok());
 
+        // The archive entry cap is the outer bound, so it reports first.
         let mut over_limit = at_limit;
         over_limit.push(("extra.yml".to_owned(), Vec::new()));
         assert!(matches!(
             inspect_jar_bytes(&jar_owned(&over_limit)),
-            Err(PluginJarError::MetadataDescriptorCountExceeded)
+            Err(PluginJarError::ArchiveEntryCountExceeded)
         ));
     }
 
