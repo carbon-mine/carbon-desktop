@@ -2,8 +2,10 @@
 mod account;
 mod folders;
 mod home_targets;
+mod migration;
 mod scenery;
 pub(crate) use folders::FoldersSnapshot;
+pub(crate) use migration::MigrationDialog;
 pub(crate) use scenery::ScenePicker;
 mod icon;
 
@@ -66,6 +68,7 @@ pub(crate) enum Kind {
     HomeTargets(home_targets::HomeSnapshot),
     Scenery(ScenePicker),
     ImportPack(PathBuf, PackReview),
+    Migration(MigrationDialog),
     Account(Entity<AccountPanel>),
     Settings(LibraryMode),
     Folders(FoldersSnapshot, FolderRequest),
@@ -106,6 +109,7 @@ struct Popup {
     home: Option<HomeTargets>,
     scene: Option<ScenePicker>,
     pack: Option<(PathBuf, PackReview)>,
+    migration: Option<MigrationDialog>,
     settings: Option<LibraryMode>,
     folders: Option<FolderDialog>,
     actions: Option<ActionsDialog>,
@@ -128,6 +132,7 @@ fn title(kind: &Kind) -> &'static str {
         Kind::HomeTargets(_) => "Quick switcher",
         Kind::Scenery(_) => "Home scenery",
         Kind::ImportPack(..) => "Import modpack",
+        Kind::Migration(_) => "Import instance",
         Kind::Icon(_) => "Choose instance icon",
         Kind::Account(_) => "Minecraft account",
         Kind::Settings(_) => "App settings",
@@ -278,6 +283,7 @@ pub(crate) fn open(
         Kind::HomeTargets(_) => (432., 320.),
         Kind::Scenery(_) => (432., 296.),
         Kind::ImportPack(..) => (425., 340.),
+        Kind::Migration(_) => (680., 420.),
         Kind::Account(_) => (470., 360.),
         Kind::Settings(_) => (470., 330.),
         Kind::Folders(..) => (520., 430.),
@@ -372,6 +378,7 @@ impl Popup {
         let mut settings = None;
         let mut folders = None;
         let mut actions = None;
+        let mut migration = None;
         let mut close_guard = false;
         let (form, pack, notice, account) = match kind {
             Kind::Icon(profile) => {
@@ -469,6 +476,11 @@ impl Popup {
                 focus.focus(window);
                 (None, Some((path, review)), None, None)
             }
+            Kind::Migration(dialog) => {
+                focus.focus(window);
+                migration = Some(dialog);
+                (None, None, None, None)
+            }
             Kind::Account(panel) => {
                 focus.focus(window);
                 (None, None, None, Some(AccountDialog::new(panel, cx)))
@@ -556,6 +568,7 @@ impl Popup {
             home,
             scene,
             pack,
+            migration,
             settings,
             folders,
             actions,
@@ -1046,6 +1059,9 @@ impl Render for Popup {
                         Role::Label,
                     ));
         }
+        if let Some(dialog) = &self.migration {
+            content = content.child(migration::content(self, dialog, cx));
+        }
         if let Some(targets) = &self.targets {
             content = content.child(self.target_content(targets, cx));
         }
@@ -1147,12 +1163,16 @@ impl Render for Popup {
             .map(str::to_owned);
         let mut validation = combined_validation(
             self.error.as_ref().map(|error| {
-                validation_reason(
-                    error,
-                    self.pack.is_some(),
-                    self.settings.is_some(),
-                    self.server.is_some() || self.targets.is_some(),
-                )
+                if self.migration.is_some() {
+                    format!("Could not import this instance. {error}")
+                } else {
+                    validation_reason(
+                        error,
+                        self.pack.is_some(),
+                        self.settings.is_some(),
+                        self.server.is_some() || self.targets.is_some(),
+                    )
+                }
             }),
             folder_error,
         );
@@ -1263,6 +1283,10 @@ impl Render for Popup {
         } else {
             ("Cancel", Partition::Neutral)
         };
+        let migration_ready = self
+            .migration
+            .as_ref()
+            .is_some_and(MigrationDialog::publishable);
         let mut bar = div()
             .flex()
             .flex_wrap()
@@ -1377,6 +1401,30 @@ impl Render for Popup {
                     None,
                     cx,
                     |this, window, cx| this.import(window, cx),
+                ))
+            })
+            .when(self.migration.is_some(), |bar| {
+                let disabled = self.importing || !migration_ready;
+                let name = if self.importing {
+                    "Importing…"
+                } else {
+                    "Import instance"
+                };
+                bar.child(self.control(
+                    label(
+                        compact_action("import-instance", p, Partition::Primary, disabled, cx),
+                        name,
+                        p,
+                        Partition::Primary,
+                        disabled,
+                    ),
+                    "import-instance",
+                    name,
+                    Role::Button,
+                    disabled,
+                    None,
+                    cx,
+                    |this, window, cx| migration::confirm(this, window, cx),
                 ))
             });
         let bar = if let Some(draft) = &self.icon {
