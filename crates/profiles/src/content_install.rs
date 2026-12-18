@@ -567,6 +567,37 @@ pub struct ContentInstallJournal {
 }
 
 impl ContentInstallJournal {
+    /// The stage leaf for this transaction, independent of the pack's name.
+    pub fn stage_name(&self) -> String {
+        format!(".carbon-content-install-{}.stage", self.transaction)
+    }
+
+    /// Project a bounded observation for this journal's stage or destination
+    /// into the evidence used by [`classify_content_install_recovery`].
+    ///
+    /// Recheck the observed size and digests against this journal even for
+    /// an exact match. Only then retain the journal's digest spelling and
+    /// optional SHA-1 for the classifier's strict identity comparison.
+    pub fn recovery_presence(&self, observation: &ContentFileObservation) -> ContentPresence {
+        match observation {
+            ContentFileObservation::Absent => ContentPresence::Absent,
+            ContentFileObservation::Exact(observed) if observed.matches(&self.identity) => {
+                ContentPresence::Exact(self.identity.clone())
+            }
+            ContentFileObservation::Exact(observed)
+            | ContentFileObservation::Different(observed) => {
+                ContentPresence::Different(ContentIdentity {
+                    size: observed.size(),
+                    sha512: observed.sha512().as_str().to_owned(),
+                    sha1: Some(observed.sha1().as_str().to_owned()),
+                })
+            }
+            ContentFileObservation::Exceeded | ContentFileObservation::Unavailable => {
+                ContentPresence::Unsafe
+            }
+        }
+    }
+
     /// The validated install target this journal names.
     pub fn target(&self) -> Result<InstallTarget, ContentInstallJournalError> {
         self.target.install_target()
@@ -678,8 +709,8 @@ pub enum TargetPresence {
 ///
 /// `Exact` and `Different` are the caller's comparison with the journal
 /// identity; the carried identity is retained so the classifier can compare
-/// stage and destination itself. `Unsafe` covers a link, a special file or an
-/// unreadable path.
+/// stage and destination itself. `Unsafe` covers a link, a special file, an
+/// unreadable path or a file that exceeded the observation bound.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContentPresence {
     Absent,
