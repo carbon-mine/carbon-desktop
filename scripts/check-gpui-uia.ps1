@@ -1776,6 +1776,11 @@ public static class GpuiTestUia
         if (-not (Test-Path -LiteralPath $Root)) { return '<absent>' }
         Get-TreeDigest $Root
     }
+    # Distinct synthetic markers let the import witness distinguish the two worlds.
+    $alphaSource = Join-Path $prismSource 'minecraft\saves\Alpha\level.dat'
+    $betaSource = Join-Path $prismSource 'minecraft\saves\Beta\level.dat'
+    [IO.File]::AppendAllText($alphaSource, "Alpha witness`n")
+    [IO.File]::AppendAllText($betaSource, "Beta witness`n")
     $prismDigest = Get-TreeDigest $prismSource
     $refusedDigest = Get-TreeDigest $refusedSource
     $instancesPath = Join-Path $migrationRoot 'instances-v1'
@@ -2217,10 +2222,114 @@ public static class GpuiTestUia
         if ((Get-InstancesState $instancesPath) -cne $instancesBefore) { throw 'Dismissing the refused migration preview wrote a destination instance.' }
         if ((Get-FileHash -LiteralPath $migrationIndex -Algorithm SHA256).Hash -ne $migrationIndexBefore) { throw 'Dismissing the refused migration preview changed the profile index.' }
         'PASS Windows UIA refused the out-of-range migration rows, disabled Import instance, and closed with Escape back to Home.'
+
+        # Publication witness: the previews above never confirm. This leg imports
+        # one legitimate Alpha-only record through the same native picker, then
+        # reopens the same disposable library and reads the persisted identity
+        # and the authored world back through UIA.
+        if ((Get-TreeDigest $prismSource) -cne $prismDigest) { throw 'The Prism source changed before publication.' }
+        if ((Get-InstancesState $instancesPath) -cne $instancesBefore) { throw 'An instance appeared before publication.' }
+        $opened = Open-Migration $prismSource
+        $alpha = Wait-MigrationToggle $opened.Element 'Include world Alpha' ([System.Windows.Automation.ToggleState]::Off)
+        Toggle-Control $alpha
+        Wait-MigrationToggle $opened.Element 'Include world Alpha' ([System.Windows.Automation.ToggleState]::On) > $null
+        Wait-MigrationToggle $opened.Element 'Include world Beta' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-MigrationToggle $opened.Element 'Include server address (play.example.invalid)' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-Value {
+            $candidate = Get-MigrationSummary $opened.Element
+            if ($candidate -and $candidate.Current.Name -eq '13 mapped · 4 omitted · 0 refused') { $candidate }
+        } 'The publication preview did not account for the one selected world.' > $null
+        $alphaHash = (Get-FileHash -LiteralPath $alphaSource -Algorithm SHA256).Hash
+        if ((Get-FileHash -LiteralPath $betaSource -Algorithm SHA256).Hash -eq $alphaHash) {
+            throw 'The fixture cannot distinguish the selected world from the omitted world.'
+        }
+        $modHash = (Get-FileHash -LiteralPath (Join-Path $prismSource 'minecraft\mods\alpha.jar') -Algorithm SHA256).Hash
+        Save-Tree $opened.Element (Join-Path $evidence 'migration-publish.uia.txt') > $null
+        $import = Wait-Value {
+            $candidate = Find-Control $opened.Element 'Import instance' 'Button'
+            if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
+        } 'The publication preview did not expose an enabled Import instance action.'
+        Invoke-Control $import
+        Wait-Value { -not [GpuiTestWindows]::IsWindow($opened.Hwnd) } 'The migration window stayed open after Import instance.' > $null
+        Wait-Value {
+            [GpuiTestWindows]::IsWindowEnabled($opened.MainHwnd) -and $migrationMain.Current.IsEnabled
+        } 'The launcher stayed disabled after the migration window closed.' > $null
+        $complete = "Forest Migration · Instance imported. Review the instance's remaining requirements."
+        Wait-Value { Find-Control $migrationMain $complete 'StatusBar' } 'The import completion message is missing from Activity.' > $null
+
+        $record = Get-Content -LiteralPath $migrationIndex -Raw | ConvertFrom-Json
+        $published = @($record.profiles)
+        if ($published.Count -ne 1) { throw "The import published $($published.Count) profiles; expected exactly one." }
+        $profile = $published[0]
+        if ($profile.id -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') {
+            throw "The imported profile id '$($profile.id)' is not a fresh version-4 identity."
+        }
+        foreach ($expected in @(
+                @('name', 'Forest Migration'),
+                @('version', '1.20.1'),
+                @('memoryMiB', 4096),
+                @('windowWidth', 1280),
+                @('windowHeight', 720)
+            )) {
+            if ($profile.($expected[0]) -ne $expected[1]) { throw "The imported profile $($expected[0]) is '$($profile.($expected[0]))'; expected '$($expected[1])'." }
+        }
+        if ($profile.PSObject.Properties.Name -contains 'serverAddress') { throw 'The imported profile carries the omitted server address.' }
+        if ($null -eq $profile.importedPack) { throw 'The imported profile lost its loader requirement.' }
+        if ($profile.importedPack.name -cne 'Forest Migration' -or $profile.importedPack.pendingFiles -ne 0 -or
+            $profile.importedPack.loader.family -cne 'fabric-loader' -or $profile.importedPack.loader.version -cne '0.15.11') {
+            throw "The imported profile loader requirement is not the reviewed Fabric 0.15.11 identity: $($profile.importedPack | ConvertTo-Json -Compress)"
+        }
+        $game = Join-Path (Join-Path $instancesPath $profile.id) 'game'
+        if ((Get-FileHash -LiteralPath (Join-Path $game 'saves\Alpha\level.dat') -Algorithm SHA256).Hash -ne $alphaHash) {
+            throw 'The imported Alpha world is not the authored source data.'
+        }
+        if (Test-Path -LiteralPath (Join-Path $game 'saves\Beta')) { throw 'The import copied the unselected Beta world.' }
+        if (Test-Path -LiteralPath (Join-Path $game 'screenshots')) { throw 'The import copied the unselected screenshots.' }
+        if (Test-Path -LiteralPath (Join-Path $game 'options.txt')) { throw 'The import carried options.txt.' }
+        if ((Get-FileHash -LiteralPath (Join-Path $game 'mods\alpha.jar') -Algorithm SHA256).Hash -ne $modHash) {
+            throw 'The imported mods are not the source bytes.'
+        }
+        if ((Get-TreeDigest $prismSource) -cne $prismDigest) { throw 'Importing the instance changed the source fixture.' }
+        if ((Get-TreeDigest $refusedSource) -cne $refusedDigest) { throw 'Importing the instance changed the refused fixture.' }
+
+        # Reopen the same library: the new identity and the authored world must
+        # be what the next session reads, not just what the importer wrote.
+        if (!$migrationProcess.HasExited) {
+            $migrationProcess.Kill()
+            if (!$migrationProcess.WaitForExit(5000)) { throw 'The first migration process did not exit before reopening.' }
+        }
+        $migrationProcess = [System.Diagnostics.Process]::Start($migrationStart)
+        $migrationMain = Wait-Value { Window-ForPrefix $migrationProcess 'Carbon Desktop' } 'The migration fixture did not reopen.'
+        Select-Surface $migrationMain 'Library'
+        Wait-Value { Find-ControlPrefix $migrationMain 'Forest Migration, Modpack · Minecraft 1.20.1' } 'The reopened library is missing the imported instance identity.' > $null
+        $reopenedProfiles = @((Get-Content -LiteralPath $migrationIndex -Raw | ConvertFrom-Json).profiles)
+        if ($reopenedProfiles.Count -ne 1) { throw "The reopened library has $($reopenedProfiles.Count) profiles; expected exactly one." }
+        $reopened = $reopenedProfiles[0]
+        foreach ($field in @('id', 'name', 'version', 'memoryMiB', 'windowWidth', 'windowHeight')) {
+            if ($reopened.$field -ne $profile.$field) { throw "The reopened profile $field is '$($reopened.$field)'; expected '$($profile.$field)'." }
+        }
+        if ($reopened.PSObject.Properties.Name -contains 'serverAddress') { throw 'The reopened profile gained a server address.' }
+        if (($reopened.importedPack | ConvertTo-Json -Compress) -cne ($profile.importedPack | ConvertTo-Json -Compress)) {
+            throw 'The reopened profile lost the reviewed loader requirement.'
+        }
+        Invoke-Control (Wait-Invokable $migrationMain 'App settings')
+        $settings = Wait-Value { Window-For $migrationProcess 'App settings' } 'The reopened App settings window did not appear.'
+        $worlds = Wait-Value { Find-Control $settings 'Worlds' 'RadioButton' } 'App settings is missing the Worlds mode radio.'
+        Select-Control $worlds
+        Wait-Value { $worlds.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } 'App settings did not select Worlds mode.' > $null
+        Invoke-Control (Wait-Value { Named-Control $settings 'Close' } 'App settings is missing Close.')
+        Wait-Value { $null -eq (Window-For $migrationProcess 'App settings') } 'App settings did not close after selecting Worlds.' > $null
+        $worldRow = 'Alpha, Forest Migration · Imported · Minecraft 1.20.1 · fabric-loader 0.15.11'
+        Wait-Value { Find-ControlPrefix $migrationMain $worldRow } "The reopened Worlds library is missing '$worldRow'." > $null
+        if (Find-ControlPrefix $migrationMain 'Beta, ') { throw 'The reopened Worlds library lists the unselected Beta world.' }
+        if ((Get-FileHash -LiteralPath (Join-Path $game 'saves\Alpha\level.dat') -Algorithm SHA256).Hash -ne $alphaHash) {
+            throw 'The reopened library no longer holds the authored Alpha world.'
+        }
+        'PASS Windows UIA published one Alpha-only migration, persisted the exact identity and reopened the authored world.'
     } finally {
         if (!$migrationProcess.HasExited) {
             $migrationProcess.Kill()
-            $migrationProcess.WaitForExit()
+            if (!$migrationProcess.WaitForExit(5000)) { throw 'The reopened migration process did not exit during cleanup.' }
         }
     }
 } finally {
