@@ -80,6 +80,78 @@ public static class GpuiTestWindows {
         GetWindowText(window, text, text.Capacity);
         return text.ToString();
     }
+    // Hosted Windows artifact 17241986157: the native picker exposes edt1
+    // and IDOK as panes without UIA Value/Invoke. Only this verified pair
+    // may receive the fixture path or the button click.
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr SetPickerText(IntPtr control, uint message, UIntPtr size, string text, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr ReadPickerText(IntPtr control, uint message, UIntPtr size, [Out] StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true)]
+    private static extern IntPtr ClickPickerButton(IntPtr control, uint message, UIntPtr w, IntPtr l, uint flags, uint timeout, out UIntPtr result);
+
+    public sealed class FolderPicker {
+        private const uint WM_SETTEXT = 0x000C, WM_GETTEXT = 0x000D, BM_CLICK = 0x00F5;
+        private const uint AbortIfHung = 2, TimeoutMs = 3000;
+        private readonly IntPtr dialog, main, edit, ok;
+        private readonly uint pid;
+        private readonly string title;
+
+        public FolderPicker(IntPtr dialog, IntPtr main, uint pid, string title, IntPtr edit, IntPtr ok) {
+            this.dialog = dialog;
+            this.main = main;
+            this.pid = pid;
+            this.title = title;
+            this.edit = edit;
+            this.ok = ok;
+        }
+        private bool Matches(IntPtr child, int id, string kind) {
+            return child != IntPtr.Zero && IsChild(dialog, child) && GetParent(child) == dialog &&
+                GetDlgItem(dialog, id) == child && GetDlgCtrlID(child) == id && WindowClass(child) == kind &&
+                HasProcess(child, pid) && IsWindowVisible(child) && IsWindowEnabled(child);
+        }
+        public bool Ready() {
+            if (dialog == IntPtr.Zero || main == IntPtr.Zero || !HasProcess(main, pid) ||
+                !HasProcess(dialog, pid) || Owner(dialog) != main || WindowClass(dialog) != "#32770" ||
+                Title(dialog) != title || !IsWindowVisible(dialog) || !IsWindowEnabled(dialog) ||
+                GetForegroundWindow() != dialog) return false;
+            int edits = 0, buttons = 0;
+            foreach (IntPtr child in PickerChildren(dialog)) {
+                if (GetParent(child) != dialog) continue;
+                int id = GetDlgCtrlID(child);
+                if (id == 1152) edits++;
+                if (id == 1) buttons++;
+            }
+            if (edits > 1 || buttons > 1) throw new InvalidOperationException("Ambiguous native folder controls.");
+            return edits == 1 && buttons == 1 && Matches(edit, 1152, "Edit") && Matches(ok, 1, "Button");
+        }
+        private void RequireReady() {
+            if (!Ready()) throw new InvalidOperationException("The native folder picker changed or lost foreground.");
+        }
+        private void VerifyPath(string path) {
+            // Read one extra character so an exact prefix cannot pass by truncation.
+            var echo = new StringBuilder(path.Length + 2);
+            UIntPtr count;
+            RequireReady();
+            if (ReadPickerText(edit, WM_GETTEXT, (UIntPtr)echo.Capacity, echo, AbortIfHung, TimeoutMs, out count) == IntPtr.Zero ||
+                count.ToUInt64() != (ulong)path.Length || !String.Equals(echo.ToString(), path, StringComparison.Ordinal))
+                throw new InvalidOperationException("The native folder edit did not echo the exact fixture path.");
+        }
+        public void ConfirmFixture(string path) {
+            UIntPtr result;
+            RequireReady();
+            if (SetPickerText(edit, WM_SETTEXT, UIntPtr.Zero, path, AbortIfHung, TimeoutMs, out result) == IntPtr.Zero ||
+                result == UIntPtr.Zero) throw new InvalidOperationException("The native folder edit did not accept the fixture path.");
+            VerifyPath(path);
+            // Check again with a fresh identity/foreground check before clicking.
+            VerifyPath(path);
+            RequireReady();
+            // BM_CLICK has no message result. Closure and the actual Carbon
+            // preview are checked separately by the caller.
+            if (ClickPickerButton(ok, BM_CLICK, UIntPtr.Zero, IntPtr.Zero, AbortIfHung, TimeoutMs, out result) == IntPtr.Zero)
+                throw new InvalidOperationException("The native folder confirmation failed or timed out.");
+        }
+    }
     public static string[] VisibleTitles(uint process) {
         var titles = new System.Collections.Generic.List<string>();
         EnumWindows((window, unused) => {
@@ -1905,19 +1977,41 @@ public static class GpuiTestUia
     # picker's own button. The dialog may either return the typed folder or
     # navigate into it first, so the confirm is retried while the dialog lives.
     function Select-NativeFolder($Process, [string]$Title, [string]$Path) {
+        if ($Path -cnotin @($prismSource, $refusedSource) -or !(Test-Path -LiteralPath $Path -PathType Container)) {
+            throw 'Folder selection requires one of the two seeded migration fixtures.'
+        }
         $dialog = Wait-Value { Window-For $Process $Title } "The native folder picker '$Title' did not appear."
         $dialogHwnd = [IntPtr]::new($dialog.Current.NativeWindowHandle)
+        $mainHwnd = [IntPtr]::new($migrationMain.Current.NativeWindowHandle)
         try {
             $confirmed = $false
             for ($attempt = 0; $attempt -lt 3 -and -not $confirmed; $attempt++) {
-                $edit = Wait-Value { Find-NativeFolderField $dialog } 'The native folder picker did not expose a writable Folder field.'
-                Set-Value $edit $Path
-                Wait-Value { (Read-Value $edit).TrimEnd('\') -ceq $Path.TrimEnd('\') } 'The native folder field did not echo the full fixture path.' > $null
-                $ok = Wait-Value { Find-FolderConfirmation $dialog } 'The native folder picker did not enable its OK button.'
-                if ((Read-Value $edit).TrimEnd('\') -cne $Path.TrimEnd('\')) {
-                    throw 'The selected folder changed before confirmation.'
+                $route = Wait-Value {
+                    $edit = Find-NativeFolderField $dialog
+                    if ($edit) { return $edit }
+                    if (Find-FolderConfirmation $dialog) { return }
+                    $edt1 = [GpuiTestWindows]::GetDlgItem($dialogHwnd, 1152)
+                    $idOk = [GpuiTestWindows]::GetDlgItem($dialogHwnd, 1)
+                    $pair = [GpuiTestWindows+FolderPicker]::new($dialogHwnd, $mainHwnd, $Process.Id, $Title, $edt1, $idOk)
+                    if (!$pair.Ready()) { return }
+                    foreach ($child in @($edt1, $idOk)) {
+                        $pane = $uia::FromHandle($child)
+                        if ([IntPtr]::new($pane.Current.NativeWindowHandle) -ne $child -or
+                            $pane.Current.ControlType -ne [System.Windows.Automation.ControlType]::Pane -or
+                            $pane.GetCurrentPropertyValue($uia::IsValuePatternAvailableProperty) -ne $false -or
+                            $pane.GetCurrentPropertyValue($uia::IsInvokePatternAvailableProperty) -ne $false) { return }
+                    }
+                    $pair
+                } 'The folder picker did not expose a verified folder input and confirmation route.'
+                if ($route -is [GpuiTestWindows+FolderPicker]) {
+                    $route.ConfirmFixture($Path)
+                } else {
+                    Set-Value $route $Path
+                    Wait-Value { (Read-Value $route) -ceq $Path } 'The native folder field did not echo the full fixture path.' > $null
+                    $ok = Wait-Value { Find-FolderConfirmation $dialog } 'The native folder picker did not enable its OK button.'
+                    if ((Read-Value $route) -cne $Path) { throw 'The selected folder changed before confirmation.' }
+                    try { Invoke-Control $ok } catch [System.Windows.Automation.ElementNotAvailableException] { }
                 }
-                try { Invoke-Control $ok } catch [System.Windows.Automation.ElementNotAvailableException] { }
                 $deadline = [DateTime]::UtcNow.AddSeconds(3)
                 while ([DateTime]::UtcNow -lt $deadline -and [GpuiTestWindows]::IsWindow($dialogHwnd)) {
                     Start-Sleep -Milliseconds 150
