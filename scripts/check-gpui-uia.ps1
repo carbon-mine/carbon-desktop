@@ -24,6 +24,16 @@ public static class GpuiTestWindows {
     private delegate bool Visitor(IntPtr window, IntPtr unused);
     [DllImport("user32.dll")] private static extern bool EnumWindows(Visitor visitor, IntPtr unused);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int max);
+    public static string WindowClass(IntPtr window) {
+        var name = new StringBuilder(256);
+        GetClassName(window, name, name.Capacity);
+        return name.ToString();
+    }
+    public static bool HasProcess(IntPtr window, uint expected) {
+        uint pid;
+        return GetWindowThreadProcessId(window, out pid) != 0 && pid == expected;
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
@@ -1729,15 +1739,94 @@ public static class GpuiTestUia
         if ($buttons.Count -eq 1) { return $buttons[0] }
     }
 
-    function Write-FolderPickerDiagnostics($Dialog) {
-        # No path values, window names, or shell navigation history.
-        foreach ($field in $Dialog.FindAll($scope::Descendants, $everything)) {
-            $type = $field.Current.ControlType.ProgrammaticName
-            if ($type -notin @('ControlType.Edit', 'ControlType.ComboBox', 'ControlType.Button')) { continue }
-            $id = $field.Current.AutomationId
-            if ($id -notmatch '^\d+$') { $id = 'other' }
-            Write-Host "Picker $type id=$id enabled=$($field.Current.IsEnabled) offscreen=$($field.Current.IsOffscreen) folderLabelOrId=$(Test-FolderFieldIdentity $field) writable=$(Test-WritablePickerValue $field)"
+    # Failure evidence only. Emit fixed UI vocabulary and small numeric control
+    # IDs. Unknown identifiers get per-report aliases, never their raw contents.
+    function Get-PickerStructureToken([string]$Text, [hashtable]$Aliases) {
+        if (!$Text) { return 'empty' }
+        if ($Text -cmatch '\A[0-9]{1,5}\z' -or $Text -cin @(
+                '#32770', 'DirectUIHWND', 'DUIViewWndClassName', 'DUIListView',
+                'ComboBox', 'ComboBoxEx32', 'Edit', 'Button', 'Static', 'ToolbarWindow32',
+                'FileNameControlHost', 'FileNameControl', 'FileNameEdit', 'FileNameCombo',
+                'Address Band Root', 'AddressEditBox', 'Breadcrumb Parent', 'SearchEditBox',
+                'SearchBox', 'SearchBoxControl', 'CtrlNotifySink', 'NamespaceTreeControl',
+                'SHELLDLL_DefView', 'ShellTabWindowClass', 'ExplorerBrowserControl',
+                'AppControlHost', 'CommandModule', 'ItemsView', 'FolderView',
+                'DropDownButton', 'OkButton', 'CancelButton', 'FileTypeControlHost'
+            )) { return $Text }
+        if (!$Aliases.ContainsKey($Text)) { $Aliases[$Text] = "other-$($Aliases.Count + 1)" }
+        return $Aliases[$Text]
+    }
+
+    function Get-PickerStaticLabel($Element) {
+        if (!$Element) { return $null }
+        $name = $Element.Current.Name
+        if ($name -cin @('Folder', 'Folder:', 'Folder name:', 'File name:', 'File name',
+                'Select Folder', 'Choose Folder', 'Open', 'Select', 'OK', 'Cancel',
+                'Address', 'Address:', 'Search', 'New folder', 'Up', 'Back', 'Forward')) {
+            return $name
         }
+        return $null
+    }
+
+    function Write-FolderPickerDiagnostics($Dialog, $Process, [string]$Title, $Main) {
+        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+        $hwnd = [IntPtr]::new($Dialog.Current.NativeWindowHandle)
+        $origin = $Dialog.Current.BoundingRectangle
+        $aliases = @{}
+        $report = [ordered]@{
+            windowClass = Get-PickerStructureToken ([GpuiTestWindows]::WindowClass($hwnd)) $aliases
+            expectedOwner = [GpuiTestWindows]::Owner($hwnd) -eq [IntPtr]::new($Main.Current.NativeWindowHandle)
+            expectedProcess = [GpuiTestWindows]::HasProcess($hwnd, $Process.Id)
+            expectedTitle = [GpuiTestWindows]::Title($hwnd) -ceq $Title
+            confirmationCount = 0
+            unavailable = 0
+            controls = @()
+        }
+        foreach ($field in $Dialog.FindAll($scope::Descendants, $everything)) {
+            try {
+                $current = $field.Current
+                $type = $current.ControlType.ProgrammaticName
+                if ($type -notin @('ControlType.Edit', 'ControlType.ComboBox', 'ControlType.Button')) { continue }
+                $confirmation = $type -eq 'ControlType.Button' -and $current.AutomationId -eq '1' -and
+                    $current.IsEnabled -and !$current.IsOffscreen
+                if ($confirmation) { $report.confirmationCount++ }
+                $pattern = $null
+                $hasValue = $field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)
+                $path = @()
+                $node = $field
+                for ($depth = 0; $node -and $depth -lt 16; $depth++) {
+                    $info = $node.Current
+                    $bounds = $info.BoundingRectangle
+                    $native = [IntPtr]::new($info.NativeWindowHandle)
+                    $path += [ordered]@{
+                        type = $info.ControlType.ProgrammaticName
+                        id = Get-PickerStructureToken $info.AutomationId $aliases
+                        class = Get-PickerStructureToken $info.ClassName $aliases
+                        hwndClass = if ($native -ne [IntPtr]::Zero) {
+                            Get-PickerStructureToken ([GpuiTestWindows]::WindowClass($native)) $aliases
+                        }
+                        label = Get-PickerStaticLabel $node
+                        labelledBy = Get-PickerStaticLabel $info.LabeledBy
+                        relativeXYWH = if (!$bounds.IsEmpty -and !$origin.IsEmpty) {
+                            [int]($bounds.X - $origin.X), [int]($bounds.Y - $origin.Y), [int]$bounds.Width, [int]$bounds.Height
+                        }
+                    }
+                    if ([System.Windows.Automation.Automation]::Compare($node, $Dialog)) { break }
+                    $node = $walker.GetParent($node)
+                }
+                $report.controls += [ordered]@{
+                    enabled = $current.IsEnabled
+                    offscreen = $current.IsOffscreen
+                    valuePattern = $hasValue
+                    readOnly = if ($hasValue) { $pattern.Current.IsReadOnly }
+                    folderIdentity = Test-FolderFieldIdentity $field
+                    confirmation = $confirmation
+                    rawAncestorsFromSelf = $path
+                }
+            } catch { $report.unavailable++ }
+        }
+        $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'migration-picker-structure.json') -Encoding utf8
+        Write-Host "Picker structure saved for $($report.controls.Count) controls, $($report.confirmationCount) confirmation matches, $($report.unavailable) unavailable."
     }
 
     # Supply the one folder path a person would choose and confirm it with the
@@ -1765,7 +1854,7 @@ public static class GpuiTestUia
             }
             if (-not $confirmed) { throw 'The native folder picker did not return the selected fixture.' }
         } catch {
-            try { Write-FolderPickerDiagnostics $dialog } catch { Write-Host 'Picker diagnostics unavailable.' }
+            try { Write-FolderPickerDiagnostics $dialog $Process $Title $migrationMain } catch { Write-Host 'Picker diagnostics unavailable.' }
             throw
         } finally {
             if ([GpuiTestWindows]::IsWindow($dialogHwnd)) {
