@@ -5,15 +5,13 @@
 //! never publishes a journal, never renames a stage into a destination, never
 //! opens the personal library lock and never contacts a provider.
 //!
-//! It is deliberately an integration test so it may use only the public
-//! `carbon_profiles` contract. That also records whether the next
-//! implementation can be built without new exports.
+//! Exercise the public `carbon_profiles` contract without fixture-local
+//! identity conversions or recovery decisions.
 
 use carbon_profiles::{
     classify_content_install_recovery, observe_content_file, ContentCategory,
     ContentFileObservation, ContentIdentity, ContentInstallJournal, ContentInstallTarget,
-    ContentInstallTargetKind, ContentPresence, ObservedFileIdentity, RecoveryDecision,
-    TargetPresence,
+    ContentInstallTargetKind, ContentPresence, RecoveryDecision, RecoveryReason, TargetPresence,
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha512};
@@ -57,47 +55,9 @@ fn journal_for(bytes: &[u8]) -> ContentInstallJournal {
 
 /// Round-trip through the real codec so the scenario starts from a journal
 /// that `decode` + `validate` accepted.
-fn validated_journal(bytes: &[u8]) -> ContentInstallJournal {
-    let encoded = journal_for(bytes).encode().unwrap();
+fn validated_journal(journal: &ContentInstallJournal) -> ContentInstallJournal {
+    let encoded = journal.encode().unwrap();
     ContentInstallJournal::decode(&encoded).unwrap()
-}
-
-/// Stage names are derived from the transaction UUID.
-///
-/// No production helper exists yet; B4b must add one derivation shared by the
-/// executor and recovery so a journal can never name a stage it did not create.
-fn stage_name(journal: &ContentInstallJournal) -> String {
-    format!(".carbon-content-install-{}.stage", journal.transaction)
-}
-
-/// Turn a complete observation into the identity the classifier compares.
-///
-/// The observer always records SHA-1, so this mapping is lossless for an
-/// observed file. It is fixture-local on purpose: the production mapping is a
-/// B4b decision.
-fn recorded(observed: &ObservedFileIdentity) -> ContentIdentity {
-    ContentIdentity {
-        size: observed.size(),
-        sha512: observed.sha512().as_str().to_owned(),
-        sha1: Some(observed.sha1().as_str().to_owned()),
-    }
-}
-
-/// The fixture's presence mapping.
-///
-/// `Exceeded` and `Unavailable` have no agreed presence yet; deciding them
-/// here would pre-empt B4b, so the fixture refuses instead of guessing.
-fn presence(observation: ContentFileObservation) -> ContentPresence {
-    match observation {
-        ContentFileObservation::Absent => ContentPresence::Absent,
-        ContentFileObservation::Exact(observed) => ContentPresence::Exact(recorded(&observed)),
-        ContentFileObservation::Different(observed) => {
-            ContentPresence::Different(recorded(&observed))
-        }
-        ContentFileObservation::Exceeded | ContentFileObservation::Unavailable => {
-            panic!("the B4a fixture does not decide this presence mapping")
-        }
-    }
 }
 
 struct Fixture {
@@ -134,12 +94,16 @@ impl Fixture {
 #[test]
 fn validated_journal_anchors_a_complete_stage_read() {
     let fixture = Fixture::new();
-    let journal = validated_journal(PACK_BYTES);
-    let stage = stage_name(&journal);
+    let journal = validated_journal(&journal_for(PACK_BYTES));
+    let stage = journal.stage_name();
+    assert_eq!(
+        stage,
+        ".carbon-content-install-33333333-3333-4333-8333-333333333333.stage"
+    );
     fixture.write_stage(&stage, PACK_BYTES);
 
     let observation = observe_content_file(&fixture.stage_dir, &stage, &journal.identity);
-    let ContentFileObservation::Exact(observed) = observation else {
+    let ContentFileObservation::Exact(observed) = &observation else {
         panic!("expected an exact stage observation, got something else");
     };
     assert_eq!(observed.size(), journal.identity.size);
@@ -149,7 +113,100 @@ fn validated_journal_anchors_a_complete_stage_read() {
         &journal,
         TargetPresence::Present,
         ContentPresence::Absent,
-        presence(ContentFileObservation::Exact(observed)),
+        journal.recovery_presence(&observation),
     );
     assert_eq!(decision, RecoveryDecision::ReadyToCommit);
+}
+
+#[test]
+fn exact_reads_preserve_journal_digest_case_and_optional_sha1() {
+    let fixture = Fixture::new();
+    let mut record = journal_for(PACK_BYTES);
+    record.identity.sha512.make_ascii_uppercase();
+    let sha1 = record.identity.sha1.take().unwrap().to_ascii_uppercase();
+    fixture.write_stage(&record.stage_name(), PACK_BYTES);
+
+    for sha1 in [Some(sha1), None] {
+        record.identity.sha1 = sha1;
+        let journal = validated_journal(&record);
+        let observation =
+            observe_content_file(&fixture.stage_dir, &journal.stage_name(), &journal.identity);
+        let stage = journal.recovery_presence(&observation);
+        assert_eq!(stage, ContentPresence::Exact(journal.identity.clone()));
+        assert_eq!(
+            classify_content_install_recovery(
+                &journal,
+                TargetPresence::Present,
+                ContentPresence::Absent,
+                stage
+            ),
+            RecoveryDecision::ReadyToCommit
+        );
+    }
+}
+
+#[test]
+fn recorded_sha1_mismatch_preserves_the_observed_identity_even_for_a_prior_exact_read() {
+    let fixture = Fixture::new();
+    let mut record = journal_for(PACK_BYTES);
+    let stage = record.stage_name();
+    fixture.write_stage(&stage, PACK_BYTES);
+    let prior = observe_content_file(&fixture.stage_dir, &stage, &record.identity);
+    assert!(matches!(prior, ContentFileObservation::Exact(_)));
+
+    record.identity.sha1 = identity(b"different bytes").sha1;
+    let journal = validated_journal(&record);
+    let current = observe_content_file(&fixture.stage_dir, &stage, &journal.identity);
+    assert!(matches!(current, ContentFileObservation::Different(_)));
+    for observation in [prior, current] {
+        let presence = journal.recovery_presence(&observation);
+        assert_eq!(presence, ContentPresence::Different(identity(PACK_BYTES)));
+        assert_eq!(
+            classify_content_install_recovery(
+                &journal,
+                TargetPresence::Present,
+                ContentPresence::Absent,
+                presence
+            ),
+            RecoveryDecision::NeedsAttention(RecoveryReason::StageDiffers)
+        );
+    }
+}
+
+#[test]
+fn incomplete_observations_block_recovery_on_either_side() {
+    let fixture = Fixture::new();
+    let journal = validated_journal(&journal_for(PACK_BYTES));
+    let stage = journal.stage_name();
+    let observe = || observe_content_file(&fixture.stage_dir, &stage, &journal.identity);
+    let absent = journal.recovery_presence(&observe());
+    assert_eq!(absent, ContentPresence::Absent);
+    fixture.write_stage(&stage, PACK_BYTES);
+    let exact = journal.recovery_presence(&observe());
+    fixture.write_stage(&stage, &[0; PACK_BYTES.len() + 1]);
+    let exceeded = observe();
+    assert_eq!(exceeded, ContentFileObservation::Exceeded);
+    fixture.stage_dir.create_dir("folder").unwrap();
+    let unavailable = observe_content_file(&fixture.stage_dir, "folder", &journal.identity);
+    assert_eq!(unavailable, ContentFileObservation::Unavailable);
+
+    for observation in [exceeded, unavailable] {
+        let unsafe_entry = journal.recovery_presence(&observation);
+        assert_eq!(unsafe_entry, ContentPresence::Unsafe);
+        let classify = |destination, stage| {
+            classify_content_install_recovery(&journal, TargetPresence::Present, destination, stage)
+        };
+        assert_eq!(
+            classify(unsafe_entry.clone(), exact.clone()),
+            RecoveryDecision::Unavailable(RecoveryReason::UnsafeDestination)
+        );
+        assert_eq!(
+            classify(absent.clone(), unsafe_entry.clone()),
+            RecoveryDecision::Unavailable(RecoveryReason::UnsafeStage)
+        );
+        assert_eq!(
+            classify(exact.clone(), unsafe_entry),
+            RecoveryDecision::NeedsAttention(RecoveryReason::UnsafeStage)
+        );
+    }
 }
