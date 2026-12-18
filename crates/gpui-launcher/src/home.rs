@@ -644,12 +644,9 @@ impl Launcher {
                                 .font_semibold()
                                 .child("Set up your first instance"),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(glass.meta)
-                                .child("Start a vanilla profile, import a pack, or migrate an instance."),
-                        ),
+                        .child(div().text_xs().text_color(glass.meta).child(
+                            "Start a vanilla profile, import a pack, or migrate an instance.",
+                        )),
                 )
                 .child(div().h(px(1.)).w_full().bg(glass.divider))
                 .child(

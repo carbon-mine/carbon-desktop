@@ -11,8 +11,8 @@ use super::*;
 use carbon_migrate::{
     CategoryCounts, Decision, MigrationPlan, PlanField, PlanOptions, PlanReason, SourceInstance,
 };
-use carbon_profiles::migration::MigrationTree;
 use carbon_profiles::NewProfile;
+use carbon_profiles::migration::MigrationTree;
 use gpui_component::button::{Button, ButtonVariants};
 
 /// Personal data the player can choose to carry with the instance.
@@ -37,17 +37,26 @@ impl MigrationOption {
 pub(crate) struct MigrationDialog {
     source_path: PathBuf,
     source: SourceInstance,
+    /// [`carbon_profiles::migration::source_digest`] taken when this preview
+    /// was opened. Publication is bound to it, so a source that changes while
+    /// the player is deciding refuses instead of importing unreviewed files.
+    reviewed_digest: String,
     options: PlanOptions,
     plan: MigrationPlan,
 }
 
 impl MigrationDialog {
-    pub(crate) fn new(source_path: PathBuf, source: SourceInstance) -> Self {
+    pub(crate) fn new(
+        source_path: PathBuf,
+        source: SourceInstance,
+        reviewed_digest: String,
+    ) -> Self {
         let options = PlanOptions::default();
-        let plan = carbon_migrate::plan(&source, options);
+        let plan = carbon_migrate::plan(&source, options.clone());
         Self {
             source_path,
             source,
+            reviewed_digest,
             options,
             plan,
         }
@@ -55,7 +64,7 @@ impl MigrationDialog {
 
     fn option(&self, option: MigrationOption) -> bool {
         match option {
-            MigrationOption::Worlds => self.options.include_worlds,
+            MigrationOption::Worlds => !self.options.worlds.is_empty(),
             MigrationOption::Screenshots => self.options.include_screenshots,
             MigrationOption::ServerAddress => self.options.include_server_address,
         }
@@ -63,13 +72,21 @@ impl MigrationDialog {
 
     fn set_option(&mut self, option: MigrationOption, included: bool) {
         match option {
-            MigrationOption::Worlds => self.options.include_worlds = included,
+            // The boundary takes world names, never a flag: one affordance
+            // selects every discovered world, or none.
+            MigrationOption::Worlds => {
+                self.options.worlds = if included {
+                    self.source.world_names.clone()
+                } else {
+                    Vec::new()
+                };
+            }
             MigrationOption::Screenshots => self.options.include_screenshots = included,
             MigrationOption::ServerAddress => self.options.include_server_address = included,
         }
         // Planning is pure and reads only the discovered record, so the
         // preview follows the toggle without touching the source again.
-        self.plan = carbon_migrate::plan(&self.source, self.options);
+        self.plan = carbon_migrate::plan(&self.source, self.options.clone());
     }
 
     pub(super) fn publishable(&self) -> bool {
@@ -182,13 +199,16 @@ fn reason_text(reason: &PlanReason) -> String {
         PlanReason::MemoryOutsideRange { selected } => {
             format!("{selected} MiB is outside 512 to 16384 MiB.")
         }
-        PlanReason::WindowOutsideRange { width, height } => format!(
-            "{width}x{height} is outside width 320 to 7680, height 240 to 4320."
-        ),
+        PlanReason::WindowOutsideRange { width, height } => {
+            format!("{width}x{height} is outside width 320 to 7680, height 240 to 4320.")
+        }
         PlanReason::NameRejected { detail } => detail.clone(),
         PlanReason::AddressRejected { detail } => detail.clone(),
         PlanReason::CaseCollision { paths } => {
             format!("Case-only aliases: {}.", paths.join(", "))
+        }
+        PlanReason::WorldMissing { names } => {
+            format!("Not in the source: {}.", names.join(", "))
         }
     }
 }
@@ -221,6 +241,7 @@ pub(super) fn confirm(popup: &mut Popup, window: &mut Window, cx: &mut Context<P
     };
     let trees = dialog.trees();
     let source = dialog.source_path.clone();
+    let reviewed_digest = dialog.reviewed_digest.clone();
     popup.importing = true;
     popup.error = None;
     let root = popup.root_path.clone();
@@ -229,8 +250,14 @@ pub(super) fn confirm(popup: &mut Popup, window: &mut Window, cx: &mut Context<P
         cx.notify();
     });
     let work = cx.background_executor().spawn(async move {
-        carbon_profiles::migration::publish_migration(&root, record, &source, &trees)
-            .map(|profile| (profile, carbon_profiles::list(&root)))
+        carbon_profiles::migration::publish_migration(
+            &root,
+            record,
+            &source,
+            &trees,
+            &reviewed_digest,
+        )
+        .map(|profile| (profile, carbon_profiles::list(&root)))
     });
     cx.spawn_in(window, async move |this, cx| {
         let result = work.await;
@@ -312,24 +339,22 @@ fn option_toggle(
 }
 
 /// The scrollable body of the migration preview.
-pub(super) fn content(
-    popup: &Popup,
-    dialog: &MigrationDialog,
-    cx: &Context<Popup>,
-) -> gpui::Div {
+pub(super) fn content(popup: &Popup, dialog: &MigrationDialog, cx: &Context<Popup>) -> gpui::Div {
     let p = popup.palette;
     let counts = dialog.counts();
     let mut content = div().flex().flex_col().gap_3().w_full();
     content = content
-        .child(popup.accessibility.text(
-            div()
-                .text_lg()
-                .font_semibold()
-                .child(dialog.source.display_name.clone()),
-            "migration-source-name",
-            dialog.source.display_name.clone(),
-            Role::Heading,
-        ))
+        .child(
+            popup.accessibility.text(
+                div()
+                    .text_lg()
+                    .font_semibold()
+                    .child(dialog.source.display_name.clone()),
+                "migration-source-name",
+                dialog.source.display_name.clone(),
+                Role::Heading,
+            ),
+        )
         .child(popup.accessibility.text(
             div().text_sm().text_color(p.muted).child(format!(
                 "{} · {}",
@@ -372,7 +397,7 @@ pub(super) fn content(
             dialog,
             MigrationOption::Worlds,
             format!("Include saves ({} {unit})", counts.worlds),
-            "Copies the source saves into the new instance.".to_owned(),
+            "Copies each discovered world by name.".to_owned(),
             cx,
         ));
     }
@@ -495,6 +520,7 @@ mod tests {
                 screenshots: 1,
             },
             mod_files: vec!["alpha.jar".to_owned(), "beta.jar".to_owned()],
+            world_names: vec!["Alpha".to_owned(), "Beta".to_owned()],
             case_collisions: Vec::new(),
             settings: SourceSettings {
                 memory_mib: Some(4096),
@@ -511,7 +537,11 @@ mod tests {
 
     #[test]
     fn default_preview_keeps_personal_data_with_the_source() {
-        let dialog = MigrationDialog::new(PathBuf::from("source"), forest_source());
+        let dialog = MigrationDialog::new(
+            PathBuf::from("source"),
+            forest_source(),
+            "reviewed".to_owned(),
+        );
         assert!(dialog.publishable());
         assert_eq!(dialog.summary(), "12 mapped · 5 omitted · 0 refused");
         assert_eq!(dialog.trees().len(), 6);
@@ -530,7 +560,11 @@ mod tests {
 
     #[test]
     fn opt_ins_reach_the_record_and_the_trees() {
-        let mut dialog = MigrationDialog::new(PathBuf::from("source"), forest_source());
+        let mut dialog = MigrationDialog::new(
+            PathBuf::from("source"),
+            forest_source(),
+            "reviewed".to_owned(),
+        );
         for option in [
             MigrationOption::Worlds,
             MigrationOption::Screenshots,
@@ -538,9 +572,18 @@ mod tests {
         ] {
             dialog.set_option(option, true);
         }
-        assert_eq!(dialog.trees().len(), 8);
+        // The world affordance carries the discovered names, not a flag, so
+        // each selected world is its own tree.
+        assert_eq!(dialog.options.worlds, ["Alpha", "Beta"]);
+        assert_eq!(dialog.trees().len(), 9);
+        for world in ["saves/Alpha", "saves/Beta"] {
+            assert!(
+                dialog.trees().iter().any(|tree| tree.destination == world),
+                "{world}"
+            );
+        }
         assert!(
-            dialog
+            !dialog
                 .trees()
                 .iter()
                 .any(|tree| tree.destination == "saves")
@@ -557,10 +600,7 @@ mod tests {
             Some("play.example.invalid")
         );
         assert_eq!(
-            dialog
-                .plan
-                .row(PlanField::Worlds)
-                .map(|row| row.decision),
+            dialog.plan.row(PlanField::Worlds).map(|row| row.decision),
             Some(Decision::Mapped)
         );
         assert_eq!(
@@ -580,14 +620,11 @@ mod tests {
             width: 8000,
             height: 300,
         });
-        let dialog = MigrationDialog::new(PathBuf::from("source"), source);
+        let dialog = MigrationDialog::new(PathBuf::from("source"), source, "reviewed".to_owned());
         assert!(!dialog.publishable());
         assert_eq!(dialog.record(), None);
         assert!(dialog.trees().is_empty());
-        let memory = dialog
-            .plan
-            .row(PlanField::Memory)
-            .expect("memory row");
+        let memory = dialog.plan.row(PlanField::Memory).expect("memory row");
         assert_eq!(memory.decision, Decision::Refused);
         assert_eq!(
             memory.reason,
@@ -601,7 +638,11 @@ mod tests {
 
     #[test]
     fn preview_lists_every_plan_row_once() {
-        let dialog = MigrationDialog::new(PathBuf::from("source"), forest_source());
+        let dialog = MigrationDialog::new(
+            PathBuf::from("source"),
+            forest_source(),
+            "reviewed".to_owned(),
+        );
         let rows = preview_rows(&dialog.plan);
         assert_eq!(rows.len(), dialog.plan.rows.len());
         assert!(rows.iter().all(|row| !row.accessibility().is_empty()));
@@ -617,9 +658,14 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         std::fs::write(source.path().join("instance.cfg"), "InstanceType=OneSix\n").unwrap();
         std::fs::create_dir(source.path().join("minecraft")).unwrap();
-        std::fs::write(source.path().join("minecraft").join("options.txt"), "fov:70\n").unwrap();
+        std::fs::write(
+            source.path().join("minecraft").join("options.txt"),
+            "fov:70\n",
+        )
+        .unwrap();
         let before = carbon_profiles::migration::source_digest(source.path()).unwrap();
-        let mut dialog = MigrationDialog::new(source.path().to_owned(), forest_source());
+        let mut dialog =
+            MigrationDialog::new(source.path().to_owned(), forest_source(), before.clone());
         dialog.set_option(MigrationOption::Worlds, true);
         dialog.set_option(MigrationOption::ServerAddress, true);
         assert!(carbon_profiles::list(root.path()).unwrap().is_empty());
@@ -630,12 +676,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn confirm_publishes_the_opted_in_plan_as_a_fresh_instance() {
-        use carbon_profiles::ServerAddress;
-
-        let root = tempfile::tempdir().unwrap();
-        let source = tempfile::tempdir().unwrap();
+    /// Materialize every tree `forest_source` plans, plus its world and
+    /// screenshot folders and `options.txt`.
+    fn write_forest_source(source: &std::path::Path) {
         for (relative, bytes) in [
             ("minecraft/mods/alpha.jar", "alpha"),
             ("minecraft/mods/beta.jar", "beta"),
@@ -649,12 +692,22 @@ mod tests {
             ("minecraft/screenshots/shot1.png", "png"),
             ("minecraft/options.txt", "fov:70"),
         ] {
-            let path = source.path().join(relative);
+            let path = source.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn confirm_publishes_the_opted_in_plan_as_a_fresh_instance() {
+        use carbon_profiles::ServerAddress;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        write_forest_source(source.path());
         let before = carbon_profiles::migration::source_digest(source.path()).unwrap();
-        let mut dialog = MigrationDialog::new(source.path().to_owned(), forest_source());
+        let mut dialog =
+            MigrationDialog::new(source.path().to_owned(), forest_source(), before.clone());
         dialog.set_option(MigrationOption::Worlds, true);
         dialog.set_option(MigrationOption::ServerAddress, true);
         let record = dialog.record().expect("publishable record");
@@ -664,6 +717,7 @@ mod tests {
             record,
             source.path(),
             &trees,
+            &dialog.reviewed_digest,
         )
         .unwrap();
         assert_eq!(profile.id.get_version_num(), 4);
@@ -672,7 +726,8 @@ mod tests {
             .join("instances-v1")
             .join(profile.id.to_string())
             .join("game");
-        assert!(game.join("saves").is_dir());
+        assert!(game.join("saves/Alpha").is_dir());
+        assert!(game.join("saves/Beta").is_dir());
         assert!(game.join("mods/alpha.jar").is_file());
         assert!(!game.join("screenshots").exists());
         assert!(!game.join("options.txt").exists());
@@ -682,11 +737,37 @@ mod tests {
             listed[0].server_address.as_ref().map(ServerAddress::as_str),
             Some("play.example.invalid")
         );
-        assert_eq!((listed[0].window_width, listed[0].window_height), (1280, 720));
+        assert_eq!(
+            (listed[0].window_width, listed[0].window_height),
+            (1280, 720)
+        );
         assert_eq!(listed[0].memory_mib, 4096);
         assert_eq!(
             carbon_profiles::migration::source_digest(source.path()).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn publication_refuses_a_source_changed_after_review() {
+        let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        write_forest_source(source.path());
+        let reviewed = carbon_profiles::migration::source_digest(source.path()).unwrap();
+        let dialog = MigrationDialog::new(source.path().to_owned(), forest_source(), reviewed);
+        // The player reviewed one inventory; a later change must not be
+        // imported under that review.
+        std::fs::write(source.path().join("minecraft").join("added.txt"), "new").unwrap();
+        let error = carbon_profiles::migration::publish_migration(
+            root.path(),
+            dialog.record().expect("publishable record"),
+            source.path(),
+            &dialog.trees(),
+            &dialog.reviewed_digest,
+        )
+        .unwrap_err();
+        assert!(error.contains("changed since it was reviewed"), "{error}");
+        assert!(carbon_profiles::list(root.path()).unwrap().is_empty());
+        assert!(!root.path().join("instances-v1").exists());
     }
 }
