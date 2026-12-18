@@ -648,7 +648,7 @@ impl Launcher {
                             div()
                                 .text_xs()
                                 .text_color(glass.meta)
-                                .child("Start a vanilla profile or import a pack."),
+                                .child("Start a vanilla profile, import a pack, or migrate an instance."),
                         ),
                 )
                 .child(div().h(px(1.)).w_full().bg(glass.divider))
@@ -677,6 +677,16 @@ impl Launcher {
                             self.popup.is_some() || self.picker_open,
                             cx,
                             |this, window, cx| this.pick(Picker::Pack, window, cx),
+                        ))
+                        .child(self.home_launchbox_command(
+                            p,
+                            glass,
+                            "home-first-migrate",
+                            "Import instance",
+                            false,
+                            self.popup.is_some() || self.picker_open,
+                            cx,
+                            |this, window, cx| this.pick(Picker::Migration, window, cx),
                         ))
                         .child(self.home_launchbox_command(
                             p,
