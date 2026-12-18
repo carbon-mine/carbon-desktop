@@ -110,6 +110,7 @@ struct Popup {
     scene: Option<ScenePicker>,
     pack: Option<(PathBuf, PackReview)>,
     migration: Option<MigrationDialog>,
+    migration_scroll: gpui::ScrollHandle,
     settings: Option<LibraryMode>,
     folders: Option<FolderDialog>,
     actions: Option<ActionsDialog>,
@@ -569,6 +570,7 @@ impl Popup {
             scene,
             pack,
             migration,
+            migration_scroll: gpui::ScrollHandle::new(),
             settings,
             folders,
             actions,
@@ -694,6 +696,11 @@ impl Popup {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A Cancel activation queued before confirmation can arrive before
+        // the disabled button is painted. Keep the import and its result visible.
+        if self.importing {
+            return;
+        }
         // A cancelled folder stage returns to the folder list even when its
         // opener cannot take focus; only the list itself closes the dialog.
         match self.folders.as_mut().map(FolderDialog::cancel_stage) {
@@ -920,6 +927,9 @@ impl Render for Popup {
             })
             .when_some(self.home.as_ref(), |content, home| {
                 content.track_scroll(&home.scroll)
+            })
+            .when(self.migration.is_some(), |content| {
+                content.track_scroll(&self.migration_scroll)
             })
             .overflow_y_scroll()
             .p_5()

@@ -350,21 +350,23 @@ fn option_toggle(
                         .child(div().text_xs().text_color(p.muted).child(detail)),
                 ),
         );
-    popup.control(
-        button,
-        id,
-        &name,
-        Role::CheckBox,
-        popup.importing,
-        Some(checked),
-        cx,
-        move |this, _, cx| {
-            if let Some(dialog) = this.migration.as_mut() {
-                dialog.toggle(option, this.importing);
-            }
-            cx.notify();
-        },
-    )
+    popup
+        .control(
+            button,
+            id,
+            &name,
+            Role::CheckBox,
+            popup.importing,
+            Some(checked),
+            cx,
+            move |this, _, cx| {
+                if let Some(dialog) = this.migration.as_mut() {
+                    dialog.toggle(option, this.importing);
+                }
+                cx.notify();
+            },
+        )
+        .within_scroller(&popup.migration_scroll)
 }
 
 /// The scrollable body of the migration preview.
