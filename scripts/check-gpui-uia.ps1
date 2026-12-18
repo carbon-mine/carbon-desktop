@@ -1628,6 +1628,293 @@ public static class GpuiTestUia
             $searchProcess.WaitForExit()
         }
     }
+    # CDESK-136 / slice-2 migration preview. Home's Import instance entry is the
+    # only route to the dialog: it opens the platform folder picker and previews
+    # the chosen directory. The picker is a platform control, so the witness
+    # supplies only the folder path through its 'Folder:' edit (UIA AutomationId
+    # 1152) and confirms with its 'Select Folder' button (AutomationId 1,
+    # ControlType Button; the bare id also matches shell list items). Everything
+    # inside the Carbon preview is asserted through UIA.
+    $migrationRoot = Join-Path $private 'migration-fixture'
+    New-Item -ItemType Directory -Path $migrationRoot | Out-Null
+    $migrationSeed = Start-Process -FilePath $exe -ArgumentList @('--seed-fixtures', 'migration', '--fixture-root', "`"$migrationRoot`"", '--seed-only') -Wait -PassThru
+    if ($migrationSeed.ExitCode -ne 0) { throw "Seeding the migration fixture failed with exit code $($migrationSeed.ExitCode)." }
+
+    # The pristine Prism twin is the happy path. A copy with an out-of-range
+    # heap and window is the refusal path: both rows must refuse and the record
+    # must stay unpublishable.
+    $prismSource = Join-Path $migrationRoot 'source\forest-prism'
+    $refusedSource = Join-Path $migrationRoot 'source\forest-refused'
+    Copy-Item -LiteralPath $prismSource -Destination $refusedSource -Recurse
+    $refusedConfig = Join-Path $refusedSource 'instance.cfg'
+    $configText = [IO.File]::ReadAllText($refusedConfig)
+    foreach ($swap in @(
+            @('MaxMemAlloc=4096', 'MaxMemAlloc=128'),
+            @('MinecraftWinWidth=1280', 'MinecraftWinWidth=8000'),
+            @('MinecraftWinHeight=720', 'MinecraftWinHeight=300')
+        )) {
+        if (-not $configText.Contains($swap[0])) { throw "The migration fixture config no longer contains '$($swap[0])'." }
+        $configText = $configText.Replace($swap[0], $swap[1])
+    }
+    [IO.File]::WriteAllText($refusedConfig, $configText, [Text.UTF8Encoding]::new($false))
+
+    # A fresh fixture root starts in Worlds mode; Home only renders the
+    # first-instance launchbox commands in Instances mode.
+    $migrationModeDir = Join-Path $migrationRoot 'personal'
+    New-Item -ItemType Directory -Path $migrationModeDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $migrationModeDir 'library-mode.json'), '{"version":1,"mode":"instances"}', [Text.UTF8Encoding]::new($false))
+
+    function Get-TreeDigest([string]$Root) {
+        $lines = foreach ($file in (Get-ChildItem -LiteralPath $Root -Recurse -Force | Sort-Object FullName)) {
+            $relative = $file.FullName.Substring($Root.Length).TrimStart('\')
+            if ($file.PSIsContainer) { "directory $relative"; continue }
+            "$relative $((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash)"
+        }
+        @($lines) -join "`n"
+    }
+    function Get-InstancesState([string]$Root) {
+        if (-not (Test-Path -LiteralPath $Root)) { return '<absent>' }
+        Get-TreeDigest $Root
+    }
+    $prismDigest = Get-TreeDigest $prismSource
+    $refusedDigest = Get-TreeDigest $refusedSource
+    $instancesPath = Join-Path $migrationRoot 'instances-v1'
+
+    function Find-ByAutomationId($Root, [string]$Id, [string]$TypeName) {
+        $condition = [System.Windows.Automation.PropertyCondition]::new($uia::AutomationIdProperty, $Id)
+        $found = $Root.FindAll($scope::Descendants, $condition)
+        for ($i = 0; $i -lt $found.Count; $i++) {
+            $item = $found.Item($i)
+            if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
+            return $item
+        }
+    }
+
+    # Supply the one folder path a person would choose and confirm it with the
+    # picker's own button. The dialog may either return the typed folder or
+    # navigate into it first, so the confirm is retried while the dialog lives.
+    function Select-NativeFolder($Process, [string]$Title, [string]$Path) {
+        $dialog = Wait-Value { Window-For $Process $Title } "The native folder picker '$Title' did not appear."
+        $dialogHwnd = [IntPtr]::new($dialog.Current.NativeWindowHandle)
+        try {
+            $confirmed = $false
+            for ($attempt = 0; $attempt -lt 3 -and -not $confirmed; $attempt++) {
+                $edit = Wait-Value { Find-ByAutomationId $dialog '1152' 'Edit' } 'The native folder picker did not expose its folder edit (AutomationId 1152).'
+                Set-Value $edit $Path
+                Wait-Value { [string](Read-Value $edit).TrimEnd('\') -eq $Path.TrimEnd('\') } "The native folder picker did not accept '$Path'." > $null
+                $ok = Wait-Value {
+                    $button = Find-ByAutomationId $dialog '1' 'Button'
+                    if ($button -and $button.Current.IsEnabled) { $button }
+                } 'The native folder picker did not enable its OK button.'
+                try { Invoke-Control $ok } catch [System.Windows.Automation.ElementNotAvailableException] { }
+                $deadline = [DateTime]::UtcNow.AddSeconds(3)
+                while ([DateTime]::UtcNow -lt $deadline -and [GpuiTestWindows]::IsWindow($dialogHwnd)) {
+                    Start-Sleep -Milliseconds 150
+                }
+                $confirmed = -not [GpuiTestWindows]::IsWindow($dialogHwnd)
+            }
+            if (-not $confirmed) { throw "The native folder picker did not return '$Path'." }
+        } finally {
+            if ([GpuiTestWindows]::IsWindow($dialogHwnd)) {
+                [GpuiTestWindows]::Close($dialogHwnd)
+            }
+        }
+    }
+
+    $migrationTemp = Join-Path $private 'migration-temp'
+    New-Item -ItemType Directory -Path $migrationTemp -Force | Out-Null
+    $migrationStart = [System.Diagnostics.ProcessStartInfo]::new($exe)
+    $migrationStart.Arguments = "--fixture-root `"$migrationRoot`""
+    $migrationStart.UseShellExecute = $false
+    $migrationStart.EnvironmentVariables['TEMP'] = $migrationTemp
+    $migrationStart.EnvironmentVariables['TMP'] = $migrationTemp
+    $migrationProcess = [System.Diagnostics.Process]::Start($migrationStart)
+    try {
+        $migrationMain = Wait-Value { Window-ForPrefix $migrationProcess 'Carbon Desktop' } 'The migration fixture window did not appear.'
+        Select-Surface $migrationMain 'Home'
+        Save-Tree $migrationMain (Join-Path $evidence 'migration-home.uia.txt') > $null
+        $instancesBefore = Get-InstancesState $instancesPath
+        $migrationIndex = Join-Path $migrationModeDir 'profiles.json'
+        $migrationIndexBefore = (Get-FileHash -LiteralPath $migrationIndex -Algorithm SHA256).Hash
+        $pickerTitle = 'Import a Prism or MultiMC instance'
+        $migrationFields = @(
+            'Instance name', 'Minecraft version', 'Maximum memory', 'Window size',
+            'Launch maximized', 'Server address', 'Loader requirement', 'Mods',
+            'Config', 'Default configs', 'KubeJS', 'Resource packs', 'Shader packs',
+            'Worlds', 'Screenshots', 'options.txt', 'Source files'
+        )
+        function Get-MigrationRowPattern {
+            '^(' + (($migrationFields | ForEach-Object { [regex]::Escape($_) }) -join '|') + '): '
+        }
+        function Get-MigrationRows($Root) {
+            $pattern = Get-MigrationRowPattern
+            @($Root.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.Name -match $pattern })
+        }
+        function Get-MigrationSummary($Root) {
+            @($Root.FindAll($scope::Descendants, $everything) | Where-Object {
+                    $_.Current.Name -match '^\d+ mapped · \d+ omitted · \d+ refused$'
+                }) | Select-Object -First 1
+        }
+        function Read-ToggleState($Element) {
+            $pattern = $null
+            if ($Element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+                return $pattern.Current.ToggleState
+            }
+            $selection = $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            if ($selection.Current.IsSelected) { [System.Windows.Automation.ToggleState]::On } else { [System.Windows.Automation.ToggleState]::Off }
+        }
+        function Toggle-Control($Element) {
+            $pattern = $null
+            if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                $pattern.Invoke()
+            } elseif ($Element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+                $pattern.Toggle()
+            } else {
+                $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+            }
+        }
+        function Wait-MigrationToggle($Root, [string]$Name, $Expected) {
+            Wait-Value {
+                try {
+                    $candidate = Find-Control $Root $Name 'CheckBox'
+                    if ($candidate -and (Read-ToggleState $candidate) -eq $Expected) { $candidate }
+                } catch [System.Windows.Automation.ElementNotAvailableException] { }
+            } "The migration option '$Name' did not become $Expected."
+        }
+        function Open-Migration([string]$Source) {
+            $opener = Wait-Value {
+                $candidate = Find-Control $migrationMain 'Import instance' 'Button'
+                if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
+            } 'The Home Import instance entry is missing or disabled.'
+            [void](Open-Popup { $opener } 'The Home Import instance entry is missing.')
+            Select-NativeFolder $migrationProcess $pickerTitle $Source
+            $routed = Wait-Value {
+                $candidate = Find-Control $migrationMain 'Import instance' 'Button'
+                if ($candidate -and -not $candidate.Current.IsEnabled) { $candidate }
+            } 'The Home Import instance entry did not disable while the preview opened.'
+            Get-OwnedPopup $migrationProcess $migrationMain 'Import instance' 'Migration' $routed
+        }
+
+        $opened = Open-Migration $prismSource
+        Save-Tree $opened.Element (Join-Path $evidence 'migration-preview.uia.txt') > $null
+        Wait-Value { Find-Control $opened.Element 'Forest Migration' } 'The migration preview is missing its source name.' > $null
+        Wait-Value { Find-Control $opened.Element 'Prism instance · 1.20.1' } 'The migration preview is missing its typed source shape.' > $null
+        Wait-Value { Find-Control $opened.Element 'Preview only. The source instance is read and copied, never changed. Choose Import instance to create a separate Carbon instance.' } 'The migration preview is missing its scope.' > $null
+        Wait-Value { Find-Control $opened.Element 'Personal data' } 'The migration preview is missing the Personal data heading.' > $null
+        Wait-Value { Find-Control $opened.Element 'Plan' } 'The migration preview is missing the Plan heading.' > $null
+
+        $rows = Wait-Value {
+            $found = @(Get-MigrationRows $opened.Element)
+            if ($found.Count -eq $migrationFields.Count) { $found }
+        } "The migration plan did not expose $($migrationFields.Count) typed rows."
+        foreach ($field in $migrationFields) {
+            $rowMatches = @($rows | Where-Object { $_.Current.Name.StartsWith("${field}: ", [StringComparison]::Ordinal) })
+            if ($rowMatches.Count -ne 1) { throw "Expected one migration row for '$field', found $($rowMatches.Count)." }
+        }
+        foreach ($expected in @(
+                'Instance name: Forest Migration. Mapped exactly.',
+                'Minecraft version: 1.20.1. Mapped exactly.',
+                'Maximum memory: 4096 MiB. Mapped exactly.',
+                'Window size: 1280x720. Mapped exactly.',
+                'Server address: play.example.invalid → not imported. Not imported; opt in to include it.',
+                'Loader requirement: net.fabricmc.fabric-loader 0.15.11 → recorded as an imported-pack requirement. Mapped exactly.',
+                'Mods: 2 files. Mapped exactly.',
+                'Worlds: 2 folders → not copied. Not imported; opt in to include it.',
+                'Screenshots: 1 file → not copied. Not imported; opt in to include it.',
+                'options.txt: options.txt → kept with the source. Not carried in this slice.',
+                'Source files: no case-only aliases → accepted. Mapped exactly.'
+            )) {
+            Wait-Value { Find-Control $opened.Element $expected } "The migration plan is missing the row '$expected'." > $null
+        }
+
+        $summary = Wait-Value { Get-MigrationSummary $opened.Element } 'The migration summary is missing.'
+        if ($summary.Current.Name -ne '12 mapped · 5 omitted · 0 refused') {
+            throw "The migration summary read '$($summary.Current.Name)'; expected '12 mapped · 5 omitted · 0 refused' for the seeded Prism twin."
+        }
+        # Each discovered world is its own checkbox. Capture the exact names, drive
+        # Alpha alone, and keep Beta and the address opt-in out of the plan.
+        function Get-MigrationOptions($Root, [string]$Prefix) {
+            @($Root.FindAll($scope::Descendants, $everything) | Where-Object {
+                    $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::CheckBox -and
+                    $_.Current.Name.StartsWith($Prefix, [StringComparison]::Ordinal)
+                })
+        }
+        $worldOptions = Wait-Value {
+            $found = @(Get-MigrationOptions $opened.Element 'Include world ')
+            if ($found.Count -eq 2) { $found }
+        } 'The migration preview did not expose one checkbox per discovered world.'
+        $worldNames = @($worldOptions | ForEach-Object { $_.Current.Name } | Sort-Object)
+        if (($worldNames -join ', ') -cne 'Include world Alpha, Include world Beta') {
+            throw "The migration world checkboxes read '$($worldNames -join ', ')'; expected 'Include world Alpha, Include world Beta'."
+        }
+        $alpha = Wait-MigrationToggle $opened.Element 'Include world Alpha' ([System.Windows.Automation.ToggleState]::Off)
+        Wait-MigrationToggle $opened.Element 'Include world Beta' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-MigrationToggle $opened.Element 'Include screenshots (1 file)' ([System.Windows.Automation.ToggleState]::Off) > $null
+        $addressOption = Wait-MigrationToggle $opened.Element 'Include server address (play.example.invalid)' ([System.Windows.Automation.ToggleState]::Off)
+        if ($addressOption.Current.Name -ne 'Include server address (play.example.invalid)') {
+            throw "The migration address checkbox read '$($addressOption.Current.Name)'."
+        }
+        # Preview only. Do not confirm publication in this witness.
+        $alpha.SetFocus()
+        Wait-Value { $alpha.Current.HasKeyboardFocus } 'UIA focus did not reach the Include world Alpha checkbox.' > $null
+        Toggle-Control $alpha
+        $alpha = Wait-MigrationToggle $opened.Element 'Include world Alpha' ([System.Windows.Automation.ToggleState]::On)
+        Wait-MigrationToggle $opened.Element 'Include world Beta' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-MigrationToggle $opened.Element 'Include server address (play.example.invalid)' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-Value {
+            $candidate = Get-MigrationSummary $opened.Element
+            if ($candidate -and $candidate.Current.Name -eq '13 mapped · 4 omitted · 0 refused') { $candidate }
+        } 'The migration summary did not account for the one opted-in world.' > $null
+        Wait-Value { Find-Control $opened.Element 'Worlds: Alpha → 1 of 2 folders. Mapped exactly.' } 'The Worlds row did not map exactly the selected world.' > $null
+        Save-Tree $opened.Element (Join-Path $evidence 'migration-preview-alpha.uia.txt') > $null
+        Toggle-Control $alpha
+        Wait-MigrationToggle $opened.Element 'Include world Alpha' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-MigrationToggle $opened.Element 'Include world Beta' ([System.Windows.Automation.ToggleState]::Off) > $null
+        Wait-Value {
+            $candidate = Get-MigrationSummary $opened.Element
+            if ($candidate -and $candidate.Current.Name -eq '12 mapped · 5 omitted · 0 refused') { $candidate }
+        } 'The migration summary did not return after clearing the world.' > $null
+        Wait-Value { Find-Control $opened.Element 'Worlds: 2 folders → not copied. Not imported; opt in to include it.' } 'The Worlds row did not return to the opt-in state.' > $null
+        Wait-Value {
+            $candidate = Find-Control $opened.Element 'Import instance' 'Button'
+            if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
+        } 'The migration preview did not expose an enabled Import instance action.' > $null
+        'PASS Windows UIA typed the migration plan rows and counts, drove world Alpha and left world Beta and the server address out of the plan.'
+
+        Invoke-PopupClose $opened @('Cancel') 'dismiss' > $null
+        Test-PopupReleased $migrationProcess $migrationMain $opened 'Migration' 'dismiss' > $null
+        if ((Get-TreeDigest $prismSource) -cne $prismDigest) { throw 'Cancelling the migration preview changed the source fixture.' }
+        if ((Get-InstancesState $instancesPath) -cne $instancesBefore) { throw 'Cancelling the migration preview wrote a destination instance.' }
+        if ((Get-FileHash -LiteralPath $migrationIndex -Algorithm SHA256).Hash -ne $migrationIndexBefore) { throw 'Cancelling the migration preview changed the profile index.' }
+        'PASS Windows UIA returned focus to the Home Import instance entry after Cancel and left the source and destination untouched.'
+
+        $opened = Open-Migration $refusedSource
+        Save-Tree $opened.Element (Join-Path $evidence 'migration-refused.uia.txt') > $null
+        foreach ($expected in @(
+                'Maximum memory: 128 MiB → 512 to 16384 MiB. 128 MiB is outside 512 to 16384 MiB.',
+                'Window size: 8000x300 → width 320 to 7680, height 240 to 4320 pixels. 8000x300 is outside width 320 to 7680, height 240 to 4320.'
+            )) {
+            Wait-Value { Find-Control $opened.Element $expected } "The refused migration plan is missing '$expected'." > $null
+        }
+        Wait-Value { Find-Control $opened.Element 'Import is unavailable until the refused rows are resolved. Cancel keeps the source unchanged.' } 'The refused migration preview is missing its blocked alert.' > $null
+        $refusedSummary = Wait-Value {
+            $candidate = Get-MigrationSummary $opened.Element
+            if ($candidate -and $candidate.Current.Name -eq '10 mapped · 5 omitted · 2 refused') { $candidate }
+        } 'The refused migration summary did not read 10 mapped · 5 omitted · 2 refused.'
+        $importAction = Wait-Value { Find-Control $opened.Element 'Import instance' 'Button' } 'The refused migration preview is missing the Import instance action.'
+        if ($importAction.Current.IsEnabled) { throw 'The refused migration preview left Import instance enabled.' }
+        Invoke-PopupClose $opened @('Cancel') 'escape' > $null
+        Test-PopupReleased $migrationProcess $migrationMain $opened 'Migration' 'escape' > $null
+        if ((Get-TreeDigest $refusedSource) -cne $refusedDigest) { throw 'Dismissing the refused migration preview changed the source fixture.' }
+        if ((Get-InstancesState $instancesPath) -cne $instancesBefore) { throw 'Dismissing the refused migration preview wrote a destination instance.' }
+        if ((Get-FileHash -LiteralPath $migrationIndex -Algorithm SHA256).Hash -ne $migrationIndexBefore) { throw 'Dismissing the refused migration preview changed the profile index.' }
+        'PASS Windows UIA refused the out-of-range migration rows, disabled Import instance, and closed with Escape back to Home.'
+    } finally {
+        if (!$migrationProcess.HasExited) {
+            $migrationProcess.Kill()
+            $migrationProcess.WaitForExit()
+        }
+    }
 } finally {
     if (!$process.HasExited) {
         $process.Kill()
