@@ -9,6 +9,10 @@
 //! lists and flat flow lists for the descriptor keys Carbon needs, and returns
 //! [`PluginJarError::UnsupportedDescriptorSyntax`] for anchors, aliases, tags,
 //! tabs, flow maps and other constructs it cannot read unambiguously.
+//!
+//! No other plugin metadata format is read. Velocity, BungeeCord and NeoForge
+//! descriptors are not parsed: a jar that carries only those is reported as
+//! [`PluginJarError::MissingDescriptor`].
 
 use crate::valid_path;
 use serde::Deserialize;
@@ -1512,5 +1516,179 @@ mod tests {
         let second = inspect_jar_bytes(&bytes).unwrap();
         assert_eq!(first.sha256, second.sha256);
         assert_eq!(first.sha256.len(), 64);
+    }
+
+    #[test]
+    fn reads_every_supported_descriptor_together() {
+        let paper: &[u8] = b"name: Forest\nversion: 2.0.0\nmain: com.example.ForestPlugin\n";
+        let fabric: &[u8] = br#"{"schemaVersion":1,"id":"forest","version":"1.0.0"}"#;
+        let metadata = inspect_jar_bytes(&jar(&[
+            (BUKKIT_DESCRIPTOR, BUKKIT),
+            (PAPER_DESCRIPTOR, paper),
+            (FABRIC_DESCRIPTOR, fabric),
+        ]))
+        .unwrap();
+
+        assert_eq!(metadata.bukkit.unwrap().name, "Forest");
+        assert_eq!(metadata.paper.unwrap().name, "Forest");
+        assert_eq!(metadata.fabric.unwrap().id, "forest");
+    }
+
+    #[test]
+    fn descriptor_entry_names_are_case_insensitive() {
+        let paper: &[u8] = b"name: Forest\nversion: 2.0.0\nmain: com.example.ForestPlugin\n";
+        let fabric: &[u8] = br#"{"schemaVersion":1,"id":"forest","version":"1.0.0"}"#;
+
+        assert!(inspect_jar_bytes(&jar(&[("Plugin.YML", BUKKIT)]))
+            .unwrap()
+            .bukkit
+            .is_some());
+        assert!(inspect_jar_bytes(&jar(&[("Paper-Plugin.Yml", paper)]))
+            .unwrap()
+            .paper
+            .is_some());
+        assert!(inspect_jar_bytes(&jar(&[("FABRIC.MOD.JSON", fabric)]))
+            .unwrap()
+            .fabric
+            .is_some());
+    }
+
+    #[test]
+    fn unsupported_host_descriptors_are_not_recognized() {
+        let unsupported = [
+            "velocity-plugin.json",
+            "bungee.yml",
+            "META-INF/neoforge.mods.toml",
+            "META-INF/mods.toml",
+        ];
+        for name in unsupported {
+            assert!(descriptor_slot(name).is_none(), "recognized {name}");
+            assert!(
+                matches!(
+                    inspect_jar_bytes(&jar(&[(name, b"name: Forest\n")])),
+                    Err(PluginJarError::MissingDescriptor)
+                ),
+                "a jar with only {name} was accepted"
+            );
+
+            let metadata =
+                inspect_jar_bytes(&jar(&[(BUKKIT_DESCRIPTOR, BUKKIT), (name, b"")])).unwrap();
+            assert!(metadata.bukkit.is_some(), "{name} displaced plugin.yml");
+            assert!(metadata.paper.is_none());
+            assert!(metadata.fabric.is_none());
+        }
+    }
+
+    #[test]
+    fn exact_descriptor_size_limit_is_accepted() {
+        let json = br#"{"schemaVersion":1,"id":"forest","version":"1.0.0"}"#;
+        let mut padded = json.to_vec();
+        padded.resize(MAX_DESCRIPTOR_BYTES as usize, b' ');
+        assert_eq!(padded.len() as u64, MAX_DESCRIPTOR_BYTES);
+
+        let metadata = inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, padded.as_slice())])).unwrap();
+        assert_eq!(metadata.fabric.unwrap().id, "forest");
+    }
+
+    #[test]
+    fn archive_entry_count_boundary() {
+        let mut at_limit: Vec<(String, Vec<u8>)> = (0..(MAX_ARCHIVE_ENTRIES - 1))
+            .map(|index| (format!("e{index}.txt"), Vec::new()))
+            .collect();
+        at_limit.push((BUKKIT_DESCRIPTOR.to_owned(), BUKKIT.to_vec()));
+        assert_eq!(at_limit.len(), MAX_ARCHIVE_ENTRIES);
+        assert!(inspect_jar_bytes(&jar_owned(&at_limit)).is_ok());
+
+        let mut over_limit = at_limit;
+        over_limit.push(("extra.txt".to_owned(), Vec::new()));
+        assert!(matches!(
+            inspect_jar_bytes(&jar_owned(&over_limit)),
+            Err(PluginJarError::ArchiveEntryCountExceeded)
+        ));
+    }
+
+    #[test]
+    fn metadata_descriptor_count_boundary() {
+        let mut at_limit: Vec<(String, Vec<u8>)> = (0..(MAX_METADATA_DESCRIPTORS - 1))
+            .map(|index| (format!("d{index}.yml"), Vec::new()))
+            .collect();
+        at_limit.push((BUKKIT_DESCRIPTOR.to_owned(), BUKKIT.to_vec()));
+        assert!(inspect_jar_bytes(&jar_owned(&at_limit)).is_ok());
+
+        let mut over_limit = at_limit;
+        over_limit.push(("extra.yml".to_owned(), Vec::new()));
+        assert!(matches!(
+            inspect_jar_bytes(&jar_owned(&over_limit)),
+            Err(PluginJarError::MetadataDescriptorCountExceeded)
+        ));
+    }
+
+    #[test]
+    fn metadata_like_bounds_only_yaml_entries() {
+        // Descriptor entries are also counted through `descriptor_slot`; this
+        // pins the current YAML-only bound instead of expanding it.
+        assert!(is_metadata_like("plugin.yml"));
+        assert!(is_metadata_like("PAPER.YAML"));
+        assert!(!is_metadata_like("fabric.mod.json"));
+        assert!(!is_metadata_like("mods.toml"));
+    }
+
+    #[test]
+    fn invalid_archive_bytes_are_refused() {
+        assert!(matches!(
+            inspect_jar_bytes(b"not a zip archive"),
+            Err(PluginJarError::InvalidArchive)
+        ));
+        let bytes = jar(&[("plugin.yml", BUKKIT)]);
+        assert!(matches!(
+            inspect_jar_bytes(&bytes[..bytes.len() - 1]),
+            Err(PluginJarError::InvalidArchive)
+        ));
+    }
+
+    #[test]
+    fn empty_descriptors_are_refused() {
+        assert!(matches!(
+            inspect_jar_bytes(&jar(&[("plugin.yml", b"")])),
+            Err(PluginJarError::MissingDescriptorField("plugin.yml", "name"))
+        ));
+        assert!(matches!(
+            inspect_jar_bytes(&jar(&[("paper-plugin.yml", b"# comment only\n")])),
+            Err(PluginJarError::MissingDescriptorField(
+                "paper-plugin.yml",
+                "name"
+            ))
+        ));
+        assert!(matches!(
+            inspect_jar_bytes(&jar(&[("fabric.mod.json", b"{}")])),
+            Err(PluginJarError::InvalidDescriptor("fabric.mod.json"))
+        ));
+    }
+
+    #[test]
+    fn descriptors_with_bom_and_crlf_are_accepted() {
+        let yaml: &[u8] =
+            b"\xef\xbb\xbfname: Forest\r\nversion: 1.0\r\nmain: com.example.ForestPlugin\r\n";
+        let metadata = inspect_jar_bytes(&jar(&[("plugin.yml", yaml)])).unwrap();
+        assert_eq!(metadata.bukkit.unwrap().name, "Forest");
+    }
+
+    #[test]
+    fn more_unsafe_entry_paths_are_refused() {
+        for name in [
+            "/plugin.yml",
+            "plugin.yml.",
+            "./plugin.yml",
+            "con/plugin.yml",
+            "..\\plugin.yml",
+        ] {
+            assert!(
+                matches!(
+                    inspect_jar_bytes(&jar(&[(name, BUKKIT)])),
+                    Err(PluginJarError::UnsupportedEntryPath)
+                ),
+                "entry name was accepted: {name}"
+            );
+        }
     }
 }
