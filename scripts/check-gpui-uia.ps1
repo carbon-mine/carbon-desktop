@@ -1631,8 +1631,8 @@ public static class GpuiTestUia
     # CDESK-136 / slice-2 migration preview. Home's Import instance entry is the
     # only route to the dialog: it opens the platform folder picker and previews
     # the chosen directory. The picker is a platform control, so the witness
-    # supplies only the folder path through its 'Folder:' edit (UIA AutomationId
-    # 1152) and confirms with its 'Select Folder' button (AutomationId 1,
+    # supplies only the verified fixture path through its writable folder field
+    # and confirms with its 'Select Folder' button (AutomationId 1,
     # ControlType Button; the bare id also matches shell list items). Everything
     # inside the Carbon preview is asserted through UIA.
     $migrationRoot = Join-Path $private 'migration-fixture'
@@ -1680,13 +1680,63 @@ public static class GpuiTestUia
     $refusedDigest = Get-TreeDigest $refusedSource
     $instancesPath = Join-Path $migrationRoot 'instances-v1'
 
-    function Find-ByAutomationId($Root, [string]$Id, [string]$TypeName) {
-        $condition = [System.Windows.Automation.PropertyCondition]::new($uia::AutomationIdProperty, $Id)
-        $found = $Root.FindAll($scope::Descendants, $condition)
-        for ($i = 0; $i -lt $found.Count; $i++) {
-            $item = $found.Item($i)
-            if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
-            return $item
+    function Test-FolderFieldIdentity($Field) {
+        # The SDK's Dlgs.h defines edt1 (1152) and cmb13 (1148). The
+        # Common Item Dialog may instead expose the Folder label through UIA.
+        $current = $Field.Current
+        if ($current.AutomationId -in @('1152', '1148', 'FileNameControlHost')) { return $true }
+        $label = $current.LabeledBy
+        $folderName = '^(Folder( name)?|File name)\s*:?$'
+        return ($current.Name -match $folderName -or ($label -and $label.Current.Name -match $folderName))
+    }
+
+    function Test-WritablePickerValue($Field) {
+        $pattern = $null
+        return ($Field.Current.IsEnabled -and !$Field.Current.IsOffscreen -and
+            $Field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern) -and
+            !$pattern.Current.IsReadOnly)
+    }
+
+    function Find-NativeFolderField($Dialog) {
+        $editType = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+        $comboType = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)
+        $inputs = $Dialog.FindAll($scope::Descendants, [System.Windows.Automation.OrCondition]::new($editType, $comboType))
+        $candidates = @{}
+        foreach ($field in $inputs) {
+            if (!(Test-FolderFieldIdentity $field)) { continue }
+            $target = $field
+            if ($field.Current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) {
+                # A labelled combo and its edit represent a single input.
+                $children = @($field.FindAll($scope::Descendants, $editType) | Where-Object { Test-WritablePickerValue $_ })
+                if ($children.Count -gt 1) { throw 'The native folder combo has multiple writable edits.' }
+                if ($children.Count -eq 1) { $target = $children[0] }
+            }
+            if (Test-WritablePickerValue $target) {
+                $candidates[($target.GetRuntimeId() -join '.')] = $target
+            }
+        }
+        if ($candidates.Count -gt 1) { throw 'The native folder picker exposed ambiguous folder inputs.' }
+        if ($candidates.Count -eq 1) { return @($candidates.Values)[0] }
+    }
+
+    function Find-FolderConfirmation($Dialog) {
+        $condition = [System.Windows.Automation.PropertyCondition]::new($uia::AutomationIdProperty, '1')
+        $buttons = @($Dialog.FindAll($scope::Descendants, $condition) | Where-Object {
+                $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+                $_.Current.IsEnabled -and !$_.Current.IsOffscreen
+            })
+        if ($buttons.Count -gt 1) { throw 'The native folder picker has multiple confirmation buttons.' }
+        if ($buttons.Count -eq 1) { return $buttons[0] }
+    }
+
+    function Write-FolderPickerDiagnostics($Dialog) {
+        # No path values, window names, or shell navigation history.
+        foreach ($field in $Dialog.FindAll($scope::Descendants, $everything)) {
+            $type = $field.Current.ControlType.ProgrammaticName
+            if ($type -notin @('ControlType.Edit', 'ControlType.ComboBox', 'ControlType.Button')) { continue }
+            $id = $field.Current.AutomationId
+            if ($id -notmatch '^\d+$') { $id = 'other' }
+            Write-Host "Picker $type id=$id enabled=$($field.Current.IsEnabled) offscreen=$($field.Current.IsOffscreen) folderLabelOrId=$(Test-FolderFieldIdentity $field) writable=$(Test-WritablePickerValue $field)"
         }
     }
 
@@ -1699,13 +1749,13 @@ public static class GpuiTestUia
         try {
             $confirmed = $false
             for ($attempt = 0; $attempt -lt 3 -and -not $confirmed; $attempt++) {
-                $edit = Wait-Value { Find-ByAutomationId $dialog '1152' 'Edit' } 'The native folder picker did not expose its folder edit (AutomationId 1152).'
+                $edit = Wait-Value { Find-NativeFolderField $dialog } 'The native folder picker did not expose a writable Folder field.'
                 Set-Value $edit $Path
-                Wait-Value { [string](Read-Value $edit).TrimEnd('\') -eq $Path.TrimEnd('\') } "The native folder picker did not accept '$Path'." > $null
-                $ok = Wait-Value {
-                    $button = Find-ByAutomationId $dialog '1' 'Button'
-                    if ($button -and $button.Current.IsEnabled) { $button }
-                } 'The native folder picker did not enable its OK button.'
+                Wait-Value { (Read-Value $edit).TrimEnd('\') -ceq $Path.TrimEnd('\') } 'The native folder field did not echo the full fixture path.' > $null
+                $ok = Wait-Value { Find-FolderConfirmation $dialog } 'The native folder picker did not enable its OK button.'
+                if ((Read-Value $edit).TrimEnd('\') -cne $Path.TrimEnd('\')) {
+                    throw 'The selected folder changed before confirmation.'
+                }
                 try { Invoke-Control $ok } catch [System.Windows.Automation.ElementNotAvailableException] { }
                 $deadline = [DateTime]::UtcNow.AddSeconds(3)
                 while ([DateTime]::UtcNow -lt $deadline -and [GpuiTestWindows]::IsWindow($dialogHwnd)) {
@@ -1713,7 +1763,10 @@ public static class GpuiTestUia
                 }
                 $confirmed = -not [GpuiTestWindows]::IsWindow($dialogHwnd)
             }
-            if (-not $confirmed) { throw "The native folder picker did not return '$Path'." }
+            if (-not $confirmed) { throw 'The native folder picker did not return the selected fixture.' }
+        } catch {
+            try { Write-FolderPickerDiagnostics $dialog } catch { Write-Host 'Picker diagnostics unavailable.' }
+            throw
         } finally {
             if ([GpuiTestWindows]::IsWindow($dialogHwnd)) {
                 [GpuiTestWindows]::Close($dialogHwnd)
