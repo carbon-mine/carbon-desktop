@@ -4,6 +4,9 @@
 //! without extracting the archive, loading classes or opening a socket. Every
 //! input is treated as untrusted: archive sizes, entry counts, entry names and
 //! descriptor syntax are all checked before the corresponding data is used.
+//! Descriptor names are selected exactly, and only ordinary files at the
+//! archive root count: case variants, directories and nested copies are not
+//! descriptors.
 //!
 //! The YAML subset is deliberately small. It accepts top-level scalars, block
 //! lists and flat flow lists for the descriptor keys Carbon needs, and returns
@@ -325,13 +328,16 @@ fn inspect(data: &[u8], sha256: String) -> Result<PluginJarMetadata, PluginJarEr
     let mut candidates = 0usize;
 
     for index in 0..archive.len() {
-        let name = {
+        let (name, is_directory) = {
             let entry = archive
                 .by_index_raw(index)
                 .map_err(|_| PluginJarError::InvalidArchive)?;
             archive_entry_name(&entry)?
         };
 
+        // Names stay folded for duplicate detection: entries that differ only
+        // in case, or only by a trailing slash, are aliases and must not hide
+        // each other. Descriptor selection below is exact instead.
         if !names.insert(name.to_ascii_lowercase()) {
             return Err(PluginJarError::DuplicateEntryName);
         }
@@ -341,7 +347,7 @@ fn inspect(data: &[u8], sha256: String) -> Result<PluginJarMetadata, PluginJarEr
                 return Err(PluginJarError::MetadataDescriptorCountExceeded);
             }
         }
-        if let Some(slot) = descriptor_slot(&name) {
+        if let Some(slot) = descriptor_slot(&name).filter(|_| !is_directory) {
             slots[slot] = Some(index);
         }
     }
@@ -434,18 +440,21 @@ fn valid_entry_name(name: &str) -> bool {
 }
 
 fn descriptor_slot(name: &str) -> Option<usize> {
-    if name.eq_ignore_ascii_case(BUKKIT_DESCRIPTOR) {
+    if name == BUKKIT_DESCRIPTOR {
         Some(0)
-    } else if name.eq_ignore_ascii_case(PAPER_DESCRIPTOR) {
+    } else if name == PAPER_DESCRIPTOR {
         Some(1)
-    } else if name.eq_ignore_ascii_case(FABRIC_DESCRIPTOR) {
+    } else if name == FABRIC_DESCRIPTOR {
         Some(2)
     } else {
         None
     }
 }
 
-fn archive_entry_name<R: Read + ?Sized>(entry: &ZipFile<'_, R>) -> Result<String, PluginJarError> {
+/// Returns the normalized entry name and whether the entry is a directory.
+fn archive_entry_name<R: Read + ?Sized>(
+    entry: &ZipFile<'_, R>,
+) -> Result<(String, bool), PluginJarError> {
     let raw =
         std::str::from_utf8(entry.name_raw()).map_err(|_| PluginJarError::UnsupportedEntryPath)?;
     let name = raw.strip_suffix('/').unwrap_or(raw);
@@ -459,7 +468,8 @@ fn archive_entry_name<R: Read + ?Sized>(entry: &ZipFile<'_, R>) -> Result<String
     if !matches!(mode, 0 | 0o040000 | 0o100000) {
         return Err(PluginJarError::LinkedEntry);
     }
-    Ok(name.to_owned())
+    let is_directory = entry.is_dir() || mode == 0o040000;
+    Ok((name.to_owned(), is_directory))
 }
 
 fn read_descriptor<R: Read + Seek>(
@@ -1275,6 +1285,23 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
+    fn jar_with_entries(entries: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            match bytes {
+                Some(bytes) => {
+                    zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+                    zip.write_all(bytes).unwrap();
+                }
+                None => {
+                    zip.add_directory(*name, SimpleFileOptions::default())
+                        .unwrap();
+                }
+            }
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
     #[test]
     fn reads_bukkit_descriptor() {
         let bytes = jar(&[("plugin.yml", BUKKIT)]);
@@ -1582,22 +1609,77 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_entry_names_are_case_insensitive() {
+    fn descriptor_entry_names_are_exact() {
         let paper: &[u8] = b"name: Forest\nversion: 2.0.0\nmain: com.example.ForestPlugin\n";
         let fabric: &[u8] = br#"{"schemaVersion":1,"id":"forest","version":"1.0.0"}"#;
 
-        assert!(inspect_jar_bytes(&jar(&[("Plugin.YML", BUKKIT)]))
-            .unwrap()
-            .bukkit
-            .is_some());
-        assert!(inspect_jar_bytes(&jar(&[("Paper-Plugin.Yml", paper)]))
-            .unwrap()
-            .paper
-            .is_some());
-        assert!(inspect_jar_bytes(&jar(&[("FABRIC.MOD.JSON", fabric)]))
-            .unwrap()
-            .fabric
-            .is_some());
+        let metadata = inspect_jar_bytes(&jar(&[
+            (BUKKIT_DESCRIPTOR, BUKKIT),
+            (PAPER_DESCRIPTOR, paper),
+            (FABRIC_DESCRIPTOR, fabric),
+        ]))
+        .unwrap();
+        assert!(metadata.bukkit.is_some());
+        assert!(metadata.paper.is_some());
+        assert!(metadata.fabric.is_some());
+
+        for (name, bytes) in [
+            ("Plugin.yml", BUKKIT),
+            ("Paper-Plugin.Yml", paper),
+            ("FABRIC.MOD.JSON", fabric),
+        ] {
+            assert!(
+                matches!(
+                    inspect_jar_bytes(&jar(&[(name, bytes)])),
+                    Err(PluginJarError::MissingDescriptor)
+                ),
+                "case variation {name} was treated as a descriptor"
+            );
+        }
+    }
+
+    #[test]
+    fn descriptors_must_be_ordinary_root_files() {
+        // Directory entries normalize to a descriptor name but are not files.
+        assert!(matches!(
+            inspect_jar_bytes(&jar_with_entries(&[("plugin.yml", None)])),
+            Err(PluginJarError::MissingDescriptor)
+        ));
+        assert!(matches!(
+            inspect_jar_bytes(&jar_with_entries(&[("Plugin.yml", None)])),
+            Err(PluginJarError::MissingDescriptor)
+        ));
+
+        // Nested copies, file or directory, are not root descriptors.
+        assert!(matches!(
+            inspect_jar_bytes(&jar(&[("nested/plugin.yml", BUKKIT)])),
+            Err(PluginJarError::MissingDescriptor)
+        ));
+        assert!(matches!(
+            inspect_jar_bytes(&jar_with_entries(&[("nested/plugin.yml", None)])),
+            Err(PluginJarError::MissingDescriptor)
+        ));
+
+        // The exact root file is still selected beside a nested copy.
+        let metadata = inspect_jar_bytes(&jar(&[
+            (
+                "nested/plugin.yml",
+                b"name: Nested\nversion: 1.0\nmain: a.B\n".as_slice(),
+            ),
+            (BUKKIT_DESCRIPTOR, BUKKIT),
+        ]))
+        .unwrap();
+        assert_eq!(metadata.bukkit.unwrap().name, "Forest");
+
+        // A directory in one slot does not displace another descriptor.
+        let paper: &[u8] = b"name: Forest\nversion: 2.0.0\nmain: com.example.ForestPlugin\n";
+        let metadata = inspect_jar_bytes(&jar_with_entries(&[
+            ("plugin.yml", None),
+            (PAPER_DESCRIPTOR, Some(paper)),
+        ]))
+        .unwrap();
+        assert!(metadata.bukkit.is_none());
+        assert!(metadata.paper.is_some());
     }
 
     #[test]
