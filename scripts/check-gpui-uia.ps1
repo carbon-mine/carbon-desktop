@@ -1551,6 +1551,29 @@ public static class GpuiTestUia
         Wait-Value { $null -eq (Find-Control $opened.Element $noMatchName 'StatusBar') } 'Clearing the query did not remove the no-match status.' > $null
         'PASS Windows UIA kept saved-server order, selection and focus across search, non-match and clear.'
 
+        # Keyboard-only traversal: Tab leaves search for the visible rows in
+        # order, skips rows the filter removed, and reaches the import action.
+        function Assert-Focused([string]$Name) {
+            $focused = Wait-Value {
+                $current = @($opened.Element.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.HasKeyboardFocus })
+                if ($current.Count -eq 1) { $current[0] }
+            } "No single element held focus while expecting '$Name'."
+            if ($focused.Current.Name -ne $Name) {
+                throw "Tab focused '$($focused.Current.Name)'; expected '$Name'."
+            }
+        }
+        Set-HomeQuery 'creative'
+        [GpuiTestWindows]::PressInWindow($opened.Hwnd, 0x09)
+        Assert-Focused 'Creative flat, [::1]:25565'
+        [GpuiTestWindows]::PressInWindow($opened.Hwnd, 0x09)
+        Assert-Focused 'Import saved servers from a Minecraft servers file'
+        $homeSearch.SetFocus()
+        Wait-Value { if ($homeSearch.Current.HasKeyboardFocus) { $true } } 'The saved-server search did not take focus back for the Tab order check.' > $null
+        Set-HomeQuery ''
+        [GpuiTestWindows]::PressInWindow($opened.Hwnd, 0x09)
+        Assert-Focused 'Lantern Bay, play.example.org:25565, current'
+        'PASS Windows UIA tabbed from saved-server search through the filtered row to import and back to the first persisted row.'
+
         # Bound instances keep the existing message and never render search.
         $bound = Wait-Value {
             @($opened.Element.FindAll($scope::Descendants, $everything) | Where-Object {
