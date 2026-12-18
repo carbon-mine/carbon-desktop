@@ -85,6 +85,31 @@ pub struct BukkitPluginDescriptor {
     pub loadbefore: Vec<String>,
 }
 
+/// Explicit `required` declaration on a Paper dependency.
+///
+/// The three states stay distinct: an omitted key is recorded as
+/// [`RequiredDeclaration::Omitted`] and is never treated as `true`, as
+/// `false`, or as a compatibility verdict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequiredDeclaration {
+    /// The dependency declared `required: true`.
+    True,
+    /// The dependency declared `required: false`.
+    False,
+    /// The dependency did not declare `required`.
+    Omitted,
+}
+
+/// One entry under `dependencies.server` or `dependencies.bootstrap` in a
+/// Paper descriptor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaperDependency {
+    /// Dependency plugin name.
+    pub name: String,
+    /// The explicit `required` declaration, or [`RequiredDeclaration::Omitted`].
+    pub required: RequiredDeclaration,
+}
+
 /// Metadata from a Paper `paper-plugin.yml`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaperPluginDescriptor {
@@ -104,10 +129,12 @@ pub struct PaperPluginDescriptor {
     pub softdepend: Vec<String>,
     /// Legacy load-before list.
     pub loadbefore: Vec<String>,
-    /// Dependencies from `dependencies.server`.
-    pub server_dependencies: Vec<String>,
-    /// Dependencies from `dependencies.bootstrap`.
-    pub bootstrap_dependencies: Vec<String>,
+    /// Dependencies from `dependencies.server`, with their `required`
+    /// declarations.
+    pub server_dependencies: Vec<PaperDependency>,
+    /// Dependencies from `dependencies.bootstrap`, with their `required`
+    /// declarations.
+    pub bootstrap_dependencies: Vec<PaperDependency>,
 }
 
 /// Metadata from a Fabric `fabric.mod.json`.
@@ -510,8 +537,8 @@ struct YamlMetadata {
     depend: Vec<String>,
     softdepend: Vec<String>,
     loadbefore: Vec<String>,
-    server_dependencies: Vec<String>,
-    bootstrap_dependencies: Vec<String>,
+    server_dependencies: Vec<PaperDependency>,
+    bootstrap_dependencies: Vec<PaperDependency>,
 }
 
 #[derive(Clone, Copy)]
@@ -720,12 +747,12 @@ fn parse_paper_dependencies(
     index: &mut usize,
     rest: &str,
     line: usize,
-) -> Result<(Vec<String>, Vec<String>), PluginJarError> {
+) -> Result<(Vec<PaperDependency>, Vec<PaperDependency>), PluginJarError> {
     if !rest.is_empty() {
         return Err(unsupported(label, line));
     }
 
-    let mut dependencies: (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut dependencies: (Vec<PaperDependency>, Vec<PaperDependency>) = (Vec::new(), Vec::new());
     let mut seen_sections = BTreeSet::new();
     *index += 1;
 
@@ -767,26 +794,60 @@ fn parse_paper_dependencies(
                                 .ok_or_else(|| unsupported(label, block_line))?;
                             let element = validate_key(label, block_line, element)?;
                             validate_plugin_id(label, "dependencies", element)?;
-                            section.push(element.to_owned());
-                            if section.len() > MAX_LIST_ITEMS {
-                                return Err(unsupported(label, block_line));
+                            if section.iter().any(|dependency| dependency.name == element) {
+                                return Err(PluginJarError::DuplicateDescriptorKey(
+                                    label,
+                                    element.to_owned(),
+                                ));
                             }
                             let options = options.trim_start();
                             if !options.is_empty() {
                                 let _ = parse_scalar(label, block_line, options)?;
                             }
+                            let mut required = RequiredDeclaration::Omitted;
+                            let mut required_declared = false;
                             *index += 1;
-                        }
-                        RowKind::Entry if block_indent > 4 => {
-                            let content = strip_comment(&block_raw[block_indent..]).trim();
-                            let (option, value) = split_entry(content)
-                                .ok_or_else(|| unsupported(label, block_line))?;
-                            let _ = validate_key(label, block_line, option)?;
-                            let value = value.trim_start();
-                            if value.is_empty() || !valid_text(value) {
+                            while *index < rows.len() {
+                                let (option_line, option_indent, option_raw) = rows[*index];
+                                match classify_row(option_raw) {
+                                    RowKind::Blank | RowKind::Comment => *index += 1,
+                                    RowKind::Sequence => {
+                                        return Err(unsupported(label, option_line));
+                                    }
+                                    RowKind::Entry if option_indent > 4 => {
+                                        let content =
+                                            strip_comment(&option_raw[option_indent..]).trim();
+                                        let (option, value) = split_entry(content)
+                                            .ok_or_else(|| unsupported(label, option_line))?;
+                                        let option = validate_key(label, option_line, option)?;
+                                        let value = value.trim_start();
+                                        if value.is_empty() || !valid_text(value) {
+                                            return Err(unsupported(label, option_line));
+                                        }
+                                        if option == "required" {
+                                            if required_declared {
+                                                return Err(
+                                                    PluginJarError::DuplicateDescriptorKey(
+                                                        label,
+                                                        option.to_owned(),
+                                                    ),
+                                                );
+                                            }
+                                            required_declared = true;
+                                            required = parse_required_declaration(label, value)?;
+                                        }
+                                        *index += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            section.push(PaperDependency {
+                                name: element.to_owned(),
+                                required,
+                            });
+                            if section.len() > MAX_LIST_ITEMS {
                                 return Err(unsupported(label, block_line));
                             }
-                            *index += 1;
                         }
                         _ => break,
                     }
@@ -797,6 +858,19 @@ fn parse_paper_dependencies(
     }
 
     Ok(dependencies)
+}
+
+/// Reads the boolean literal after `required:`. Only the bare lowercase
+/// literals are understood; anything else is a malformed declaration.
+fn parse_required_declaration(
+    label: &'static str,
+    value: &str,
+) -> Result<RequiredDeclaration, PluginJarError> {
+    match value {
+        "true" => Ok(RequiredDeclaration::True),
+        "false" => Ok(RequiredDeclaration::False),
+        _ => Err(PluginJarError::InvalidDescriptorValue(label, "required")),
+    }
 }
 
 fn build_bukkit(yaml: YamlMetadata) -> Result<BukkitPluginDescriptor, PluginJarError> {
@@ -847,8 +921,8 @@ fn build_paper(yaml: YamlMetadata) -> Result<PaperPluginDescriptor, PluginJarErr
     validate_dependencies(PAPER_DESCRIPTOR, "depend", &yaml.depend)?;
     validate_dependencies(PAPER_DESCRIPTOR, "softdepend", &yaml.softdepend)?;
     validate_dependencies(PAPER_DESCRIPTOR, "loadbefore", &yaml.loadbefore)?;
-    validate_dependencies(PAPER_DESCRIPTOR, "server", &yaml.server_dependencies)?;
-    validate_dependencies(PAPER_DESCRIPTOR, "bootstrap", &yaml.bootstrap_dependencies)?;
+    validate_paper_dependencies(PAPER_DESCRIPTOR, "server", &yaml.server_dependencies)?;
+    validate_paper_dependencies(PAPER_DESCRIPTOR, "bootstrap", &yaml.bootstrap_dependencies)?;
 
     Ok(PaperPluginDescriptor {
         name,
@@ -1040,6 +1114,20 @@ fn validate_dependencies(
     }
     for value in values {
         validate_plugin_id(label, field, value)?;
+    }
+    Ok(())
+}
+
+fn validate_paper_dependencies(
+    label: &'static str,
+    field: &'static str,
+    values: &[PaperDependency],
+) -> Result<(), PluginJarError> {
+    if values.len() > MAX_LIST_ITEMS {
+        return Err(PluginJarError::InvalidDescriptorValue(label, field));
+    }
+    for value in values {
+        validate_plugin_id(label, field, &value.name)?;
     }
     Ok(())
 }
@@ -1334,9 +1422,106 @@ mod tests {
         assert_eq!(paper.main.as_deref(), Some("com.example.ForestPlugin"));
         assert_eq!(
             paper.server_dependencies,
-            vec!["Vault".to_owned(), "PlaceholderAPI".to_owned()]
+            vec![
+                PaperDependency {
+                    name: "Vault".to_owned(),
+                    required: RequiredDeclaration::True,
+                },
+                PaperDependency {
+                    name: "PlaceholderAPI".to_owned(),
+                    required: RequiredDeclaration::False,
+                },
+            ]
         );
-        assert_eq!(paper.bootstrap_dependencies, vec!["Spark".to_owned()]);
+        assert_eq!(
+            paper.bootstrap_dependencies,
+            vec![PaperDependency {
+                name: "Spark".to_owned(),
+                required: RequiredDeclaration::Omitted,
+            }]
+        );
+    }
+
+    #[test]
+    fn paper_required_is_kept_per_phase_and_covers_omitted() {
+        // The same dependency name appears in both phases with different
+        // declarations, and one entry per phase omits `required` entirely.
+        let paper: &[u8] = b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Shared:\n      required: true\n    Missing:\n  bootstrap:\n    Shared:\n      required: false\n    Missing:\n";
+        let metadata = inspect_jar_bytes(&jar(&[("paper-plugin.yml", paper)])).unwrap();
+        let paper = metadata.paper.unwrap();
+
+        assert_eq!(
+            paper.server_dependencies,
+            vec![
+                PaperDependency {
+                    name: "Shared".to_owned(),
+                    required: RequiredDeclaration::True,
+                },
+                PaperDependency {
+                    name: "Missing".to_owned(),
+                    required: RequiredDeclaration::Omitted,
+                },
+            ]
+        );
+        assert_eq!(
+            paper.bootstrap_dependencies,
+            vec![
+                PaperDependency {
+                    name: "Shared".to_owned(),
+                    required: RequiredDeclaration::False,
+                },
+                PaperDependency {
+                    name: "Missing".to_owned(),
+                    required: RequiredDeclaration::Omitted,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_paper_required_is_refused() {
+        for value in ["maybe", "yes", "TRUE", ""] {
+            let paper = format!(
+                "name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault:\n      required: {value}\n"
+            );
+            assert!(
+                inspect_jar_bytes(&jar(&[("paper-plugin.yml", paper.as_bytes())])).is_err(),
+                "malformed required value was accepted: {value:?}"
+            );
+        }
+
+        let paper: &[u8] = b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault:\n      required: maybe\n";
+        assert!(matches!(
+            inspect_jar_bytes(&jar(&[("paper-plugin.yml", paper)])),
+            Err(PluginJarError::InvalidDescriptorValue(
+                "paper-plugin.yml",
+                "required"
+            ))
+        ));
+    }
+
+    #[test]
+    fn duplicate_paper_required_is_refused() {
+        let paper: &[u8] = b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault:\n      required: true\n      required: false\n";
+        match inspect_jar_bytes(&jar(&[("paper-plugin.yml", paper)])) {
+            Err(PluginJarError::DuplicateDescriptorKey(label, key)) => {
+                assert_eq!(label, "paper-plugin.yml");
+                assert_eq!(key, "required");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_paper_dependency_name_is_refused_per_phase() {
+        let paper: &[u8] = b"name: Forest\nversion: 1.0\nmain: com.example.ForestPlugin\ndependencies:\n  server:\n    Vault:\n      required: true\n    Vault:\n      required: false\n";
+        match inspect_jar_bytes(&jar(&[("paper-plugin.yml", paper)])) {
+            Err(PluginJarError::DuplicateDescriptorKey(label, key)) => {
+                assert_eq!(label, "paper-plugin.yml");
+                assert_eq!(key, "Vault");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[test]
