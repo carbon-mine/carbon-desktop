@@ -2836,7 +2836,9 @@ impl Launcher {
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.picker_open = false;
                 match result {
-                    Ok(dialog) => popup::open(this, popup::Kind::Migration(dialog), window, cx),
+                    Ok(dialog) => {
+                        popup::open(this, popup::Kind::Migration(Box::new(dialog)), window, cx)
+                    }
                     Err(error) => this.message = error,
                 }
                 cx.notify();

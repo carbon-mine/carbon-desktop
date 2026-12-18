@@ -68,7 +68,7 @@ pub(crate) enum Kind {
     HomeTargets(home_targets::HomeSnapshot),
     Scenery(ScenePicker),
     ImportPack(PathBuf, PackReview),
-    Migration(MigrationDialog),
+    Migration(Box<MigrationDialog>),
     Account(Entity<AccountPanel>),
     Settings(LibraryMode),
     Folders(FoldersSnapshot, FolderRequest),
@@ -479,7 +479,7 @@ impl Popup {
             }
             Kind::Migration(dialog) => {
                 focus.focus(window);
-                migration = Some(dialog);
+                migration = Some(*dialog);
                 (None, None, None, None)
             }
             Kind::Account(panel) => {
@@ -1434,7 +1434,7 @@ impl Render for Popup {
                     disabled,
                     None,
                     cx,
-                    |this, window, cx| migration::confirm(this, window, cx),
+                    migration::confirm,
                 ))
             });
         let bar = if let Some(draft) = &self.icon {
