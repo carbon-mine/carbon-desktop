@@ -3313,10 +3313,14 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!("--dev-account-removal-failure requires --dev-account-simulation.");
     }
     if reset_fixtures && fixture_set.is_none() {
-        anyhow::bail!("--reset-fixtures requires --seed-fixtures <default|empty|large|faults>.");
+        anyhow::bail!(
+            "--reset-fixtures requires --seed-fixtures <default|empty|large|faults|migration>."
+        );
     }
     if seed_only && fixture_set.is_none() {
-        anyhow::bail!("--seed-only requires --seed-fixtures <default|empty|large|faults>.");
+        anyhow::bail!(
+            "--seed-only requires --seed-fixtures <default|empty|large|faults|migration>."
+        );
     }
     if seed_only && fixture_activity {
         anyhow::bail!("--fixture-activity requires opening the window, not --seed-only.");

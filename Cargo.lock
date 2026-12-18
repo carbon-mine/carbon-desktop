@@ -985,6 +985,7 @@ dependencies = [
  "carbon-compat",
  "carbon-content",
  "carbon-diagnostics",
+ "carbon-migrate",
  "carbon-pack",
  "carbon-profiles",
  "carbon-runtime",
@@ -1050,6 +1051,7 @@ dependencies = [
 name = "carbon-migrate"
 version = "0.0.0"
 dependencies = [
+ "carbon-profiles",
  "libc",
  "serde",
  "serde_json",

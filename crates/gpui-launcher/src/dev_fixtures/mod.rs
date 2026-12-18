@@ -38,10 +38,17 @@ pub enum Set {
     Empty,
     Large,
     Faults,
+    Migration,
 }
 
 impl Set {
-    pub const ALL: [Self; 4] = [Self::Default, Self::Empty, Self::Large, Self::Faults];
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Empty,
+        Self::Large,
+        Self::Faults,
+        Self::Migration,
+    ];
 
     pub fn parse(value: &str) -> Result<Self> {
         match value {
@@ -49,6 +56,7 @@ impl Set {
             "empty" => Ok(Self::Empty),
             "large" => Ok(Self::Large),
             "faults" => Ok(Self::Faults),
+            "migration" => Ok(Self::Migration),
             _ => bail!(
                 "Unknown fixture set '{value}'. Choose {}.",
                 Self::ALL.map(Self::as_str).join(", ")
@@ -62,6 +70,7 @@ impl Set {
             Self::Empty => "empty",
             Self::Large => "large",
             Self::Faults => "faults",
+            Self::Migration => "migration",
         }
     }
 
@@ -365,7 +374,7 @@ pub(crate) fn reopen_set(root: &Path) -> Result<Set> {
             root.display()
         ),
         None => bail!(
-            "No development fixture marker at {}. Run --seed-fixtures <default|empty|large|faults> --fixture-root {} first.",
+            "No development fixture marker at {}. Run --seed-fixtures <default|empty|large|faults|migration> --fixture-root {} first.",
             root.display(),
             root.display()
         ),
@@ -464,6 +473,7 @@ pub(crate) fn prepare(root: &Path, set: Set, reset: bool) -> Result<(PathBuf, Ma
         Set::Empty => seed_empty(&root)?,
         Set::Large => seed_large(&root)?,
         Set::Faults => seed_faults(&root)?,
+        Set::Migration => seed_migration(&root)?,
     };
     marker.complete = true;
     shell_write(&root, &marker)?;
@@ -528,6 +538,104 @@ fn seed_faults(root: &Path) -> Result<Marker> {
         store_instances: 1,
         complete: true,
     })
+}
+
+/// Metadata spellings pinned by the reviewed Prism and MultiMC layouts. Both
+/// twins carry the same values, so a plan difference can only come from the
+/// launcher shape.
+const MIGRATION_CONFIG: &str = "[General]
+ConfigVersion=1.2
+InstanceType=OneSix
+name=Forest Migration
+iconKey=default
+OverrideMemory=true
+MaxMemAlloc=4096
+OverrideWindow=true
+MinecraftWinWidth=1280
+MinecraftWinHeight=720
+JoinServerOnLaunchAddress=play.example.invalid";
+
+const MIGRATION_PACK: &str = r#"{
+  "formatVersion": 1,
+  "components": [
+    { "uid": "net.minecraft", "version": "1.20.1" },
+    { "uid": "net.fabricmc.fabric-loader", "version": "0.15.11" }
+  ]
+}"#;
+
+fn seed_migration(root: &Path) -> Result<Marker> {
+    // The migration preview starts from an empty Carbon library.
+    carbon_profiles::list(root).map_err(anyhow::Error::msg)?;
+    for (instance, game) in [
+        ("forest-prism", "minecraft"),
+        ("forest-multimc", ".minecraft"),
+    ] {
+        let base = root.join("source").join(instance);
+        migration_file(&base, "instance.cfg", MIGRATION_CONFIG.as_bytes())?;
+        migration_file(&base, "mmc-pack.json", MIGRATION_PACK.as_bytes())?;
+        let content: [(&str, &[u8]); 11] = [
+            (
+                "mods/alpha.jar",
+                &b"Carbon development fixture marker. This is not a real mod.\n"[..],
+            ),
+            (
+                "mods/beta.jar",
+                &b"Carbon development fixture marker. This is not a real mod either.\n"[..],
+            ),
+            ("config/forest.toml", &b"mode = \"fixture\"\n"[..]),
+            (
+                "defaultconfigs/defaults.json",
+                &b"{\n  \"fixture\": true\n}\n"[..],
+            ),
+            (
+                "kubejs/client_scripts/probe.js",
+                &b"// Carbon development fixture marker.\n"[..],
+            ),
+            (
+                "resourcepacks/forest.zip",
+                &b"Carbon development fixture marker. This is not a real resource pack.\n"[..],
+            ),
+            (
+                "shaderpacks/soft.zip",
+                &b"Carbon development fixture marker. This is not a real shader pack.\n"[..],
+            ),
+            ("saves/Alpha/level.dat", WORLD_MARKER),
+            ("saves/Beta/level.dat", WORLD_MARKER),
+            (
+                "screenshots/shot1.png",
+                &b"Carbon development fixture marker. This is not a real screenshot.\n"[..],
+            ),
+            ("options.txt", &b"fov:0.5\nguiScale:2\n"[..]),
+        ];
+        for (relative, bytes) in content {
+            migration_file(&base.join(game), relative, bytes)?;
+        }
+    }
+    Ok(Marker {
+        version: MARKER_VERSION,
+        set: Set::Migration,
+        rows: vec![
+            "migration-prism-forest".into(),
+            "migration-multimc-forest".into(),
+        ],
+        store_instances: 0,
+        complete: true,
+    })
+}
+
+fn migration_file(root: &Path, relative: &str, bytes: &[u8]) -> Result<()> {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Could not create the fixture directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(&path, bytes)
+        .with_context(|| format!("Could not write the fixture file {}", path.display()))?;
+    Ok(())
 }
 
 fn seed_default(root: &Path) -> Result<Marker> {
@@ -1036,5 +1144,76 @@ mod tests {
         for key in DEFAULT_HOME.pinned.iter().chain(DEFAULT_HOME.recent) {
             assert!(keys.contains(key));
         }
+    }
+
+    #[test]
+    fn migration_set_seeds_the_documented_prism_and_multimc_twins() {
+        let (_temp, root) = temp_root();
+        // macOS temp roots live under /var -> /private/var, and discovery
+        // intentionally refuses linked ancestors (RootAncestorLinked), so the
+        // test hands discovery a fully resolved parent and re-joins the leaf
+        // name (the fixture root itself does not exist yet).
+        let parent = fs::canonicalize(root.parent().expect("fixture root has a parent"))
+            .expect("fixture parent resolves");
+        let root = parent.join(root.file_name().expect("fixture root has a leaf"));
+        let (_, marker) = prepare(&root, Set::Migration, false).unwrap();
+        assert_eq!(
+            marker.rows,
+            vec![
+                "migration-prism-forest".to_string(),
+                "migration-multimc-forest".to_string()
+            ]
+        );
+        assert_eq!(marker.store_instances, 0);
+        assert!(carbon_profiles::list(&root).unwrap().is_empty());
+
+        let expected = [
+            "mods/alpha.jar",
+            "mods/beta.jar",
+            "config/forest.toml",
+            "defaultconfigs/defaults.json",
+            "kubejs/client_scripts/probe.js",
+            "resourcepacks/forest.zip",
+            "shaderpacks/soft.zip",
+            "saves/Alpha/level.dat",
+            "saves/Beta/level.dat",
+            "screenshots/shot1.png",
+            "options.txt",
+        ];
+        let mut plans = Vec::new();
+        for (instance, game) in [
+            ("forest-prism", "minecraft"),
+            ("forest-multimc", ".minecraft"),
+        ] {
+            let instance = root.join("source").join(instance);
+            assert!(instance.join("instance.cfg").is_file());
+            assert!(instance.join("mmc-pack.json").is_file());
+            for relative in expected {
+                assert!(instance.join(game).join(relative).is_file(), "{relative}");
+            }
+            let discovered = carbon_migrate::discover(&instance).unwrap();
+            assert_eq!(discovered.settings.memory_mib, Some(4096));
+            assert_eq!(
+                discovered.settings.window,
+                Some(carbon_migrate::WindowSize {
+                    width: 1280,
+                    height: 720
+                })
+            );
+            assert_eq!(
+                discovered.settings.server_address.as_deref(),
+                Some("play.example.invalid")
+            );
+            plans.push(carbon_migrate::plan(
+                &discovered,
+                carbon_migrate::PlanOptions::default(),
+            ));
+        }
+        // The two launcher layouts produce the same plan; only the source
+        // prefix of the trees follows the game directory name.
+        assert_eq!(plans[0].rows, plans[1].rows);
+        assert_eq!(plans[0].record, plans[1].record);
+        assert_eq!(plans[0].refused, 0);
+        assert_eq!(plans[0].record.as_ref().unwrap().memory_mib, 4096);
     }
 }

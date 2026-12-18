@@ -1,9 +1,11 @@
+use crate::plan::{plan as plan_migration, Decision, PlanField, PlanOptions, PlanReason};
 use crate::source::{
     case_collision_groups, collect_bounded_names, discover, escape_invalid_utf8, scan_bounded,
     CaseCollision, CategoryCounts, DiscoveryError, GameDirectory, LauncherShape, SourceComponent,
     SourceSettings, WindowSize, MAX_COMPONENT_FIELD_BYTES, MAX_DISPLAY_NAME_BYTES,
     MAX_METADATA_BYTES,
 };
+use carbon_profiles::{LoaderFamily, VanillaVersion};
 use std::{
     collections::hash_map::DefaultHasher,
     ffi::OsString,
@@ -72,6 +74,10 @@ fn discovers_the_prism_layout() {
     assert_eq!(
         instance.mod_files,
         vec!["mods/fabric.jar".to_owned(), "mods/other.jar".to_owned()]
+    );
+    assert_eq!(
+        instance.world_names,
+        vec!["Alpha".to_owned(), "Beta".to_owned()]
     );
     assert_eq!(
         instance.settings,
@@ -1058,8 +1064,8 @@ fn fixture(game: &str) -> TempDir {
     write(base, &inside("config/forest.json"), "c");
     write(base, &inside("config/nested/deep.json"), "d");
     write(base, &inside("resourcepacks/forest/pack.mcmeta"), "e");
-    write(base, &inside("saves/world one/level.dat"), "f");
-    write(base, &inside("saves/world two/level.dat"), "g");
+    write(base, &inside("saves/Alpha/level.dat"), "f");
+    write(base, &inside("saves/Beta/level.dat"), "g");
     write(base, &inside("screenshots/one.png"), "h");
     write(base, &inside("options.txt"), "i");
     write(base, &inside("logs/latest.log"), "j");
@@ -1341,5 +1347,326 @@ fn refuses_a_link_under_mods_on_windows() {
         Err(DiscoveryError::LinkedEntry {
             path: "mods/linked.jar".to_owned(),
         })
+    );
+}
+
+#[test]
+fn prism_and_multimc_twins_plan_identically() {
+    let prism = fixture("minecraft");
+    let multimc = fixture(".minecraft");
+    let prism = plan_migration(&discover(prism.path()).unwrap(), PlanOptions::default());
+    let multimc = plan_migration(&discover(multimc.path()).unwrap(), PlanOptions::default());
+
+    assert_eq!(prism.rows, multimc.rows);
+    assert_eq!(prism.record, multimc.record);
+    assert_eq!(
+        (prism.mapped, prism.omitted, prism.refused),
+        (multimc.mapped, multimc.omitted, multimc.refused)
+    );
+    assert!(prism
+        .trees
+        .iter()
+        .all(|tree| tree.source.starts_with("minecraft/")));
+    assert!(multimc
+        .trees
+        .iter()
+        .all(|tree| tree.source.starts_with(".minecraft/")));
+    let destinations = |plan: &crate::plan::MigrationPlan| {
+        plan.trees
+            .iter()
+            .map(|tree| tree.destination.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(destinations(&prism), destinations(&multimc));
+}
+
+#[test]
+fn every_planned_row_has_a_counted_decision() {
+    let source = fixture("minecraft");
+    let source = discover(source.path()).unwrap();
+    let plan = plan_migration(&source, PlanOptions::default());
+
+    assert_eq!(plan.mapped + plan.omitted + plan.refused, plan.rows.len());
+    assert_eq!(
+        (plan.mapped, plan.omitted, plan.refused),
+        (9, 8, 0),
+        "{:?}",
+        plan.rows
+    );
+    assert_eq!(
+        plan.rows.iter().map(|row| row.field).collect::<Vec<_>>(),
+        vec![
+            PlanField::Name,
+            PlanField::Version,
+            PlanField::Memory,
+            PlanField::Window,
+            PlanField::Maximize,
+            PlanField::ServerAddress,
+            PlanField::Loader,
+            PlanField::Mods,
+            PlanField::Config,
+            PlanField::DefaultConfigs,
+            PlanField::Kubejs,
+            PlanField::ResourcePacks,
+            PlanField::ShaderPacks,
+            PlanField::Worlds,
+            PlanField::Screenshots,
+            PlanField::Options,
+            PlanField::Source,
+        ]
+    );
+
+    let record = plan.record.as_ref().unwrap();
+    assert_eq!(record.id, None);
+    assert_eq!(record.name, "Forest Test");
+    assert_eq!(record.version, VanillaVersion::Release1_20_1);
+    assert_eq!(
+        (record.memory_mib, record.window_width, record.window_height),
+        (4096, 1280, 720)
+    );
+    assert_eq!(record.server_address, None);
+    let pack = record.imported_pack.as_ref().unwrap();
+    assert_eq!(pack.name, "Forest Test");
+    assert_eq!(pack.loader.as_ref().unwrap().family(), LoaderFamily::Fabric);
+    assert_eq!(pack.pending_files, 0);
+
+    assert_eq!(plan.row(PlanField::Mods).unwrap().selected, "2 files");
+    assert_eq!(plan.row(PlanField::Config).unwrap().selected, "2 files");
+    assert_eq!(
+        plan.row(PlanField::ResourcePacks).unwrap().selected,
+        "1 file"
+    );
+    assert_eq!(plan.row(PlanField::Worlds).unwrap().selected, "2 folders");
+    assert_eq!(plan.row(PlanField::Screenshots).unwrap().selected, "1 file");
+    assert_eq!(
+        plan.trees
+            .iter()
+            .map(|tree| tree.destination.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mods", "config", "resourcepacks"]
+    );
+}
+
+#[test]
+fn personal_data_defaults_omit_and_opt_ins_copy() {
+    let source = fixture("minecraft");
+    let source = discover(source.path()).unwrap();
+
+    let defaults = plan_migration(&source, PlanOptions::default());
+    assert_eq!(defaults.record.as_ref().unwrap().server_address, None);
+    assert!(!defaults
+        .trees
+        .iter()
+        .any(|tree| tree.destination.starts_with("saves") || tree.destination == "screenshots"));
+    assert_eq!(
+        defaults.row(PlanField::Worlds).unwrap().reason,
+        PlanReason::OptInNotSelected
+    );
+    assert_eq!(
+        defaults.row(PlanField::Screenshots).unwrap().reason,
+        PlanReason::OptInNotSelected
+    );
+    assert_eq!(
+        defaults.row(PlanField::ServerAddress).unwrap().reason,
+        PlanReason::OptInNotSelected
+    );
+
+    let opted = plan_migration(
+        &source,
+        PlanOptions {
+            worlds: vec!["Alpha".into(), "Beta".into()],
+            include_screenshots: true,
+            include_server_address: true,
+        },
+    );
+    let record = opted.record.as_ref().unwrap();
+    assert_eq!(
+        record.server_address.as_ref().unwrap().as_str(),
+        "play.example.test"
+    );
+    assert_eq!(
+        opted.row(PlanField::Worlds).unwrap().decision,
+        Decision::Mapped
+    );
+    assert_eq!(
+        opted.row(PlanField::Screenshots).unwrap().decision,
+        Decision::Mapped
+    );
+    for world in ["Alpha", "Beta"] {
+        assert!(opted
+            .trees
+            .iter()
+            .any(|tree| tree.destination == format!("saves/{world}")));
+    }
+    assert!(!opted.trees.iter().any(|tree| tree.destination == "saves"));
+    assert!(opted
+        .trees
+        .iter()
+        .any(|tree| tree.destination == "screenshots"));
+    assert_eq!(opted.refused, 0);
+}
+
+#[test]
+fn m6_selects_one_world_and_the_address_without_the_other_world() {
+    let source = fixture("minecraft");
+    let source = discover(source.path()).unwrap();
+    assert_eq!(
+        source.world_names,
+        vec!["Alpha".to_owned(), "Beta".to_owned()]
+    );
+
+    let plan = plan_migration(
+        &source,
+        PlanOptions {
+            worlds: vec!["Alpha".into()],
+            include_server_address: true,
+            ..PlanOptions::default()
+        },
+    );
+
+    let record = plan.record.as_ref().unwrap();
+    assert_eq!(
+        record.server_address.as_ref().unwrap().as_str(),
+        "play.example.test"
+    );
+    let saves: Vec<&str> = plan
+        .trees
+        .iter()
+        .filter(|tree| tree.destination.starts_with("saves/"))
+        .map(|tree| tree.destination.as_str())
+        .collect();
+    assert_eq!(saves, vec!["saves/Alpha"]);
+    assert_eq!(
+        plan.row(PlanField::Worlds).unwrap().effective,
+        "1 of 2 folders"
+    );
+}
+
+#[test]
+fn a_world_selection_the_source_does_not_contain_refuses_the_plan() {
+    let source = fixture("minecraft");
+    let source = discover(source.path()).unwrap();
+
+    let plan = plan_migration(
+        &source,
+        PlanOptions {
+            worlds: vec!["Gamma".into()],
+            ..PlanOptions::default()
+        },
+    );
+
+    assert_eq!(plan.record, None);
+    assert!(plan.trees.is_empty());
+    assert_eq!(plan.refused, 1);
+    assert_eq!(
+        plan.row(PlanField::Worlds).unwrap().reason,
+        PlanReason::WorldMissing {
+            names: vec!["Gamma".into()]
+        }
+    );
+}
+
+#[test]
+fn destination_ranges_refuse_without_clamping() {
+    let source = fixture("minecraft");
+    let base = discover(source.path()).unwrap();
+
+    for memory in [128, 511, 16_385] {
+        let mut changed = base.clone();
+        changed.settings.memory_mib = Some(memory);
+        let plan = plan_migration(&changed, PlanOptions::default());
+        assert_eq!(plan.record, None);
+        let row = plan.row(PlanField::Memory).unwrap();
+        assert_eq!(row.decision, Decision::Refused);
+        assert_eq!(row.effective, "512 to 16384 MiB");
+        assert_eq!(
+            row.reason,
+            PlanReason::MemoryOutsideRange { selected: memory }
+        );
+    }
+    for memory in [512, 16_384] {
+        let mut changed = base.clone();
+        changed.settings.memory_mib = Some(memory);
+        let plan = plan_migration(&changed, PlanOptions::default());
+        assert_eq!(plan.record.as_ref().unwrap().memory_mib, memory);
+    }
+
+    let mut changed = base.clone();
+    changed.settings.window = Some(WindowSize {
+        width: 8000,
+        height: 300,
+    });
+    let plan = plan_migration(&changed, PlanOptions::default());
+    assert_eq!(plan.record, None);
+    let row = plan.row(PlanField::Window).unwrap();
+    assert_eq!(row.decision, Decision::Refused);
+    assert_eq!(
+        row.effective,
+        "width 320 to 7680, height 240 to 4320 pixels"
+    );
+
+    let mut changed = base.clone();
+    changed.display_name = "n".repeat(81);
+    let plan = plan_migration(&changed, PlanOptions::default());
+    assert_eq!(plan.record, None);
+    assert_eq!(
+        plan.row(PlanField::Name).unwrap().decision,
+        Decision::Refused
+    );
+
+    let mut changed = base.clone();
+    changed.display_name = "Forest\u{7}Test".into();
+    let plan = plan_migration(&changed, PlanOptions::default());
+    assert_eq!(plan.record, None);
+    assert_eq!(
+        plan.row(PlanField::Name).unwrap().decision,
+        Decision::Refused
+    );
+
+    let mut changed = base.clone();
+    changed.version = "1.19.2".into();
+    let plan = plan_migration(&changed, PlanOptions::default());
+    assert_eq!(plan.record, None);
+    let row = plan.row(PlanField::Version).unwrap();
+    assert_eq!(row.decision, Decision::Omitted);
+    assert_eq!(
+        row.reason,
+        PlanReason::VersionUnsupported {
+            declared: "1.19.2".into()
+        }
+    );
+
+    let mut changed = base.clone();
+    changed.settings.server_address = Some("https://server.example".into());
+    let plan = plan_migration(
+        &changed,
+        PlanOptions {
+            include_server_address: true,
+            ..PlanOptions::default()
+        },
+    );
+    assert_eq!(plan.record, None);
+    assert_eq!(
+        plan.row(PlanField::ServerAddress).unwrap().decision,
+        Decision::Refused
+    );
+}
+
+#[test]
+fn case_only_aliases_refuse_the_whole_source() {
+    let source = fixture("minecraft");
+    let mut source = discover(source.path()).unwrap();
+    source.case_collisions = vec![CaseCollision {
+        paths: vec!["mods/Foo.jar".into(), "mods/foo.jar".into()],
+    }];
+    let plan = plan_migration(&source, PlanOptions::default());
+    assert_eq!(plan.record, None);
+    assert_eq!(plan.refused, 1);
+    assert!(plan.trees.is_empty());
+    assert_eq!(
+        plan.row(PlanField::Source).unwrap().reason,
+        PlanReason::CaseCollision {
+            paths: vec!["mods/Foo.jar".into(), "mods/foo.jar".into()]
+        }
     );
 }

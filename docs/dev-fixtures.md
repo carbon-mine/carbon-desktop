@@ -28,6 +28,9 @@ add a row there and the matching table row below when a new UI state needs cover
 # Review tools with a missing shared fixture object, opened in Library.
 .\target\debug\carbon-desktop-gpui.exe --seed-fixtures faults
 
+# Prism and MultiMC migration sources beside an empty Carbon library.
+.\target\debug\carbon-desktop-gpui.exe --seed-fixtures migration
+
 # Explicit disposable root, useful for scripts and separate evidence.
 .\target\debug\carbon-desktop-gpui.exe --seed-fixtures default `
   --fixture-root D:\carbon-dev-fixtures\default `
@@ -121,6 +124,26 @@ missing object, and repairing restores every dependent instance.
 | `empty` | Empty profile store and empty fixture store | First-use Home, empty Library, empty Review tools |
 | `large` | The 100-profile comparison sample and Forest sample | Rail scrolling, Ctrl+F filter, `099` selection, Library entry |
 | `faults` | Empty profile store and a Forest sample with one missing shared object | Repair action and unhealthy fixture status |
+| `migration` | Empty profile store and two identical migration sources under `source/` | Headless Prism/MultiMC fixture; both layouts must plan identically |
+
+### `migration` source twins
+
+`--seed-fixtures migration` writes an empty Carbon library plus two synthetic
+MultiMC-family instances:
+
+- `source/forest-prism/` with a visible `minecraft/` game directory;
+- `source/forest-multimc/` with a hidden `.minecraft/` game directory.
+
+Both carry the reviewed metadata spellings: `InstanceType=OneSix`, the display
+name `Forest Migration`, a 4096 MiB heap, a 1280 × 720 window, an opt-in join
+address `play.example.invalid`, `net.minecraft` 1.20.1 and a Fabric loader
+component. The game directories hold the same content in both twins: two
+synthetic mods, `config`, `defaultconfigs`, `kubejs`, `resourcepacks`,
+`shaderpacks`, two inert save folders, one screenshot and `options.txt`. Every
+file is a marker, never a real jar, world, resource pack or screenshot. The set
+exists for the headless migration slices: discovery and planning read the same
+tree, and a plan difference between the twins can only come from the launcher
+layout.
 
 ## Truthfulness boundaries
 
