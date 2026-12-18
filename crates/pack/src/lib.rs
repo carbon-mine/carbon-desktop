@@ -2,6 +2,7 @@
 pub mod curseforge;
 pub mod export;
 pub mod overrides;
+pub mod plugin_jar;
 pub(crate) use carbon_compat::paths::{register_path, valid_path};
 #[cfg(test)]
 use carbon_compat::LoaderFamily;
