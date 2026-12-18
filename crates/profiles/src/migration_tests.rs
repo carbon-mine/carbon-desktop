@@ -217,6 +217,31 @@ fn migration_refuses_a_missing_selected_tree_before_staging() {
 }
 
 #[test]
+fn migration_refuses_an_empty_selected_world_before_staging() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let source = temp.path().join("source");
+    build_source(&source);
+    // The world exists and is selected, but it contains only directories, so
+    // no file would ever be copied from it.
+    fs::create_dir_all(source.join("minecraft/saves/Empty/region")).unwrap();
+    let reviewed = source_digest(&source).unwrap();
+
+    let error = publish_migration(
+        &root,
+        NewProfile::new("Forest Migration", VanillaVersion::Release1_20_1),
+        &source,
+        &[tree("minecraft/saves/Empty", "saves/Empty")],
+        &reviewed,
+    )
+    .unwrap_err();
+
+    assert!(error.contains("contains no files"), "{error}");
+    // The refusal happened before any staging or library directory existed.
+    assert!(!root.exists());
+}
+
+#[test]
 fn migration_refuses_a_source_that_changed_since_review() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("library");

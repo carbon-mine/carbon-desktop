@@ -45,14 +45,17 @@ const CHANGED_SINCE_REVIEW: &str =
     "The migration source changed since it was reviewed. Nothing was published; review it again.";
 const MISSING_SELECTED: &str =
     "The migration source is missing a selected directory. Nothing was published; review it again.";
+const EMPTY_SELECTED: &str =
+    "The migration source selected directory contains no files. Nothing was published; review it again.";
 
 /// Publish one migrated instance and return its saved profile.
 ///
 /// `reviewed_digest` is [`source_digest`] of `source` taken when the preview
 /// that the player confirmed was shown. Publication refuses when the source no
 /// longer matches it, so a file added, removed or changed after review is never
-/// copied silently. Every selected tree must also still exist; a missing one
-/// refuses before staging instead of publishing a smaller instance.
+/// copied silently. Every selected tree must also still exist and contain at
+/// least one file; a missing or empty one refuses before staging instead of
+/// publishing a smaller instance.
 ///
 /// A fresh version-4 identity is always allocated: any identity carried by
 /// `record` is ignored, so a source identity can never be adopted. Content is
@@ -220,6 +223,9 @@ fn collect_tree(
     if !valid_path(&tree.destination) {
         return Err(UNSAFE_DESTINATION.into());
     }
+    // An empty selected directory would be reported as selected and then
+    // silently omitted from the published instance, so refuse it instead.
+    let collected = files.len();
     collect_files(
         &root,
         Path::new(""),
@@ -227,7 +233,11 @@ fn collect_tree(
         destinations,
         files,
         entries,
-    )
+    )?;
+    if files.len() == collected {
+        return Err(EMPTY_SELECTED.into());
+    }
+    Ok(())
 }
 
 fn collect_files(
