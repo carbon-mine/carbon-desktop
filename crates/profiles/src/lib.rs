@@ -25,12 +25,12 @@ pub use content::{
     ContentFolder, ContentFolderState, ContentInventory, ContentRootState,
 };
 pub use content_install::{
-    classify_content_install_recovery, plan_content_install, ContentIdentity,
-    ContentInstallBlocker, ContentInstallDecision, ContentInstallJournal,
-    ContentInstallJournalError, ContentInstallPlan, ContentInstallTarget, ContentInstallTargetKind,
-    ContentPresence, ContentTransfer, InstallAuthorization, ProviderConsent, RecoveryDecision,
-    RecoveryReason, TargetPresence, CONTENT_INSTALL_INDEX, CONTENT_INSTALL_NEXT,
-    MAX_CONTENT_INSTALL_BYTES,
+    classify_content_install_recovery, observe_content_file, plan_content_install,
+    ContentFileObservation, ContentIdentity, ContentInstallBlocker, ContentInstallDecision,
+    ContentInstallJournal, ContentInstallJournalError, ContentInstallPlan, ContentInstallTarget,
+    ContentInstallTargetKind, ContentPresence, ContentTransfer, InstallAuthorization,
+    ObservedFileIdentity, ProviderConsent, RecoveryDecision, RecoveryReason, TargetPresence,
+    CONTENT_INSTALL_INDEX, CONTENT_INSTALL_NEXT, MAX_CONTENT_INSTALL_BYTES,
 };
 pub use folder::open_game_folder;
 pub use folders::{
