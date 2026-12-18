@@ -446,22 +446,47 @@ function Select-Control($Element) {
 }
 
 function Find-Control($Root, [string]$Name, [string]$TypeName) {
+    if ($null -eq $Root) { return }
     $nodes = $Root.FindAll($scope::Descendants, $everything)
+    if ($null -eq $nodes) { return }
     for ($i = 0; $i -lt $nodes.Count; $i++) {
         $item = $nodes.Item($i)
-        if ($item.Current.Name -ne $Name) { continue }
-        if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
-        return $item
+        if ($null -eq $item) { continue }
+        try {
+            $current = $item.Current
+            if ($null -eq $current) { continue }
+            if ($current.Name -ne $Name) { continue }
+            if ($TypeName) {
+                $controlType = $current.ControlType
+                if ($null -eq $controlType -or $controlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
+            }
+            return $item
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            continue
+        }
     }
 }
 
 function Find-ControlPrefix($Root, [string]$Prefix, [string]$TypeName) {
+    if ($null -eq $Root) { return }
     $nodes = $Root.FindAll($scope::Descendants, $everything)
+    if ($null -eq $nodes) { return }
     for ($i = 0; $i -lt $nodes.Count; $i++) {
         $item = $nodes.Item($i)
-        if (!$item.Current.Name.StartsWith($Prefix, [System.StringComparison]::Ordinal)) { continue }
-        if ($TypeName -and $item.Current.ControlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
-        return $item
+        if ($null -eq $item) { continue }
+        try {
+            $current = $item.Current
+            $name = $current.Name
+            if ($null -eq $name) { continue }
+            if (!$name.StartsWith($Prefix, [System.StringComparison]::Ordinal)) { continue }
+            if ($TypeName) {
+                $controlType = $current.ControlType
+                if ($null -eq $controlType -or $controlType.ProgrammaticName -ne ('ControlType.' + $TypeName)) { continue }
+            }
+            return $item
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            continue
+        }
     }
 }
 
