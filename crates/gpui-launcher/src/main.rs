@@ -2827,29 +2827,16 @@ impl Launcher {
     }
 
     fn review_migration(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let work = cx.background_executor().spawn(async move {
-            let source = carbon_migrate::discover(&path).map_err(|error| error.to_string())?;
-            // Taken with discovery, before the preview is shown: this is the
-            // inventory the player reviews, and publication is bound to it.
-            let reviewed_digest = carbon_profiles::migration::source_digest(&path)?;
-            Ok::<_, String>((path, source, reviewed_digest))
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { popup::MigrationDialog::review(path) });
         self.picker_open = true;
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, move |this, window, cx| {
                 this.picker_open = false;
                 match result {
-                    Ok((path, source, reviewed_digest)) => popup::open(
-                        this,
-                        popup::Kind::Migration(popup::MigrationDialog::new(
-                            path,
-                            source,
-                            reviewed_digest,
-                        )),
-                        window,
-                        cx,
-                    ),
+                    Ok(dialog) => popup::open(this, popup::Kind::Migration(dialog), window, cx),
                     Err(error) => this.message = error,
                 }
                 cx.notify();
