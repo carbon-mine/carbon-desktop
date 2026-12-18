@@ -1149,6 +1149,13 @@ mod tests {
     #[test]
     fn migration_set_seeds_the_documented_prism_and_multimc_twins() {
         let (_temp, root) = temp_root();
+        // macOS temp roots live under /var -> /private/var, and discovery
+        // intentionally refuses linked ancestors (RootAncestorLinked), so the
+        // test hands discovery a fully resolved parent and re-joins the leaf
+        // name (the fixture root itself does not exist yet).
+        let parent = fs::canonicalize(root.parent().expect("fixture root has a parent"))
+            .expect("fixture parent resolves");
+        let root = parent.join(root.file_name().expect("fixture root has a leaf"));
         let (_, marker) = prepare(&root, Set::Migration, false).unwrap();
         assert_eq!(
             marker.rows,
