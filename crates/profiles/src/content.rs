@@ -216,7 +216,9 @@ fn game_root(root: &Path, id: Uuid) -> Result<Option<Dir>, String> {
     Ok(Some(directory))
 }
 
-fn ordinary(metadata: &Metadata) -> bool {
+/// Whether metadata describes an ordinary entry: no link and, on Windows, no
+/// reparse point of any kind.
+pub(crate) fn ordinary(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use cap_std::fs::MetadataExt;

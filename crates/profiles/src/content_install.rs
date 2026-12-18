@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-//! Read-only install planning for one additional-content file.
+//! Read-only planning, recovery classification and file observation for one
+//! additional-content file.
 //!
 //! The planner turns the #376 install review into a deterministic decision. It
 //! selects no writable path, reads no file beyond the inventory snapshot the
@@ -20,14 +21,18 @@ use crate::additional_install::{
     review_additional_content_install, ExistingContent, InstallReview, InstallReviewReason,
     InstallTarget, NameAlias,
 };
-use crate::content::{ContentCategory, ContentEntry};
+use crate::content::{ordinary, ContentCategory, ContentEntry};
 use crate::{targets, WorldId};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use carbon_compat::content_target::{ContentScope, ContentTargetIssue};
 use carbon_compat::{
     is_safe_path_component, paths, ContentKind, FileOrigin, Sha1Digest, Sha512Digest,
 };
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::{Digest, Sha512};
 use std::fmt;
+use std::io::Read;
 use uuid::Uuid;
 
 /// Exact-version file identity for one additional-content transfer.
@@ -402,6 +407,144 @@ impl ContentIdentity {
                 (None, None) => true,
                 _ => false,
             }
+    }
+}
+
+/// A complete, bounded read of one ordinary file.
+///
+/// The digests use the same typed wrappers as
+/// [`carbon_compat::FileIdentity`], so a future executor can compare an
+/// observation with an in-memory catalog identity without re-parsing text.
+/// A local observation says nothing about provider origin or authorization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObservedFileIdentity {
+    size: u64,
+    sha1: Sha1Digest,
+    sha512: Sha512Digest,
+}
+
+impl ObservedFileIdentity {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn sha1(&self) -> &Sha1Digest {
+        &self.sha1
+    }
+
+    pub fn sha512(&self) -> &Sha512Digest {
+        &self.sha512
+    }
+
+    /// Whether this complete observation proves `expected`.
+    ///
+    /// Digest parsers accept either case. Compare the canonical observed
+    /// digests against each check present in the expected record. The
+    /// separate journal-to-journal comparison remains strict.
+    pub fn matches(&self, expected: &ContentIdentity) -> bool {
+        self.size == expected.size
+            && self.sha512.as_str().eq_ignore_ascii_case(&expected.sha512)
+            && expected
+                .sha1
+                .as_deref()
+                .is_none_or(|sha1| self.sha1.as_str().eq_ignore_ascii_case(sha1))
+    }
+}
+
+/// One bounded, no-follow observation of a file named under a capability.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContentFileObservation {
+    /// No entry with this name exists in the directory.
+    Absent,
+    /// An ordinary regular file was read completely and matches `expected`.
+    Exact(ObservedFileIdentity),
+    /// An ordinary regular file was read completely but does not match.
+    Different(ObservedFileIdentity),
+    /// The entry is larger than `expected.size`. At most one byte past the
+    /// bound was read, so no complete identity is claimed.
+    Exceeded,
+    /// A link, reparse point, directory, special file, unsafe name or an
+    /// unreadable entry. Nothing was followed and no identity is claimed.
+    Unavailable,
+}
+
+/// Observe one file name under `folder` without following links.
+///
+/// The read is bounded by `expected.size`: at most one byte beyond it is
+/// consumed. `Exact` requires the complete file and agreement of size,
+/// SHA-512 and, when the expected record carries one, SHA-1. A name match
+/// alone is never a match, and a digest of a prefix is never reported as a
+/// file identity.
+pub fn observe_content_file(
+    folder: &cap_std::fs::Dir,
+    file_name: &str,
+    expected: &ContentIdentity,
+) -> ContentFileObservation {
+    if !is_safe_path_component(file_name) {
+        return ContentFileObservation::Unavailable;
+    }
+    let metadata = match folder.symlink_metadata(file_name) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ContentFileObservation::Absent;
+        }
+        Err(_) => return ContentFileObservation::Unavailable,
+    };
+    if !metadata.is_file() || !ordinary(&metadata) {
+        return ContentFileObservation::Unavailable;
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    options.follow(FollowSymlinks::No);
+    // Do not wait for a writer if the entry becomes a FIFO before open.
+    #[cfg(unix)]
+    cap_fs_ext::OpenOptionsSyncExt::nonblock(&mut options, true);
+    let mut file = match folder.open_with(file_name, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ContentFileObservation::Absent;
+        }
+        Err(_) => return ContentFileObservation::Unavailable,
+    };
+    // Pin the opened handle: the pre-open metadata check alone could race
+    // with a replacement of the entry.
+    match file.metadata() {
+        Ok(metadata) if metadata.is_file() && ordinary(&metadata) => {}
+        _ => return ContentFileObservation::Unavailable,
+    }
+
+    let mut sha1 = Sha1::new();
+    let mut sha512 = Sha512::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    let limit = expected.size.saturating_add(1);
+    while read_total < limit {
+        let want = (limit - read_total).min(buffer.len() as u64) as usize;
+        match file.read(&mut buffer[..want]) {
+            Ok(0) => break,
+            Ok(read) => {
+                sha1.update(&buffer[..read]);
+                sha512.update(&buffer[..read]);
+                read_total += read as u64;
+            }
+            Err(_) => return ContentFileObservation::Unavailable,
+        }
+    }
+    if read_total > expected.size {
+        return ContentFileObservation::Exceeded;
+    }
+
+    let observed = ObservedFileIdentity {
+        size: read_total,
+        sha1: Sha1Digest::parse(&hex::encode(sha1.finalize()))
+            .expect("a SHA-1 digest is 40 lowercase hex digits"),
+        sha512: Sha512Digest::parse(&hex::encode(sha512.finalize()))
+            .expect("a SHA-512 digest is 128 lowercase hex digits"),
+    };
+    if observed.matches(expected) {
+        ContentFileObservation::Exact(observed)
+    } else {
+        ContentFileObservation::Different(observed)
     }
 }
 
@@ -1890,5 +2033,160 @@ mod journal_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use std::fs;
+
+    fn identity(bytes: &[u8]) -> ContentIdentity {
+        ContentIdentity {
+            size: bytes.len() as u64,
+            sha512: hex::encode(Sha512::digest(bytes)),
+            sha1: Some(hex::encode(Sha1::digest(bytes))),
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, cap_std::fs::Dir) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        (temp, dir)
+    }
+
+    #[test]
+    fn exact_regular_file_matches_its_identity() {
+        let (temp, dir) = fixture();
+        fs::write(temp.path().join("pack.zip"), b"synthetic pack").unwrap();
+        let expected = identity(b"synthetic pack");
+        match observe_content_file(&dir, "pack.zip", &expected) {
+            ContentFileObservation::Exact(observed) => {
+                assert_eq!(observed.size(), expected.size);
+                assert_eq!(observed.sha512().as_str(), expected.sha512);
+                assert_eq!(observed.sha1().as_str(), expected.sha1.as_deref().unwrap());
+                assert!(observed.matches(&expected));
+            }
+            other => panic!("expected an exact observation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_size_different_bytes_is_different() {
+        let (temp, dir) = fixture();
+        fs::write(temp.path().join("pack.zip"), b"synthetic PACk").unwrap();
+        let expected = identity(b"synthetic pack");
+        match observe_content_file(&dir, "pack.zip", &expected) {
+            ContentFileObservation::Different(observed) => {
+                assert_eq!(observed.size(), expected.size);
+                assert!(!observed.matches(&expected));
+            }
+            other => panic!("expected a different observation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shorter_file_is_different_with_its_true_size() {
+        let (temp, dir) = fixture();
+        fs::write(temp.path().join("pack.zip"), b"short").unwrap();
+        let expected = identity(b"a longer synthetic pack");
+        match observe_content_file(&dir, "pack.zip", &expected) {
+            ContentFileObservation::Different(observed) => {
+                assert_eq!(observed.size(), 5);
+                assert_eq!(observed.sha512().as_str(), identity(b"short").sha512);
+            }
+            other => panic!("expected a different observation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn larger_file_is_exceeded_without_a_partial_identity() {
+        let (temp, dir) = fixture();
+        fs::write(temp.path().join("pack.zip"), vec![7u8; 64 * 1024 + 1]).unwrap();
+        let expected = identity(b"tiny");
+        assert_eq!(
+            observe_content_file(&dir, "pack.zip", &expected),
+            ContentFileObservation::Exceeded
+        );
+    }
+
+    #[test]
+    fn missing_name_is_absent() {
+        let (_temp, dir) = fixture();
+        assert_eq!(
+            observe_content_file(&dir, "pack.zip", &identity(b"anything")),
+            ContentFileObservation::Absent
+        );
+    }
+
+    #[test]
+    fn directory_and_unsafe_names_are_unavailable() {
+        let (temp, dir) = fixture();
+        fs::create_dir(temp.path().join("folder")).unwrap();
+        assert_eq!(
+            observe_content_file(&dir, "folder", &identity(b"anything")),
+            ContentFileObservation::Unavailable
+        );
+        fs::write(temp.path().join("outside.zip"), b"outside").unwrap();
+        assert_eq!(
+            observe_content_file(&dir, "../outside.zip", &identity(b"outside")),
+            ContentFileObservation::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_complete_observation_proves_an_expected_record_without_sha1() {
+        let (temp, dir) = fixture();
+        fs::write(temp.path().join("pack.zip"), b"payload").unwrap();
+        let mut expected = identity(b"payload");
+        expected.sha1 = None;
+        match observe_content_file(&dir, "pack.zip", &expected) {
+            ContentFileObservation::Exact(observed) => {
+                assert!(observed.matches(&expected));
+            }
+            other => panic!("expected an exact observation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn complete_multibuffer_read_accepts_either_digest_case() {
+        let (temp, dir) = fixture();
+        let bytes = vec![7u8; 64 * 1024 + 1];
+        fs::write(temp.path().join("pack.zip"), &bytes).unwrap();
+        let mut expected = identity(&bytes);
+        expected.sha512.make_ascii_uppercase();
+        expected.sha1.as_mut().unwrap().make_ascii_uppercase();
+        assert!(matches!(
+            observe_content_file(&dir, "pack.zip", &expected),
+            ContentFileObservation::Exact(_)
+        ));
+    }
+
+    #[test]
+    fn a_recorded_sha1_must_agree_even_when_size_and_sha512_match() {
+        let (temp, dir) = fixture();
+        fs::write(temp.path().join("pack.zip"), b"payload").unwrap();
+        let mut expected = identity(b"payload");
+        expected.sha1 = identity(b"another payload").sha1;
+        assert!(matches!(
+            observe_content_file(&dir, "pack.zip", &expected),
+            ContentFileObservation::Different(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_is_unavailable_and_never_followed() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, dir) = fixture();
+        let target = temp.path().join("target.zip");
+        fs::write(&target, b"payload").unwrap();
+        symlink(&target, temp.path().join("link.zip")).unwrap();
+        assert_eq!(
+            observe_content_file(&dir, "link.zip", &identity(b"payload")),
+            ContentFileObservation::Unavailable
+        );
     }
 }
