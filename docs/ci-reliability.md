@@ -64,6 +64,8 @@ gets a row.
 | R-010 | 2026-12-04 | [47320091986](https://github.com/carbon-mine/carbon-desktop/actions/runs/47320091986) | `7da95d9` | Windows x64 | `Pass` (merge group and main push) | Test flake |
 | R-011 | 2026-12-12 | [48960677022](https://github.com/carbon-mine/carbon-desktop/actions/runs/48960677022) | `c5307f8` | Linux x64 | `Fail`, then `Pass` on same-SHA rerun | Test flake |
 | R-012 | 2026-12-12 | [49007390853](https://github.com/carbon-mine/carbon-desktop/actions/runs/49007390853) | `cb841f3` | Windows x64 | `Fail`, then `Pass` on same-SHA rerun | Test flake |
+| R-013 | 2026-12-18 | [50341786676](https://github.com/carbon-mine/carbon-desktop/actions/runs/50341786676) | `7c8669c` (merge group, PR #399) | macOS Apple Silicon | `Cancelled` with no runner acquired; gate `Fail` (`abandoned`) | Runner/capacity |
+| R-014 | 2026-12-18 | [50346464892](https://github.com/carbon-mine/carbon-desktop/actions/runs/50346464892) | `a2808ba` (merge group, PR #397) | macOS Apple Silicon | `Cancelled` with no runner acquired; gate `Fail` (`abandoned`) | Runner/capacity |
 
 Queue means run creation to job start. Duration means job start to job
 completion as reported by the Actions API. Durations include checkout, toolchain
@@ -557,6 +559,18 @@ Next evidence to capture if it recurs:
 - Whether the cancelled job had begun any step, and the queue time before it
   started.
 - Whether a retry on the same runner image label succeeds in a normal duration.
+
+R-013/R-014 (2026-12-18, macOS Apple Silicon): merge-group runs 50341786676
+(`7c8669c`, PR #399) and 50346464892 (`a2808ba`, PR #397) were cancelled after
+15m01s and 17m35s with zero steps, empty `runner_name`/`runner_group_name`,
+label `macos-15` and gate `abandoned`. GitHub annotated both jobs
+`The job was not acquired by Runner of type hosted even after multiple attempts`
+and `Due to capacity constraints, jobs targeting macOS arm64 runners may
+experience longer queue times.` Later merge-queue runs are new revisions, not
+same-SHA reruns: 50350236186 and 50351362666 passed macOS Apple Silicon in
+10m27s and 8m27s, while 50349234052 was cancelled after 25m15s with no runner.
+Both rows are classified Runner/capacity and carry no product or test signal;
+no same-revision rerun exists to compare.
 
 Acceptance for this item is either a root cause or a written capacity hypothesis
 with the evidence above. A green retry is not a root cause.
