@@ -22,11 +22,11 @@ Non-goals:
 
 | Capability | Status | Anchor |
 | --- | --- | --- |
-| Pack review from a selected file | Implemented | `crates/pack/src/lib.rs:361-363` |
-| Pack import into a new instance | Implemented | `crates/pack/src/lib.rs:365-433` |
+| Pack review from a selected file | Implemented | [`review_file`](../crates/pack/src/lib.rs#L362-L364) |
+| Pack import into a new instance | Implemented | [`import_reviewed`](../crates/pack/src/lib.rs#L366-L460) |
 | Stored index bytes, source digest and override provenance | Implemented | [Pack import](../crates/pack/src/lib.rs) writes `modrinth.index.json`, `pack.sha256` and `pack.overrides.json`. |
 | Client/common override merge with client precedence | Implemented | `crates/pack/src/lib.rs:170-184` |
-| Import independence and personal-path refusal tests | Implemented | `crates/pack/src/lib.rs:496-567` |
+| Import independence and personal-path refusal tests | Implemented | [`imports_reviewed_client_contents_into_independent_persistent_profiles` and `changed_archives_or_personal_paths_never_publish_an_instance`](../crates/pack/src/lib.rs#L571-L645) |
 | Deterministic export writer | Implemented in `carbon-pack` | [`export_instance`, `export_reviewed`](../crates/pack/src/export.rs). The latter compares the reviewed source snapshot before writing. |
 | Typed export review and omissions | Implemented in `carbon-pack` | [`review_export` and `ExportReview`](../crates/pack/src/export.rs) expose counts, warnings, an opt-in requirement and readiness. |
 | Self round-trip and determinism | Synthetic tests implemented | [`export_round_trips_index_and_overrides`, `overrides_only_export_is_byte_identical_when_reexported`, `destination_is_never_overwritten_without_replace_and_exports_are_deterministic`](../crates/pack/src/export/tests.rs) |
@@ -47,25 +47,25 @@ The archive has one fixed manifest name, `modrinth.index.json`. The importer ret
 | `game` | Must equal `minecraft` (`crates/pack/src/lib.rs:215-222`). | Preserved | Re-emit `minecraft`; refuse any other value. |
 | `versionId` | Bounded label. | Preserved JSON value | Re-emit the stored value. |
 | `name` | Bounded label that must equal its trim and fit 80 characters. | Preserved pack name | Re-emit the pack name from the stored index. A later local rename only changes the profile display name. |
-| `dependencies.minecraft` | Required, bounded label (`crates/pack/src/lib.rs:223-228`). | Preserved | Re-emit the validated version from the stored index. The profile editor separately protects the version of an imported profile. |
-| `dependencies.<loader>` | At most one key from `forge`, `neoforge`, `fabric-loader`, `quilt-loader`; value is a bounded label (`crates/pack/src/lib.rs:286-300`). | Preserved; surfaced as `"<kind> <version>"` | Re-emit the key and value. Never add a loader key and never downgrade to vanilla. Loader installation is not performed; the review states it is pending (`crates/pack/src/lib.rs:309-311`). |
-| Other dependency keys | Refused at import (`crates/pack/src/lib.rs:286-300`). | Refused on normal import | The exporter preserves stored dependency members. Re-import applies its own loader and dependency rules. |
+| `dependencies.minecraft` | Required and parsed as a game version. [Version parsing](../crates/pack/src/lib.rs#L223-L230) | Preserved | Re-emit the validated version from the stored index. The profile editor separately protects the version of an imported profile. |
+| `dependencies.<loader>` | At most one key from `forge`, `neoforge`, `fabric-loader` or `quilt-loader`, with a validated version. [Loader handling](../crates/pack/src/lib.rs#L303-L329) | Preserved | Re-emit the key and value. The import review shows the loader requirement and reports installation pending. |
+| Other dependency keys | Refused by [import loader validation](../crates/pack/src/lib.rs#L303-L316). | Refused on normal import | The exporter preserves stored dependency members. Re-import applies its own loader and dependency rules. |
 | Unknown index members | Ignored by the typed parse and retained in the stored bytes. | Preserved JSON values | Serialize alongside interpreted members. |
 | `files` | At most 4096 descriptors (`crates/pack/src/lib.rs:219`). | Declaration preserved; payload omitted | Re-emit the declaration. Payload handling is described below. |
 
 ### File descriptors
 
-Each `files[]` entry (`crates/pack/src/lib.rs:28-37`) describes a downloadable artifact. The importer validates the declaration but does not acquire the bytes.
+Each `files[]` entry describes a downloadable artifact. The importer validates the declaration without acquiring the bytes. [Artifact schema](../crates/pack/src/lib.rs#L39-L47)
 
 | Member | Import treatment | Round-trip class | Export contract |
 | --- | --- | --- | --- |
-| `path` | Must pass the path validator (`crates/pack/src/lib.rs:57-82`), be case-insensitively unique (`247-253`), and, for client files, sit under a game-owned directory (`263`). | Preserved declaration | Re-emit unchanged. Never reclassify a path. |
-| `fileSize` | Counted toward the 1 TiB declared-payload ceiling (`crates/pack/src/lib.rs:268-273`). | Preserved declaration | Re-emit unchanged. The declared size is not evidence that the payload exists. |
-| `hashes.sha1` | Required, 40 hex characters (`crates/pack/src/lib.rs:233-237`). | Preserved declaration | Re-emit unchanged. Local checks can classify a file against the declared digests without changing them. |
-| `hashes.sha512` | Required, 128 hex characters (`crates/pack/src/lib.rs:233-237`). | Preserved declaration | Same rule as `sha1`. |
-| `downloads` | Non-empty list of HTTPS URLs with a host and no userinfo (`crates/pack/src/lib.rs:238-246`). | Preserved declaration; **never fetched** | Re-emit unchanged. Export performs no network access. |
-| `env` | Optional `client`/`server` map with `required`, `optional` or `unsupported` (`crates/pack/src/lib.rs:254-259`). A `client: unsupported` file is skipped for acquisition and pending counts (`260-262`). | Preserved declaration; **omitted payload** | Re-emit unchanged. A client-unsupported file stays declared but is never a payload candidate. |
-| Payload bytes | Required or optional client references count toward `pending_files`. This import slice does not acquire their payloads. | **Omitted** from the export archive | The typed review reports aggregate verified, mismatched and absent local file counts. Every declared reference remains in the index, and the writer embeds no declared artifact payloads. |
+| `path` | Must pass path validation, be case-insensitively unique and, for client-supported files, sit under a game-owned directory. [Path checks](../crates/pack/src/lib.rs#L266-L283) | Preserved declaration | Re-emit unchanged. Never reclassify a path. |
+| `fileSize` | The 1 TiB import total includes every client-supported declaration, even those with a winning override. It excludes `client: unsupported`. [Import limit](../crates/pack/src/lib.rs#L277-L290) | Preserved declaration | Export calculates its 1 TiB total across all declarations, including `client: unsupported`. [Export limit](../crates/pack/src/export.rs#L321-L330) |
+| `hashes.sha1` | Required, 40 hex characters. [Digest checks](../crates/pack/src/lib.rs#L235-L251) | Preserved declaration | Re-emit unchanged. Local checks can classify a file against the declared digests without changing them. |
+| `hashes.sha512` | Required, 128 hex characters. [Digest checks](../crates/pack/src/lib.rs#L235-L251) | Preserved declaration | Same rule as `sha1`. |
+| `downloads` | Non-empty list of HTTPS URLs with a host and no userinfo. [Download validation](../crates/pack/src/lib.rs#L251-L267) | Preserved declaration | Re-emit unchanged. Export performs no network access. |
+| `env` | Optional `client`/`server` map with `required`, `optional` or `unsupported`. The importer treats absent `client` values as client-supported. [Environment checks](../crates/pack/src/lib.rs#L271-L279) | Preserved declaration | Re-emit unchanged. |
+| Payload bytes | Import counts a declaration as pending only if it supports the client and no winning override has that path. [Pending count](../crates/pack/src/lib.rs#L277-L285) · [Synthetic count test](../crates/pack/src/lib.rs#L532-L551) | **Omitted** from the export archive | The typed review reports aggregate verified, mismatched and absent local file counts. Every declared reference remains in the index. |
 | Override digests | Import records winning override size and SHA-256 in `pack.overrides.json`. | Local provenance | The writer verifies selected override bytes against the receipt. The archive carries the selected bytes without adding receipt digests to its index. |
 
 ### Archive entries
@@ -75,13 +75,13 @@ Each `files[]` entry (`crates/pack/src/lib.rs:28-37`) describes a downloadable a
 | `modrinth.index.json` | Required and capped at 256 KiB (`crates/pack/src/lib.rs:199-212`). | Preserved JSON values | Emit the serialized index first with its `files` array sorted by path. |
 | `client-overrides/...` | Collected as client content under the allowed game directories. | Winning bytes and client layer preserved | With opt-in, emit verified client winners under `client-overrides/`. |
 | `overrides/...` | Collected as common content under the same path rules. | Winning bytes and common layer preserved | With opt-in, emit verified common winners under `overrides/`. A common entry shadowed at import is lost. |
-| `server-overrides/...` | Structurally validated but never copied (`crates/pack/src/lib.rs:153-169`, `170-182`). | **Omitted** | Never emit. |
+| `server-overrides/...` | Archive names and entry types are checked. Only common and client override entries are copied. [Archive inspection](../crates/pack/src/lib.rs#L145-L184) | **Omitted** | Never emit. |
 | Other root entries | Structurally validated, then ignored. | **Omitted** | Never emit. Unknown entries are dropped rather than copied. |
 | `pack.sha256` and `pack.overrides.json` | Carbon stores the source archive digest and the winning override receipt in the instance root. | **Omitted** as Carbon-local records | Compare the archive digest recorded in both receipts before planning. Neither receipt is archived. |
-| Directory entries | Accepted when the name is valid; modes are masked to `0`, `0o040000` or `0o100000` (`crates/pack/src/lib.rs:162-166`). | Not normative | Emit regular file entries only. Do not rely on directory records. |
-| Duplicate, overlapping, encrypted or link entries | Refused (`crates/pack/src/lib.rs:144-169`). | Refused | The writer must fail rather than emit one. |
+| Directory entries | The importer accepts modes `0`, `0o040000` or `0o100000` after applying the file-type mask. [Entry validation](../crates/pack/src/lib.rs#L145-L154) | Not normative | Emit regular file entries only. |
+| Duplicate, overlapping, encrypted or link entries | Refused. [ZIP validation](../crates/pack/src/lib.rs#L128-L169) | Refused | The writer must fail rather than emit one. |
 | Timestamps, compression, entry order, extra fields | Not interpreted. | **Lossy** — no semantic value | Fixed by the writer for determinism (below). |
-| Aggregate archive digest | Recorded as `PackReview.sha256` (`crates/pack/src/lib.rs:317`). | New value | An export has a new digest. The original digest is evidence of the input, not a property the export can preserve. |
+| Aggregate archive digest | Recorded as `PackReview.sha256`. [Import review](../crates/pack/src/lib.rs#L331-L340) | Recomputed from exported bytes | The result can match a prior archive digest when the bytes are identical. [Export digest](../crates/pack/src/export.rs#L748-L772) · [Byte-identical re-export test](../crates/pack/src/export/tests.rs#L207-L237) |
 
 ### The override layer decision
 
@@ -97,8 +97,8 @@ An import stores only what the next export needs plus the personal profile recor
 | Archive receipt | `instances-v1/<id>/pack.sha256` | Holds the original archive digest. A mismatch with the override receipt refuses export. |
 | Override provenance | `instances-v1/<id>/pack.overrides.json` | Records winning paths, layers, lengths and SHA-256. Legacy instances without the receipt are refused. |
 | Merged override bytes | `instances-v1/<id>/game/<path>` | Candidate payloads must be recorded in the override receipt and pass verification. The preview separately counts untracked game files with a bounded scan. |
-| Import summary | `ImportedPack { name, loader, pendingFiles }` (`crates/profiles/src/lib.rs:69-75`) | Display and cross-check. Not a replacement for the stored index. |
-| Profile identity and launch settings | `Profile` (`crates/profiles/src/lib.rs:77-93`) | Local only. The name may have been edited after import; memory, window size, icon and server binding are never exported. |
+| Import summary | [`ImportedPack`](../crates/profiles/src/lib.rs#L105-L109) | Supplies review context. The stored index supplies the archive declarations. |
+| Profile identity and launch settings | [`Profile`](../crates/profiles/src/lib.rs#L174-L195) | Stored locally and excluded from the archive. |
 | Folders, targets, Java choice, library mode | Personal indexes | Local only. Never exported. |
 
 The import itself is a staged, journaled publication: content is written under a staging directory, finalized, then renamed, and an interrupted import is recovered under the same identity (`crates/profiles/src/storage.rs:206-261`). This matters to export only because the writer can assume a published instance is complete or explicitly recoverable, not half-written.
@@ -110,9 +110,9 @@ The crate exposes `review_export`, `export_instance` and `export_reviewed`. Revi
 ### Review and write behavior
 
 1. **Validate the index and receipts.** The planner checks the saved index's format, game, Minecraft version, artifact paths, digests, environments and HTTPS references. Receipt validation checks recorded paths, sizes and source digest agreement with `pack.sha256`. The archive digest in the receipts does not authenticate the current index or its publisher.
-2. **Select verified receipt entries.** Payload candidates come from valid override receipt entries in `config`, `mods`, `resourcepacks`, `shaderpacks`, `defaultconfigs` and `kubejs`. Unsafe names and case aliases fail validation. Link or special-file inputs cannot supply override bytes. A separate bounded walk counts untracked files without returning names or copying content.
+2. **Select verified receipt entries.** Payload candidates come from valid override receipt entries in `config`, `mods`, `resourcepacks`, `shaderpacks`, `defaultconfigs` and `kubejs`. Invalid receipt paths and case aliases fail validation. The file-open check rejects final-component symlinks on Unix, final-component reparse points on Windows, and nonregular files. A separate bounded walk counts untracked files, with invalid untracked names outside receipt validation. [File-open checks](../crates/pack/src/overrides.rs#L189-L219) · [Untracked scan](../crates/pack/src/export.rs#L640-L678)
 3. **Classify local files.** The planner counts verified, absent and mismatched declared artifacts without changing their recorded references. Override verification uses the recorded size and SHA-256. Missing or modified overrides block a strict write. Explicit permission to omit them allows a write with aggregate omission counts.
-4. **Bound the archive.** The planner caps the stored index at 256 KiB and declared artifact sizes at 1 TiB. The writer caps the archive at 16 MiB, 4096 entries and 64 MiB of unpacked output.
+4. **Bound the archive.** The planner caps the stored index at 256 KiB and the sum of all declared artifact sizes at 1 TiB. The writer caps the archive at 16 MiB, 4096 entries and 64 MiB of unpacked output.
 5. **Return a typed review.** `ExportReview` reports identity fields, counts, byte totals, warnings and whether the chosen options allow a write. The GPUI workflow for presenting this review and choosing a destination remains pending.
 6. **Stage the write.** The writer builds and syncs a temporary file beside the destination before renaming it. At preflight, an existing destination requires replacement to be enabled and the path to be a regular file.
 
@@ -153,8 +153,8 @@ The self round-trip compares the **exported archive's own review** with the revi
 | Bounds | An archive exceeding the applicable limits is refused. |
 | Empty pack | An index declaring no files exports a valid archive with an empty `files` array, and importing it yields a valid instance with zero pending files. |
 | Loader retention | A pack imported with a loader still records that loader requirement after export; it is not silently downgraded. |
-| Hostile names | A device name, trailing dot, backslash or `..` component in the source tree is refused before any archive exists. |
-| Independence | Importing the export into a second root yields an instance whose later edits do not affect the first (`crates/pack/src/lib.rs:496-544`). |
+| Unsafe receipt paths | A device name, trailing dot, backslash or `..` component in a receipt path is refused before the writer stages an archive. |
+| Independence | Separate imports create distinct profiles and editing one instance leaves the other intact. The [import independence test](../crates/pack/src/lib.rs#L571-L621) exercises two profiles in one library. |
 
 A failure in any row blocks the round-trip claim for that build. A pass in the self round-trip does not substitute for the independent-launcher matrix.
 
@@ -213,7 +213,7 @@ Only the approved build may appear in evidence. A result from an unapproved buil
 | V3 | Client content materializes | Every exported file in `overrides/` and `client-overrides/` appears in the tool's instance at a recorded location. Record any tool-specific remapping. | Path listing before and after. |
 | V4 | Layer handling | Observe how the tool handles both common and client layers. Record any ignored or merged layer and its effect on the result. | Tool documentation excerpt plus observed result. |
 | V5 | Loader requirement | The tool reports the declared loader, or explicitly reports it as unsupported. It does not silently install vanilla over the declared loader. | Rendered requirement or log. |
-| V6 | Declared artifacts | Each declared but unacquired file is shown as pending/to-download, or explicitly refused. It is not silently skipped. | Tool state or log. |
+| V6 | Declared artifacts | The tool shows each unacquired client-supported declaration without a bundled override as pending or explicitly refuses it. | Tool state or log. |
 | V7 | Personal data absent | No save, log, options file, screenshot, server list or Carbon receipt appears in the imported instance beyond what the archive declared. | Recursive listing of the tool's instance compared with the archive inventory. |
 | V8 | No unexpected execution | Import does not run a game, loader installer or processor that Carbon did not authorize. Any tool-initiated installer is recorded and escalated as an owner decision. | Process observation and tool log. |
 | V9 | Repeatability | A second import of the same archive produces an independent instance; editing one does not change the other. | Two instance roots and a marker edit. |
