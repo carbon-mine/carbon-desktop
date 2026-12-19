@@ -154,10 +154,30 @@ pub struct FabricModDescriptor {
     /// metadata evidence only and never validates runnability or selects a
     /// host environment.
     pub environment: Option<FabricEnvironment>,
-    /// Class names from the `main`, `server` and `client` entrypoint lists.
-    pub entrypoints: Vec<String>,
+    /// Entrypoint lists keyed by their declared name, with list order preserved.
+    pub entrypoints: BTreeMap<String, Vec<FabricEntrypoint>>,
     /// Dependency identifiers keyed by their dependency kind.
     pub depends: BTreeMap<String, Vec<String>>,
+}
+
+/// One Fabric schema v1 entrypoint declaration, retained as metadata.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum FabricEntrypoint {
+    /// String shorthand for an entrypoint using the default adapter.
+    Simple(String),
+    /// Explicit object form. Its value is interpreted by the named adapter.
+    Adapter {
+        /// Adapter name, defaulting to `default` when omitted in the object.
+        #[serde(default = "default_fabric_adapter")]
+        adapter: String,
+        /// The adapter-specific entrypoint value.
+        value: String,
+    },
+}
+
+fn default_fabric_adapter() -> String {
+    "default".to_owned()
 }
 
 /// Reason a plugin jar could not be inspected.
@@ -959,7 +979,8 @@ struct FabricMetadata {
     version: String,
     name: Option<String>,
     environment: Option<FabricEnvironment>,
-    entrypoints: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    entrypoints: BTreeMap<String, Vec<FabricEntrypoint>>,
     #[serde(default)]
     depends: BTreeMap<String, FabricRange>,
 }
@@ -1024,24 +1045,27 @@ fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
         }
     }
 
-    let mut entrypoints = Vec::new();
-    if let Some(entrypoints_map) = metadata.entrypoints {
-        if entrypoints_map.len() > MAX_LIST_ITEMS {
-            return Err(PluginJarError::InvalidDescriptorValue(
-                FABRIC_DESCRIPTOR,
-                "entrypoints",
-            ));
+    let entrypoints = metadata.entrypoints;
+    let invalid_entrypoints =
+        || PluginJarError::InvalidDescriptorValue(FABRIC_DESCRIPTOR, "entrypoints");
+    if entrypoints.len() > MAX_LIST_ITEMS {
+        return Err(invalid_entrypoints());
+    }
+    for (name, values) in &entrypoints {
+        if !valid_text(name) || values.len() > MAX_LIST_ITEMS {
+            return Err(invalid_entrypoints());
         }
-        for (_kind, values) in entrypoints_map {
-            if values.len() > MAX_LIST_ITEMS {
-                return Err(PluginJarError::InvalidDescriptorValue(
-                    FABRIC_DESCRIPTOR,
-                    "entrypoints",
-                ));
-            }
-            for value in values {
-                validate_main(FABRIC_DESCRIPTOR, "entrypoints", &value)?;
-                entrypoints.push(value);
+        for value in values {
+            match value {
+                FabricEntrypoint::Simple(value) => {
+                    validate_main(FABRIC_DESCRIPTOR, "entrypoints", value)?;
+                }
+                FabricEntrypoint::Adapter { adapter, value } => {
+                    // An adapter can use syntax other than a Java class/member name.
+                    if !valid_text(adapter) || !valid_text(value) {
+                        return Err(invalid_entrypoints());
+                    }
+                }
             }
         }
     }
@@ -1675,8 +1699,109 @@ mod tests {
         assert_eq!(fabric.id, "forest");
         assert_eq!(fabric.version, "1.0.0");
         assert_eq!(fabric.name.as_deref(), Some("Forest"));
-        assert_eq!(fabric.entrypoints, vec!["com.example.Forest".to_owned()]);
+        assert_eq!(
+            fabric.entrypoints,
+            BTreeMap::from([(
+                "main".to_owned(),
+                vec![FabricEntrypoint::Simple("com.example.Forest".to_owned())],
+            )]),
+        );
         assert_eq!(fabric.depends["minecraft"], vec!["~1.20.1".to_owned()]);
+    }
+
+    #[test]
+    fn preserves_named_fabric_entrypoints_and_list_order() {
+        let json = br#"{
+            "schemaVersion":1,"id":"forest","version":"1.0.0",
+            "entrypoints":{
+                "main":["com.example.Forest",{"value":"com.example.Main::init"},"com.example.Forest"],
+                "client":["com.example.Client"],
+                "server":["com.example.Server"],
+                "forest:custom":[{"adapter":"Kotlin","value":"script(target @ 1)","kinds":["ignored"]}],
+                "empty":[]
+            }
+        }"#;
+        let metadata = inspect_jar_bytes(&jar(&[("fabric.mod.json", json)])).unwrap();
+        let entrypoints = metadata.fabric.unwrap().entrypoints;
+        assert_eq!(entrypoints.len(), 5);
+        assert_eq!(
+            entrypoints["main"],
+            [
+                FabricEntrypoint::Simple("com.example.Forest".to_owned()),
+                FabricEntrypoint::Adapter {
+                    adapter: "default".to_owned(),
+                    value: "com.example.Main::init".to_owned(),
+                },
+                FabricEntrypoint::Simple("com.example.Forest".to_owned()),
+            ],
+        );
+        assert_eq!(
+            entrypoints["client"],
+            [FabricEntrypoint::Simple("com.example.Client".to_owned())],
+        );
+        assert_eq!(
+            entrypoints["server"],
+            [FabricEntrypoint::Simple("com.example.Server".to_owned())],
+        );
+        assert_eq!(
+            entrypoints["forest:custom"],
+            [FabricEntrypoint::Adapter {
+                adapter: "Kotlin".to_owned(),
+                value: "script(target @ 1)".to_owned(),
+            }],
+        );
+        assert!(entrypoints["empty"].is_empty());
+    }
+
+    #[test]
+    fn malformed_fabric_entrypoints_are_refused() {
+        for entrypoints in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!({"main": "com.example.Forest"}),
+            serde_json::json!({"main": [false]}),
+            serde_json::json!({"main": [{"adapter": "custom"}]}),
+            serde_json::json!({"main": [{"value": false}]}),
+            serde_json::json!({"main": [{"adapter": null, "value": "com.example.Forest"}]}),
+        ] {
+            let json = serde_json::json!({
+                "schemaVersion": 1, "id": "forest", "version": "1.0.0", "entrypoints": entrypoints,
+            });
+            assert_eq!(
+                build_fabric(&serde_json::to_vec(&json).unwrap()),
+                Err(PluginJarError::InvalidDescriptor(FABRIC_DESCRIPTOR)),
+                "{entrypoints}",
+            );
+        }
+    }
+
+    #[test]
+    fn fabric_entrypoint_limits_are_enforced() {
+        let oversized = "a".repeat(MAX_SCALAR_BYTES + 1);
+        let too_many_keys = (0..=MAX_LIST_ITEMS)
+            .map(|index| (format!("key-{index}"), serde_json::json!([])))
+            .collect::<serde_json::Map<_, _>>();
+        for entrypoints in [
+            serde_json::Value::Object(too_many_keys),
+            serde_json::json!({"main": vec!["com.example.Forest"; MAX_LIST_ITEMS + 1]}),
+            serde_json::json!({(oversized.clone()): []}),
+            serde_json::json!({"main": [{"adapter": oversized.clone(), "value": "value"}]}),
+            serde_json::json!({"main": [{"value": oversized}]}),
+            serde_json::json!({"main": ["not a class name"]}),
+            serde_json::json!({"main": [{"value": "control\0byte"}]}),
+        ] {
+            let json = serde_json::json!({
+                "schemaVersion": 1, "id": "forest", "version": "1.0.0", "entrypoints": entrypoints,
+            });
+            assert_eq!(
+                build_fabric(&serde_json::to_vec(&json).unwrap()),
+                Err(PluginJarError::InvalidDescriptorValue(
+                    FABRIC_DESCRIPTOR,
+                    "entrypoints"
+                )),
+                "{entrypoints}",
+            );
+        }
     }
 
     #[test]
