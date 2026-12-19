@@ -6,13 +6,13 @@
 # this pwsh process with WaitForExit(180000) and call Kill($true) on it on timeout.
 # Discard timed-out runs. Forced termination may leave the temporary fixture.
 # No timing gate, physical presentation, background timing or packaged-build evidence.
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable, [ValidateSet(100, 1000)][int]$RowCount = 100)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 function New-ServerSample {
     # Mirror the 100-row HomeTargets test. Fresh v4 identities, fixed display data.
-    $rows = foreach ($i in 99..0) {
+    $rows = foreach ($i in ($RowCount - 1)..0) {
         [ordered]@{
             id = [guid]::NewGuid().ToString()
             name = if ($i -eq 7) { 'Mango patch' } else { 'Saved server {0:D3}' -f $i }
@@ -20,7 +20,7 @@ function New-ServerSample {
         }
     }
     [ordered]@{ revision = [guid]::NewGuid().ToString()
-        selected = @{ kind = 'server'; id = $rows[49].id }; destinations = $rows }
+        selected = @{ kind = 'server'; id = $rows[$RowCount - 51].id }; destinations = $rows }
 }
 
 # Import only the existing definitions, never the correctness script's test body.
@@ -136,7 +136,7 @@ try {
     [void](Wait-Value { (Read-Value $edit) -ceq 'no-such-server-probe' -and
         (Named-Control $opened.Element $empty) -and @(Read-ServerRows).Count -eq 0 } 'Missing empty baseline.')
 
-    $expected = @($all[57], $all[92]) # 042 by address, then 007 by name
+    $expected = @($all[$RowCount - 43], $all[$RowCount - 8]) # 042 by address, then 007 by name
     $bounds = $opened.Element.Current.BoundingRectangle
     $dpi = [ServerTiming.Display]::GetDpiForWindow($opened.Hwnd)
     $poll = 100
@@ -197,7 +197,7 @@ try {
         exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
         popup_dpi = $dpi; popup_foreground_samples = $foreground
         main_uia_px = $searchMain.Current.BoundingRectangle.ToString(); popup_uia_px = $bounds.ToString()
-        rows = 100; query = 'mango'; order = $actual; selected_on_reopen = 'Saved server 050'
+        rows = $RowCount; query = 'mango'; order = $actual; selected_on_reopen = 'Saved server 050'
         set_value_ms = $sent; input_ack_ms = $ack; row_042_uia_visible_ms = $row042Visible; ordered_settled_ms = $elapsed
         ack_to_row_042_uia_visible_ms = $row042Visible - $ack; ack_to_settled_ms = $elapsed - $ack
         poll_sleep_ms = $poll; poll_work_ms = $pollCosts; row_read_ms = $reads
