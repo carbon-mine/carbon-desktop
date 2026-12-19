@@ -1,6 +1,10 @@
 #requires -Version 7.3
 # Optional Windows debug UIA timing probe, one sample. From a fresh pwsh process:
 # pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable target/debug/carbon-desktop-gpui.exe
+# A stopwatch cannot interrupt a blocked synchronous UIA call. For a hard limit,
+# set timeout-minutes: 3 on the dedicated CI step, or have the parent wait for
+# this pwsh process with WaitForExit(180000) and call Kill($true) on it on timeout.
+# Discard timed-out runs. Forced termination may leave the temporary fixture.
 # No timing gate, physical presentation, background timing or packaged-build evidence.
 param([Parameter(Mandatory)][string]$Executable)
 $ErrorActionPreference = 'Stop'
@@ -138,8 +142,10 @@ try {
     $poll = 100
     $reads = $pollCosts = @()
     $consecutive = 0
-    $ack = $first = $null
+    $ack = $row042Visible = $null
     Assert-SearchFocus
+    # Sample the popup's native foreground state only at the named boundaries.
+    $foreground = [ordered]@{ before_set_value = $opened.Hwnd -eq [GpuiTestWindows]::GetForegroundWindow() }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Set-Value $edit 'mango'
     $sent = $clock.Elapsed.TotalMilliseconds
@@ -147,18 +153,23 @@ try {
         $tick = $clock.Elapsed.TotalMilliseconds
         Assert-SearchFocus
         if ((Read-Value $edit) -ceq 'mango') {
-            if ($null -eq $ack) { $ack = $clock.Elapsed.TotalMilliseconds }
-            if ($null -eq $first) {
+            if ($null -eq $ack) {
+                $ack = $clock.Elapsed.TotalMilliseconds
+                $foreground.input_ack = $opened.Hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+            }
+            # This observes only expected row 042 via UIA. Row 007 might appear earlier.
+            if ($null -eq $row042Visible) {
                 $match = Named-Control $opened.Element $expected[0]
                 if ($match -and $match.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and
                     !$match.Current.IsOffscreen -and $bounds.IntersectsWith($match.Current.BoundingRectangle)) {
-                    $first = $clock.Elapsed.TotalMilliseconds
+                    $row042Visible = $clock.Elapsed.TotalMilliseconds
+                    $foreground.row_042_uia_visible = $opened.Hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
                 }
             }
             $begin = $clock.Elapsed.TotalMilliseconds
             $actual = @(Read-ServerRows)
             $reads += $clock.Elapsed.TotalMilliseconds - $begin
-            if ($null -ne $first -and ($actual -join '|') -ceq ($expected -join '|') -and
+            if ($null -ne $row042Visible -and ($actual -join '|') -ceq ($expected -join '|') -and
                 !(Named-Control $opened.Element $empty)) { $consecutive++ } else { $consecutive = 0 }
         } elseif ($null -ne $ack) { throw 'Query changed during observation.' }
         $elapsed = $clock.Elapsed.TotalMilliseconds
@@ -166,31 +177,37 @@ try {
         if ($sent -gt 5000 -or $elapsed - $tick -gt 5000 -or $elapsed -gt 15000) { throw 'UIA observation timed out.' }
         if ($consecutive -lt 2) { Start-Sleep -Milliseconds $poll }
     } until ($consecutive -eq 2)
+    $foreground.ordered_settled = $opened.Hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
     Assert-SearchFocus
     Invoke-Control (Wait-Value { Named-Control $opened.Element 'Close' } 'Missing popup dismissal.')
     [void](Wait-Value { ![GpuiTestWindows]::IsWindow($opened.Hwnd) } 'Popup did not close.')
     $reopen = [Diagnostics.Stopwatch]::StartNew()
     $opened = Open-HomeSwitcher
     $popupMs = $reopen.Elapsed.TotalMilliseconds
+    $foreground.reopen = $opened.Hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
     $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing reopened search.'
     $edit.SetFocus()
     [void](Wait-Value { $edit.Current.HasKeyboardFocus } 'Reopened search did not receive focus.')
     $focusedMs = $reopen.Elapsed.TotalMilliseconds
+    $foreground.reopen_focus = $opened.Hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
     Assert-OriginalRows
-    [ordered]@{
+    $report = [ordered]@{
         scope = 'Windows debug UIA observations, one sample including polling and read costs'
         os = [Environment]::OSVersion.VersionString; arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
         exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
-        popup_dpi = $dpi
+        popup_dpi = $dpi; popup_foreground_samples = $foreground
         main_uia_px = $searchMain.Current.BoundingRectangle.ToString(); popup_uia_px = $bounds.ToString()
         rows = 100; query = 'mango'; order = $actual; selected_on_reopen = 'Saved server 050'
-        set_value_ms = $sent; input_ack_ms = $ack; first_visible_ms = $first; ordered_settled_ms = $elapsed
-        ack_to_first_ms = $first - $ack; ack_to_settled_ms = $elapsed - $ack
+        set_value_ms = $sent; input_ack_ms = $ack; row_042_uia_visible_ms = $row042Visible; ordered_settled_ms = $elapsed
+        ack_to_row_042_uia_visible_ms = $row042Visible - $ack; ack_to_settled_ms = $elapsed - $ack
         poll_sleep_ms = $poll; poll_work_ms = $pollCosts; row_read_ms = $reads
         reopen_ms = $popupMs; reopen_focus_ms = $focusedMs
-    } | ConvertTo-Json -Depth 3
+    }
 } finally {
-    if ($app -and !$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+    if ($app -and !$app.HasExited) {
+        $app.Kill()
+        if (!$app.WaitForExit(5000)) { throw "Launcher exit unconfirmed. Preserved scratch directory $work" }
+    }
     $scratch = Get-Item -LiteralPath $work
     if ($scratch.Name -notlike 'carbon-server-timing-*' -or $scratch.LinkType -or
         $scratch.Parent.FullName -ne [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())) {
@@ -198,3 +215,4 @@ try {
     }
     Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
 }
+$report | ConvertTo-Json -Depth 3
