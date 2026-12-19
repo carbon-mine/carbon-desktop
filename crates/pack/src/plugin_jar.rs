@@ -1150,7 +1150,7 @@ fn validate_fabric_ranges(
 /// and a compound predicate joins several tokens with spaces (`">=1.20 <1.21"`).
 /// The text is kept verbatim; only its length and characters are bounded.
 fn validate_fabric_range(field: &'static str, value: &str) -> Result<(), PluginJarError> {
-    let valid = !value.is_empty()
+    let valid = !value.trim().is_empty()
         && value.len() <= MAX_VERSION_BYTES
         && value.bytes().all(|byte| {
             byte == b' ' || (byte.is_ascii_graphic() && !matches!(byte, b'\'' | b'"' | b'\\'))
