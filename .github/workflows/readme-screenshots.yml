@@ -28,23 +28,17 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo build --locked -p carbon-desktop-gpui
-      - name: Repeat the disposable 100-row library sample
-        timeout-minutes: 3
+      - name: Alternate the disposable 100/1000-row library samples
+        timeout-minutes: 6
         shell: pwsh
         run: |
           $exe = "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
-          foreach ($sample in 1..3) {
-            Write-Output "100 rows, sample $sample"
-            pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable $exe -RowCount 100
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-      - name: Repeat with a disposable 1000-row library
-        timeout-minutes: 3
-        shell: pwsh
-        run: |
-          $exe = "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
-          foreach ($sample in 1..3) {
-            Write-Output "1000 rows, sample $sample"
-            pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable $exe -RowCount 1000
+          $run = 0
+          # Alternate sizes so machine drift cannot masquerade as a row-count
+          # difference; this still yields three samples per size.
+          foreach ($rows in 100, 1000, 100, 1000, 100, 1000) {
+            $run++
+            Write-Output "run $run, $rows rows"
+            pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable $exe -RowCount $rows
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

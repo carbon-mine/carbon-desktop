@@ -2,8 +2,8 @@
 # Optional Windows debug UIA timing probe, one sample. From a fresh pwsh process:
 # pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable target/debug/carbon-desktop-gpui.exe
 # A stopwatch cannot interrupt a blocked synchronous UIA call. For a hard limit,
-# set timeout-minutes: 3 on the dedicated CI step, or have the parent wait for
-# this pwsh process with WaitForExit(180000) and call Kill($true) on it on timeout.
+# set timeout-minutes on the dedicated CI step, or have the parent wait for this
+# pwsh process with WaitForExit(...) and call Kill($true) on it on timeout.
 # Discard timed-out runs. Forced termination may leave the temporary fixture.
 # No timing gate, physical presentation, background timing or packaged-build evidence.
 param([Parameter(Mandatory)][string]$Executable, [ValidateSet(100, 1000)][int]$RowCount = 100)
@@ -43,6 +43,23 @@ function Import-SwitcherHelpers {
         }, $true)
         . ([scriptblock]::Create($definition.Extent.Text))
     }
+}
+
+# Wait-Value records only the total. This variant also keeps each query's cost so
+# a boundary can tell one slow UIA call apart from many 120 ms polls.
+function Wait-Measured([scriptblock]$Query, [string]$ErrorText) {
+    $costs = [System.Collections.Generic.List[double]]::new()
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $one = [Diagnostics.Stopwatch]::StartNew()
+        $value = & $Query
+        $costs.Add($one.Elapsed.TotalMilliseconds)
+        if ($null -ne $value -and $value -ne $false) {
+            return [pscustomobject]@{ Value = $value; QueryMs = $costs.ToArray(); ElapsedMs = $elapsed.Elapsed.TotalMilliseconds }
+        }
+        Start-Sleep -Milliseconds 120
+    } while ($elapsed.ElapsedMilliseconds -lt 12000)
+    throw $ErrorText
 }
 
 function Assert-SearchFocus {
@@ -181,18 +198,121 @@ try {
     Assert-SearchFocus
     Invoke-Control (Wait-Value { Named-Control $opened.Element 'Close' } 'Missing popup dismissal.')
     [void](Wait-Value { ![GpuiTestWindows]::IsWindow($opened.Hwnd) } 'Popup did not close.')
+    # Boundary experiment: the same reopen flow, split at the points the prior
+    # attribution could not separate. Each UIA wait keeps the existing 12 s bound
+    # and each Win32 poll a 12 s bound; the workflow step timeout is the hard
+    # limit for a blocked synchronous call.
+    $mainHwnd = [IntPtr]::new($searchMain.Current.NativeWindowHandle)
     $reopen = [Diagnostics.Stopwatch]::StartNew()
-    $opened = Open-HomeSwitcher
+    $boundary = [ordered]@{}
+    $queryCosts = [ordered]@{}
+    $pollCounts = [ordered]@{}
+    $openerWait = Wait-Measured {
+        $candidate = Find-ControlPrefix $searchMain 'Choose an instance or destination' 'Button'
+        if ($candidate -and $candidate.Current.IsEnabled) { $candidate }
+    } 'Missing the Home destination picker for the reopen.'
+    $opener = $openerWait.Value
+    $boundary.opener_ready = $reopen.Elapsed.TotalMilliseconds
+    $queryCosts.opener = $openerWait.QueryMs
+    $foreground.opener_ready = $mainHwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    $opener.SetFocus()
+    $openerFocus = Wait-Measured { $opener.Current.HasKeyboardFocus } 'The reopen opener did not take keyboard focus.'
+    $boundary.opener_focused = $reopen.Elapsed.TotalMilliseconds
+    $queryCosts.opener_focus = $openerFocus.QueryMs
+    $foreground.opener_focused = $mainHwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    Invoke-Control $opener
+    $boundary.invoke_return = $reopen.Elapsed.TotalMilliseconds
+    $foreground.invoke_return = $mainHwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    # Win32-only boundary samples, no UIA. A continuous 10 ms sampler would need a
+    # background thread or runspace sharing HWND state with this script, which is
+    # a disproportionate harness; these named boundaries instead separate native
+    # window creation/visibility from owner attachment and UIA publication.
+    $hwnd = [IntPtr]::Zero
+    $hwndStart = $reopen.Elapsed.TotalMilliseconds
+    $hwndPolls = 0
+    do {
+        $hwndPolls++
+        $candidate = [GpuiTestWindows]::Find($searchProcess.Id, 'Quick switcher')
+        if ($candidate -ne [IntPtr]::Zero -and [GpuiTestWindows]::IsWindowVisible($candidate)) {
+            if ([GpuiTestWindows]::Owner($candidate) -ne $mainHwnd) {
+                throw "The visible 'Quick switcher' HWND $candidate is not owned by the launcher HWND $mainHwnd."
+            }
+            $hwnd = $candidate
+            break
+        }
+        Start-Sleep -Milliseconds 10
+    } while ($reopen.Elapsed.TotalMilliseconds - $hwndStart -lt 12000)
+    if ($hwnd -eq [IntPtr]::Zero) { throw 'The reopen did not create a visible owner-scoped popup HWND within 12000 ms.' }
+    $boundary.hwnd_visible = $reopen.Elapsed.TotalMilliseconds
+    $pollCounts.hwnd = $hwndPolls
+    $foreground.hwnd_visible = $hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    $ownerStart = $reopen.Elapsed.TotalMilliseconds
+    $ownerPolls = 0
+    do {
+        $ownerPolls++
+        $mainDisabled = ![GpuiTestWindows]::IsWindowEnabled($mainHwnd)
+        $popupEnabled = [GpuiTestWindows]::IsWindowEnabled($hwnd)
+        if ($mainDisabled -and $popupEnabled) { break }
+        Start-Sleep -Milliseconds 10
+    } while ($reopen.Elapsed.TotalMilliseconds - $ownerStart -lt 12000)
+    if (!$mainDisabled -or !$popupEnabled) { throw 'The reopened popup did not disable the launcher and enable itself within 12000 ms.' }
+    $boundary.owner_ready = $reopen.Elapsed.TotalMilliseconds
+    $pollCounts.owner = $ownerPolls
+    $foreground.owner_ready = $hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    $rootQuery = [Diagnostics.Stopwatch]::StartNew()
+    $popup = $uia::FromHandle($hwnd)
+    if (!$popup.Current.IsEnabled) { throw 'The reopened popup does not expose an enabled UIA root.' }
+    $queryCosts.popup_root = $rootQuery.Elapsed.TotalMilliseconds
+    $boundary.popup_root_uia = $reopen.Elapsed.TotalMilliseconds
+    $foreground.popup_root_uia = $hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    $openerName = $opener.Current.Name
+    $disabled = Wait-Measured { if (-not $opener.Current.IsEnabled) { $true } } "The reopen did not disable its routed owner control '$openerName'."
+    $boundary.opener_disabled = $reopen.Elapsed.TotalMilliseconds
+    $queryCosts.opener_disabled = $disabled.QueryMs
+    $mainTitle = [GpuiTestWindows]::Title($mainHwnd)
+    $titles = @([GpuiTestWindows]::VisibleTitles($searchProcess.Id) | Where-Object { $_ -ne $mainTitle })
+    if ($titles.Count -ne 1 -or $titles[0] -ne 'Quick switcher') {
+        throw "The reopened popup should own exactly one window; visible windows: $($titles -join ' | ')"
+    }
     $popupMs = $reopen.Elapsed.TotalMilliseconds
-    $foreground.reopen = $opened.Hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
-    $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing reopened search.'
+    $foreground.reopen = $hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    $opened = [pscustomobject]@{ Element = $popup; Hwnd = $hwnd; MainHwnd = $mainHwnd }
+    $search = Wait-Measured { Named-Control $popup 'Search saved servers' } 'Missing reopened search.'
+    $edit = $search.Value
+    $boundary.search_found = $reopen.Elapsed.TotalMilliseconds
+    $queryCosts.search = $search.QueryMs
+    $pollCounts.search = $search.QueryMs.Count
+    $foreground.search_found = $hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    $focusSet = [Diagnostics.Stopwatch]::StartNew()
     $edit.SetFocus()
-    [void](Wait-Value { $edit.Current.HasKeyboardFocus } 'Reopened search did not receive focus.')
+    $queryCosts.setfocus = $focusSet.Elapsed.TotalMilliseconds
+    $boundary.setfocus_return = $reopen.Elapsed.TotalMilliseconds
+    $foreground.setfocus_return = $hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    $focused = Wait-Measured { $edit.Current.HasKeyboardFocus } 'Reopened search did not receive focus.'
+    $boundary.focus_true = $reopen.Elapsed.TotalMilliseconds
+    $queryCosts.focus = $focused.QueryMs
+    $pollCounts.focus = $focused.QueryMs.Count
     $focusedMs = $reopen.Elapsed.TotalMilliseconds
-    $foreground.reopen_focus = $opened.Hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    $foreground.reopen_focus = $hwnd -eq [GpuiTestWindows]::GetForegroundWindow()
+    if ([GpuiTestWindows]::Owner($hwnd) -ne $mainHwnd -or [GpuiTestWindows]::IsWindowEnabled($mainHwnd) -or
+        ![GpuiTestWindows]::IsWindowEnabled($hwnd)) { throw 'The reopened popup lost its owner or modality after focus.' }
+    Assert-SearchFocus
     Assert-OriginalRows
+    $deltas = [ordered]@{
+        opener_wait = $boundary.opener_ready
+        opener_focus = $boundary.opener_focused - $boundary.opener_ready
+        invoke = $boundary.invoke_return - $boundary.opener_focused
+        hwnd_visible = $boundary.hwnd_visible - $boundary.invoke_return
+        owner_ready = $boundary.owner_ready - $boundary.hwnd_visible
+        popup_root_uia = $boundary.popup_root_uia - $boundary.owner_ready
+        opener_disabled = $boundary.opener_disabled - $boundary.popup_root_uia
+        popup_validated = $popupMs - $boundary.opener_disabled
+        search_found = $boundary.search_found - $popupMs
+        setfocus = $boundary.setfocus_return - $boundary.search_found
+        focus_true = $boundary.focus_true - $boundary.setfocus_return
+    }
     $report = [ordered]@{
-        scope = 'Windows debug UIA observations, one sample including polling and read costs'
+        scope = 'Windows debug UIA observations, one sample including polling, Win32 boundary and UIA query costs'
         os = [Environment]::OSVersion.VersionString; arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
         exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
         popup_dpi = $dpi; popup_foreground_samples = $foreground
@@ -202,6 +322,10 @@ try {
         ack_to_row_042_uia_visible_ms = $row042Visible - $ack; ack_to_settled_ms = $elapsed - $ack
         poll_sleep_ms = $poll; poll_work_ms = $pollCosts; row_read_ms = $reads
         reopen_ms = $popupMs; reopen_focus_ms = $focusedMs
+        reopen_boundaries_ms = $boundary
+        reopen_boundary_deltas_ms = $deltas
+        reopen_query_ms = $queryCosts
+        reopen_poll_counts = $pollCounts
     }
 } finally {
     if ($app -and !$app.HasExited) {
@@ -215,4 +339,4 @@ try {
     }
     Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
 }
-$report | ConvertTo-Json -Depth 3
+$report | ConvertTo-Json -Depth 5
