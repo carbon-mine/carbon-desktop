@@ -58,6 +58,7 @@ public static class GpuiTestWindows {
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     public static bool ShrinkToMinimum(IntPtr window) {
         // Let the native child enforce its configured minimum at the current DPI.
@@ -443,6 +444,31 @@ function Read-Value($Element) {
 
 function Select-Control($Element) {
     $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+}
+
+# A physical key goes to the foreground window, and a posted key still belongs
+# to the focused control, so settle the foreground before a keyboard witness.
+# SetForegroundWindow is best effort: a hosted session without an interactive
+# desktop has no foreground window, which is recorded rather than mistaken for
+# a passing check. UIA focus is asserted after every key in either case.
+function Confirm-KeyTargetForeground([IntPtr]$Hwnd) {
+    if ([GpuiTestWindows]::GetForegroundWindow() -ne $Hwnd) {
+        [void][GpuiTestWindows]::SetForegroundWindow($Hwnd)
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        while ($elapsed.ElapsedMilliseconds -lt 2000 -and [GpuiTestWindows]::GetForegroundWindow() -ne $Hwnd) {
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    $foreground = [GpuiTestWindows]::GetForegroundWindow()
+    if ($foreground -eq $Hwnd) { return }
+    if ($foreground -eq [IntPtr]::Zero) {
+        'NOTE no foreground window in this session; keys are posted to the launcher HWND and UIA focus is asserted after each transition.'
+        return
+    }
+    # Directed WM_KEYDOWN does not depend on foreground ownership, so a session
+    # that refuses the foreground request is recorded instead of failing an
+    # otherwise real focus transition.
+    "NOTE foreground window $foreground is not the launcher $Hwnd; keys are posted directly to the launcher and UIA focus is asserted after each transition."
 }
 
 function Find-Control($Root, [string]$Name, [string]$TypeName) {
@@ -1565,6 +1591,22 @@ public static class GpuiTestUia
     $modeDir = Join-Path $fixtureRoot 'personal'
     New-Item -ItemType Directory -Path $modeDir -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $modeDir 'library-mode.json'), '{"version":1,"mode":"instances"}', [Text.UTF8Encoding]::new($false))
+    # CDESK-134: the grouped library path had no Windows witness. File one
+    # existing synthetic instance into a real disposable folder through the
+    # same personal/folders.json metadata the folder UI writes, and leave a
+    # sibling ungrouped. The witness below reads the grouped result from UIA.
+    $profileIndex = Join-Path $modeDir 'profiles.json'
+    $seededProfiles = @((Get-Content -LiteralPath $profileIndex -Raw | ConvertFrom-Json).profiles)
+    $filedProfile = @($seededProfiles | Where-Object { $_.name -eq 'Pine Hills pack' })
+    if ($filedProfile.Count -ne 1) {
+        throw "Expected one seeded 'Pine Hills pack' instance, found $($filedProfile.Count)."
+    }
+    $folderId = [Guid]::NewGuid()
+    $folderRevision = [Guid]::NewGuid()
+    $foldersJson = @"
+{"version":1,"revision":"$folderRevision","folders":[{"id":"$folderId","label":"Archive","scope":"instances","members":[{"kind":"instance","id":"$($filedProfile[0].id)"}]}]}
+"@
+    [IO.File]::WriteAllText((Join-Path $modeDir 'folders.json'), $foldersJson, [Text.UTF8Encoding]::new($false))
     $searchTemp = Join-Path $evidence 'home-search-temp'
     New-Item -ItemType Directory -Path $searchTemp -Force | Out-Null
     $searchStart = [System.Diagnostics.ProcessStartInfo]::new($exe)
@@ -1747,6 +1789,71 @@ public static class GpuiTestUia
             Wait-Value { Named-Control $searchMain $expected } "Missing pending-pack detail '$expected'." > $null
         }
         'PASS Windows UIA exposed imported pack rows and the pending pack launch requirement.'
+
+        # CDESK-134: the grouped library is a separate keyboard path from the
+        # Home switcher above. The seeded folder holds an existing instance and
+        # a sibling stays ungrouped, so the two headings and two rows are
+        # distinct accessible names, not a single flat list. Selection and focus
+        # are read back from UIA, and the Tab transition is posted only after
+        # the launcher's foreground is settled.
+        $folderHeading = Wait-Value { Named-Control $searchMain 'Archive folder, Instances' } 'The populated folder heading is missing from the grouped library.'
+        $ungroupedHeading = Wait-Value { Named-Control $searchMain 'Ungrouped folder, Instances' } 'The ungrouped heading is missing from the grouped library.'
+        $filedRow = Wait-Value { Named-Control $searchMain 'Pine Hills pack, Modpack · Minecraft 1.21.1' } 'The filed instance row is missing from the grouped library.'
+        $siblingRow = Wait-Value { Named-Control $searchMain 'Fabric dev pack, Modpack · Minecraft 1.21.1' } 'The ungrouped sibling row is missing from the grouped library.'
+        $libraryNodes = @($searchMain.FindAll($scope::Descendants, $everything))
+        $position = {
+            param($Name)
+            for ($i = 0; $i -lt $libraryNodes.Count; $i++) {
+                if ($libraryNodes[$i].Current.Name -eq $Name) { return $i }
+            }
+            return -1
+        }
+        $folderAt = & $position $folderHeading.Current.Name
+        $filedAt = & $position $filedRow.Current.Name
+        $ungroupedAt = & $position $ungroupedHeading.Current.Name
+        $siblingAt = & $position $siblingRow.Current.Name
+        if ($folderAt -lt 0 -or $filedAt -le $folderAt -or $ungroupedAt -le $filedAt -or $siblingAt -le $ungroupedAt) {
+            throw "Grouped library order is wrong: folder=$folderAt filed=$filedAt ungrouped=$ungroupedAt sibling=$siblingAt."
+        }
+        Save-Tree $searchMain (Join-Path $evidence 'library-populated-folder.uia.txt') > $null
+        Select-Control $filedRow
+        Wait-Value { Named-Control $searchMain 'Pine Hills pack' } 'The filed instance selection did not update the detail pane.' > $null
+        $filedRow = Wait-Value { Named-Control $searchMain 'Pine Hills pack, Modpack · Minecraft 1.21.1' } 'The filed instance row disappeared after selection.'
+        $selection = $filedRow.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        Wait-Value { if ($selection.Current.IsSelected) { $true } } 'The filed instance row did not report selection.' > $null
+        $folderHeading = Wait-Value { Named-Control $searchMain 'Archive folder, Instances' } 'The populated folder heading disappeared after selection.'
+        $filedRow.SetFocus()
+        Wait-Value { if ($filedRow.Current.HasKeyboardFocus) { $true } } 'The filed instance row did not take keyboard focus.' > $null
+        $folderHeading.SetFocus()
+        Wait-Value { if ($folderHeading.Current.HasKeyboardFocus) { $true } } 'The populated folder heading did not take keyboard focus.' > $null
+        if ($filedRow.Current.HasKeyboardFocus) { throw 'The filed row already held focus before Tab; the transition could pass programmatically.' }
+        $searchHwnd = [IntPtr]::new($searchMain.Current.NativeWindowHandle)
+        Confirm-KeyTargetForeground $searchHwnd
+        $focusPath = @(
+            'Archive folder, Instances'
+            'Archive folder menu, Instances'
+            'Pine Hills pack, Modpack · Minecraft 1.21.1'
+        )
+        for ($index = 0; $index -lt ($focusPath.Count - 1); $index++) {
+            $source = $focusPath[$index]
+            $target = $focusPath[$index + 1]
+            if (![GpuiTestWindows]::IsWindow($searchHwnd) -or
+                ![GpuiTestWindows]::IsWindowVisible($searchHwnd) -or
+                ![GpuiTestWindows]::IsWindowEnabled($searchHwnd) -or
+                ![GpuiTestWindows]::HasProcess($searchHwnd, $searchProcess.Id)) {
+                throw 'The populated-folder key target is no longer the enabled disposable launcher window.'
+            }
+            $focused = @($searchMain.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.HasKeyboardFocus })
+            if ($focused.Count -ne 1 -or $focused[0].Current.Name -cne $source) {
+                throw "Expected keyboard focus on '$source' immediately before Tab."
+            }
+            [GpuiTestWindows]::PressInWindow($searchHwnd, 0x09)
+            Wait-Value {
+                $current = @($searchMain.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.HasKeyboardFocus })
+                if ($current.Count -eq 1 -and $current[0].Current.Name -ceq $target) { $true }
+            } "Tab from '$source' did not focus '$target'." > $null
+        }
+        'PASS Windows UIA grouped a populated folder ahead of its ungrouped sibling, selected the filed row and tabbed through the folder menu to that row.'
     } finally {
         if (!$searchProcess.HasExited) {
             $searchProcess.Kill()
