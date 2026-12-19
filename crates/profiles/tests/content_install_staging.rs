@@ -2,8 +2,8 @@
 //!
 //! Test-only evidence: this file composes the shipped B2 journal codec and
 //! pure recovery classifier with the read-only journal and file observers.
-//! Only the no-replace tests move a synthetic stage. No test opens the personal
-//! library lock, recovers a live transaction or contacts a provider.
+//! Only the no-replace tests move a synthetic stage or pending journal. No test
+//! opens the personal library lock, recovers a live transaction or contacts a provider.
 //!
 //! Exercise the public `carbon_profiles` contract without fixture-local
 //! identity conversions or recovery decisions.
@@ -19,11 +19,26 @@ use sha2::{Digest, Sha512};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[path = "content_install_staging/journal_publication.rs"]
+mod journal_publication;
+
 #[cfg(windows)]
 #[path = "content_install_staging/windows_no_replace.rs"]
 mod windows_no_replace;
 
 const PACK_BYTES: &[u8] = b"synthetic staged resource pack";
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn identity_of(file: &cap_std::fs::File) -> (u64, u64) {
+    use cap_fs_ext::MetadataExt;
+
+    let meta = file.metadata().unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.nlink(), 1);
+    assert_ne!(meta.ino(), 0);
+    (meta.dev(), meta.ino())
+}
 
 fn identity(bytes: &[u8]) -> ContentIdentity {
     ContentIdentity {

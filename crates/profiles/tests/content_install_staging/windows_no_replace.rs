@@ -19,11 +19,11 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-fn move_stage(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATUS> {
+fn move_no_replace(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATUS> {
     // FileRenameInformation accepts a simple leaf relative to RootDirectory.
     // The Win32 FileRenameInfo wrapper returned ERROR_INVALID_PARAMETER on
     // both hosted architectures. Never retry with a process-relative name.
-    assert_eq!(leaf, "Forest.zip");
+    assert!(matches!(leaf, "Forest.zip" | CONTENT_INSTALL_INDEX));
     let name: Vec<u16> = leaf.encode_utf16().collect();
     let name_bytes = size_of_val(name.as_slice());
     let bytes = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;
@@ -70,12 +70,21 @@ fn move_stage(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATUS> {
     }
 }
 
-fn identity_of(file: &File) -> (u64, u64) {
-    let meta = file.metadata().unwrap();
-    assert!(meta.is_file());
-    assert_eq!(meta.nlink(), 1);
-    assert_ne!(meta.ino(), 0);
-    (meta.dev(), meta.ino())
+fn open_source(dir: &Dir, leaf: &str, expected: (u64, u64)) -> File {
+    // FILE_GENERIC_READ includes SYNCHRONIZE. cap-std opens this handle
+    // synchronously by default, and the rename also requires DELETE.
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .follow(FollowSymlinks::No)
+        .access_mode(FILE_GENERIC_READ | DELETE);
+    let source = dir.open_with(leaf, &opts).unwrap();
+    assert_eq!(identity_of(&source), expected);
+    source
+}
+
+pub(super) fn publish_journal(personal: &Dir, scratch_id: (u64, u64)) -> Result<(), NTSTATUS> {
+    let scratch = open_source(personal, carbon_profiles::CONTENT_INSTALL_NEXT, scratch_id);
+    move_no_replace(&scratch, personal, CONTENT_INSTALL_INDEX)
 }
 
 fn seed(dir: &Dir, name: &str, bytes: &[u8]) -> (u64, u64) {
@@ -133,17 +142,11 @@ fn exercise(competitor: Option<&[u8]>) {
     };
     assert_eq!(decision(&journal), RecoveryDecision::ReadyToCommit);
     let name = journal.file_name.as_str();
+    assert_eq!(name, "Forest.zip");
     let conflict = competitor.map(|existing| (existing, seed(&target, name, existing)));
     let moved = {
-        let mut opts = OpenOptions::new();
-        // FILE_GENERIC_READ includes SYNCHRONIZE. cap-std opens this handle
-        // synchronously by default, and the rename also requires DELETE.
-        opts.read(true)
-            .follow(FollowSymlinks::No)
-            .access_mode(FILE_GENERIC_READ | DELETE);
-        let source = stages.open_with(&stage, &opts).unwrap();
-        assert_eq!(identity_of(&source), stage_id);
-        move_stage(&source, &target, name)
+        let source = open_source(stages, &stage, stage_id);
+        move_no_replace(&source, &target, name)
     };
     let reopened = inspect();
     if moved.is_err() {
@@ -206,19 +209,17 @@ fn diagnostic(mut file: std::fs::File) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-#[test]
-fn publishes_and_refuses_a_late_collision() {
+pub(super) fn in_disposable_cwd(test_name: &str, checks: fn()) {
     const CHILD: &str = "CARBON_PROFILES_RENAME_TEST_CWD";
-    const DONE: &str = "both Windows move checks completed";
+    let done = format!("completed {test_name}");
     if let Some(expected) = std::env::var_os(CHILD) {
         assert!(
             std::fs::canonicalize(".").unwrap().as_os_str() == expected.as_os_str(),
             "child did not start in the disposable working directory"
         );
         assert!(std::fs::read_dir(".").unwrap().next().is_none());
-        exercise(None);
-        exercise(Some(b"another pack"));
-        println!("{DONE}");
+        checks();
+        println!("{done}");
         return;
     }
 
@@ -230,11 +231,7 @@ fn publishes_and_refuses_a_late_collision() {
     let stdout = tempfile::tempfile().unwrap();
     let stderr = tempfile::tempfile().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "windows_no_replace::publishes_and_refuses_a_late_collision",
-            "--nocapture",
-        ])
+        .args(["--exact", test_name, "--nocapture"])
         .current_dir(cwd.path())
         .env(CHILD, cwd.path().canonicalize().unwrap())
         .stdin(Stdio::null())
@@ -257,9 +254,20 @@ fn publishes_and_refuses_a_late_collision() {
     };
     let stdout = diagnostic(stdout);
     assert!(
-        status.success() && stdout.contains(DONE),
+        status.success() && stdout.contains(&done),
         "{status}, stdout={stdout:?}, stderr={:?}",
         diagnostic(stderr)
     );
     assert!(std::fs::read_dir(cwd.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn publishes_and_refuses_a_late_collision() {
+    in_disposable_cwd(
+        "windows_no_replace::publishes_and_refuses_a_late_collision",
+        || {
+            exercise(None);
+            exercise(Some(b"another pack"));
+        },
+    );
 }
