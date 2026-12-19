@@ -1,9 +1,9 @@
-//! Public B2/B3 composition fixture for additional-content installs.
+//! Disposable additional-content staging and publication evidence.
 //!
 //! Test-only evidence: this file composes the shipped B2 journal codec and
-//! pure recovery classifier with the shipped B3 read-only file observer. It
-//! never publishes a journal, never renames a stage into a destination, never
-//! opens the personal library lock and never contacts a provider.
+//! pure recovery classifier with the read-only journal and file observers.
+//! Only the Linux/macOS tests move a synthetic stage. No test opens the personal
+//! library lock, recovers a live transaction or contacts a provider.
 //!
 //! Exercise the public `carbon_profiles` contract without fixture-local
 //! identity conversions or recovery decisions.
@@ -250,4 +250,121 @@ fn validated_pending_journal_feeds_b4b_recovery_evidence() {
         ),
         RecoveryDecision::ReadyToCommit
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_no_replace {
+    use super::*;
+    use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+    use cap_std::fs::{Dir, OpenOptions};
+    use rustix::fs::{renameat_with, RenameFlags};
+    use rustix::io::Errno;
+    use std::io::Write;
+
+    fn seed_file(dir: &Dir, name: &str, bytes: &[u8]) {
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        let mut file = dir.open_with(name, &options).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(file.metadata().unwrap().nlink(), 1);
+    }
+
+    // Both pinned parents and every stage name are private to this test.
+    // No production lease, crash durability or cross-device fallback is implied.
+    fn exercise_move(competitor: Option<&[u8]>) {
+        let fixture = Fixture::new();
+        let root = Dir::open_ambient_dir(&fixture.root, cap_std::ambient_authority()).unwrap();
+        root.create_dir("personal").unwrap();
+        let personal = root.open_dir_nofollow("personal").unwrap();
+        let bytes = journal_for(PACK_BYTES).encode().unwrap();
+        seed_file(&personal, CONTENT_INSTALL_INDEX, &bytes);
+        let inspect = || {
+            assert_eq!(personal.read(CONTENT_INSTALL_INDEX).unwrap(), bytes);
+            let ContentInstallJournalInspection::Validated(journal) =
+                inspect_content_install_journal(&personal)
+            else {
+                panic!("expected the original validated pending journal");
+            };
+            journal
+        };
+        let journal = inspect();
+        let stages = &fixture.stage_dir;
+        let stage = journal.stage_name();
+        seed_file(stages, &stage, PACK_BYTES);
+        let destination = journal.target().unwrap();
+        let carbon_profiles::InstallTarget::Instance { profile, .. } = &destination else {
+            panic!("expected the fixture's instance target");
+        };
+        let relative = format!("{profile}/game/{}", destination.folder());
+        stages.create_dir_all(&relative).unwrap();
+        let target = stages.open_dir_nofollow(&relative).unwrap();
+        assert_eq!(
+            stages.dir_metadata().unwrap().dev(),
+            target.dir_metadata().unwrap().dev()
+        );
+
+        let decision = |record: &ContentInstallJournal| {
+            let observe = |dir: &Dir, name: &str| {
+                record.recovery_presence(&observe_content_file(dir, name, &record.identity))
+            };
+            classify_content_install_recovery(
+                record,
+                TargetPresence::Present,
+                observe(&target, &record.file_name),
+                observe(stages, &record.stage_name()),
+            )
+        };
+        assert_eq!(decision(&journal), RecoveryDecision::ReadyToCommit);
+        let name = journal.file_name.as_str();
+        // The collision happens after observation so a preflight existence
+        // check alone cannot satisfy the test.
+        if let Some(existing) = competitor {
+            seed_file(&target, name, existing);
+        }
+        let moved = renameat_with(
+            stages,
+            stage.as_str(),
+            &target,
+            name,
+            RenameFlags::NOREPLACE,
+        );
+        let reopened = inspect();
+        if moved.is_err() {
+            assert_eq!(stages.read(&stage).unwrap(), PACK_BYTES);
+        }
+        if let Some(existing) = competitor {
+            assert_eq!(target.read(name).unwrap(), existing);
+            assert_eq!(moved, Err(Errno::EXIST));
+            assert_eq!(
+                decision(&reopened),
+                RecoveryDecision::NeedsAttention(RecoveryReason::DifferentDestination)
+            );
+        } else {
+            if moved.is_err() {
+                assert_eq!(decision(&reopened), RecoveryDecision::ReadyToCommit);
+            }
+            moved.expect("no-replace publication unavailable on this filesystem");
+            assert_eq!(target.read(name).unwrap(), PACK_BYTES);
+            assert_eq!(
+                decision(&reopened),
+                RecoveryDecision::Completed {
+                    remove_stage: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn publishes_a_complete_stage_and_preserves_the_journal() {
+        exercise_move(None);
+    }
+
+    #[test]
+    fn late_collision_preserves_the_destination_stage_and_journal() {
+        exercise_move(Some(b"another pack"));
+    }
 }
