@@ -5,10 +5,11 @@
 use super::*;
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::mem::{align_of, offset_of, size_of, size_of_val};
 use std::os::windows::io::AsRawHandle;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::{
     FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_GENERIC_READ, FILE_RENAME_INFO,
 };
@@ -152,14 +153,38 @@ fn exercise(competitor: Option<&[u8]>) {
     }
 }
 
+fn wait_for_child(child: &mut Child, budget: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + budget;
+    loop {
+        // A successful try_wait also reaps the child.
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Windows move test timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn diagnostic(mut file: std::fs::File) -> String {
+    file.rewind().unwrap();
+    let mut bytes = Vec::new();
+    file.take(4096).read_to_end(&mut bytes).unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[test]
 fn publishes_and_refuses_a_late_collision() {
     const CHILD: &str = "CARBON_PROFILES_RENAME_TEST_CWD";
     const DONE: &str = "both Windows move checks completed";
     if let Some(expected) = std::env::var_os(CHILD) {
-        assert_eq!(
-            std::env::current_dir().unwrap().file_name(),
-            Some(expected.as_os_str())
+        assert!(
+            std::fs::canonicalize(".").unwrap().as_os_str() == expected.as_os_str(),
+            "child did not start in the disposable working directory"
         );
         assert!(std::fs::read_dir(".").unwrap().next().is_none());
         exercise(None);
@@ -171,19 +196,41 @@ fn publishes_and_refuses_a_late_collision() {
     // Isolate the process cwd without changing other tests' working directory.
     // Require the child receipt as an exact test filter can match zero tests.
     let cwd = tempfile::tempdir().unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
+    // Capture outside the empty cwd. Regular files cannot fill a pipe while
+    // the parent polls for exit. Only read a bounded prefix from each stream.
+    let stdout = tempfile::tempfile().unwrap();
+    let stderr = tempfile::tempfile().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "windows_no_replace::publishes_and_refuses_a_late_collision",
             "--nocapture",
         ])
         .current_dir(cwd.path())
-        .env(CHILD, cwd.path().file_name().unwrap())
-        .output()
+        .env(CHILD, cwd.path().canonicalize().unwrap())
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone().unwrap())
+        .stderr(stderr.try_clone().unwrap())
+        .spawn()
         .unwrap();
-    assert!(std::fs::read_dir(cwd.path()).unwrap().next().is_none());
+    let status = match wait_for_child(&mut child, Duration::from_secs(30)) {
+        Ok(status) => status,
+        Err(error) => {
+            let kill = child.kill();
+            // Exit can race the kill. Attempt a bounded reap in either case.
+            let reap = wait_for_child(&mut child, Duration::from_secs(5));
+            panic!(
+                "{error}, kill={kill:?}, reap={reap:?}, stdout={:?}, stderr={:?}",
+                diagnostic(stdout),
+                diagnostic(stderr)
+            );
+        }
+    };
+    let stdout = diagnostic(stdout);
     assert!(
-        output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
-        "{output:?}"
+        status.success() && stdout.contains(DONE),
+        "{status}, stdout={stdout:?}, stderr={:?}",
+        diagnostic(stderr)
     );
+    assert!(std::fs::read_dir(cwd.path()).unwrap().next().is_none());
 }
