@@ -1178,8 +1178,10 @@ impl Launcher {
         let Some(id) = self.personal else {
             return;
         };
+        let trace = crate::home_switcher_trace::HomeSwitcherTrace::start(self.responsiveness);
         self.load_targets(id, cx);
-        let kind = popup::home_picker(self);
+        trace.mark("target_load_requested");
+        let kind = popup::home_picker(self, trace);
         popup::open(self, kind, window, cx);
     }
 

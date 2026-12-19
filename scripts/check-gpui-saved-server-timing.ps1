@@ -99,6 +99,8 @@ $radios = [System.Windows.Automation.PropertyCondition]::new(
     $uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::RadioButton)
 $work = [IO.Directory]::CreateTempSubdirectory('carbon-server-timing-').FullName
 $app = $null
+$output = $null
+$traceEnabled = $env:CARBON_RESPONSIVENESS -ceq '1'
 try {
     $root = Join-Path $work 'default'
     $ready = Join-Path $work 'ready'
@@ -129,17 +131,23 @@ try {
     $start.ArgumentList.Clear()
     foreach ($arg in '--fixture-root', $root, '--ready-file', $ready) { $start.ArgumentList.Add($arg) }
     $app = $searchProcess = [Diagnostics.Process]::Start($start)
-    $app.BeginOutputReadLine()
+    if ($traceEnabled) {
+        $output = $app.StandardOutput.ReadToEndAsync()
+    } else {
+        $app.BeginOutputReadLine()
+    }
     [void](Wait-Value { (Test-Path -LiteralPath $ready) -and
         ([IO.File]::ReadAllText($ready) -match '^CARBON_LIBRARY_READY \d+') } 'Missing ready marker.')
     $searchMain = Wait-Value { Window-ForPrefix $searchProcess 'Carbon Desktop' } 'Missing fixture window.'
     Select-Surface $searchMain 'Home'
+    $openNumber = 1
     $opened = Open-HomeSwitcher
     $mixed = Wait-Value { Find-ControlPrefix $opened.Element "$mixedName," 'RadioButton' } 'Missing mixed instance.'
     if ($mixed.Current.Name -cnotlike '*, current') {
         Select-Control $mixed
         [void](Wait-Value { ![GpuiTestWindows]::IsWindow($opened.Hwnd) } 'Instance choice did not close the popup.')
         $opened = Open-HomeSwitcher
+        $openNumber++
     }
     $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing search.'
     $edit.SetFocus()
@@ -203,6 +211,7 @@ try {
     # and each Win32 poll a 12 s bound; the workflow step timeout is the hard
     # limit for a blocked synchronous call.
     $mainHwnd = [IntPtr]::new($searchMain.Current.NativeWindowHandle)
+    $openNumber++
     $reopen = [Diagnostics.Stopwatch]::StartNew()
     $boundary = [ordered]@{}
     $queryCosts = [ordered]@{}
@@ -338,5 +347,23 @@ try {
         throw 'Refusing to remove an unexpected scratch directory.'
     }
     Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+}
+if ($traceEnabled) {
+    if (!$output.Wait(1000)) { throw 'The opt-in launcher output did not finish draining.' }
+    # Retain only the timing records, not the launcher's other output. The last
+    # witnessed reopen must be the one whose Ready view has the fixture row count.
+    $traces = @(
+        foreach ($line in ($output.Result -split '\r?\n')) {
+            if ($line -cmatch '^CARBON_HOME_SWITCHER (.+)$') {
+                $Matches[1] | ConvertFrom-Json
+            }
+        }
+    )
+    $reopenTrace = @($traces | Where-Object { $_.open -eq $openNumber })
+    if ($reopenTrace.Count -ne 1 -or $reopenTrace[0].ready_rows -ne $RowCount -or
+        $reopenTrace[0].prepared_nodes -le 0) {
+        throw 'Missing or ambiguous internal Ready trace for the measured reopen.'
+    }
+    $report.app_reopen_trace = $reopenTrace[0]
 }
 $report | ConvertTo-Json -Depth 5

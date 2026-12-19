@@ -103,6 +103,7 @@ struct State {
     platform: RefCell<Platform>,
     frame: RefCell<Frame>,
     routes: RefCell<HashMap<NodeId, Invoke>>,
+    home_switcher_trace: crate::home_switcher_trace::HomeSwitcherTrace,
 }
 
 /// One real adapter per GPUI top-level window. Render wrappers capture painted geometry,
@@ -124,6 +125,15 @@ impl Accessibility {
     }
 
     pub fn new<T: Render>(window: &mut Window, cx: &mut Context<T>, title: String) -> Self {
+        Self::with_home_switcher_trace(window, cx, title, Default::default())
+    }
+
+    pub(crate) fn with_home_switcher_trace<T: Render>(
+        window: &mut Window,
+        cx: &mut Context<T>,
+        title: String,
+        home_switcher_trace: crate::home_switcher_trace::HomeSwitcherTrace,
+    ) -> Self {
         let snapshot = Snapshot::default();
         #[cfg(any(windows, target_os = "linux"))]
         let (send, receive) = async_channel::bounded(128);
@@ -140,6 +150,7 @@ impl Accessibility {
             platform: RefCell::new(platform),
             frame: RefCell::new(Frame::default()),
             routes: RefCell::new(HashMap::new()),
+            home_switcher_trace,
         });
         #[cfg(any(windows, target_os = "linux"))]
         let weak = Rc::downgrade(&state);
@@ -710,6 +721,10 @@ impl State {
         window: &mut Window,
         _cx: &mut App,
     ) {
+        let ready_tree = self.home_switcher_trace.is_first_ready_tree();
+        if ready_tree {
+            self.home_switcher_trace.mark("ready_tree_start");
+        }
         let frame = self.frame.take();
         self.previous_focus.set(frame.focus);
         self.focus_after_paint.take();
@@ -722,6 +737,10 @@ impl State {
             .is_ok_and(|seen| seen.as_ref() == Some(&update));
         if !unchanged && let Ok(mut snapshot) = self.pinned_snapshot.lock() {
             snapshot.replace(update.clone());
+        }
+        if ready_tree {
+            self.home_switcher_trace
+                .ready_tree_prepared(update.nodes.len());
         }
         #[cfg(any(windows, target_os = "linux"))]
         let state = self.clone();

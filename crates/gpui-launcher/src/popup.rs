@@ -11,6 +11,7 @@ mod icon;
 
 use super::theme::{Partition, compact_action, label};
 use super::{Launcher, account_panel::AccountPanel};
+use crate::home_switcher_trace::HomeSwitcherTrace;
 use crate::library_folders::FolderRequest;
 use crate::view::DetailAction;
 use accesskit::Role;
@@ -42,8 +43,10 @@ pub enum Mode {
     Clone,
 }
 
-pub(super) fn home_picker(launcher: &Launcher) -> Kind {
-    Kind::HomeTargets(home_targets::HomeSnapshot::read(launcher))
+pub(super) fn home_picker(launcher: &Launcher, trace: HomeSwitcherTrace) -> Kind {
+    let snapshot = home_targets::HomeSnapshot::read(launcher);
+    trace.mark("initial_snapshot_prepared");
+    Kind::HomeTargets(snapshot, trace)
 }
 
 /// The ranked commands that did not fit inline. The same list is shown in the
@@ -65,7 +68,7 @@ pub(crate) enum Kind {
     Icon(Profile),
     Server(Profile),
     Targets(Uuid, carbon_profiles::InstanceTargets),
-    HomeTargets(home_targets::HomeSnapshot),
+    HomeTargets(home_targets::HomeSnapshot, HomeSwitcherTrace),
     Scenery(ScenePicker),
     ImportPack(PathBuf, PackReview),
     Migration(Box<MigrationDialog>),
@@ -130,7 +133,7 @@ fn title(kind: &Kind) -> &'static str {
         Kind::Profile(Mode::Clone, _) => "Clone instance",
         Kind::Server(_) => "Edit server address",
         Kind::Targets(..) => "Launch targets",
-        Kind::HomeTargets(_) => "Quick switcher",
+        Kind::HomeTargets(..) => "Quick switcher",
         Kind::Scenery(_) => "Home scenery",
         Kind::ImportPack(..) => "Import modpack",
         Kind::Migration(_) => "Import instance",
@@ -281,7 +284,7 @@ pub(crate) fn open(
         Kind::Profile(..) => (417., 340.),
         Kind::Server(..) => (262., 220.),
         Kind::Targets(..) => (460., 300.),
-        Kind::HomeTargets(_) => (432., 320.),
+        Kind::HomeTargets(..) => (432., 320.),
         Kind::Scenery(_) => (432., 296.),
         Kind::ImportPack(..) => (425., 340.),
         Kind::Migration(_) => (680., 420.),
@@ -292,6 +295,12 @@ pub(crate) fn open(
         Kind::CloseGuard => (360., 186.),
     };
     let bounds = Bounds::centered_at(window.bounds().center(), size(width, px(height)));
+    let trace = match &kind {
+        Kind::HomeTargets(_, trace) => trace.clone(),
+        _ => HomeSwitcherTrace::default(),
+    };
+    let open_trace = trace.clone();
+    trace.mark("window_open_start");
     let outcome = cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -310,9 +319,11 @@ pub(crate) fn open(
             ..Default::default()
         },
         move |window, cx| {
+            open_trace.mark("window_root_enter");
             set_app_icon(window);
             super::shell::apply_frame(window, palette.dark);
             let native_owner = attach(parent_hwnd, window);
+            open_trace.mark("owner_attach_return");
             attached.set(native_owner.is_ok());
             if native_owner.is_err() {
                 window.remove_window();
@@ -338,10 +349,13 @@ pub(crate) fn open(
             #[cfg(windows)]
             if attached.get() {
                 window.activate_window();
+                open_trace.mark("activation_requested");
             }
+            open_trace.mark("window_root_ready");
             root
         },
     );
+    trace.mark("window_open_return");
     match outcome {
         Ok(popup) if result.get() => {
             launcher.popup = Some(popup.into());
@@ -367,8 +381,16 @@ impl Popup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let accessibility =
-            super::accessibility::Accessibility::new(window, cx, title(&kind).into());
+        let trace = match &kind {
+            Kind::HomeTargets(_, trace) => trace.clone(),
+            _ => HomeSwitcherTrace::default(),
+        };
+        let accessibility = super::accessibility::Accessibility::with_home_switcher_trace(
+            window,
+            cx,
+            title(&kind).into(),
+            trace,
+        );
         let focus = cx.focus_handle();
         let validation_focus = cx.focus_handle().tab_stop(true);
         let mut icon = None;
@@ -469,8 +491,14 @@ impl Popup {
                 targets = Some(TargetDialog::new(id, snapshot, window, cx));
                 (None, None, None, None)
             }
-            Kind::HomeTargets(snapshot) => {
-                home = Some(HomeTargets::new(snapshot, owner.upgrade(), window, cx));
+            Kind::HomeTargets(snapshot, trace) => {
+                home = Some(HomeTargets::new(
+                    snapshot,
+                    trace,
+                    owner.upgrade(),
+                    window,
+                    cx,
+                ));
                 (None, None, None, None)
             }
             Kind::ImportPack(path, review) => {

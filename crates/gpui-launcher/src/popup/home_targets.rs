@@ -132,6 +132,7 @@ impl From<&InstanceTargets> for TargetList {
 
 pub(super) struct HomeTargets {
     snapshot: HomeSnapshot,
+    trace: HomeSwitcherTrace,
     pub(super) scroll: ScrollHandle,
     close_focus: FocusHandle,
     import_focus: FocusHandle,
@@ -150,6 +151,7 @@ pub(super) struct HomeTargets {
 impl HomeTargets {
     pub(super) fn new(
         snapshot: HomeSnapshot,
+        trace: HomeSwitcherTrace,
         owner: Option<Entity<Launcher>>,
         window: &mut Window,
         cx: &mut Context<Popup>,
@@ -163,6 +165,7 @@ impl HomeTargets {
         .detach();
         let mut dialog = Self {
             snapshot,
+            trace,
             scroll: ScrollHandle::new(),
             close_focus: cx.focus_handle().tab_stop(true),
             import_focus: cx.focus_handle().tab_stop(true),
@@ -178,7 +181,14 @@ impl HomeTargets {
         dialog.focus_initial(window);
         dialog._changes = owner.map(|owner| {
             cx.observe(&owner, |this, owner, cx| {
-                let snapshot = HomeSnapshot::read(owner.read(cx));
+                let owner = owner.read(cx);
+                let ready = owner.personal.is_some_and(|id| {
+                    matches!(owner.targets.get(&id), Some(TargetsState::Ready(_)))
+                });
+                if ready && let Some(home) = &this.home {
+                    home.trace.mark("ready_owner_observed");
+                }
+                let snapshot = HomeSnapshot::read(owner);
                 if let Some(home) = &mut this.home
                     && home.refresh(snapshot, cx)
                 {
@@ -193,8 +203,15 @@ impl HomeTargets {
         if self.snapshot == snapshot {
             return false;
         }
+        let ready = matches!(&snapshot.targets, TargetsSnapshot::Ready(_));
+        if ready {
+            self.trace.mark("ready_snapshot_prepared");
+        }
         self.snapshot = snapshot;
         self.reconcile_focus(cx);
+        if ready {
+            self.trace.mark("ready_focus_reconciled");
+        }
         true
     }
 
@@ -555,6 +572,9 @@ impl Popup {
     ) -> gpui::Div {
         let p = self.palette;
         let snapshot = &dialog.snapshot;
+        if let TargetsSnapshot::Ready(list) = &snapshot.targets {
+            dialog.trace.ready_content_start(list.servers.len());
+        }
         let mut content = div().flex().flex_col().gap_2();
         content = content.child(
             self.accessibility.text(
@@ -759,6 +779,9 @@ impl Popup {
                         .child(self.home_import_control(active.id, disabled, dialog, cx)),
                 );
             }
+        }
+        if matches!(&snapshot.targets, TargetsSnapshot::Ready(_)) {
+            dialog.trace.mark("ready_content_built");
         }
         content.child(section)
     }

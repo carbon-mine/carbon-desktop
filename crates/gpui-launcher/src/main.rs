@@ -13,6 +13,7 @@ mod fixture_activity;
 mod home_playback;
 use carbon_desktop_gpui::scenery;
 mod home;
+mod home_switcher_trace;
 mod icons;
 mod layout;
 mod library_folders;

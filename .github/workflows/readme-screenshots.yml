@@ -31,12 +31,13 @@ jobs:
       - name: Alternate the disposable 100/1000-row library samples
         timeout-minutes: 6
         shell: pwsh
+        env:
+          CARBON_RESPONSIVENESS: '1'
         run: |
           $exe = "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
           $run = 0
-          # Alternate sizes so machine drift cannot masquerade as a row-count
-          # difference; this still yields three samples per size.
-          foreach ($rows in 100, 1000, 100, 1000, 100, 1000) {
+          # Counterbalance the middle pair while keeping three samples per size.
+          foreach ($rows in 100, 1000, 1000, 100, 100, 1000) {
             $run++
             Write-Output "run $run, $rows rows"
             pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable $exe -RowCount $rows
