@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Branch-only, opt-in timing for the Home quick switcher.
 
+use gpui::{
+    AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
+    LayoutId, Pixels, Window,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -75,10 +79,92 @@ impl HomeSwitcherTrace {
         })
     }
 
+    pub(crate) fn wrap_ready_frame(&self, body: AnyElement) -> AnyElement {
+        if self.is_first_ready_tree() {
+            ReadyFrame {
+                body,
+                trace: self.clone(),
+            }
+            .into_any()
+        } else {
+            body
+        }
+    }
+
     pub(crate) fn ready_tree_prepared(&self, nodes: usize) {
         if let Some(trace) = &self.0 {
             trace.prepared_nodes.set(Some(nodes));
             self.mark("ready_tree_prepared");
         }
+    }
+}
+
+// Only the opt-in Ready frame gets this wrapper. Its child paint returns to
+// the outer accessibility frame, which then prepares and publishes the tree.
+struct ReadyFrame {
+    body: AnyElement,
+    trace: HomeSwitcherTrace,
+}
+
+impl IntoElement for ReadyFrame {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ReadyFrame {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        self.trace.mark("ready_frame_request_layout_start");
+        let layout = self.body.request_layout(window, cx);
+        self.trace.mark("ready_frame_request_layout_return");
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.trace.mark("ready_frame_prepaint_start");
+        self.body.prepaint(window, cx);
+        self.trace.mark("ready_frame_prepaint_return");
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.trace.mark("ready_frame_child_paint_start");
+        self.body.paint(window, cx);
+        self.trace.mark("ready_frame_child_paint_return");
     }
 }
