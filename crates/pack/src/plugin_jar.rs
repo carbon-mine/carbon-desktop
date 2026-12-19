@@ -979,7 +979,8 @@ struct FabricMetadata {
     version: String,
     name: Option<String>,
     environment: Option<FabricEnvironment>,
-    entrypoints: Option<BTreeMap<String, Vec<FabricEntrypoint>>>,
+    #[serde(default)]
+    entrypoints: BTreeMap<String, Vec<FabricEntrypoint>>,
     #[serde(default)]
     depends: BTreeMap<String, FabricRange>,
 }
@@ -1044,7 +1045,7 @@ fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
         }
     }
 
-    let entrypoints = metadata.entrypoints.unwrap_or_default();
+    let entrypoints = metadata.entrypoints;
     let invalid_entrypoints =
         || PluginJarError::InvalidDescriptorValue(FABRIC_DESCRIPTOR, "entrypoints");
     if entrypoints.len() > MAX_LIST_ITEMS {
@@ -1755,6 +1756,7 @@ mod tests {
     #[test]
     fn malformed_fabric_entrypoints_are_refused() {
         for entrypoints in [
+            serde_json::Value::Null,
             serde_json::json!([]),
             serde_json::json!({"main": "com.example.Forest"}),
             serde_json::json!({"main": [false]}),
