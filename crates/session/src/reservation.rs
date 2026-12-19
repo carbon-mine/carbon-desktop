@@ -226,6 +226,17 @@ mod tests {
     const OWNER_EXITED: i32 = 71;
     const LEASE_PROBE_OK: i32 = 72;
 
+    // On Linux, a concurrent fork can retain another test's locked file
+    // description until exec. Keep probe spawns and same-file drop/reacquire
+    // checks apart. The child probes still contend for the real lease.
+    #[cfg(target_os = "linux")]
+    fn isolate_probe_spawns() -> std::sync::MutexGuard<'static, ()> {
+        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn reserve(directory: &Path) -> Result<RunReservation, SessionError> {
         let guard = File::options()
             .read(true)
@@ -276,6 +287,8 @@ mod tests {
 
     #[test]
     fn two_hosts_contend_only_for_the_same_instance() {
+        #[cfg(target_os = "linux")]
+        let _guard = isolate_probe_spawns();
         let owned = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let first = reserve(owned.path()).unwrap();
@@ -303,6 +316,8 @@ mod tests {
 
     #[test]
     fn lost_owner_without_a_live_boundary_is_recovered() {
+        #[cfg(target_os = "linux")]
+        let _guard = isolate_probe_spawns();
         let owned = tempfile::tempdir().unwrap();
         let status = Command::new(env::current_exe().unwrap())
             .args(["--exact", "reservation::tests::abandon_probe"])
@@ -436,6 +451,8 @@ mod tests {
     /// next attempt and a fresh lease must carry a different run identity.
     #[test]
     fn a_cancelled_reservation_leaves_no_fence() {
+        #[cfg(target_os = "linux")]
+        let _guard = isolate_probe_spawns();
         let owned = tempfile::tempdir().unwrap();
         let cancelled = reserve(owned.path()).unwrap();
         let cancelled_id = cancelled.id();
