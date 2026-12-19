@@ -2051,6 +2051,44 @@ mod tests {
     }
 
     #[test]
+    fn decoded_fabric_ranges_can_supply_pure_predicate_evidence() {
+        use carbon_compat::fabric_predicate::{match_version, PredicateMatch};
+        use carbon_compat::LoaderSpec;
+
+        let json = br#"{
+            "schemaVersion":1,"id":"forest","version":"1.0.0",
+            "depends":{"minecraft":[" >=1.20  <1.21 ","1.22.0"]},
+            "breaks":{"minecraft":"1.20.x"}
+        }"#;
+        let fabric = inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, json)]))
+            .unwrap()
+            .fabric
+            .unwrap();
+        let loader = LoaderSpec::from_provider("fabric", "0.20.1").unwrap();
+        let alternatives = &fabric.depends["minecraft"];
+        assert_eq!(alternatives, &[" >=1.20  <1.21 ", "1.22.0"]);
+        assert_eq!(
+            match_version(
+                &loader,
+                Some("1.20.5"),
+                alternatives.iter().map(String::as_str)
+            ),
+            PredicateMatch::Match
+        );
+        assert_eq!(
+            match_version(
+                &loader,
+                Some("1.20.5"),
+                fabric.breaks["minecraft"]
+                    .values()
+                    .iter()
+                    .map(String::as_str),
+            ),
+            PredicateMatch::Unknown
+        );
+    }
+
+    #[test]
     fn malformed_fabric_break_and_conflict_shapes_are_refused() {
         for (field, value) in [
             ("breaks", serde_json::Value::Null),

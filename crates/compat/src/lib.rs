@@ -15,6 +15,7 @@
 //! never produces [`CompatibilityAssessment::Qualified`].
 
 pub mod content_target;
+pub mod fabric_predicate;
 pub mod failure;
 pub mod host;
 pub mod paths;
