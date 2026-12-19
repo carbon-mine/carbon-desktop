@@ -153,3 +153,107 @@ fn late_journal_collision_preserves_both_records() {
     #[cfg(unix)]
     collision();
 }
+
+const RESTART_CWD: &str = "CARBON_PROFILES_RESTART_CWD";
+const RESTART_STEP: &str = "CARBON_PROFILES_RESTART_STEP";
+
+fn restart_child(step: &str) {
+    let root = Dir::open_ambient_dir(".", cap_std::ambient_authority()).unwrap();
+    let journal = journal_for(PACK_BYTES);
+    let bytes = journal.encode().unwrap();
+    match step {
+        "stop-before" | "stop-after" => {
+            assert!(root.entries().unwrap().next().is_none());
+            root.create_dir("personal").unwrap();
+            let dir = root.open_dir_nofollow("personal").unwrap();
+            let id = create_record(&dir, CONTENT_INSTALL_NEXT, &bytes).unwrap();
+            let code = if step == "stop-before" {
+                41
+            } else {
+                publish_journal(&dir, id).expect("no-replace publication failed");
+                42
+            };
+            // Report the identity of the scratch file, then leave without
+            // running destructors or a cleanup/recovery pass.
+            println!("checkpoint {step} {id:?}");
+            io::stdout().flush().unwrap();
+            std::process::exit(code);
+        }
+        "read-before" | "read-after" => {
+            let dir = root.open_dir_nofollow("personal").unwrap();
+            let (present, absent, expected) = if step == "read-before" {
+                (
+                    CONTENT_INSTALL_NEXT,
+                    CONTENT_INSTALL_INDEX,
+                    ContentInstallJournalInspection::Absent,
+                )
+            } else {
+                (
+                    CONTENT_INSTALL_INDEX,
+                    CONTENT_INSTALL_NEXT,
+                    ContentInstallJournalInspection::Validated(journal),
+                )
+            };
+            let id = identity_of(&dir.open(present).unwrap());
+            assert_record(&dir, present, id, &bytes);
+            assert_eq!(inspect_content_install_journal(&dir), expected);
+            assert_record(&dir, present, id, &bytes);
+            assert_eq!(
+                dir.symlink_metadata(absent).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            println!("checkpoint {step} {id:?}");
+        }
+        _ => panic!("unknown journal checkpoint"),
+    }
+}
+
+// A separate reader starts only after the writer's exact exit was observed.
+// This models process exit, not a system crash, a concurrent writer or a lease.
+#[test]
+fn restart_around_journal_publication() {
+    const TEST: &str = "journal_publication::restart_around_journal_publication";
+    const PREFIX: &str = "carbon-journal-restart-";
+    if let Some(expected) = std::env::var_os(RESTART_CWD) {
+        let cwd = std::fs::canonicalize(".").unwrap();
+        let temp_root = std::env::temp_dir().canonicalize().unwrap();
+        assert!(
+            cwd.as_os_str() == expected.as_os_str()
+                && cwd.parent() == Some(temp_root.as_path())
+                && cwd
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(PREFIX),
+            "child did not start in the disposable restart directory"
+        );
+        restart_child(&std::env::var(RESTART_STEP).unwrap());
+        return;
+    }
+
+    for (writer, exit, reader, name) in [
+        ("stop-before", 41, "read-before", CONTENT_INSTALL_NEXT),
+        ("stop-after", 42, "read-after", CONTENT_INSTALL_INDEX),
+    ] {
+        let temp = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap();
+        let run = |step: &str, code| {
+            fixture_child::run(
+                TEST,
+                temp.path(),
+                code,
+                &format!("checkpoint {step} "),
+                |cmd| {
+                    cmd.env(RESTART_CWD, temp.path().canonicalize().unwrap())
+                        .env(RESTART_STEP, step);
+                },
+            )
+        };
+        let stopped = run(writer, exit);
+        let inspected = run(reader, 0);
+        let root = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let dir = root.open_dir_nofollow("personal").unwrap();
+        let id = identity_of(&dir.open(name).unwrap());
+        assert!(stopped.contains(&format!("checkpoint {writer} {id:?}")));
+        assert!(inspected.contains(&format!("checkpoint {reader} {id:?}")));
+    }
+}

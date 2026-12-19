@@ -5,11 +5,9 @@
 use super::*;
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Write};
 use std::mem::{align_of, offset_of, size_of, size_of_val};
 use std::os::windows::io::AsRawHandle;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
 use windows_sys::Wdk::Storage::FileSystem::{
     FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
 };
@@ -185,30 +183,6 @@ fn exercise(competitor: Option<&[u8]>) {
     }
 }
 
-fn wait_for_child(child: &mut Child, budget: Duration) -> io::Result<ExitStatus> {
-    let deadline = Instant::now() + budget;
-    loop {
-        // A successful try_wait also reaps the child.
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Windows move test timed out",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn diagnostic(mut file: std::fs::File) -> String {
-    file.rewind().unwrap();
-    let mut bytes = Vec::new();
-    file.take(4096).read_to_end(&mut bytes).unwrap();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
 pub(super) fn in_disposable_cwd(test_name: &str, checks: fn()) {
     const CHILD: &str = "CARBON_PROFILES_RENAME_TEST_CWD";
     let done = format!("completed {test_name}");
@@ -226,38 +200,9 @@ pub(super) fn in_disposable_cwd(test_name: &str, checks: fn()) {
     // Isolate the process cwd without changing other tests' working directory.
     // Require the child receipt as an exact test filter can match zero tests.
     let cwd = tempfile::tempdir().unwrap();
-    // Capture outside the empty cwd. Regular files cannot fill a pipe while
-    // the parent polls for exit. Only read a bounded prefix from each stream.
-    let stdout = tempfile::tempfile().unwrap();
-    let stderr = tempfile::tempfile().unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test_name, "--nocapture"])
-        .current_dir(cwd.path())
-        .env(CHILD, cwd.path().canonicalize().unwrap())
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone().unwrap())
-        .stderr(stderr.try_clone().unwrap())
-        .spawn()
-        .unwrap();
-    let status = match wait_for_child(&mut child, Duration::from_secs(30)) {
-        Ok(status) => status,
-        Err(error) => {
-            let kill = child.kill();
-            // Exit can race the kill. Attempt a bounded reap in either case.
-            let reap = wait_for_child(&mut child, Duration::from_secs(5));
-            panic!(
-                "{error}, kill={kill:?}, reap={reap:?}, stdout={:?}, stderr={:?}",
-                diagnostic(stdout),
-                diagnostic(stderr)
-            );
-        }
-    };
-    let stdout = diagnostic(stdout);
-    assert!(
-        status.success() && stdout.contains(&done),
-        "{status}, stdout={stdout:?}, stderr={:?}",
-        diagnostic(stderr)
-    );
+    fixture_child::run(test_name, cwd.path(), 0, &done, |command| {
+        command.env(CHILD, cwd.path().canonicalize().unwrap());
+    });
     assert!(std::fs::read_dir(cwd.path()).unwrap().next().is_none());
 }
 

@@ -20,6 +20,10 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[path = "content_install_staging/fixture_child.rs"]
+mod fixture_child;
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[path = "content_install_staging/journal_publication.rs"]
 mod journal_publication;
 
