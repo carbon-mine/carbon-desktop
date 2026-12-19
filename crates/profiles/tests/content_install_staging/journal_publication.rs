@@ -10,7 +10,9 @@ use carbon_profiles::CONTENT_INSTALL_NEXT;
 use std::io::{self, Read, Write};
 
 #[cfg(windows)]
-use super::windows_no_replace::{in_disposable_cwd, publish_journal};
+use super::windows_no_replace::in_disposable_cwd;
+#[cfg(windows)]
+pub(super) use super::windows_no_replace::publish_journal;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::STATUS_OBJECT_NAME_COLLISION as OCCUPIED;
 
@@ -25,7 +27,7 @@ fn personal() -> (tempfile::TempDir, Dir) {
     (temp, dir)
 }
 
-fn create_record(dir: &Dir, name: &str, bytes: &[u8]) -> io::Result<(u64, u64)> {
+pub(super) fn create_record(dir: &Dir, name: &str, bytes: &[u8]) -> io::Result<(u64, u64)> {
     let mut options = OpenOptions::new();
     options
         .write(true)
@@ -37,27 +39,32 @@ fn create_record(dir: &Dir, name: &str, bytes: &[u8]) -> io::Result<(u64, u64)> 
     Ok(identity_of(&file))
 }
 
-fn open_record(dir: &Dir, name: &str, expected: (u64, u64)) -> File {
+fn open_record(dir: &Dir, name: &str) -> File {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
-    let file = dir.open_with(name, &options).unwrap();
-    assert_eq!(identity_of(&file), expected);
-    file
+    dir.open_with(name, &options).unwrap()
 }
 
-fn assert_record(dir: &Dir, name: &str, expected: (u64, u64), bytes: &[u8]) {
+pub(super) fn read_record(dir: &Dir, name: &str, bytes: &[u8]) -> (u64, u64) {
+    let file = open_record(dir, name);
+    let id = identity_of(&file);
     let mut actual = Vec::new();
-    open_record(dir, name, expected)
-        .take(bytes.len() as u64 + 1)
+    file.take(bytes.len() as u64 + 1)
         .read_to_end(&mut actual)
         .unwrap();
     assert_eq!(actual, bytes);
+    id
+}
+
+fn assert_record(dir: &Dir, name: &str, expected: (u64, u64), bytes: &[u8]) {
+    assert_eq!(read_record(dir, name, bytes), expected);
 }
 
 #[cfg(unix)]
-fn publish_journal(dir: &Dir, scratch_id: (u64, u64)) -> rustix::io::Result<()> {
+pub(super) fn publish_journal(dir: &Dir, scratch_id: (u64, u64)) -> rustix::io::Result<()> {
     // This fixture exclusively owns the source name throughout the rename.
-    let _scratch = open_record(dir, CONTENT_INSTALL_NEXT, scratch_id);
+    let scratch = open_record(dir, CONTENT_INSTALL_NEXT);
+    assert_eq!(identity_of(&scratch), scratch_id);
     rustix::fs::renameat_with(
         dir,
         CONTENT_INSTALL_NEXT,

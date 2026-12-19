@@ -20,6 +20,10 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[path = "content_install_staging/destination_reopen.rs"]
+mod destination_reopen;
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[path = "content_install_staging/fixture_child.rs"]
 mod fixture_child;
 
@@ -284,6 +288,15 @@ mod unix_no_replace {
     use rustix::io::Errno;
     use std::io::Write;
 
+    pub(super) fn publish_destination(
+        stages: &Dir,
+        stage: &str,
+        target: &Dir,
+        name: &str,
+    ) -> rustix::io::Result<()> {
+        renameat_with(stages, stage, target, name, RenameFlags::NOREPLACE)
+    }
+
     fn seed_file(dir: &Dir, name: &str, bytes: &[u8]) {
         let mut options = OpenOptions::new();
         options
@@ -348,13 +361,7 @@ mod unix_no_replace {
         if let Some(existing) = competitor {
             seed_file(&target, name, existing);
         }
-        let moved = renameat_with(
-            stages,
-            stage.as_str(),
-            &target,
-            name,
-            RenameFlags::NOREPLACE,
-        );
+        let moved = publish_destination(stages, &stage, &target, name);
         let reopened = inspect();
         if moved.is_err() {
             assert_eq!(stages.read(&stage).unwrap(), PACK_BYTES);

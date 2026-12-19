@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-fn move_no_replace(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATUS> {
+pub(super) fn move_no_replace(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATUS> {
     // FileRenameInformation accepts a simple leaf relative to RootDirectory.
     // The Win32 FileRenameInfo wrapper returned ERROR_INVALID_PARAMETER on
     // both hosted architectures. Never retry with a process-relative name.
@@ -68,7 +68,7 @@ fn move_no_replace(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATU
     }
 }
 
-fn open_source(dir: &Dir, leaf: &str, expected: (u64, u64)) -> File {
+pub(super) fn open_source(dir: &Dir, leaf: &str, expected: (u64, u64)) -> File {
     // FILE_GENERIC_READ includes SYNCHRONIZE. cap-std opens this handle
     // synchronously by default, and the rename also requires DELETE.
     let mut opts = OpenOptions::new();
