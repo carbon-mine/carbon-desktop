@@ -1,0 +1,358 @@
+{
+  "source": {
+    "bytes": 39706859,
+    "sha256": "17a0e7f670163736f8c6ea53820a53dbdfc12dd6a95f46821765fee9a227ca6e",
+    "keys": [
+      0,
+      130,
+      260,
+      390,
+      520,
+      650,
+      780,
+      910,
+      1040,
+      1170,
+      1300,
+      1430
+    ],
+    "largest_packet_bytes": 3513978,
+    "color": {
+      "color_range": "tv",
+      "color_space": "bt709",
+      "color_transfer": "iec61966-2-1",
+      "color_primaries": "bt709"
+    },
+    "motion": {
+      "seam": 0.20868055555555556,
+      "adjacent_median": 0.5324305555555555,
+      "adjacent_p95": 0.6980162037037037,
+      "before": 0.10833333333333334,
+      "after": 0.13,
+      "seam_percentile": 11.257817929117442
+    }
+  },
+  "candidate": {
+    "bytes": 72114917,
+    "sha256": "7c5af56ce83f6eef463ceddcf22ccae066eb27ea5cc7fd8a0ab66bfa04b618b1",
+    "keys": [
+      0,
+      120,
+      240,
+      360,
+      480,
+      600,
+      720,
+      840,
+      960,
+      1080,
+      1200,
+      1320
+    ],
+    "largest_packet_bytes": 1530232,
+    "color": {
+      "color_range": "tv",
+      "color_space": "bt709",
+      "color_transfer": "iec61966-2-1",
+      "color_primaries": "bt709"
+    },
+    "motion": {
+      "seam": 0.5677777777777778,
+      "adjacent_median": 0.590949074074074,
+      "adjacent_p95": 0.8397245370370371,
+      "before": 0.023726851851851853,
+      "after": 0.05590277777777778,
+      "seam_percentile": 44.75330090340514
+    }
+  },
+  "quality": {
+    "ssim": 0.989034,
+    "psnr_dB": 42.326748,
+    "worst_ssim": 0.968522,
+    "worst_ssim_frame": 1439,
+    "worst_psnr_dB": 37.71,
+    "worst_psnr_frame": 1439
+  },
+  "frame_hashes_sha256": "03f617cf6cd9661152c679a1af8637053e7544bb1d50bbc9f4abd0e3daf54733",
+  "hardware": {
+    "intel": {
+      "matching_frames": 1440,
+      "matching_cold_starts": 12
+    },
+    "nvidia": {
+      "matching_frames": 1440,
+      "matching_cold_starts": 12
+    }
+  },
+  "encodes": [
+    {
+      "pass": "first",
+      "elapsed_s": 60.633,
+      "bytes": 72114917,
+      "sha256": "7c5af56ce83f6eef463ceddcf22ccae066eb27ea5cc7fd8a0ab66bfa04b618b1"
+    },
+    {
+      "pass": "repeat",
+      "elapsed_s": 59.673,
+      "bytes": 72114917,
+      "sha256": "7c5af56ce83f6eef463ceddcf22ccae066eb27ea5cc7fd8a0ab66bfa04b618b1"
+    }
+  ],
+  "package": {
+    "entries": 21,
+    "original_total": 332541543,
+    "candidate_total": 364949601,
+    "different_entries": [
+      "tuscany-villas.mp4"
+    ],
+    "changed_file_sha256": "7c5af56ce83f6eef463ceddcf22ccae066eb27ea5cc7fd8a0ab66bfa04b618b1",
+    "temporary_package_removed": true
+  },
+  "native_pixels": {
+    "opening": {
+      "MAE": 3.683156069730404,
+      "p99_channel_error": 16.0,
+      "correlation": 0.9970104680973987
+    },
+    "closing": {
+      "MAE": 3.6290460309368906,
+      "p99_channel_error": 15.0,
+      "correlation": 0.997131377611908
+    },
+    "restarted": {
+      "MAE": 3.683156069730404,
+      "p99_channel_error": 16.0,
+      "correlation": 0.9970104680973987
+    },
+    "first_and_restarted_identical": true,
+    "visible_video_pixels": 462964,
+    "seam": {
+      "source": {
+        "MAE": 0.6618786773917626,
+        "p99_channel_error": 4.0,
+        "correlation": 0.9998015123142928
+      },
+      "candidate": {
+        "MAE": 1.598962338324362,
+        "p99_channel_error": 6.0,
+        "correlation": 0.9992378973034246
+      },
+      "native": {
+        "MAE": 1.5901430780795052,
+        "p99_channel_error": 6.0,
+        "correlation": 0.9993064966383838
+      }
+    }
+  },
+  "native_runs": {
+    "native-timing": {
+      "mode": "loop",
+      "duration_seconds": 53,
+      "total_frames": 3172,
+      "gpui_paints": 8721,
+      "cpu_readbacks": 0,
+      "landmarks": [
+        {
+          "cycle": 0,
+          "index": 0,
+          "pts_100ns": 333333,
+          "ready_ms": 38.761,
+          "gap_ms": 0.0
+        },
+        {
+          "cycle": 0,
+          "index": 1,
+          "pts_100ns": 499999,
+          "ready_ms": 44.383,
+          "gap_ms": 5.622
+        },
+        {
+          "cycle": 0,
+          "index": 1438,
+          "pts_100ns": 239999999,
+          "ready_ms": 23998.624,
+          "gap_ms": 18.543
+        },
+        {
+          "cycle": 0,
+          "index": 1439,
+          "pts_100ns": 240166666,
+          "ready_ms": 24016.372,
+          "gap_ms": 17.748
+        },
+        {
+          "cycle": 1,
+          "index": 0,
+          "pts_100ns": 333333,
+          "ready_ms": 24034.205,
+          "gap_ms": 17.833
+        },
+        {
+          "cycle": 1,
+          "index": 1,
+          "pts_100ns": 499999,
+          "ready_ms": 24046.13,
+          "gap_ms": 11.925
+        },
+        {
+          "cycle": 1,
+          "index": 1438,
+          "pts_100ns": 239999999,
+          "ready_ms": 47998.883,
+          "gap_ms": 18.344
+        },
+        {
+          "cycle": 1,
+          "index": 1439,
+          "pts_100ns": 240166666,
+          "ready_ms": 48011.181,
+          "gap_ms": 12.298
+        },
+        {
+          "cycle": 2,
+          "index": 0,
+          "pts_100ns": 333333,
+          "ready_ms": 48040.623,
+          "gap_ms": 29.442
+        },
+        {
+          "cycle": 2,
+          "index": 1,
+          "pts_100ns": 499999,
+          "ready_ms": 48046.889,
+          "gap_ms": 6.265
+        }
+      ]
+    },
+    "native-repeat-clean": {
+      "mode": "loop",
+      "duration_seconds": 53,
+      "total_frames": 3172,
+      "gpui_paints": 8719,
+      "cpu_readbacks": 0,
+      "landmarks": [
+        {
+          "cycle": 0,
+          "index": 0,
+          "pts_100ns": 333333,
+          "ready_ms": 32.057,
+          "gap_ms": 0.0
+        },
+        {
+          "cycle": 0,
+          "index": 1,
+          "pts_100ns": 499999,
+          "ready_ms": 37.047,
+          "gap_ms": 4.99
+        },
+        {
+          "cycle": 0,
+          "index": 1438,
+          "pts_100ns": 239999999,
+          "ready_ms": 23988.004,
+          "gap_ms": 12.373
+        },
+        {
+          "cycle": 0,
+          "index": 1439,
+          "pts_100ns": 240166666,
+          "ready_ms": 24006.164,
+          "gap_ms": 18.16
+        },
+        {
+          "cycle": 1,
+          "index": 0,
+          "pts_100ns": 333333,
+          "ready_ms": 24033.669,
+          "gap_ms": 27.505
+        },
+        {
+          "cycle": 1,
+          "index": 1,
+          "pts_100ns": 499999,
+          "ready_ms": 24041.744,
+          "gap_ms": 8.074
+        },
+        {
+          "cycle": 1,
+          "index": 1438,
+          "pts_100ns": 239999999,
+          "ready_ms": 47987.668,
+          "gap_ms": 11.816
+        },
+        {
+          "cycle": 1,
+          "index": 1439,
+          "pts_100ns": 240166666,
+          "ready_ms": 48005.584,
+          "gap_ms": 17.916
+        },
+        {
+          "cycle": 2,
+          "index": 0,
+          "pts_100ns": 333333,
+          "ready_ms": 48058.399,
+          "gap_ms": 52.816
+        },
+        {
+          "cycle": 2,
+          "index": 1,
+          "pts_100ns": 499999,
+          "ready_ms": 48062.298,
+          "gap_ms": 3.899
+        }
+      ]
+    },
+    "native-held": {
+      "mode": "loop-witness",
+      "duration_seconds": 31,
+      "total_frames": 1657,
+      "gpui_paints": 5072,
+      "cpu_readbacks": 0,
+      "landmarks": [
+        {
+          "cycle": 0,
+          "index": 0,
+          "pts_100ns": 333333,
+          "ready_ms": 41.6,
+          "gap_ms": 0.0
+        },
+        {
+          "cycle": 0,
+          "index": 1,
+          "pts_100ns": 499999,
+          "ready_ms": 1143.337,
+          "gap_ms": 1101.738
+        },
+        {
+          "cycle": 0,
+          "index": 1438,
+          "pts_100ns": 239999999,
+          "ready_ms": 25095.55,
+          "gap_ms": 18.3
+        },
+        {
+          "cycle": 0,
+          "index": 1439,
+          "pts_100ns": 240166666,
+          "ready_ms": 25114.102,
+          "gap_ms": 18.552
+        },
+        {
+          "cycle": 1,
+          "index": 0,
+          "pts_100ns": 333333,
+          "ready_ms": 26223.482,
+          "gap_ms": 1109.38
+        },
+        {
+          "cycle": 1,
+          "index": 1,
+          "pts_100ns": 499999,
+          "ready_ms": 27325.904,
+          "gap_ms": 1102.422
+        }
+      ]
+    }
+  }
+}

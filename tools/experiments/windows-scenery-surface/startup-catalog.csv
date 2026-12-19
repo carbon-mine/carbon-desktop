@@ -1,0 +1,11 @@
+id,mp4_sha256,first_packet_bytes,bundled_poster_to_first_MAE,bundled_poster_to_first_corr,packaged_poster_to_source_MAE,intel_state,intel_first_MAE,nvidia_state,nvidia_first_MAE
+tuscany-villas,17a0e7f670163736f8c6ea53820a53dbdfc12dd6a95f46821765fee9a227ca6e,3513978,0.0,1.0,2.7105,bitstream buffer fit error,,decoded,0.0
+tuscany-hills,121e39be129e0e6291376307a303cd3727f09a9b9e583446a3ae6228f057d0b4,3125936,0.0,1.0,2.4305,decoded,0.0,decoded,0.0
+cherry-plaza,eee718bebb2fd1e6b35eda6ba8938955ccf790c7832431378a40999fa1418bc7,2559020,0.0,1.0,2.2966,decoded,0.0,decoded,0.0
+cherry-avenue,84f7411436b7a819b974bd822251971996eb388e658c9d1ea08045ab9adcfadd,2580167,0.0,1.0,2.2055,decoded,0.0,decoded,0.0
+kingdom-keep,91d4e9434a9dd4d116e643a27989cdc5a656feeadb8097cea9d7f43c75a7fc60,2244164,0.0,1.0,2.3045,decoded,0.0,decoded,0.0
+kingdom-courtyard,67a47ea4f4e0052ca29b24b7742bfbbb33f6455a35032b53661a4710ee2d46b4,1789689,0.0,1.0,2.1361,decoded,0.0,decoded,0.0
+mistral-canyon,b1051cf1e9c17db367eeb0b275aa4a4d876de4cebf977dcd001b80a42b4f5fa0,2149437,0.0,1.0,2.2961,decoded,0.0,decoded,0.0
+mistral-lagoon,4082b788f35ff7c22c577a7b41e4849b3d3bdb57059fcc1a843215a1de33f556,2622096,0.0,1.0,2.3547,decoded,0.0,decoded,0.0
+nordic-fjord,2082e3664dd47dc5a91fe83b811889ba0c7a018c4993ac68d67b5f58caf8f93d,2406355,0.0,1.0,2.2182,decoded,0.0,decoded,0.0
+hobbit-gorge,14abe7889d0437c4829422152818ee460243f4e9a708b1e1fae3cb19da162d96,2333726,0.0,1.0,2.4089,decoded,0.0,decoded,0.0
