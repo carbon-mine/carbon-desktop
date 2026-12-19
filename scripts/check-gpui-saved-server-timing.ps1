@@ -364,6 +364,24 @@ if ($traceEnabled) {
         $reopenTrace[0].prepared_nodes -le 0) {
         throw 'Missing or ambiguous internal Ready trace for the measured reopen.'
     }
+    $previous = -1
+    foreach ($phase in @(
+        'ready_content_built'
+        'ready_frame_request_layout_start'
+        'ready_frame_request_layout_return'
+        'ready_frame_prepaint_start'
+        'ready_frame_prepaint_return'
+        'ready_frame_child_paint_start'
+        'ready_frame_child_paint_return'
+        'ready_tree_start'
+        'ready_tree_prepared'
+    )) {
+        $property = $reopenTrace[0].phases_us.PSObject.Properties[$phase]
+        if ($null -eq $property -or $null -eq $property.Value -or $property.Value -lt $previous) {
+            throw "Missing or out-of-order internal Ready phase: $phase"
+        }
+        $previous = $property.Value
+    }
     $report.app_reopen_trace = $reopenTrace[0]
 }
 $report | ConvertTo-Json -Depth 5

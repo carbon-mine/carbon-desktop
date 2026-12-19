@@ -525,7 +525,16 @@ impl Element for Semantic {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Option<FocusHandle>) {
+        let trace = &self.state.home_switcher_trace;
+        let trace_ready_frame =
+            matches!(self.binding, Binding::Frame(_)) && trace.is_first_ready_tree();
+        if trace_ready_frame {
+            trace.mark("ready_frame_request_layout_start");
+        }
         let layout = self.element.request_layout(window, cx);
+        if trace_ready_frame {
+            trace.mark("ready_frame_request_layout_return");
+        }
         let focus = match &self.binding {
             Binding::Button(id, _) => {
                 // GPUI Component pushes the Button type name before Button::render uses this key.
@@ -553,7 +562,16 @@ impl Element for Semantic {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let trace = &self.state.home_switcher_trace;
+        let trace_ready_frame =
+            matches!(self.binding, Binding::Frame(_)) && trace.is_first_ready_tree();
+        if trace_ready_frame {
+            trace.mark("ready_frame_prepaint_start");
+        }
         self.element.prepaint(window, cx);
+        if trace_ready_frame {
+            trace.mark("ready_frame_prepaint_return");
+        }
     }
 
     fn paint(
@@ -568,7 +586,15 @@ impl Element for Semantic {
     ) {
         if let Binding::Frame(blocked) = self.binding {
             self.state.frame.replace(Frame::default());
+            let trace = &self.state.home_switcher_trace;
+            let trace_ready_frame = trace.is_first_ready_tree();
+            if trace_ready_frame {
+                trace.mark("ready_frame_child_paint_start");
+            }
             self.element.paint(window, cx);
+            if trace_ready_frame {
+                trace.mark("ready_frame_child_paint_return");
+            }
             self.state.publish(bounds, blocked, window, cx);
             return;
         }
