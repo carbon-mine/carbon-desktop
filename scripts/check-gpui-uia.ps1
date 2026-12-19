@@ -1829,17 +1829,31 @@ public static class GpuiTestUia
         if ($filedRow.Current.HasKeyboardFocus) { throw 'The filed row already held focus before Tab; the transition could pass programmatically.' }
         $searchHwnd = [IntPtr]::new($searchMain.Current.NativeWindowHandle)
         Confirm-KeyTargetForeground $searchHwnd
-        [GpuiTestWindows]::PressInWindow($searchHwnd, 0x09)
-        $tabbed = Wait-Value {
-            $current = @($searchMain.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.HasKeyboardFocus })
-            if ($current.Count -eq 1) { $current[0] }
-        } 'Tab left no single focused element in the grouped library.'
-        $tabbedName = $tabbed.Current.Name
-        if ($tabbedName -eq $folderHeading.Current.Name) { throw 'Tab did not leave the populated folder heading.' }
-        if ($tabbedName -ne $filedRow.Current.Name -and !$tabbedName.StartsWith('Archive folder menu')) {
-            throw "Tab from the folder heading focused '$tabbedName'; expected the folder menu or the filed row."
+        $focusPath = @(
+            'Archive folder, Instances'
+            'Archive folder menu, Instances'
+            'Pine Hills pack, Modpack · Minecraft 1.21.1'
+        )
+        for ($index = 0; $index -lt ($focusPath.Count - 1); $index++) {
+            $source = $focusPath[$index]
+            $target = $focusPath[$index + 1]
+            if (![GpuiTestWindows]::IsWindow($searchHwnd) -or
+                ![GpuiTestWindows]::IsWindowVisible($searchHwnd) -or
+                ![GpuiTestWindows]::IsWindowEnabled($searchHwnd) -or
+                ![GpuiTestWindows]::HasProcess($searchHwnd, $searchProcess.Id)) {
+                throw 'The populated-folder key target is no longer the enabled disposable launcher window.'
+            }
+            $focused = @($searchMain.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.HasKeyboardFocus })
+            if ($focused.Count -ne 1 -or $focused[0].Current.Name -cne $source) {
+                throw "Expected keyboard focus on '$source' immediately before Tab."
+            }
+            [GpuiTestWindows]::PressInWindow($searchHwnd, 0x09)
+            Wait-Value {
+                $current = @($searchMain.FindAll($scope::Descendants, $everything) | Where-Object { $_.Current.HasKeyboardFocus })
+                if ($current.Count -eq 1 -and $current[0].Current.Name -ceq $target) { $true }
+            } "Tab from '$source' did not focus '$target'." > $null
         }
-        'PASS Windows UIA grouped a populated folder ahead of its ungrouped sibling, selected the filed row and moved focus with Tab.'
+        'PASS Windows UIA grouped a populated folder ahead of its ungrouped sibling, selected the filed row and tabbed through the folder menu to that row.'
     } finally {
         if (!$searchProcess.HasExited) {
             $searchProcess.Kill()
