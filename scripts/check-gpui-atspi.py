@@ -256,10 +256,44 @@ def run(executable, evidence, activate_x11, expect_unavailable_account=False):
 
             search = wait(focused_search,
                           "Search input could not take focus after App settings closed.")
+            option_name = "Review instance 099, Vanilla 24w14a"
+
+            # CDESK-132: accesskit_atspi_common 0.21.1 maps Role::Status to
+            # StatusBar. Count every occurrence of the rail label, including
+            # any duplicate with a different role. The all-filed case needs
+            # view.rs's synthetic section test; these 100 instances are unfiled.
+            def wait_for_results(*, empty):
+                expected = [Atspi.Role.STATUS_BAR] if empty else []
+                last = "no complete tree read"
+                matched = False
+
+                def poll():
+                    nonlocal last, matched
+                    # Require consecutive polls, resetting even on a GLib.Error
+                    # when a render replaces a node during enumeration.
+                    previous, matched = matched, False
+                    roles = []
+                    option = None
+                    for node in descendants(main):
+                        name = node.get_name()
+                        if name == "No matching instances":
+                            roles.append(node.get_role())
+                        elif name == option_name:
+                            option = node
+                    last = f"no-match roles={roles}, 099 present={option is not None}"
+                    matched = roles == expected and (option is None) == empty
+                    if previous and matched:
+                        return True if empty else option
+
+                return wait(poll, lambda: f"Expected no-match roles={expected}, "
+                            f"099 present={not empty}. Last observed {last}.")
+
+            set_text(search, "no-matching-instances-probe")
+            wait_for_results(empty=True)
             set_text(search, "099")
             verify_focus(search, "Search")
-            option_name = "Review instance 099, Vanilla 24w14a"
-            option = wait(lambda: named(main, option_name), "Filtered profile missing.")
+            option = wait_for_results(empty=False)
+            print("PASS AT-SPI exposed one no-match status and cleared it when 099 returned.")
             if activate_x11:
                 # CDESK-62 real-keyboard leg. The filtered entry must not
                 # already hold focus, so the FOCUSED assertions below can only
