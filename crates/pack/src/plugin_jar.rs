@@ -158,6 +158,19 @@ pub struct FabricModDescriptor {
     pub entrypoints: BTreeMap<String, Vec<FabricEntrypoint>>,
     /// Dependency identifiers keyed by their dependency kind.
     pub depends: BTreeMap<String, Vec<String>>,
+    /// Incompatibility ranges declared under `breaks`, keyed by dependency
+    /// identifier.
+    ///
+    /// Kept distinct from [`FabricModDescriptor::conflicts`]: the pinned
+    /// Fabric loader treats the two declarations separately. Each range keeps
+    /// its declared string-or-array form and array order, and is retained as
+    /// written without evaluating satisfaction.
+    pub breaks: BTreeMap<String, FabricRange>,
+    /// Incompatibility ranges declared under `conflicts`, keyed by dependency
+    /// identifier.
+    ///
+    /// Kept distinct from [`FabricModDescriptor::breaks`].
+    pub conflicts: BTreeMap<String, FabricRange>,
 }
 
 /// One Fabric schema v1 entrypoint declaration, retained as metadata.
@@ -983,13 +996,25 @@ struct FabricMetadata {
     entrypoints: BTreeMap<String, Vec<FabricEntrypoint>>,
     #[serde(default)]
     depends: BTreeMap<String, FabricRange>,
+    #[serde(default)]
+    breaks: BTreeMap<String, FabricRange>,
+    #[serde(default)]
+    conflicts: BTreeMap<String, FabricRange>,
 }
 
-/// A Fabric dependency range is either one string or an array of strings.
-#[derive(Deserialize)]
+/// A Fabric dependency range: either one predicate string or an array of
+/// predicate strings.
+///
+/// The declared form is preserved. A single string stays
+/// [`FabricRange::Single`], and an array stays [`FabricRange::Multiple`] in
+/// declared order, including duplicates and an empty array. The text is
+/// retained as written; predicates are never evaluated for satisfaction here.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(untagged)]
-enum FabricRange {
+pub enum FabricRange {
+    /// One predicate string.
     Single(String),
+    /// An array of predicate strings, preserved in order.
     Multiple(Vec<String>),
 }
 
@@ -1070,24 +1095,9 @@ fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
         }
     }
 
-    if metadata.depends.len() > MAX_LIST_ITEMS {
-        return Err(PluginJarError::InvalidDescriptorValue(
-            FABRIC_DESCRIPTOR,
-            "depends",
-        ));
-    }
-    for (kind, values) in &metadata.depends {
-        validate_plugin_id(FABRIC_DESCRIPTOR, "depends", kind)?;
-        if values.values().len() > MAX_LIST_ITEMS {
-            return Err(PluginJarError::InvalidDescriptorValue(
-                FABRIC_DESCRIPTOR,
-                "depends",
-            ));
-        }
-        for value in values.values() {
-            validate_version(FABRIC_DESCRIPTOR, "depends", value)?;
-        }
-    }
+    validate_fabric_ranges("depends", &metadata.depends)?;
+    validate_fabric_ranges("breaks", &metadata.breaks)?;
+    validate_fabric_ranges("conflicts", &metadata.conflicts)?;
 
     let depends = metadata
         .depends
@@ -1103,7 +1113,56 @@ fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
         environment: metadata.environment,
         entrypoints,
         depends,
+        breaks: metadata.breaks,
+        conflicts: metadata.conflicts,
     })
+}
+
+fn validate_fabric_ranges(
+    field: &'static str,
+    ranges: &BTreeMap<String, FabricRange>,
+) -> Result<(), PluginJarError> {
+    if ranges.len() > MAX_LIST_ITEMS {
+        return Err(PluginJarError::InvalidDescriptorValue(
+            FABRIC_DESCRIPTOR,
+            field,
+        ));
+    }
+    for (kind, values) in ranges {
+        validate_plugin_id(FABRIC_DESCRIPTOR, field, kind)?;
+        if values.values().len() > MAX_LIST_ITEMS {
+            return Err(PluginJarError::InvalidDescriptorValue(
+                FABRIC_DESCRIPTOR,
+                field,
+            ));
+        }
+        for value in values.values() {
+            validate_fabric_range(field, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a Fabric version range is plausible text without parsing or
+/// evaluating it.
+///
+/// Fabric predicates are ASCII tokens such as `>=1.20`, `~1.20.1` or `1.20.x`,
+/// and a compound predicate joins several tokens with spaces (`">=1.20 <1.21"`).
+/// The text is kept verbatim; only its length and characters are bounded.
+fn validate_fabric_range(field: &'static str, value: &str) -> Result<(), PluginJarError> {
+    let valid = !value.is_empty()
+        && value.len() <= MAX_VERSION_BYTES
+        && value.bytes().all(|byte| {
+            byte == b' ' || (byte.is_ascii_graphic() && !matches!(byte, b'\'' | b'"' | b'\\'))
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(PluginJarError::InvalidDescriptorValue(
+            FABRIC_DESCRIPTOR,
+            field,
+        ))
+    }
 }
 
 fn require(
@@ -1451,6 +1510,17 @@ mod tests {
             }
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    fn build_fabric_field(
+        field: &str,
+        value: serde_json::Value,
+    ) -> Result<FabricModDescriptor, PluginJarError> {
+        let mut json = serde_json::json!({
+            "schemaVersion": 1, "id": "forest", "version": "1.0.0",
+        });
+        json[field] = value;
+        build_fabric(&serde_json::to_vec(&json).unwrap())
     }
 
     #[test]
@@ -1875,6 +1945,176 @@ mod tests {
             )])),
             Err(PluginJarError::InvalidDescriptor(FABRIC_DESCRIPTOR))
         ));
+    }
+
+    #[test]
+    fn retains_fabric_breaks_and_conflicts_as_distinct_maps() {
+        let json: &[u8] = br#"{
+            "schemaVersion":1,"id":"forest","version":"1.0.0",
+            "depends":{"minecraft":">=1.20","shared":"3.0"},
+            "breaks":{"minecraft":">=1.21","shared":"1.0","one":["1.0"]},
+            "conflicts":{"shared":["2.0","1.0"],"minecraft":["1.19.4","1.18"]}
+        }"#;
+        let fabric = inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, json)]))
+            .unwrap()
+            .fabric
+            .unwrap();
+        assert_eq!(
+            fabric.breaks,
+            BTreeMap::from([
+                (
+                    "minecraft".to_owned(),
+                    FabricRange::Single(">=1.21".to_owned())
+                ),
+                (
+                    "one".to_owned(),
+                    FabricRange::Multiple(vec!["1.0".to_owned()])
+                ),
+                ("shared".to_owned(), FabricRange::Single("1.0".to_owned())),
+            ])
+        );
+        assert_eq!(
+            fabric.conflicts,
+            BTreeMap::from([
+                (
+                    "minecraft".to_owned(),
+                    FabricRange::Multiple(vec!["1.19.4".to_owned(), "1.18".to_owned()]),
+                ),
+                (
+                    "shared".to_owned(),
+                    FabricRange::Multiple(vec!["2.0".to_owned(), "1.0".to_owned()]),
+                ),
+            ])
+        );
+        // The same id is declared with a different form in each map, and each
+        // declaration stays independent.
+        assert_eq!(fabric.depends["shared"], vec!["3.0".to_owned()]);
+        assert_eq!(
+            fabric.breaks["shared"],
+            FabricRange::Single("1.0".to_owned())
+        );
+        assert_eq!(
+            fabric.conflicts["shared"],
+            FabricRange::Multiple(vec!["2.0".to_owned(), "1.0".to_owned()])
+        );
+    }
+
+    #[test]
+    fn missing_fabric_breaks_and_conflicts_default_to_empty() {
+        let json: &[u8] = br#"{"schemaVersion":1,"id":"forest","version":"1.0.0"}"#;
+        let fabric = inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, json)]))
+            .unwrap()
+            .fabric
+            .unwrap();
+        assert!(fabric.breaks.is_empty());
+        assert!(fabric.conflicts.is_empty());
+
+        // Present empty declarations are retained rather than merged away.
+        let json: &[u8] = br#"{
+            "schemaVersion":1,"id":"forest","version":"1.0.0",
+            "breaks":{},"conflicts":{"minecraft":[]}
+        }"#;
+        let fabric = inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, json)]))
+            .unwrap()
+            .fabric
+            .unwrap();
+        assert!(fabric.breaks.is_empty());
+        assert_eq!(
+            fabric.conflicts["minecraft"],
+            FabricRange::Multiple(Vec::new())
+        );
+    }
+
+    #[test]
+    fn compound_fabric_range_text_is_retained_unevaluated() {
+        // Compound predicates join tokens with spaces. They are kept verbatim
+        // as metadata evidence and are never tested for satisfaction.
+        let json: &[u8] = br#"{
+            "schemaVersion":1,"id":"forest","version":"1.0.0",
+            "depends":{"minecraft":">=1.20 <1.21"},
+            "breaks":{"minecraft":">=1.20.1- <1.21"},
+            "conflicts":{"minecraft":"1.20.x"}
+        }"#;
+        let fabric = inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, json)]))
+            .unwrap()
+            .fabric
+            .unwrap();
+        assert_eq!(fabric.depends["minecraft"], vec![">=1.20 <1.21".to_owned()]);
+        assert_eq!(
+            fabric.breaks["minecraft"],
+            FabricRange::Single(">=1.20.1- <1.21".to_owned())
+        );
+        assert_eq!(
+            fabric.conflicts["minecraft"],
+            FabricRange::Single("1.20.x".to_owned())
+        );
+    }
+
+    #[test]
+    fn malformed_fabric_break_and_conflict_shapes_are_refused() {
+        for (field, value) in [
+            ("breaks", serde_json::Value::Null),
+            ("breaks", serde_json::json!([])),
+            ("breaks", serde_json::json!({"minecraft": true})),
+            ("breaks", serde_json::json!({"minecraft": [1]})),
+            ("breaks", serde_json::json!({"minecraft": {}})),
+            ("conflicts", serde_json::Value::Null),
+            ("conflicts", serde_json::json!("1.0")),
+            ("conflicts", serde_json::json!({"minecraft": [null]})),
+            (
+                "conflicts",
+                serde_json::json!({"minecraft": ["1.0", false]}),
+            ),
+        ] {
+            assert_eq!(
+                build_fabric_field(field, value.clone()),
+                Err(PluginJarError::InvalidDescriptor(FABRIC_DESCRIPTOR)),
+                "{field}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn fabric_range_limits_are_enforced() {
+        let oversized = "a".repeat(MAX_VERSION_BYTES + 1);
+        let too_many_ids = (0..=MAX_LIST_ITEMS)
+            .map(|index| (format!("dep-{index}"), serde_json::json!("1.0")))
+            .collect::<serde_json::Map<_, _>>();
+        for (field, value) in [
+            ("breaks", serde_json::Value::Object(too_many_ids)),
+            (
+                "conflicts",
+                serde_json::json!({"minecraft": vec!["1.0"; MAX_LIST_ITEMS + 1]}),
+            ),
+            (
+                "breaks",
+                serde_json::json!({"minecraft": oversized.clone()}),
+            ),
+            (
+                "depends",
+                serde_json::json!({"minecraft": oversized.clone()}),
+            ),
+            (
+                "conflicts",
+                serde_json::json!({"minecraft": ["1.0", oversized.clone()]}),
+            ),
+            ("breaks", serde_json::json!({"not a valid id": "1.0"})),
+            ("conflicts", serde_json::json!({"minecraft": ""})),
+            ("breaks", serde_json::json!({"minecraft": "control\0text"})),
+            (
+                "conflicts",
+                serde_json::json!({"minecraft": "quoted\"text"}),
+            ),
+        ] {
+            assert_eq!(
+                build_fabric_field(field, value.clone()),
+                Err(PluginJarError::InvalidDescriptorValue(
+                    FABRIC_DESCRIPTOR,
+                    field
+                )),
+                "{field}: {value}"
+            );
+        }
     }
 
     #[test]
