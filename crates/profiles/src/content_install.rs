@@ -463,7 +463,7 @@ pub enum ContentFileObservation {
     /// The entry is larger than `expected.size`. At most one byte past the
     /// bound was read, so no complete identity is claimed.
     Exceeded,
-    /// A link, reparse point, directory, special file, unsafe name or an
+    /// A symbolic link, reparse point, directory, special file, unsafe name or an
     /// unreadable entry. Nothing was followed and no identity is claimed.
     Unavailable,
 }
@@ -474,16 +474,16 @@ enum OrdinaryFile {
     Absent,
     /// An ordinary regular file, pinned by its opened handle.
     Open(cap_std::fs::File),
-    /// A link, reparse point, directory, special file, unsafe name or an
+    /// A symbolic link, reparse point, directory, special file, unsafe name or an
     /// unreadable entry. Nothing was followed.
     Unavailable,
 }
 
 /// Open one ordinary regular file under `folder` without following links.
 ///
-/// The pre-open metadata check refuses links, reparse points, directories and
-/// special files; the handle metadata check then pins that decision so a
-/// replacement cannot race it.
+/// The pre-open metadata check refuses symbolic links, reparse points,
+/// directories and special files. The handle metadata check confirms that the
+/// opened handle is an ordinary regular file.
 fn open_ordinary_file(folder: &cap_std::fs::Dir, file_name: &str) -> OrdinaryFile {
     if !is_safe_path_component(file_name) {
         return OrdinaryFile::Unavailable;
@@ -573,14 +573,14 @@ pub fn observe_content_file(
 /// What one read-only inspection of the pending install journal found.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContentInstallJournalInspection {
-    /// No canonical record. A staged `.next` sibling alone is still absent:
-    /// only [`CONTENT_INSTALL_INDEX`] is authoritative.
+    /// No canonical record. A staged `.next` sibling is outside this observation.
+    /// The inspector only reads [`CONTENT_INSTALL_INDEX`].
     Absent,
     /// The canonical record was read completely and accepted by the codec.
     Validated(ContentInstallJournal),
     /// The canonical record was readable but refused by the codec.
     Refused(ContentInstallJournalError),
-    /// The canonical name is a link, reparse point, directory, special file,
+    /// The canonical name is a symbolic link, reparse point, directory, special file,
     /// unsafe name or an unreadable entry. Nothing was followed or changed.
     Unavailable,
 }
