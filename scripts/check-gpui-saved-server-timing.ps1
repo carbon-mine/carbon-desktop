@@ -1,0 +1,200 @@
+#requires -Version 7.3
+# Optional Windows debug UIA timing probe, one sample. From a fresh pwsh process:
+# pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable target/debug/carbon-desktop-gpui.exe
+# No timing gate, physical presentation, background timing or packaged-build evidence.
+param([Parameter(Mandatory)][string]$Executable)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function New-ServerSample {
+    # Mirror the 100-row HomeTargets test. Fresh v4 identities, fixed display data.
+    $rows = foreach ($i in 99..0) {
+        [ordered]@{
+            id = [guid]::NewGuid().ToString()
+            name = if ($i -eq 7) { 'Mango patch' } else { 'Saved server {0:D3}' -f $i }
+            address = if ($i -eq 42) { 'mango.example.net:25565' } else { 'server-{0:D3}.example.net:25565' -f $i }
+        }
+    }
+    [ordered]@{ revision = [guid]::NewGuid().ToString()
+        selected = @{ kind = 'server'; id = $rows[49].id }; destinations = $rows }
+}
+
+# Import only the existing definitions, never the correctness script's test body.
+# Same AST-based reuse as test-uia-invokable-wait.ps1.
+function Import-SwitcherHelpers {
+    $tokens = $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PSScriptRoot 'check-gpui-uia.ps1'), [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { throw $errors[0] }
+    $native = $ast.Find({ param($n)
+        $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+            $n.Value.Contains('public static class GpuiTestWindows {')
+    }, $true)
+    Add-Type -TypeDefinition $native.Value
+    foreach ($name in ('Wait-Value Named-Control Window-For Window-ForPrefix Invoke-Control Open-Popup ' +
+            'Set-Value Read-Value Select-Control Find-Control Find-ControlPrefix Find-Tab Select-Surface ' +
+            'Get-OwnedPopup Open-HomeSwitcher').Split(' ')) {
+        $definition = $ast.Find({ param($n)
+            $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+        }, $true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+}
+
+function Assert-SearchFocus {
+    if ($searchProcess.HasExited -or ![GpuiTestWindows]::HasProcess($opened.Hwnd, $searchProcess.Id) -or
+        $edit.Current.ProcessId -ne $searchProcess.Id -or !$edit.Current.HasKeyboardFocus) {
+        throw 'Lost the disposable popup or search focus.'
+    }
+}
+
+function Read-ServerRows {
+    foreach ($row in $opened.Element.FindAll($scope::Descendants, $radios)) {
+        $name = $row.Current.Name
+        if ($name -cmatch '^(Saved server |Mango patch,)') { $name }
+    }
+}
+
+function Assert-OriginalRows {
+    if ((Read-Value $edit) -cne '' -or (@(Read-ServerRows) -join '|') -cne ($all -join '|') -or
+        (Get-FileHash -LiteralPath $targets).Hash -ne $before) {
+        throw 'Unexpected initial query, saved order, current selection or persisted targets.'
+    }
+}
+
+if (!$IsWindows) { throw 'This probe requires Windows UI Automation.' }
+$exe = Get-Item -LiteralPath $Executable
+if ($exe.Name -ne 'carbon-desktop-gpui.exe' -or $exe.Directory.Name -ne 'debug') {
+    throw 'Supply the debug/carbon-desktop-gpui.exe build.'
+}
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+. Import-SwitcherHelpers
+Add-Type -Name Display -Namespace ServerTiming -MemberDefinition '
+    [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetDpiForWindow(System.IntPtr window);'
+$uia = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]
+$everything = [System.Windows.Automation.Condition]::TrueCondition
+$radios = [System.Windows.Automation.PropertyCondition]::new(
+    $uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::RadioButton)
+$work = [IO.Directory]::CreateTempSubdirectory('carbon-server-timing-').FullName
+$app = $null
+try {
+    $root = Join-Path $work 'default'
+    $ready = Join-Path $work 'ready'
+    $start = [Diagnostics.ProcessStartInfo]::new($exe.FullName)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true # Keep launcher markers out of the JSON result.
+    $start.EnvironmentVariables['TEMP'] = $start.EnvironmentVariables['TMP'] = $work
+    foreach ($arg in '--fixture-root', $root, '--seed-fixtures', 'default', '--seed-only') {
+        $start.ArgumentList.Add($arg)
+    }
+    $app = [Diagnostics.Process]::Start($start)
+    $app.BeginOutputReadLine()
+    if (!$app.WaitForExit(30000) -or $app.ExitCode) { throw 'The disposable default seed failed.' }
+    $personal = Join-Path $root 'personal'
+    $mixedName = 'Targets · mixed'
+    $library = Get-Content -Raw -LiteralPath (Join-Path $personal 'profiles.json') | ConvertFrom-Json
+    $profile = @($library.profiles | Where-Object name -CEQ $mixedName)
+    if ($profile.Count -ne 1) { throw 'Expected one seeded mixed instance.' }
+    $targets = Join-Path $personal "targets-$([guid]$profile[0].id).json"
+    if (!(Test-Path -LiteralPath $targets -PathType Leaf)) { throw 'Missing seeded targets.' }
+    $sample = New-ServerSample
+    $all = foreach ($row in $sample.destinations) {
+        "$($row.name), $($row.address)" + $(if ($row.id -eq $sample.selected.id) { ', current' })
+    }
+    [IO.File]::WriteAllText($targets, ($sample | ConvertTo-Json -Depth 5 -Compress))
+    [IO.File]::WriteAllText((Join-Path $personal 'library-mode.json'), '{"version":1,"mode":"instances"}')
+    $before = (Get-FileHash -LiteralPath $targets).Hash
+    $start.ArgumentList.Clear()
+    foreach ($arg in '--fixture-root', $root, '--ready-file', $ready) { $start.ArgumentList.Add($arg) }
+    $app = $searchProcess = [Diagnostics.Process]::Start($start)
+    $app.BeginOutputReadLine()
+    [void](Wait-Value { (Test-Path -LiteralPath $ready) -and
+        ([IO.File]::ReadAllText($ready) -match '^CARBON_LIBRARY_READY \d+') } 'Missing ready marker.')
+    $searchMain = Wait-Value { Window-ForPrefix $searchProcess 'Carbon Desktop' } 'Missing fixture window.'
+    Select-Surface $searchMain 'Home'
+    $opened = Open-HomeSwitcher
+    $mixed = Wait-Value { Find-ControlPrefix $opened.Element "$mixedName," 'RadioButton' } 'Missing mixed instance.'
+    if ($mixed.Current.Name -cnotlike '*, current') {
+        Select-Control $mixed
+        [void](Wait-Value { ![GpuiTestWindows]::IsWindow($opened.Hwnd) } 'Instance choice did not close the popup.')
+        $opened = Open-HomeSwitcher
+    }
+    $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing search.'
+    $edit.SetFocus()
+    [void](Wait-Value { $edit.Current.HasKeyboardFocus } 'Search did not receive focus.')
+    Assert-OriginalRows
+
+    # First remove both expected rows. An unchanged pre-filter tree must never count.
+    Assert-SearchFocus
+    Set-Value $edit 'no-such-server-probe'
+    $empty = "No saved servers match 'no-such-server-probe'."
+    [void](Wait-Value { (Read-Value $edit) -ceq 'no-such-server-probe' -and
+        (Named-Control $opened.Element $empty) -and @(Read-ServerRows).Count -eq 0 } 'Missing empty baseline.')
+
+    $expected = @($all[57], $all[92]) # 042 by address, then 007 by name
+    $bounds = $opened.Element.Current.BoundingRectangle
+    $dpi = [ServerTiming.Display]::GetDpiForWindow($opened.Hwnd)
+    $poll = 100
+    $reads = $pollCosts = @()
+    $consecutive = 0
+    $ack = $first = $null
+    Assert-SearchFocus
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    Set-Value $edit 'mango'
+    $sent = $clock.Elapsed.TotalMilliseconds
+    do {
+        $tick = $clock.Elapsed.TotalMilliseconds
+        Assert-SearchFocus
+        if ((Read-Value $edit) -ceq 'mango') {
+            if ($null -eq $ack) { $ack = $clock.Elapsed.TotalMilliseconds }
+            if ($null -eq $first) {
+                $match = Named-Control $opened.Element $expected[0]
+                if ($match -and $match.Current.ControlType -eq [System.Windows.Automation.ControlType]::RadioButton -and
+                    !$match.Current.IsOffscreen -and $bounds.IntersectsWith($match.Current.BoundingRectangle)) {
+                    $first = $clock.Elapsed.TotalMilliseconds
+                }
+            }
+            $begin = $clock.Elapsed.TotalMilliseconds
+            $actual = @(Read-ServerRows)
+            $reads += $clock.Elapsed.TotalMilliseconds - $begin
+            if ($null -ne $first -and ($actual -join '|') -ceq ($expected -join '|') -and
+                !(Named-Control $opened.Element $empty)) { $consecutive++ } else { $consecutive = 0 }
+        } elseif ($null -ne $ack) { throw 'Query changed during observation.' }
+        $elapsed = $clock.Elapsed.TotalMilliseconds
+        $pollCosts += $elapsed - $tick
+        if ($sent -gt 5000 -or $elapsed - $tick -gt 5000 -or $elapsed -gt 15000) { throw 'UIA observation timed out.' }
+        if ($consecutive -lt 2) { Start-Sleep -Milliseconds $poll }
+    } until ($consecutive -eq 2)
+    Assert-SearchFocus
+    Invoke-Control (Wait-Value { Named-Control $opened.Element 'Close' } 'Missing popup dismissal.')
+    [void](Wait-Value { ![GpuiTestWindows]::IsWindow($opened.Hwnd) } 'Popup did not close.')
+    $reopen = [Diagnostics.Stopwatch]::StartNew()
+    $opened = Open-HomeSwitcher
+    $popupMs = $reopen.Elapsed.TotalMilliseconds
+    $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing reopened search.'
+    $edit.SetFocus()
+    [void](Wait-Value { $edit.Current.HasKeyboardFocus } 'Reopened search did not receive focus.')
+    $focusedMs = $reopen.Elapsed.TotalMilliseconds
+    Assert-OriginalRows
+    [ordered]@{
+        scope = 'Windows debug UIA observations, one sample including polling and read costs'
+        os = [Environment]::OSVersion.VersionString; arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
+        popup_dpi = $dpi
+        main_uia_px = $searchMain.Current.BoundingRectangle.ToString(); popup_uia_px = $bounds.ToString()
+        rows = 100; query = 'mango'; order = $actual; selected_on_reopen = 'Saved server 050'
+        set_value_ms = $sent; input_ack_ms = $ack; first_visible_ms = $first; ordered_settled_ms = $elapsed
+        ack_to_first_ms = $first - $ack; ack_to_settled_ms = $elapsed - $ack
+        poll_sleep_ms = $poll; poll_work_ms = $pollCosts; row_read_ms = $reads
+        reopen_ms = $popupMs; reopen_focus_ms = $focusedMs
+    } | ConvertTo-Json -Depth 3
+} finally {
+    if ($app -and !$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+    $scratch = Get-Item -LiteralPath $work
+    if ($scratch.Name -notlike 'carbon-server-timing-*' -or $scratch.LinkType -or
+        $scratch.Parent.FullName -ne [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())) {
+        throw 'Refusing to remove an unexpected scratch directory.'
+    }
+    Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
+}
