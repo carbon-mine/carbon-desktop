@@ -183,14 +183,14 @@ The export also performs no execution and no network access. It does not open a 
 
 ## Independent launcher verification matrix
 
-This matrix is the external gate. It is **not run**. All rows are blocked until the owner approves a specific third-party build and its licence and copying terms, per the [launcher matrix](discovery/README.md) and its pinned-reference notes (`docs/discovery/README.md:16`, `93`).
+This matrix is the external gate. It is **not run**. All rows are blocked until the owner approves a specific third-party build and its licence and copying terms. [Pinned launcher versions](discovery/README.md#L31-L33) · [Licensing and copying terms](discovery/README.md#L131)
 
 ### Approved tool set
 
 | Role | Tool and build | Platform scope | Approval status |
 | --- | --- | --- | --- |
 | Primary consumer | Prism Launcher 11.1.1 | Windows and Linux packages as listed in the discovery baseline | **Pending owner approval.** Licence review required before use. |
-| Alternate consumer | Modrinth App 0.23.5 | Windows and Linux | **Not approved.** Package-specific GPL and branding terms apply (`docs/discovery/README.md:93`). |
+| Alternate consumer | Modrinth App 0.23.5 | Windows and Linux | **Not approved.** [Package-specific GPL and branding terms](discovery/README.md#L131) apply. |
 | Alternate consumer | X Minecraft Launcher 0.73.1 | Windows and Linux | **Not approved.** Catalog behavior still needs mapping to an installed release. |
 | Author tooling reference | ATLauncher and packwiz | Desktop interchange and host-side publishing | **Not approved.** Import/export fidelity needs an independent tool and selected version. |
 
@@ -217,7 +217,7 @@ Only the approved build may appear in evidence. A result from an unapproved buil
 | V7 | Personal data absent | No save, log, options file, screenshot, server list or Carbon receipt appears in the imported instance beyond what the archive declared. | Recursive listing of the tool's instance compared with the archive inventory. |
 | V8 | No unexpected execution | Import does not run a game, loader installer or processor that Carbon did not authorize. Any tool-initiated installer is recorded and escalated as an owner decision. | Process observation and tool log. |
 | V9 | Repeatability | A second import of the same archive produces an independent instance; editing one does not change the other. | Two instance roots and a marker edit. |
-| V10 | Carbon control | Carbon re-imports the same archive and reports the expected metadata and client pending count from its index. | Carbon review output. V10 is the Carbon control. |
+| V10 | Carbon control | Carbon re-imports the same archive and reports the expected metadata and client pending count from the index and winning overrides. | Carbon review output. V10 is the Carbon control. |
 | V11 | Hostile archive behavior | Optional: the same tool is offered a deliberately unsafe archive to document its own rejection behavior. | Tool error text. This tests the tool, not Carbon. |
 
 ### Evidence record
