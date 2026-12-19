@@ -121,6 +121,12 @@ pub struct FabricModDescriptor {
     pub version: String,
     /// Optional display name.
     pub name: Option<String>,
+    /// Raw `environment` declaration, when present.
+    ///
+    /// Preserved exactly as written; see [`FabricEnvironment`]. It is
+    /// metadata evidence only and never validates runnability or selects a
+    /// host environment.
+    pub environment: Option<FabricEnvironment>,
     /// Class names from the `main`, `server` and `client` entrypoint lists.
     pub entrypoints: Vec<String>,
     /// Dependency identifiers keyed by their dependency kind.
@@ -871,6 +877,7 @@ struct FabricMetadata {
     id: String,
     version: String,
     name: Option<String>,
+    environment: Option<FabricEnvironment>,
     entrypoints: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default)]
     depends: BTreeMap<String, FabricRange>,
@@ -891,6 +898,30 @@ impl FabricRange {
             Self::Multiple(values) => values,
         }
     }
+}
+
+/// A Fabric `environment` declaration, preserved exactly as written.
+///
+/// Fabric Loader 0.20.1 accepts only a single case-insensitive string:
+/// `""` or `"*"` means universal, `"client"` and `"server"` select an
+/// environment, and anything else is rejected. The wiki schema v1 page also
+/// advertises an array, which the loader does not accept. Both forms are kept
+/// verbatim, including casing, empty or wildcard strings and array order, as
+/// metadata evidence only: this does not validate that a mod can run in any
+/// environment. Defaulting and evaluation belong to a later compatibility
+/// layer.
+///
+/// JSON `null` is treated as absent (`None`), matching [`Option`]; Fabric
+/// Loader rejects it. Any other non-string, non-array value (number, boolean,
+/// object, or an array containing non-strings) fails the whole descriptor as
+/// [`PluginJarError::InvalidDescriptor`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum FabricEnvironment {
+    /// The string form accepted by Fabric Loader.
+    Single(String),
+    /// The array form advertised by the wiki schema, preserved in order.
+    Multiple(Vec<String>),
 }
 
 fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
@@ -964,6 +995,7 @@ fn build_fabric(bytes: &[u8]) -> Result<FabricModDescriptor, PluginJarError> {
         id: metadata.id,
         version: metadata.version,
         name: metadata.name,
+        environment: metadata.environment,
         entrypoints,
         depends,
     })
@@ -1368,6 +1400,79 @@ mod tests {
     }
 
     #[test]
+    fn preserves_fabric_environment_forms() {
+        // Absent, null, wildcard, empty, uppercase and array forms stay
+        // distinct (or absent) exactly as written: nothing is defaulted,
+        // lowercased or interpreted. The array form is wiki-advertised but
+        // rejected by Fabric Loader 0.20.1, so it is evidence only.
+        let cases: &[(&[u8], Option<FabricEnvironment>)] = &[
+            (
+                br#"{"schemaVersion":1,"id":"forest","version":"1.0.0"}"#,
+                None,
+            ),
+            // JSON null deserializes to `None`; Fabric Loader rejects it.
+            (
+                br#"{"schemaVersion":1,"id":"forest","version":"1.0.0","environment":null}"#,
+                None,
+            ),
+            (
+                br#"{"schemaVersion":1,"id":"forest","version":"1.0.0","environment":"*"}"#,
+                Some(FabricEnvironment::Single("*".to_owned())),
+            ),
+            (
+                br#"{"schemaVersion":1,"id":"forest","version":"1.0.0","environment":""}"#,
+                Some(FabricEnvironment::Single(String::new())),
+            ),
+            (
+                br#"{"schemaVersion":1,"id":"forest","version":"1.0.0","environment":"CLIENT"}"#,
+                Some(FabricEnvironment::Single("CLIENT".to_owned())),
+            ),
+            (
+                br#"{"schemaVersion":1,"id":"forest","version":"1.0.0","environment":["server","client","server"]}"#,
+                Some(FabricEnvironment::Multiple(vec![
+                    "server".to_owned(),
+                    "client".to_owned(),
+                    "server".to_owned(),
+                ])),
+            ),
+        ];
+
+        for (json, expected) in cases {
+            let metadata = inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, json)])).unwrap();
+            assert_eq!(
+                metadata.fabric.unwrap().environment.as_ref(),
+                expected.as_ref(),
+                "environment changed for {}",
+                String::from_utf8_lossy(json)
+            );
+        }
+    }
+
+    #[test]
+    fn fabric_selects_only_schema_version_one() {
+        let json: &[u8] = br#"{"schemaVersion":1,"id":"forest","version":"1.0.0"}"#;
+        let metadata = inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, json)])).unwrap();
+        assert_eq!(metadata.fabric.unwrap().schema_version, 1);
+
+        for version in [0, 2] {
+            let json = format!(r#"{{"schemaVersion":{version},"id":"forest","version":"1.0.0"}}"#);
+            assert!(matches!(
+                inspect_jar_bytes(&jar(&[(FABRIC_DESCRIPTOR, json.as_bytes())])),
+                Err(PluginJarError::UnsupportedSchemaVersion(found)) if found == version
+            ));
+        }
+
+        // A missing `schemaVersion` is malformed for this v1-only reader.
+        assert!(matches!(
+            inspect_jar_bytes(&jar(&[(
+                FABRIC_DESCRIPTOR,
+                br#"{"id":"forest","version":"1.0.0"}"#
+            )])),
+            Err(PluginJarError::InvalidDescriptor(FABRIC_DESCRIPTOR))
+        ));
+    }
+
+    #[test]
     fn missing_descriptor_is_refused() {
         assert!(matches!(
             inspect_jar_bytes(&jar(&[("readme.txt", b"hello")])),
@@ -1549,6 +1654,10 @@ mod tests {
             br#"{"schemaVersion":1,"version":"1.0"}"#,
             br#"{"schemaVersion":1,"id":"Bad Id","version":"1.0"}"#,
             br#"{"schemaVersion":1,"id":"forest","version":"1.0","depends":{"minecraft":true}}"#,
+            br#"{"schemaVersion":1,"id":"forest","version":"1.0","environment":true}"#,
+            br#"{"schemaVersion":1,"id":"forest","version":"1.0","environment":1}"#,
+            br#"{"schemaVersion":1,"id":"forest","version":"1.0","environment":{"client":true}}"#,
+            br#"{"schemaVersion":1,"id":"forest","version":"1.0","environment":["client",1]}"#,
         ];
         for case in cases {
             assert!(
