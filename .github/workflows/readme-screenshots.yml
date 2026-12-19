@@ -1,146 +1,105 @@
-name: README screenshots
+# Evidence branch only. Never merge this replacement for README screenshots.
+name: CDESK-75 disposable Debian witness
 
-# Capture only. The `Documentation site` workflow assembles this artifact with
-# `/docs/` and owns the single GitHub Pages deployment.
+on:
+  workflow_dispatch:
 
-on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  workflow_run:
-    workflows: [Desktop CI]
-    types: [completed]
-    branches: [main]
-
-permissions:
-  contents: read
-
-concurrency:
-  group: readme-screenshots-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-jobs:
-  capture:
-    name: Capture README screenshots
-    if: >-
-      github.event_name == 'pull_request' ||
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.event == 'push')
-    runs-on: windows-2025
-    timeout-minutes: 60
-    env:
-      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
-      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
-      CARGO_BUILD_JOBS: '2'
-      CARGO_TERM_COLOR: always
-      CAPTURE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha) }}
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'carbon-mine/carbon-desktop' &&
+      github.ref == 'refs/heads/codex/cdesk75-hosted-package-evidence'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-unknown-linux-gnu
+      CARGO_BUILD_JOBS: '2'
+      REVIEWED_BASE: 7894c0112b81393b3b9ccc11f62f580c601bfaa3
     steps:
-      - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check out the dispatched evidence commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 8
           persist-credentials: false
-          ref: ${{ env.CAPTURE_SHA }}
 
-      - name: Install the Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustc --version --verbose
-          cargo --version
-
-      - name: Build the native GPUI launcher
-        shell: bash
-        run: cargo build --locked -p carbon-desktop-gpui
-
-      - name: Capture README screenshots
-        shell: pwsh
+      - name: Verify hosted x64 runner and unchanged reviewed inputs
         env:
-          SOURCE_REF: ${{ github.ref }}
+          HOST_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/capture-readme-screenshots.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF
-
-      - name: Verify manifest and image files
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Get-Content -LiteralPath (Join-Path $out 'manifest.json') -Raw | ConvertFrom-Json
-          $ids = @($manifest.screenshots | ForEach-Object { $_.id })
-          $required = @('library-wide','library-compact','instance-compact')
-          foreach ($id in $required) {
-            if ($ids -notcontains $id) { throw "Missing screenshot id $id" }
-            $shot = $manifest.screenshots | Where-Object { $_.id -eq $id } | Select-Object -First 1
-            $file = Join-Path $out $shot.file
-            if (-not (Test-Path -LiteralPath $file)) { throw "Missing screenshot file $file" }
-            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne [string]$shot.sha256) { throw "Hash mismatch for $id" }
-            if ([int]$shot.width -lt 100 -or [int]$shot.height -lt 100) { throw "Unexpected size for $id" }
-          }
-          Write-Host "Verified $($ids.Count) screenshots"
-
-      - name: Upload screenshot artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: readme-screenshots-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/readme-screenshots
-          if-no-files-found: error
-          retention-days: 14
-
-      # CDESK-135 contrast evidence (paired dark/light). These steps run after the
-      # README upload so the README artifact is never affected; both use
-      # if: always() so a barrier manifest is still uploaded. Non-required.
-      # The dark run keeps the artifact root layout and the light pairing is
-      # written to the light/ subdirectory of the same stable artifact name.
-      - name: Capture contrast evidence (dark, paired)
-        if: always()
-        # Non-required evidence: a contrast failure must never fail this run or
-        # block the Documentation site deployment that consumes this artifact.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
-        run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance dark
+          set -euo pipefail
+          test "$HOST_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$(dpkg --print-architecture)" = amd64
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$REVIEWED_BASE" HEAD
+          git diff --exit-code "$REVIEWED_BASE" HEAD -- . \
+            ':(exclude).github/workflows/readme-screenshots.yml' \
+            ':(exclude)scripts/hosted-gpui-deb-witness.py'
+          printf 'Reviewed base %s, evidence revision %s, target %s\n' "$REVIEWED_BASE" "$GITHUB_SHA" "$CARGO_BUILD_TARGET"
+          printf 'Run %s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
-      - name: Capture contrast evidence (light, paired)
-        if: always()
-        # Same non-required contract as the dark run: record evidence, never gate.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
+      - name: Prepare Ubuntu build, Debian packaging and virtual display tools
+        timeout-minutes: 25
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path (Join-Path $env:RUNNER_TEMP 'contrast-evidence') 'light'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance light
-
-      - name: Upload contrast evidence artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: contrast-evidence-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/contrast-evidence
-          if-no-files-found: warn
-          retention-days: 14
+          set -euo pipefail
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [ ! -s "$ubuntu_sources" ]; then ubuntu_sources=/etc/apt/sources.list; fi
+          test -s "$ubuntu_sources"
+          apt_get() {
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 \
+              -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+              -o Dir::Etc::sourcelist="$ubuntu_sources" -o Dir::Etc::sourceparts="-" "$@"
+          }
+          for attempt in 1 2 3; do
+            if apt_get update && apt_get install --yes --no-install-recommends \
+              build-essential binutils dpkg-dev pkg-config libssl-dev libgtk-3-dev \
+              librsvg2-dev libxdo-dev libdbus-1-dev libwayland-dev libxkbcommon-dev \
+              libxkbcommon-x11-dev libxcb1-dev libfontconfig1-dev libvulkan-dev \
+              at-spi2-core dbus-x11 fonts-dejavu-core gir1.2-atspi-2.0 \
+              libgl1-mesa-dri libx11-xcb1 libxcb-randr0 libxcb-render0 \
+              libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 \
+              libxcb-xkb1 libxkbcommon-x11-0 mesa-vulkan-drivers openbox \
+              python3-gi xauth xdotool xvfb; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 20))
+          done
+          test -x /usr/libexec/at-spi-bus-launcher
+          test -x /usr/libexec/at-spi2-registryd
+          /usr/bin/python3 -c 'import gi; gi.require_version("Atspi", "2.0"); from gi.repository import Atspi'
+          dpkg-query -W dpkg dpkg-dev binutils xvfb at-spi2-core mesa-vulkan-drivers
+
+      - name: Build locked GPUI at the dispatched revision
+        timeout-minutes: 35
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 15))
+          done
+          rustc --version --verbose
+          test "$(rustc --version --verbose | sed -n 's/^host: //p')" = "$CARGO_BUILD_TARGET"
+          /usr/bin/python3 design-system/verify_seed.py
+          cargo build --locked -p carbon-desktop-gpui --target "$CARGO_BUILD_TARGET"
+          git diff --exit-code "$GITHUB_SHA"
+          exe="target/$CARGO_BUILD_TARGET/debug/carbon-desktop-gpui"
+          test -x "$exe"
+          readelf -h "$exe"
+          readelf -d "$exe" | grep '(NEEDED)'
+          sha256sum "$exe" | tee "$RUNNER_TEMP/cdesk75-build.sha256"
+
+      - name: Assemble, install, exercise installed GPUI and remove the private fixture
+        timeout-minutes: 13
+        env:
+          HOST_ENVIRONMENT: ${{ runner.environment }}
+        run: /usr/bin/python3 -u scripts/hosted-gpui-deb-witness.py
