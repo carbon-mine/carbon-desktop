@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Same-volume Win32 qualification only. The test owns every directory and
+//! Same-volume Windows qualification only. The test owns every directory and
 //! file. It exercises neither a production lease nor power-loss durability.
 
 use super::*;
@@ -10,45 +10,64 @@ use std::mem::{align_of, offset_of, size_of, size_of_val};
 use std::os::windows::io::AsRawHandle;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Storage::FileSystem::{
-    FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_GENERIC_READ, FILE_RENAME_INFO,
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
 };
+use windows_sys::Win32::Foundation::{
+    NTSTATUS, STATUS_OBJECT_NAME_COLLISION, STATUS_PENDING, STATUS_SUCCESS,
+};
+use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-fn move_stage(stage: &File, target: &Dir, leaf: &str) -> io::Result<()> {
-    // Only the validated fixture leaf goes into FILE_RENAME_INFO. A relative
-    // name must resolve against RootDirectory, even with a different cwd.
+fn move_stage(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATUS> {
+    // FileRenameInformation accepts a simple leaf relative to RootDirectory.
+    // The Win32 FileRenameInfo wrapper returned ERROR_INVALID_PARAMETER on
+    // both hosted architectures. Never retry with a process-relative name.
     assert_eq!(leaf, "Forest.zip");
     let name: Vec<u16> = leaf.encode_utf16().collect();
     let name_bytes = size_of_val(name.as_slice());
-    let bytes = size_of::<FILE_RENAME_INFO>() + name_bytes;
-    const { assert!(align_of::<usize>() >= align_of::<FILE_RENAME_INFO>()) };
+    let bytes = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;
+    const { assert!(align_of::<usize>() >= align_of::<FILE_RENAME_INFORMATION>()) };
     let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
     let base = buffer.as_mut_ptr().cast::<u8>();
-    let info = base.cast::<FILE_RENAME_INFO>();
+    let info = base.cast::<FILE_RENAME_INFORMATION>();
+    let mut completion = IO_STATUS_BLOCK::default();
     // SAFETY: the zeroed, aligned allocation holds the header, the entire
     // UTF-16 leaf at the flexible array offset and a trailing NUL. Both
-    // owned handles and the buffer live through this synchronous call.
-    let ok = unsafe {
+    // owned handles, the buffer and writable status block live through the
+    // synchronous call. The source is opened without FILE_FLAG_OVERLAPPED.
+    let status = unsafe {
         (*info).Anonymous.ReplaceIfExists = false;
         (*info).RootDirectory = target.as_raw_handle();
         (*info).FileNameLength = u32::try_from(name_bytes).unwrap();
         std::ptr::copy_nonoverlapping(
             name.as_ptr(),
-            base.add(offset_of!(FILE_RENAME_INFO, FileName))
+            base.add(offset_of!(FILE_RENAME_INFORMATION, FileName))
                 .cast::<u16>(),
             name.len(),
         );
-        SetFileInformationByHandle(
+        NtSetInformationFile(
             stage.as_raw_handle(),
-            FileRenameInfo,
+            &mut completion,
             info.cast(),
             u32::try_from(bytes).unwrap(),
+            FileRenameInformation,
         )
     };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
+    // For a synchronous completion the return status is authoritative.
+    // A pending request violates this fixture's handle contract. Stop only
+    // the disposable child without unwinding potentially outstanding I/O.
+    match status {
+        STATUS_SUCCESS => Ok(()),
+        STATUS_PENDING => {
+            let _ = writeln!(
+                io::stderr(),
+                "unexpected STATUS_PENDING for synchronous FileRenameInformation"
+            );
+            std::process::exit(1);
+        }
+        other => Err(other),
     }
-    Ok(())
 }
 
 fn identity_of(file: &File) -> (u64, u64) {
@@ -117,6 +136,8 @@ fn exercise(competitor: Option<&[u8]>) {
     let conflict = competitor.map(|existing| (existing, seed(&target, name, existing)));
     let moved = {
         let mut opts = OpenOptions::new();
+        // FILE_GENERIC_READ includes SYNCHRONIZE. cap-std opens this handle
+        // synchronously by default, and the rename also requires DELETE.
         opts.read(true)
             .follow(FollowSymlinks::No)
             .access_mode(FILE_GENERIC_READ | DELETE);
@@ -132,7 +153,11 @@ fn exercise(competitor: Option<&[u8]>) {
     if let Some((existing, id)) = conflict {
         assert_eq!(identity_of(&target.open(name).unwrap()), id);
         assert_eq!(target.read(name).unwrap(), existing);
-        assert_eq!(moved.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            moved,
+            Err(STATUS_OBJECT_NAME_COLLISION),
+            "unexpected rename result {moved:#x?}"
+        );
         assert_eq!(
             decision(&reopened),
             RecoveryDecision::NeedsAttention(RecoveryReason::DifferentDestination)
@@ -141,7 +166,11 @@ fn exercise(competitor: Option<&[u8]>) {
         if moved.is_err() {
             assert_eq!(decision(&reopened), RecoveryDecision::ReadyToCommit);
         }
-        moved.expect("handle-relative no-replace rename unavailable");
+        assert_eq!(
+            moved,
+            Ok(()),
+            "handle-relative no-replace rename failed: {moved:#x?}"
+        );
         assert_eq!(identity_of(&target.open(name).unwrap()), stage_id);
         assert_eq!(target.read(name).unwrap(), PACK_BYTES);
         assert_eq!(
