@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     rc::Rc,
+    sync::OnceLock,
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
@@ -19,6 +20,7 @@ pub(crate) struct HomeSwitcherTrace(Option<Rc<Trace>>);
 
 struct Trace {
     id: usize,
+    canvas_server_mark: bool,
     start: Instant,
     phases_us: RefCell<BTreeMap<&'static str, u128>>,
     ready_rows: Cell<Option<usize>>,
@@ -29,9 +31,15 @@ struct Trace {
 impl HomeSwitcherTrace {
     pub(crate) fn start(enabled: bool) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
+        static CANVAS_SERVER_MARK: OnceLock<bool> = OnceLock::new();
         Self(enabled.then(|| {
+            let canvas_server_mark = *CANVAS_SERVER_MARK.get_or_init(|| {
+                std::env::var_os("CARBON_EXPERIMENT_SERVER_MARK_CANVAS")
+                    .is_some_and(|value| value == "1")
+            });
             Rc::new(Trace {
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
+                canvas_server_mark,
                 start: Instant::now(),
                 phases_us: RefCell::default(),
                 ready_rows: Cell::default(),
@@ -54,6 +62,7 @@ impl HomeSwitcherTrace {
             trace.emitted.set(true);
             let evidence = serde_json::json!({
                 "open": trace.id,
+                "server_mark": if trace.canvas_server_mark { "canvas" } else { "svg" },
                 "phases_us": &*phases,
                 "ready_rows": trace.ready_rows.get(),
                 "prepared_nodes": trace.prepared_nodes.get(),
@@ -62,6 +71,12 @@ impl HomeSwitcherTrace {
             let _ = writeln!(stdout, "CARBON_HOME_SWITCHER {evidence}");
             let _ = stdout.flush();
         }
+    }
+
+    pub(crate) fn canvas_server_mark(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|trace| trace.canvas_server_mark)
     }
 
     pub(crate) fn ready_content_start(&self, rows: usize) {

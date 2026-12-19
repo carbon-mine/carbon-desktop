@@ -6,7 +6,11 @@
 # pwsh process with WaitForExit(...) and call Kill($true) on it on timeout.
 # Discard timed-out runs. Forced termination may leave the temporary fixture.
 # No timing gate, physical presentation, background timing or packaged-build evidence.
-param([Parameter(Mandatory)][string]$Executable, [ValidateSet(100, 1000)][int]$RowCount = 100)
+param(
+    [Parameter(Mandatory)][string]$Executable,
+    [ValidateSet(100, 1000)][int]$RowCount = 100,
+    [ValidateSet('svg', 'canvas')][string]$ServerMark = 'svg'
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -83,6 +87,29 @@ function Assert-OriginalRows {
     }
 }
 
+# These sample points are outside the measured reopen. Geometry describes the
+# UIA controls relative to the popup, not the rendered icon pixels.
+function Read-ControlWitness($Control, $PopupBounds, [switch]$Radio) {
+    if ($null -eq $Control) { throw 'Missing UIA control for mark comparison.' }
+    $current = $Control.Current
+    $rectangle = $current.BoundingRectangle
+    $selected = if ($Radio) {
+        if ($current.ControlType -ne [System.Windows.Automation.ControlType]::RadioButton) {
+            throw 'Invalid saved-server radio witness.'
+        }
+        $Control.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
+    }
+    [ordered]@{
+        name = $current.Name
+        selected = $selected
+        focused = $current.HasKeyboardFocus
+        offscreen = $current.IsOffscreen
+        popup_relative_uia_px = if (!$rectangle.IsEmpty) {
+            @(($rectangle.X - $PopupBounds.X), ($rectangle.Y - $PopupBounds.Y), $rectangle.Width, $rectangle.Height)
+        }
+    }
+}
+
 if (!$IsWindows) { throw 'This probe requires Windows UI Automation.' }
 $exe = Get-Item -LiteralPath $Executable
 if ($exe.Name -ne 'carbon-desktop-gpui.exe' -or $exe.Directory.Name -ne 'debug') {
@@ -97,10 +124,11 @@ $scope = [System.Windows.Automation.TreeScope]
 $everything = [System.Windows.Automation.Condition]::TrueCondition
 $radios = [System.Windows.Automation.PropertyCondition]::new(
     $uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::RadioButton)
+$traceEnabled = $env:CARBON_RESPONSIVENESS -ceq '1'
+if ($ServerMark -eq 'canvas' -and !$traceEnabled) { throw 'The Canvas experiment requires CARBON_RESPONSIVENESS=1.' }
 $work = [IO.Directory]::CreateTempSubdirectory('carbon-server-timing-').FullName
 $app = $null
 $output = $null
-$traceEnabled = $env:CARBON_RESPONSIVENESS -ceq '1'
 try {
     $root = Join-Path $work 'default'
     $ready = Join-Path $work 'ready'
@@ -108,6 +136,7 @@ try {
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true # Keep launcher markers out of the JSON result.
     $start.EnvironmentVariables['TEMP'] = $start.EnvironmentVariables['TMP'] = $work
+    $start.EnvironmentVariables['CARBON_EXPERIMENT_SERVER_MARK_CANVAS'] = if ($ServerMark -eq 'canvas') { '1' } else { '0' }
     foreach ($arg in '--fixture-root', $root, '--seed-fixtures', 'default', '--seed-only') {
         $start.ArgumentList.Add($arg)
     }
@@ -307,6 +336,17 @@ try {
         ![GpuiTestWindows]::IsWindowEnabled($hwnd)) { throw 'The reopened popup lost its owner or modality after focus.' }
     Assert-SearchFocus
     Assert-OriginalRows
+    $reopenBounds = $popup.Current.BoundingRectangle
+    $leading = Named-Control $popup $all[0]
+    $selected = Named-Control $popup $all[$RowCount - 51]
+    $markWitness = [ordered]@{
+        search = Read-ControlWitness $edit $reopenBounds
+        first_row = Read-ControlWitness $leading $reopenBounds -Radio
+        current_row = Read-ControlWitness $selected $reopenBounds -Radio
+    }
+    if (!$markWitness.search.focused -or $markWitness.first_row.selected -or !$markWitness.current_row.selected) {
+        throw 'Unexpected focus or selection in the mark comparison witness.'
+    }
     $deltas = [ordered]@{
         opener_wait = $boundary.opener_ready
         opener_focus = $boundary.opener_focused - $boundary.opener_ready
@@ -324,6 +364,7 @@ try {
         scope = 'Windows debug UIA observations, one sample including polling, Win32 boundary and UIA query costs'
         os = [Environment]::OSVersion.VersionString; arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
         exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
+        server_mark = $ServerMark; mark_uia_witness = $markWitness
         popup_dpi = $dpi; popup_foreground_samples = $foreground
         main_uia_px = $searchMain.Current.BoundingRectangle.ToString(); popup_uia_px = $bounds.ToString()
         rows = $RowCount; query = 'mango'; order = $actual; selected_on_reopen = 'Saved server 050'
@@ -360,7 +401,7 @@ if ($traceEnabled) {
         }
     )
     $reopenTrace = @($traces | Where-Object { $_.open -eq $openNumber })
-    if ($reopenTrace.Count -ne 1 -or $reopenTrace[0].ready_rows -ne $RowCount -or
+    if ($reopenTrace.Count -ne 1 -or $reopenTrace[0].server_mark -cne $ServerMark -or $reopenTrace[0].ready_rows -ne $RowCount -or
         $reopenTrace[0].prepared_nodes -le 0) {
         throw 'Missing or ambiguous internal Ready trace for the measured reopen.'
     }

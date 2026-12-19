@@ -15,7 +15,7 @@ pub enum Icon {
 }
 
 impl Icon {
-    fn path(self) -> SharedString {
+    pub(crate) fn path(self) -> SharedString {
         match self {
             Self::Builtin(icon) => return format!("instances/{}.png", icon.id).into(),
             Self::ChevronDown => "icons/chevron-down.svg",

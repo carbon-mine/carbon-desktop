@@ -7,7 +7,7 @@ use crate::accessibility;
 use crate::icons::Icon;
 use crate::theme::Palette;
 use carbon_profiles::{InstanceTargets, Profile, TargetKey};
-use gpui::{FocusHandle, ScrollHandle, SharedString, Subscription};
+use gpui::{FocusHandle, ScrollHandle, SharedString, Subscription, canvas};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -869,12 +869,17 @@ impl Popup {
     ) -> accessibility::Semantic {
         let p = self.palette;
         let focus = dialog.focus_for_target(&key);
+        let mark = if dialog.trace.canvas_server_mark() && matches!(&key, TargetKey::Server(_)) {
+            server_mark_canvas(p).into_any_element()
+        } else {
+            home_mark(p, Icon::Instance).into_any_element()
+        };
         let mut visual = div()
             .flex()
             .items_center()
             .gap_2()
             .min_w_0()
-            .child(home_mark(p, Icon::Instance))
+            .child(mark)
             .child(
                 div()
                     .flex()
@@ -1163,6 +1168,29 @@ fn home_mark(p: Palette, icon: Icon) -> gpui::Div {
         .items_center()
         .justify_center()
         .child(icon.render(px(16.), p.ink))
+}
+
+fn server_mark_canvas(p: Palette) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, cx| {
+            let glyph = Bounds::centered_at(bounds.center(), size(px(16.), px(16.)));
+            if let Err(error) = window.paint_svg(
+                glyph,
+                Icon::Instance.path(),
+                Default::default(),
+                p.ink.into(),
+                cx,
+            ) {
+                eprintln!("Could not paint the saved-server icon: {error}");
+            }
+        },
+    )
+    .flex_none()
+    .size(px(26.))
+    .bg(p.surface)
+    .border_1()
+    .border_color(p.stroke)
 }
 
 #[cfg(test)]

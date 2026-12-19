@@ -28,18 +28,37 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo build --locked -p carbon-desktop-gpui
-      - name: Alternate the disposable 100/1000-row library samples
-        timeout-minutes: 6
+      - name: Compare both marks with disposable 100/1000-row libraries
+        timeout-minutes: 12
         shell: pwsh
         env:
           CARBON_RESPONSIVENESS: '1'
         run: |
           $exe = "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
+          $sha = (Get-FileHash -LiteralPath $exe).Hash
           $run = 0
-          # Counterbalance the middle pair while keeping three samples per size.
+          # Three pairs per size. Alternate which mark goes first within each pair.
           foreach ($rows in 100, 1000, 1000, 100, 100, 1000) {
             $run++
-            Write-Output "run $run, $rows rows"
-            pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable $exe -RowCount $rows
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $firstWitness = $null
+            $marks = if ($run % 2) { 'svg', 'canvas' } else { 'canvas', 'svg' }
+            foreach ($mark in $marks) {
+              Write-Output "pair $run, $rows rows, $mark mark"
+              $output = pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable $exe -RowCount $rows -ServerMark $mark
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $report = ($output -join "`n") | ConvertFrom-Json
+              Write-Output $output
+              if ($report.exe_sha256 -cne $sha -or $report.popup_dpi -ne 96 -or
+                  $report.server_mark -cne $mark -or $report.rows -ne $rows -or
+                  $report.app_reopen_trace.prepared_nodes -ne ($rows + 24)) {
+                throw 'Unexpected executable, DPI, experiment arm, row count, or semantic node count.'
+              }
+              $witness = $report.mark_uia_witness | ConvertTo-Json -Depth 5 -Compress
+              if ($null -eq $firstWitness) {
+                $firstWitness = $witness
+              } elseif ($witness -cne $firstWitness) {
+                throw "UIA names, selection, focus, visibility or relative bounds differed in pair $run."
+              }
+            }
+            Write-Output "PASS pair $run matched semantic counts and representative UIA controls."
           }
