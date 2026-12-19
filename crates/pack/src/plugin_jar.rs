@@ -2100,6 +2100,9 @@ mod tests {
             ),
             ("breaks", serde_json::json!({"not a valid id": "1.0"})),
             ("conflicts", serde_json::json!({"minecraft": ""})),
+            ("depends", serde_json::json!({"minecraft": "   "})),
+            ("breaks", serde_json::json!({"minecraft": ["1.20", " "]})),
+            ("conflicts", serde_json::json!({"minecraft": ["  "]})),
             ("breaks", serde_json::json!({"minecraft": "control\0text"})),
             (
                 "conflicts",
