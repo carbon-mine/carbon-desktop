@@ -26,7 +26,7 @@ The checked-in Linux packaging script is a legacy Tauri path. It is not evidence
 | [`scripts/linux-package.sh:41-46`](../scripts/linux-package.sh) | Invokes the Tauri Debian bundler (`tauri ... --bundles deb`). | A GPUI-owned packaging path should produce a reviewable Linux artifact from the built `carbon-desktop-gpui` binary without Tauri bundling or WebView packaging. |
 | [`scripts/linux-package.sh:37`](../scripts/linux-package.sh), [`docs/linux-build.md`](linux-build.md) | Require/describe GTK3, WebKitGTK 4.1, JavaScriptCoreGTK and Tauri bundler dependencies for the legacy package. | Treat WebKitGTK/JavaScriptCoreGTK/Tauri bundler dependencies as historical for that script. A GPUI-owned Linux package path must record only the runtime dependencies actually required by the built GPUI artifact (per [GPUI launcher](gpui.md) and measured package metadata), not inherited WebView assumptions. |
 
-Proposed GPUI-owned path (documentation only; no script change in this ticket): build per [GPUI build/run](gpui.md#build-and-run) for the selected target (Windows review binary uses the two `--config profile.dev.package.gpui{,-component}.debug-assertions=false` overrides; Linux uses the plain locked build), stage the named binary plus required notices/assets, emit SHA-256 and provenance metadata, and package with a GPUI-owned script that has no `dist/index.html`, no Tauri bundler, and no WebKitGTK/JavaScriptCoreGTK package prerequisite unless a measured GPUI dependency requires it.
+The [disposable Linux amd64 assembler](#disposable-linux-amd64-assembler) takes an existing locked GPUI build and derives library dependencies from its ELF. It has no Tauri build step.
 
 ## Non-goals
 
@@ -57,7 +57,7 @@ Proposed GPUI-owned path (documentation only; no script change in this ticket): 
 | Slice | Status | Notes |
 | --- | --- | --- |
 | 1. Distribution matrix doc | In progress (this document) | Record artifact types/naming, SHA-256/provenance capture, supported OS/arch, and unsigned-development versus release-signed boundary, referencing `docs/release-gates.md`. |
-| 2. GPUI-owned Linux packaging path | Pending | Replace the historical Tauri script path with a GPUI-owned packaging path: correct target, no `dist/index.html`, no Tauri bundler, and dependency metadata derived from the GPUI artifact. |
+| 2. GPUI-owned Linux packaging path | In progress | Disposable amd64 assembly and archive inspection only. Hosted installation and removal remain separate. |
 | 3. Windows packaging prep | Pending | Document review/install path, icon and signing placeholders, install location/uninstall expectations, and checksum/metadata capture. |
 | 4. Native qualification | Gated | Clean Windows and native Linux install, upgrade, uninstall, dependency, desktop integration, and updater-recovery runs on physical hardware. |
 
@@ -118,6 +118,39 @@ python3 scripts/stage-gpui-review-directory.py --self-test
 - `--self-test` runs the focused stdlib `unittest` suite with synthetic headers in temporary directories. It uses no Cargo, network, installer, launcher or elevation. Desktop CI runs it on the Windows x64 and Linux x64 (`ubuntu-24.04`) matrix jobs so the POSIX execute-bit checks execute on Linux; run it explicitly on other hosts when changing the tool.
 
 A staged directory and manifest are local review inputs, not release, signing, notice-review or native-hardware qualification evidence. The manifest is unauthenticated and the revision/digest are operator-supplied inputs, so bind validation to the external reviewed digest with `--expect-sha256` and compare the revision with the build record. Record the observed stage/validate result and the synthetic reject outcomes in the table above when the run happens.
+
+## Disposable Linux amd64 assembler
+
+[CDESK-128](https://carbonpanel.atlassian.net/browse/CDESK-128) and [CDESK-75](https://carbonpanel.atlassian.net/browse/CDESK-75) use [assemble-gpui-smoke-deb.py](../scripts/assemble-gpui-smoke-deb.py) for local, unsigned archive inspection. Run as an unprivileged user on a disposable Debian amd64 development host such as Ubuntu 24.04. Use Python 3.11+, binutils, dpkg and dpkg-dev with the matching host library database. The [focused regression](../scripts/test-gpui-smoke-deb.sh) also needs Bash and a C compiler. It builds a tiny synthetic ELF, compares the archived executable and landscape notice, and checks refusal of a wrong digest, an occupied name and a missing shared library. It never executes or installs the fixture.
+
+```sh
+bash scripts/test-gpui-smoke-deb.sh
+```
+
+For a GPUI archive, start in a clean, trusted checkout at the reviewed revision. Use an existing `cargo build --locked -p carbon-desktop-gpui --target x86_64-unknown-linux-gnu` output. Set `REVIEWED_SHA256` and `REVIEWED_REVISION` from its independent build record (64 and 40 lowercase hex digits). The stager checks the bytes and ELF architecture. The revision is a caller assertion, so also compare it with the checkout and build receipt. Use a private, stable output directory on a Linux filesystem that supports hard links. Avoid links and `..` in its path.
+
+```sh
+(
+set -eu
+test "$(git rev-parse HEAD)" = "$REVIEWED_REVISION"
+out=$(mktemp -d)
+trap 'rm -rf -- "$out"' EXIT
+python3 scripts/assemble-gpui-smoke-deb.py \
+  --binary target/x86_64-unknown-linux-gnu/debug/carbon-desktop-gpui \
+  --expect-target x86_64-unknown-linux-gnu \
+  --expect-revision "$REVIEWED_REVISION" --expect-sha256 "$REVIEWED_SHA256" \
+  --output-dir "$out"
+dpkg-deb --info "$out"/*.deb
+dpkg-deb --contents "$out"/*.deb
+sha256sum "$out"/*.deb
+)
+```
+
+The assembler stages the named executable with the portable validator above. Its explicit `NOTICES` mapping gives unique basenames to the original license, policy, dependency and inherited asset files, including the [embedded landscape credits](../design-system/landscapes/NOTICE.md). It checks both archive inventories, root ownership, directory and executable mode 0755, document and control mode 0644, and file digests before linking the finished file into the output directory. A collision leaves the existing entry untouched. The script prints a JSON receipt with the filename, archive and executable SHA-256, target, revision and dependencies. Keep the receipt with the build record and discard the package.
+
+- The fixed name is `carbon-desktop-gpui-smoke_0.0.0+smoke.<first 12 revision digits>_amd64.deb`. Its only payload is `/usr/bin/carbon-desktop-gpui` and `/usr/share/doc/carbon-desktop-gpui-smoke/{review-manifest.json,notices/*}`. There are no maintainer scripts, desktop integrations, external scenery or game files.
+- `readelf` checks for an interpreter and shared dependencies. `dpkg-shlibdeps -O` must resolve library metadata in a fresh Debian source context. Missing tooling, unresolved libraries and empty dependency results stop assembly. This cannot qualify dynamically loaded drivers, display, portal or accessibility services, or a clean host.
+- This procedure covers assembly only. Keep installation, virtual AT-SPI, data retention and removal for a separate disposable hosted run. Notice completeness, physical hardware, speech, upgrade and recovery, signing and release gates remain open. Do not upload the archive or treat the smoke identity as a preview or release version.
 
 ## Optional scenery independence
 

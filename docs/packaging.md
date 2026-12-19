@@ -33,9 +33,9 @@ These rows cannot be advanced by repository text, CI, WSL or Xvfb. They require 
 | Package-level dependency and asset notice review | Asset and licence review row (`docs/release-gates.md:21`); dependency and provenance review row (`docs/release-gates.md:22`). |
 | Provider and account claims | Provider/account gate (`docs/release-gates.md:35`). |
 
-## Top gap: no GPUI packaging path
+## Top gap: no qualified GPUI distribution package
 
-GPUI is the only active frontend (`AGENTS.md:3`; `docs/implementation.md:3`), and CI builds, tests and lints that artifact on six platform legs (`.github/workflows/desktop-ci.yml:25-40`). Every bundle and installer configuration in the tree still belongs to the retired Svelte/Tauri shell: `src-tauri/tauri.conf.json:26-36` declares `nsis` and `deb`, `src-tauri/tauri.linux.conf.json:6` carries the retired deb dependencies, and `scripts/linux-package.sh:41` invokes the Tauri bundler with `--no-sign`. No GPUI bundle metadata exists, so the selected packages for CDESK-64 have no packaging path and install, upgrade, uninstall and notice qualification have no package to qualify.
+GPUI is the only active frontend (`AGENTS.md:3`, `docs/implementation.md:3`), and CI builds, tests and lints that artifact on six platform legs (`.github/workflows/desktop-ci.yml:25-40`). The Tauri bundles and `scripts/linux-package.sh` target the retired shell. The [disposable GPUI amd64 assembler](distribution-qualification.md#disposable-linux-amd64-assembler) covers unsigned archive inspection only. Installation, upgrade, removal and notice qualification remain open for the shipping package.
 
 ## Must not be claimed
 
