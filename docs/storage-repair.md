@@ -59,7 +59,7 @@ A damaged but referenced artifact is never deleted by reclaim. The report names 
 
 ## Reclaimable-space report schema
 
-Slice 1 is a dry-run report only. It must not delete anything and must not require a lock. The field names model `carbon_store::Metrics` where practical ([store/lib.rs](../crates/store/src/lib.rs)), extended for reachability classes:
+The table describes the broader reporting contract. The shipped Slice 1 dry run is described below. The field names model `carbon_store::Metrics` where practical, extended for reachability classes. [Store metrics](../crates/store/src/lib.rs)
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -99,7 +99,7 @@ Cleanup is lease-aware and fail-closed:
 
 ## Qualification boundary
 
-The broad repair/reclaim contract remains documentation only. The read-only packet below is the only implemented part: a narrow observation surface, not destructive reclaim or digest verification. It does not qualify destructive reclaim, native installer retention, credential-store deletion, world backup interaction, or large-library performance. Native Windows/Linux/macOS evidence is required before claiming platform-specific uninstall/reinstall/reclaim behavior. Any implementation must use synthetic disposable fixtures and must not run reclaim tests against a real user data root.
+The shipped diagnostics are the GPUI game-file summary and the separate dry-run reachability report described below. Repair and destructive reclaim remain planned work. Native installer retention, credential-store deletion, world backup interaction, and large-library performance require separate qualification. Claims about uninstall, reinstall, or reclaim behavior require native evidence on the claimed platform. Use synthetic disposable fixtures for verification.
 
 ## First read-only `game-files-v1` packet
 
@@ -109,4 +109,8 @@ The packet does not scan `vanilla-metadata-v1`, profiles, instances, game direct
 
 The summary contains only a coverage state (not prepared, readable, partial or unavailable) and counters for generations, receipts and object presence. It omits roots, logical paths, version strings, profile identifiers and payload digests, so the launcher can render it directly. The UI labels the result a local snapshot taken on request and unverified, distinguishes receipt findings from deferred client JAR payloads, and never presents it as a health, repair, reclaim or live-cache verdict. The accessible tree exposes the summary title, each labelled value and the missing-store message.
 
-Full digest verification, metadata pins, prepared instance views, reachability, candidacy, locks, repair and destructive reclaim remain required follow-ups before the broader repair and reclaim contract is implemented.
+## Read-only reachability report
+
+`carbon_vanilla::reclaim_report` is a service API separate from **Check game-file storage**. It reads generation, active receipt, and pin records under `game-files-v1` and `vanilla-metadata-v1` and hashes object payloads within scan bounds. It reports referenced, unreferenced, damaged, missing, and indeterminate findings. Only resolved roots contribute to byte totals, and `reclaimableBytes` counts undamaged, unreferenced objects as diagnostic candidates. [PR #331](https://github.com/carbon-mine/carbon-desktop/pull/331) · [Report implementation](../crates/vanilla/src/game/reclaim.rs)
+
+The report observes `instances-v1` and `world-backups-v1` as protected roots without traversing their contents. `leasedBytes` is zero in Slice 1. The report is a read-only snapshot, so any future repair or reclaim still requires the reference and lock checks above.
