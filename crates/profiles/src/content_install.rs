@@ -468,6 +468,55 @@ pub enum ContentFileObservation {
     Unavailable,
 }
 
+/// One ordinary file opened relative to a pinned directory.
+enum OrdinaryFile {
+    /// No entry with this name exists.
+    Absent,
+    /// An ordinary regular file, pinned by its opened handle.
+    Open(cap_std::fs::File),
+    /// A link, reparse point, directory, special file, unsafe name or an
+    /// unreadable entry. Nothing was followed.
+    Unavailable,
+}
+
+/// Open one ordinary regular file under `folder` without following links.
+///
+/// The pre-open metadata check refuses links, reparse points, directories and
+/// special files; the handle metadata check then pins that decision so a
+/// replacement cannot race it.
+fn open_ordinary_file(folder: &cap_std::fs::Dir, file_name: &str) -> OrdinaryFile {
+    if !is_safe_path_component(file_name) {
+        return OrdinaryFile::Unavailable;
+    }
+    let metadata = match folder.symlink_metadata(file_name) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return OrdinaryFile::Absent;
+        }
+        Err(_) => return OrdinaryFile::Unavailable,
+    };
+    if !metadata.is_file() || !ordinary(&metadata) {
+        return OrdinaryFile::Unavailable;
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    options.follow(FollowSymlinks::No);
+    // Do not wait for a writer if the entry becomes a FIFO before open.
+    #[cfg(unix)]
+    cap_fs_ext::OpenOptionsSyncExt::nonblock(&mut options, true);
+    let file = match folder.open_with(file_name, &options) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return OrdinaryFile::Absent;
+        }
+        Err(_) => return OrdinaryFile::Unavailable,
+    };
+    match file.metadata() {
+        Ok(metadata) if metadata.is_file() && ordinary(&metadata) => OrdinaryFile::Open(file),
+        _ => OrdinaryFile::Unavailable,
+    }
+}
+
 /// Observe one file name under `folder` without following links.
 ///
 /// The read is bounded by `expected.size`: at most one byte beyond it is
@@ -480,38 +529,11 @@ pub fn observe_content_file(
     file_name: &str,
     expected: &ContentIdentity,
 ) -> ContentFileObservation {
-    if !is_safe_path_component(file_name) {
-        return ContentFileObservation::Unavailable;
-    }
-    let metadata = match folder.symlink_metadata(file_name) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ContentFileObservation::Absent;
-        }
-        Err(_) => return ContentFileObservation::Unavailable,
+    let mut file = match open_ordinary_file(folder, file_name) {
+        OrdinaryFile::Open(file) => file,
+        OrdinaryFile::Absent => return ContentFileObservation::Absent,
+        OrdinaryFile::Unavailable => return ContentFileObservation::Unavailable,
     };
-    if !metadata.is_file() || !ordinary(&metadata) {
-        return ContentFileObservation::Unavailable;
-    }
-    let mut options = cap_std::fs::OpenOptions::new();
-    options.read(true);
-    options.follow(FollowSymlinks::No);
-    // Do not wait for a writer if the entry becomes a FIFO before open.
-    #[cfg(unix)]
-    cap_fs_ext::OpenOptionsSyncExt::nonblock(&mut options, true);
-    let mut file = match folder.open_with(file_name, &options) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ContentFileObservation::Absent;
-        }
-        Err(_) => return ContentFileObservation::Unavailable,
-    };
-    // Pin the opened handle: the pre-open metadata check alone could race
-    // with a replacement of the entry.
-    match file.metadata() {
-        Ok(metadata) if metadata.is_file() && ordinary(&metadata) => {}
-        _ => return ContentFileObservation::Unavailable,
-    }
 
     let mut sha1 = Sha1::new();
     let mut sha512 = Sha512::new();
@@ -545,6 +567,51 @@ pub fn observe_content_file(
         ContentFileObservation::Exact(observed)
     } else {
         ContentFileObservation::Different(observed)
+    }
+}
+
+/// What one read-only inspection of the pending install journal found.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ContentInstallJournalInspection {
+    /// No canonical record. A staged `.next` sibling alone is still absent:
+    /// only [`CONTENT_INSTALL_INDEX`] is authoritative.
+    Absent,
+    /// The canonical record was read completely and accepted by the codec.
+    Validated(ContentInstallJournal),
+    /// The canonical record was readable but refused by the codec.
+    Refused(ContentInstallJournalError),
+    /// The canonical name is a link, reparse point, directory, special file,
+    /// unsafe name or an unreadable entry. Nothing was followed or changed.
+    Unavailable,
+}
+
+/// Inspect the pending install journal in an already pinned personal
+/// directory.
+///
+/// This is explicitly invoked and strictly read-only: it never initializes
+/// the directory, reads or changes the profile index, takes a lifecycle lock,
+/// publishes or removes a journal, or runs recovery. At most
+/// [`MAX_CONTENT_INSTALL_BYTES`] plus one byte is read, so an oversized record
+/// is refused without being loaded.
+pub fn inspect_content_install_journal(
+    folder: &cap_std::fs::Dir,
+) -> ContentInstallJournalInspection {
+    let file = match open_ordinary_file(folder, CONTENT_INSTALL_INDEX) {
+        OrdinaryFile::Open(file) => file,
+        OrdinaryFile::Absent => return ContentInstallJournalInspection::Absent,
+        OrdinaryFile::Unavailable => return ContentInstallJournalInspection::Unavailable,
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_CONTENT_INSTALL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return ContentInstallJournalInspection::Unavailable;
+    }
+    match ContentInstallJournal::decode(&bytes) {
+        Ok(journal) => ContentInstallJournalInspection::Validated(journal),
+        Err(error) => ContentInstallJournalInspection::Refused(error),
     }
 }
 
@@ -1592,6 +1659,7 @@ mod tests {
 #[cfg(test)]
 mod journal_tests {
     use super::*;
+    use std::fs;
 
     fn profile() -> Uuid {
         Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()
@@ -2064,6 +2132,131 @@ mod journal_tests {
                 }
             }
         }
+    }
+    fn pinned() -> (tempfile::TempDir, cap_std::fs::Dir) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        (temp, dir)
+    }
+
+    /// Sorted (name, bytes or directory marker) snapshot of one flat folder.
+    fn entries(root: &std::path::Path) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut out: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let bytes = path.is_file().then(|| fs::read(&path).unwrap());
+                (name, bytes)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn inspection_accepts_a_canonical_record_and_preserves_the_folder() {
+        let (temp, dir) = pinned();
+        let journal = journal();
+        fs::write(
+            temp.path().join(CONTENT_INSTALL_INDEX),
+            journal.encode().unwrap(),
+        )
+        .unwrap();
+        // A staged sibling is never consulted while the canonical record exists.
+        fs::write(temp.path().join(CONTENT_INSTALL_NEXT), b"staged").unwrap();
+        let before = entries(temp.path());
+        assert_eq!(
+            inspect_content_install_journal(&dir),
+            ContentInstallJournalInspection::Validated(journal)
+        );
+        assert_eq!(entries(temp.path()), before);
+    }
+
+    #[test]
+    fn inspection_is_absent_without_the_canonical_record() {
+        let (temp, dir) = pinned();
+        assert_eq!(
+            inspect_content_install_journal(&dir),
+            ContentInstallJournalInspection::Absent
+        );
+        assert_eq!(entries(temp.path()), Vec::new());
+
+        // A staged `.next` only is not a pending canonical record.
+        fs::write(
+            temp.path().join(CONTENT_INSTALL_NEXT),
+            journal().encode().unwrap(),
+        )
+        .unwrap();
+        let before = entries(temp.path());
+        assert_eq!(
+            inspect_content_install_journal(&dir),
+            ContentInstallJournalInspection::Absent
+        );
+        assert_eq!(entries(temp.path()), before);
+        assert!(!temp.path().join(CONTENT_INSTALL_INDEX).exists());
+    }
+
+    #[test]
+    fn inspection_refuses_readable_but_invalid_records() {
+        let (temp, dir) = pinned();
+        let path = temp.path().join(CONTENT_INSTALL_INDEX);
+
+        fs::write(&path, b"not a journal").unwrap();
+        let before = entries(temp.path());
+        assert_eq!(
+            inspect_content_install_journal(&dir),
+            ContentInstallJournalInspection::Refused(ContentInstallJournalError::Malformed)
+        );
+        assert_eq!(entries(temp.path()), before);
+
+        fs::write(&path, vec![b' '; MAX_CONTENT_INSTALL_BYTES + 1]).unwrap();
+        let before = entries(temp.path());
+        assert_eq!(
+            inspect_content_install_journal(&dir),
+            ContentInstallJournalInspection::Refused(ContentInstallJournalError::TooLarge)
+        );
+        assert_eq!(entries(temp.path()), before);
+
+        let mut unsupported = value(&journal());
+        unsupported["version"] = 2.into();
+        fs::write(&path, serde_json::to_vec(&unsupported).unwrap()).unwrap();
+        assert_eq!(
+            inspect_content_install_journal(&dir),
+            ContentInstallJournalInspection::Refused(
+                ContentInstallJournalError::UnsupportedVersion
+            )
+        );
+    }
+
+    #[test]
+    fn inspection_reports_a_directory_as_unavailable() {
+        let (temp, dir) = pinned();
+        fs::create_dir(temp.path().join(CONTENT_INSTALL_INDEX)).unwrap();
+        let before = entries(temp.path());
+        assert_eq!(
+            inspect_content_install_journal(&dir),
+            ContentInstallJournalInspection::Unavailable
+        );
+        assert_eq!(entries(temp.path()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspection_never_follows_a_link() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, dir) = pinned();
+        let outside = temp.path().join("outside.json");
+        fs::write(&outside, journal().encode().unwrap()).unwrap();
+        symlink(&outside, temp.path().join(CONTENT_INSTALL_INDEX)).unwrap();
+        let before = entries(temp.path());
+        assert_eq!(
+            inspect_content_install_journal(&dir),
+            ContentInstallJournalInspection::Unavailable
+        );
+        assert_eq!(entries(temp.path()), before);
     }
 }
 

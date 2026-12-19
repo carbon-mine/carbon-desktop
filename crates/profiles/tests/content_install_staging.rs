@@ -9,9 +9,10 @@
 //! identity conversions or recovery decisions.
 
 use carbon_profiles::{
-    classify_content_install_recovery, observe_content_file, ContentCategory,
-    ContentFileObservation, ContentIdentity, ContentInstallJournal, ContentInstallTarget,
-    ContentInstallTargetKind, ContentPresence, RecoveryDecision, RecoveryReason, TargetPresence,
+    classify_content_install_recovery, inspect_content_install_journal, observe_content_file,
+    ContentCategory, ContentFileObservation, ContentIdentity, ContentInstallJournal,
+    ContentInstallJournalInspection, ContentInstallTarget, ContentInstallTargetKind,
+    ContentPresence, RecoveryDecision, RecoveryReason, TargetPresence, CONTENT_INSTALL_INDEX,
 };
 use sha1::Sha1;
 use sha2::{Digest, Sha512};
@@ -209,4 +210,44 @@ fn incomplete_observations_block_recovery_on_either_side() {
             RecoveryDecision::NeedsAttention(RecoveryReason::UnsafeStage)
         );
     }
+}
+
+#[test]
+fn validated_pending_journal_feeds_b4b_recovery_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let personal = temp.path().join("personal");
+    std::fs::create_dir(&personal).unwrap();
+    let personal_dir =
+        cap_std::fs::Dir::open_ambient_dir(&personal, cap_std::ambient_authority()).unwrap();
+
+    let journal = validated_journal(&journal_for(PACK_BYTES));
+    std::fs::write(
+        personal.join(CONTENT_INSTALL_INDEX),
+        journal.encode().unwrap(),
+    )
+    .unwrap();
+
+    let ContentInstallJournalInspection::Validated(inspected) =
+        inspect_content_install_journal(&personal_dir)
+    else {
+        panic!("expected a validated pending journal");
+    };
+    assert_eq!(inspected, journal);
+
+    let stage_path = temp.path().join("instances-v1");
+    std::fs::create_dir(&stage_path).unwrap();
+    let stage_dir =
+        cap_std::fs::Dir::open_ambient_dir(&stage_path, cap_std::ambient_authority()).unwrap();
+    std::fs::write(stage_path.join(inspected.stage_name()), PACK_BYTES).unwrap();
+    let observation =
+        observe_content_file(&stage_dir, &inspected.stage_name(), &inspected.identity);
+    assert_eq!(
+        classify_content_install_recovery(
+            &inspected,
+            TargetPresence::Present,
+            ContentPresence::Absent,
+            inspected.recovery_presence(&observation),
+        ),
+        RecoveryDecision::ReadyToCommit
+    );
 }

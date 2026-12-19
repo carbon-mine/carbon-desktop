@@ -26,9 +26,10 @@ pub use content::{
     ContentFolder, ContentFolderState, ContentInventory, ContentRootState,
 };
 pub use content_install::{
-    classify_content_install_recovery, observe_content_file, plan_content_install,
-    ContentFileObservation, ContentIdentity, ContentInstallBlocker, ContentInstallDecision,
-    ContentInstallJournal, ContentInstallJournalError, ContentInstallPlan, ContentInstallTarget,
+    classify_content_install_recovery, inspect_content_install_journal, observe_content_file,
+    plan_content_install, ContentFileObservation, ContentIdentity, ContentInstallBlocker,
+    ContentInstallDecision, ContentInstallJournal, ContentInstallJournalError,
+    ContentInstallJournalInspection, ContentInstallPlan, ContentInstallTarget,
     ContentInstallTargetKind, ContentPresence, ContentTransfer, InstallAuthorization,
     ObservedFileIdentity, ProviderConsent, RecoveryDecision, RecoveryReason, TargetPresence,
     CONTENT_INSTALL_INDEX, CONTENT_INSTALL_NEXT, MAX_CONTENT_INSTALL_BYTES,
