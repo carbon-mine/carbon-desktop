@@ -2,7 +2,7 @@
 //!
 //! Test-only evidence: this file composes the shipped B2 journal codec and
 //! pure recovery classifier with the read-only journal and file observers.
-//! Only the Linux/macOS tests move a synthetic stage. No test opens the personal
+//! Only the no-replace tests move a synthetic stage. No test opens the personal
 //! library lock, recovers a live transaction or contacts a provider.
 //!
 //! Exercise the public `carbon_profiles` contract without fixture-local
@@ -18,6 +18,10 @@ use sha1::Sha1;
 use sha2::{Digest, Sha512};
 use std::path::PathBuf;
 use uuid::Uuid;
+
+#[cfg(windows)]
+#[path = "content_install_staging/windows_no_replace.rs"]
+mod windows_no_replace;
 
 const PACK_BYTES: &[u8] = b"synthetic staged resource pack";
 

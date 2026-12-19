@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Same-volume Win32 qualification only. The test owns every directory and
+//! file. It exercises neither a production lease nor power-loss durability.
+
+use super::*;
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, File, OpenOptions, OpenOptionsExt};
+use std::io::{self, Write};
+use std::mem::{align_of, offset_of, size_of, size_of_val};
+use std::os::windows::io::AsRawHandle;
+use std::process::Command;
+use windows_sys::Win32::Storage::FileSystem::{
+    FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_GENERIC_READ, FILE_RENAME_INFO,
+};
+
+fn move_stage(stage: &File, target: &Dir, leaf: &str) -> io::Result<()> {
+    // Only the validated fixture leaf goes into FILE_RENAME_INFO. A relative
+    // name must resolve against RootDirectory, even with a different cwd.
+    assert_eq!(leaf, "Forest.zip");
+    let name: Vec<u16> = leaf.encode_utf16().collect();
+    let name_bytes = size_of_val(name.as_slice());
+    let bytes = size_of::<FILE_RENAME_INFO>() + name_bytes;
+    const { assert!(align_of::<usize>() >= align_of::<FILE_RENAME_INFO>()) };
+    let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let base = buffer.as_mut_ptr().cast::<u8>();
+    let info = base.cast::<FILE_RENAME_INFO>();
+    // SAFETY: the zeroed, aligned allocation holds the header, the entire
+    // UTF-16 leaf at the flexible array offset and a trailing NUL. Both
+    // owned handles and the buffer live through this synchronous call.
+    let ok = unsafe {
+        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).RootDirectory = target.as_raw_handle();
+        (*info).FileNameLength = u32::try_from(name_bytes).unwrap();
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            base.add(offset_of!(FILE_RENAME_INFO, FileName))
+                .cast::<u16>(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            stage.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            u32::try_from(bytes).unwrap(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn identity_of(file: &File) -> (u64, u64) {
+    let meta = file.metadata().unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.nlink(), 1);
+    assert_ne!(meta.ino(), 0);
+    (meta.dev(), meta.ino())
+}
+
+fn seed(dir: &Dir, name: &str, bytes: &[u8]) -> (u64, u64) {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).follow(FollowSymlinks::No);
+    let mut file = dir.open_with(name, &opts).unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+    identity_of(&file)
+}
+
+fn exercise(competitor: Option<&[u8]>) {
+    let fixture = Fixture::new();
+    let root = Dir::open_ambient_dir(&fixture.root, cap_std::ambient_authority()).unwrap();
+    root.create_dir("personal").unwrap();
+    let personal = root.open_dir_nofollow("personal").unwrap();
+    let bytes = journal_for(PACK_BYTES).encode().unwrap();
+    let journal_id = seed(&personal, CONTENT_INSTALL_INDEX, &bytes);
+    let inspect = || {
+        assert_eq!(
+            identity_of(&personal.open(CONTENT_INSTALL_INDEX).unwrap()),
+            journal_id
+        );
+        assert_eq!(personal.read(CONTENT_INSTALL_INDEX).unwrap(), bytes);
+        let ContentInstallJournalInspection::Validated(record) =
+            inspect_content_install_journal(&personal)
+        else {
+            panic!("expected the original pending journal");
+        };
+        record
+    };
+    let journal = inspect();
+    let stages = &fixture.stage_dir;
+    let stage = journal.stage_name();
+    let stage_id = seed(stages, &stage, PACK_BYTES);
+    let destination = journal.target().unwrap();
+    let carbon_profiles::InstallTarget::Instance { profile, .. } = &destination else {
+        panic!("expected the fixture's instance target");
+    };
+    let relative = format!("{profile}/game/{}", destination.folder());
+    stages.create_dir_all(&relative).unwrap();
+    let target = stages.open_dir_nofollow(&relative).unwrap();
+    assert_eq!(target.dir_metadata().unwrap().dev(), stage_id.0);
+
+    let decision = |record: &ContentInstallJournal| {
+        let observe = |dir: &Dir, leaf: &str| {
+            record.recovery_presence(&observe_content_file(dir, leaf, &record.identity))
+        };
+        classify_content_install_recovery(
+            record,
+            TargetPresence::Present,
+            observe(&target, &record.file_name),
+            observe(stages, &record.stage_name()),
+        )
+    };
+    assert_eq!(decision(&journal), RecoveryDecision::ReadyToCommit);
+    let name = journal.file_name.as_str();
+    let conflict = competitor.map(|existing| (existing, seed(&target, name, existing)));
+    let moved = {
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .follow(FollowSymlinks::No)
+            .access_mode(FILE_GENERIC_READ | DELETE);
+        let source = stages.open_with(&stage, &opts).unwrap();
+        assert_eq!(identity_of(&source), stage_id);
+        move_stage(&source, &target, name)
+    };
+    let reopened = inspect();
+    if moved.is_err() {
+        assert_eq!(identity_of(&stages.open(&stage).unwrap()), stage_id);
+        assert_eq!(stages.read(&stage).unwrap(), PACK_BYTES);
+    }
+    if let Some((existing, id)) = conflict {
+        assert_eq!(identity_of(&target.open(name).unwrap()), id);
+        assert_eq!(target.read(name).unwrap(), existing);
+        assert_eq!(moved.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            decision(&reopened),
+            RecoveryDecision::NeedsAttention(RecoveryReason::DifferentDestination)
+        );
+    } else {
+        if moved.is_err() {
+            assert_eq!(decision(&reopened), RecoveryDecision::ReadyToCommit);
+        }
+        moved.expect("handle-relative no-replace rename unavailable");
+        assert_eq!(identity_of(&target.open(name).unwrap()), stage_id);
+        assert_eq!(target.read(name).unwrap(), PACK_BYTES);
+        assert_eq!(
+            decision(&reopened),
+            RecoveryDecision::Completed {
+                remove_stage: false
+            }
+        );
+    }
+}
+
+#[test]
+fn publishes_and_refuses_a_late_collision() {
+    const CHILD: &str = "CARBON_PROFILES_RENAME_TEST_CWD";
+    const DONE: &str = "both Windows move checks completed";
+    if let Some(expected) = std::env::var_os(CHILD) {
+        assert_eq!(
+            std::env::current_dir().unwrap().file_name(),
+            Some(expected.as_os_str())
+        );
+        assert!(std::fs::read_dir(".").unwrap().next().is_none());
+        exercise(None);
+        exercise(Some(b"another pack"));
+        println!("{DONE}");
+        return;
+    }
+
+    // Isolate the process cwd without changing other tests' working directory.
+    // Require the child receipt as an exact test filter can match zero tests.
+    let cwd = tempfile::tempdir().unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "windows_no_replace::publishes_and_refuses_a_late_collision",
+            "--nocapture",
+        ])
+        .current_dir(cwd.path())
+        .env(CHILD, cwd.path().file_name().unwrap())
+        .output()
+        .unwrap();
+    assert!(std::fs::read_dir(cwd.path()).unwrap().next().is_none());
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+        "{output:?}"
+    );
+}
