@@ -15,6 +15,8 @@
 # Add -WarmArm eager or -WarmArm leaf to a 96 DPI geometry command to exercise
 # an already painted popup via UIA ScrollItem. Use -RowCount 100 or 1000.
 # Add -MeasureWarmScroll to time the three matched reveals after eager warmup.
+# -QualifyWarmRaster adds foreground keys and in-memory popup crop receipts.
+# Run only on the dedicated hosted Windows qualification workflow.
 param(
     [Parameter(Mandatory)][string]$Executable,
     [ValidateSet(100, 1000)][int]$RowCount = 100,
@@ -22,7 +24,8 @@ param(
     [ValidateSet(330, 480)][int]$GeometryWidth,
     [ValidateSet(96, 120)][int]$ExpectedDpi,
     [ValidateSet('eager', 'leaf')][string]$WarmArm,
-    [switch]$MeasureWarmScroll
+    [switch]$MeasureWarmScroll,
+    [switch]$QualifyWarmRaster
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -225,6 +228,14 @@ $radios = [System.Windows.Automation.PropertyCondition]::new(
 $traceEnabled = !$GeometryWidth -and $env:CARBON_RESPONSIVENESS -ceq '1'
 if ($WarmArm -and (!$GeometryWidth -or $ExpectedDpi -ne 96)) { throw 'Warm scroll requires GeometryWidth and ExpectedDpi 96.' }
 if ($MeasureWarmScroll -and !$WarmArm) { throw 'MeasureWarmScroll requires an explicit warm arm.' }
+if ($QualifyWarmRaster) {
+    if (!$WarmArm -or $RowCount -ne 1000 -or $MeasureWarmScroll -or
+        $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+        $env:GPUI_DISABLE_DIRECT_COMPOSITION -cne '1') {
+        throw 'Native raster/keyboard qualification needs an untimed 1000-row warm arm on the dedicated hosted Windows renderer.'
+    }
+    . (Join-Path $PSScriptRoot 'check-gpui-saved-server-raster.ps1')
+}
 if ($GeometryWidth -and ((!$WarmArm -and $RowCount -ne 100) -or $ServerMark -ne 'svg')) { throw 'The untimed geometry witness uses SVG and 100 rows unless a warm arm is requested.' }
 if ($ExpectedDpi -and !$GeometryWidth) { throw 'ExpectedDpi applies only to the geometry witness.' }
 if ($ServerMark -eq 'canvas' -and !$traceEnabled) { throw 'The Canvas experiment requires CARBON_RESPONSIVENESS=1.' }
@@ -267,6 +278,9 @@ try {
     }
     [IO.File]::WriteAllText($targets, ($sample | ConvertTo-Json -Depth 5 -Compress))
     [IO.File]::WriteAllText((Join-Path $personal 'library-mode.json'), '{"version":1,"mode":"instances"}')
+    if ($QualifyWarmRaster) {
+        [IO.File]::WriteAllText((Join-Path $root 'shell-appearance.json'), '"dark"')
+    }
     $targetsHashBefore = (Get-FileHash -LiteralPath $targets).Hash
     $start.ArgumentList.Clear()
     foreach ($arg in '--fixture-root', $root, '--ready-file', $ready) { $start.ArgumentList.Add($arg) }
@@ -344,6 +358,18 @@ try {
         Assert-OriginalRows 'warm-search-cleared' -WaitForReady
         $orderedRows = @(Read-ServerRows)
         $uiaDescendants = $opened.Element.FindAll($scope::Descendants, $everything).Count
+        $qualification = if ($QualifyWarmRaster) {
+            if (![GpuiTestWindows]::HasProcess($opened.Hwnd, $searchProcess.Id) -or
+                [GpuiTestWindows]::Owner($opened.Hwnd) -ne $opened.MainHwnd) {
+                throw 'The disposable preflight popup was lost.'
+            }
+            [GpuiTestWindows]::Close($opened.Hwnd)
+            [void](Wait-Value { ![GpuiTestWindows]::IsWindow($opened.Hwnd) } 'The warm preflight popup did not close.')
+            $opened = Open-HomeSwitcher
+            $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing raster search anchor.'
+            Assert-OriginalRows 'raster-initial' -WaitForReady
+            Invoke-WarmRasterKeyboard
+        }
         $app.Kill()
         if (!$app.WaitForExit(5000) -or !$output.Wait(1000)) { throw 'The warm process or its output did not finish.' }
         $frames = @(
@@ -359,9 +385,11 @@ try {
         }
         # Record failures before exiting so a geometry mismatch cannot be lost
         # with the disposable fixture.
-        [ordered]@{
+        $report = [ordered]@{
             probe = 'warm-svg'
-            scope = if ($MeasureWarmScroll) {
+            scope = if ($QualifyWarmRaster) {
+                'Warm shell preflight, settled native popup pixels and physical keyboard selection on a disposable Windows host.'
+            } elseif ($MeasureWarmScroll) {
                 'Matched warm scroll layout, semantic publication and UIA polling. Native Tab traversal, activation and raster parity pending.'
             } else {
                 'Warm scroll, UIA reveal and search focus. Native Tab traversal, activation, raster parity and phase timing pending.'
@@ -372,7 +400,9 @@ try {
             ordered_rows = $orderedRows; uia_descendants = $uiaDescendants
             timed = $MeasureWarmScroll.IsPresent; timing_routes = $timingRoutes
             timing_error = if ($timingError) { $timingError.Exception.Message }
-        } | ConvertTo-Json -Depth 8
+        }
+        if ($QualifyWarmRaster) { $report['qualification'] = $qualification }
+        $report | ConvertTo-Json -Depth 8
         if ($frames.Count -lt 4 -or !$frames[0].first -or $frames[0].bodies -ne $RowCount -or
             @($frames | Where-Object { $_.arm -ne $WarmArm -or $_.rows -ne $RowCount -or
                     $_.client[0] -ne $GeometryWidth -or $_.failed -or

@@ -12,6 +12,7 @@ on:
           - geometry
           - warm
           - warm-timing
+          - raster-keyboard
         default: timing
         required: true
       warm_rows:
@@ -146,6 +147,33 @@ jobs:
           }
           Write-Output 'Scope: eager layout boxes, UIA order and tail reveal. Native keyboard focus and Tab traversal remain pending.'
           if ($mismatches.Count) { throw ($mismatches -join '; ') }
+
+  raster-keyboard:
+    if: github.repository == 'carbon-mine/carbon-desktop' && github.ref == 'refs/heads/codex/cdesk131-raster-keyboard-evidence' && inputs.probe == 'raster-keyboard'
+    name: Compare saved-server raster and keyboard routes on hosted Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '2'
+      GPUI_DISABLE_DIRECT_COMPOSITION: '1'
+    steps:
+      - name: Check out evidence source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the fixture-capable debug launcher
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --locked -p carbon-desktop-gpui
+      - name: Witness both observed widths and leave no captures
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          scripts/compare-gpui-saved-server-raster.ps1 -Executable "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
 
   warm:
     if: github.ref == 'refs/heads/codex/cdesk131-hosted-timing-evidence' && (inputs.probe == 'warm' || inputs.probe == 'warm-timing')
