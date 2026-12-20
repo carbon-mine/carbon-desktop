@@ -28,12 +28,15 @@ NOTICES = runpy.run_path(str(SCRIPTS / "assemble-gpui-smoke-deb.py"))["NOTICES"]
 command = NSIS["command"]
 require = NSIS["require"]
 
+# Non-solid, uncompressed control for the compressed GPUI extraction mismatch.
+# https://nsis.sourceforge.io/Reference/SetCompress
 ARCHIVE_SCRIPT = """
 Unicode true
 Name "Carbon Desktop GPUI archive evidence"
 OutFile "payload.nsis"
 RequestExecutionLevel user
 SetCompressor /FINAL zlib
+SetCompress off
 SetDatablockOptimize off
 SetDateSave off
 Function .onInit
@@ -152,9 +155,10 @@ def main():
         stage, inventory = stage_payload(work, binary, revision)
         archive_digest = inspect_archive(work, *NSIS["tools"](work), stage, inventory)
     print(json.dumps({"revision": revision, "target": TARGET,
-                      "archive_sha256": archive_digest, "embedded_shader_count": shaders,
+                      "archive_sha256": archive_digest, "archive_compression": "none",
+                      "embedded_shader_count": shaders,
                       "entries": inventory}, sort_keys=True))
-    print("PASS locked GPUI payload archive inspection. No installer or game was executed.")
+    print("PASS locked GPUI payload uncompressed archive inspection. No installer or game was executed.")
 
 
 if __name__ == "__main__":
