@@ -1,16 +1,16 @@
 # CDESK-64/128 disposable evidence only. Never merge this branch.
-name: CDESK-64 Windows x64 ordinary stored library reopening
+name: CDESK-64 Windows x64 closed-app overwrite rehearsal
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Inspect both packages or explicitly reopen one synthetic library in installed A and B
+        description: Inspect both packages or explicitly overwrite the closed disposable A install with B
         type: choice
         default: inspect
         options:
           - inspect
-          - reopen-library
+          - overwrite-closed-app
 
 permissions:
   contents: read
@@ -20,7 +20,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'carbon-mine/carbon-desktop' &&
-      github.ref == 'refs/heads/codex/cdesk64-windows-reopen-witness'
+      github.ref == 'refs/heads/codex/cdesk64-windows-overwrite-witness'
     runs-on: windows-2025
     timeout-minutes: 65
     env:
@@ -45,11 +45,11 @@ jobs:
           set -euo pipefail
           test "$HOST_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
-          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-reopen-witness
-          case "$WITNESS_MODE" in inspect|reopen-library) ;; *) exit 1 ;; esac
+          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-overwrite-witness
+          case "$WITNESS_MODE" in inspect|overwrite-closed-app) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          base=4cda11ece9b5bb9981cee87faedc42acabebcd43
-          git merge-base --is-ancestor "$base" HEAD
+          base=8e70b735d0bc51adb748872f3e6a56276aa71010
+          test "$(git rev-parse HEAD^)" = "$base"
           test "$(git rev-parse "$SOURCE_B^")" = "$SOURCE_A"
           git merge-base --is-ancestor "$SOURCE_B" c78cb80660ae719f8b00db30f758bd61e1ac8cea
           git merge-base --is-ancestor c78cb80660ae719f8b00db30f758bd61e1ac8cea "$base"
@@ -60,8 +60,6 @@ jobs:
           test "$(git rev-parse HEAD:scripts/qualify-windows-gpui-payload.py)" = 070abef3eb8054a1102edaee6974fa9c2842fd47
           git diff --exit-code "$base" HEAD -- . \
             ':(exclude).github/workflows/readme-screenshots.yml' \
-            ':(exclude)crates/profiles/examples/reopen_witness.rs' \
-            ':(exclude)scripts/check-installed-library.ps1' \
             ':(exclude)scripts/hosted-windows-install-witness.py' \
             ':(exclude)scripts/inspect-windows-setup.py'
           printf 'Source %s at %s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
@@ -93,7 +91,7 @@ jobs:
           host=$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')
           test "$host" = "$CARGO_BUILD_TARGET"
 
-      - name: Build and inspect both packages, reopening only on explicit request
+      - name: Inspect both packages or run the explicit disposable overwrite
         timeout-minutes: 60
         shell: pwsh
         env:

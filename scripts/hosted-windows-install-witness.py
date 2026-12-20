@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Manual CDESK-64 ordinary Windows x64 reopen. Never ship or merge this branch."""
+"""Manual CDESK-64 Windows x64 overwrite rehearsal. Never ship or merge this branch."""
 
+from contextlib import contextmanager, nullcontext
+import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import os
@@ -35,6 +38,7 @@ class Package(NamedTuple):
     nonce: str
     digest: str
     setup_id: tuple
+    replacement: bool
 
 
 def identity(path, *, directory=False):
@@ -80,6 +84,39 @@ def inventory(app, expected):
     return directory, {name: key for name, (key, _) in files.items()}
 
 
+@contextmanager
+def open_install_entry(path, *, directory):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    info = kernel.GetFileInformationByHandleEx
+    info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    info.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    # OPEN_EXISTING with OPEN_REPARSE_POINT, and BACKUP_SEMANTICS for a directory.
+    # The directory handle withholds share-delete through setup. A predecessor file
+    # must first open for read/write with no sharing to screen for locks, but must
+    # be released for NSIS. Only our bounded children write this private VM tree.
+    access, sharing = (0x80, 0x3) if directory else (0xC0000000, 0)
+    flags = 0x00200000 | (0x02000000 if directory else 0)
+    handle = create(str(path), access, sharing, None, 3, flags, None)
+    require(handle != ctypes.c_void_p(-1).value, f"predecessor entry unavailable, Win32 {ctypes.get_last_error()}")
+    try:
+        attributes = (wintypes.DWORD * 2)()
+        require(info(handle, 9, ctypes.byref(attributes), ctypes.sizeof(attributes))
+                and not attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and bool(attributes[0] & stat.FILE_ATTRIBUTE_DIRECTORY) == directory,
+                "unexpected open predecessor entry type")
+        yield
+    finally:
+        require(close(handle), "could not close predecessor entry handle")
+
+
 def profile_helper(work, local, profile_id):
     # This example belongs only to the evidence checkout. A and B have
     # already been packaged from their own clean sources and inspected.
@@ -89,8 +126,9 @@ def profile_helper(work, local, profile_id):
                    cwd=SCRIPTS.parent, check=True, timeout=600)
     helper = target / PAYLOAD["TARGET"] / "debug/examples/reopen_witness.exe"
     require(helper.is_file() and not helper.is_symlink(), "missing evidence helper")
-    env = {key: os.environ[key] for key in ("SystemRoot", "WITNESS_MODE", "HOST_ENVIRONMENT")}
-    env.update(LOCALAPPDATA=str(local), RUNNER_TEMP=str(work.parent),
+    env = {key: os.environ[key] for key in ("SystemRoot", "HOST_ENVIRONMENT")}
+    # Reuse the existing guarded synthetic profile helper, with its narrower mode.
+    env.update(WITNESS_MODE="reopen-library", LOCALAPPDATA=str(local), RUNNER_TEMP=str(work.parent),
                TEMP=str(work), TMP=str(work), PATH=str(Path(env["SystemRoot"]) / "System32"))
 
     def run(action):
@@ -131,7 +169,7 @@ def observe_installed(executable, cwd, launch, env, tag):
         else:
             raise TimeoutError("no ordinary populated frame")
         observer_env = dict(env, HOST_ENVIRONMENT=os.environ["HOST_ENVIRONMENT"],
-                            WITNESS_MODE=os.environ["WITNESS_MODE"])
+                            WITNESS_MODE="reopen-library")
         probe = subprocess.run(
             [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
              SCRIPTS / "check-installed-library.ps1", "-LauncherId", str(child.pid), "-Tag", tag],
@@ -189,13 +227,20 @@ def exercise(work, roots, packages):
         profile_operation("verify")
         print(f"PASS {boundary}: stored profile, settings and save bytes and identities retained")
 
-    for package in packages:
-        print(f"BEGIN {package.label}: {SOURCES[package.label]} at the same app path")
-        cycle(work, roots, package, local, roaming, retained, tag)
+    a, b = packages
+    with open_install_entry(work, directory=True):
+        retained("with private scratch directory pinned")
+        print(f"BEGIN A: {SOURCES['A']} at the private app path")
+        a_state = cycle(work, roots, a, local, roaming, retained, tag, keep_installed=True)
+        require(a_state is not None, "A install and shutdown receipt missing")
+        print(f"BEGIN B: {SOURCES['B']} over installed A with its launcher stopped")
+        cycle(work, roots, b, local, roaming, retained, tag, predecessor=(a.expected, a_state))
 
 
-def cycle(work, roots, package, local, roaming, retained, tag):
-    label, expected, nonce, setup_digest, setup_id = package
+def cycle(work, roots, package, local, roaming, retained, tag, *, keep_installed=False, predecessor=None):
+    label, expected, nonce, setup_digest, setup_id, replacement = package
+    require((label == "A" and not replacement and keep_installed and predecessor is None)
+            or (label == "B" and replacement and not keep_installed and predecessor is not None), "unexpected install phase")
     temp, launch, cwd = (work / f"{name}-{label}" for name in ("tmp", "launch", "cwd"))
     for path in (temp, launch, cwd):
         path.mkdir()
@@ -206,7 +251,7 @@ def cycle(work, roots, package, local, roaming, retained, tag):
         "USERPROFILE": str(local.parent), "LOCALAPPDATA": str(local), "APPDATA": str(roaming),
         "TMP": str(temp), "TEMP": str(temp), "TMPDIR": str(temp),
     }
-    # Only our two NSIS children receive the recipe's matching per-run opt-in.
+    # Only the NSIS children receive the recipe's matching per-run opt-in.
     nsis_env = dict(env, RUNNER_TEMP=str(work.parent), CARBON_DISPOSABLE_INSTALL_ID=nonce)
     app = work / "app"
     source, setup = work / label / "setup.nsis", work / f"setup-{label}.exe"
@@ -216,29 +261,49 @@ def cycle(work, roots, package, local, roaming, retained, tag):
     require(current == setup_id and measured["sha256"] == setup_digest, "setup changed after inspection")
     source.rename(setup)  # Windows refuses an existing destination.
     require(fingerprint(setup) == (setup_id, measured), "setup changed before start")
-    absent(app)
-    print("BEGIN silent setup with verified archive")
-    subprocess.run([setup, "/S"], check=True, cwd=cwd, env=nsis_env,
-                   stdin=subprocess.DEVNULL, timeout=180)
-    retained("after setup (exit 0)")
-    app_id, files = inventory(app, expected)
-    print("PASS installed 17 exact staged files and exact preflight helper")
-
-    env["GPUI_DISABLE_DIRECT_COMPOSITION"] = "1"
-    observe_installed(app / EXE, cwd, launch, env, tag)
-    retained("after ordinary installed launch and bounded process shutdown")
-    require(inventory(app, expected) == (app_id, files), "installed identity changed before uninstall")
+    if predecessor is None:
+        absent(app)
+    with open_install_entry(app, directory=True) if predecessor else nullcontext():
+        setup_env = dict(nsis_env)
+        if predecessor is not None:
+            a_expected, a_state = predecessor
+            require(expected.keys() == a_expected.keys(), "replacement entry sets differ")
+            require(inventory(app, a_expected) == a_state, "exact stopped A predecessor required")
+            for name in a_expected:
+                with open_install_entry(app / name, directory=False):
+                    pass  # An exclusive read/write open must succeed for every A file.
+            retained("before replacing the pinned A installation")
+            require(inventory(app, a_expected) == a_state, "predecessor changed before B setup")
+            setup_env["CARBON_DISPOSABLE_REPLACEMENT_ID"] = nonce
+        require(fingerprint(setup) == (setup_id, measured), "setup changed before process creation")
+        print("BEGIN silent setup with verified archive")
+        subprocess.run([setup, "/S"], check=True, cwd=cwd, env=setup_env,
+                       stdin=subprocess.DEVNULL, timeout=180)
+        retained("after setup (exit 0)")
+        app_id, files = inventory(app, expected)
+        if predecessor is not None:
+            require(app_id == a_state[0], "B must retain the exact A application directory")
+            print("PASS B replaced A in the same directory without uninstalling A")
+        print("PASS installed 17 exact staged files and exact preflight helper")
+        env["GPUI_DISABLE_DIRECT_COMPOSITION"] = "1"
+        observe_installed(app / EXE, cwd, launch, env, tag)
+        retained("after ordinary installed launch and bounded process shutdown")
+        require(inventory(app, expected) == (app_id, files), "installed identity changed after launch")
+    if keep_installed:
+        return app_id, files
 
     # NSIS _?= must be last and unquoted. It disables the temporary self-copy;
     # wait for this exact helper, then remove only the verified helper itself.
     helper = app / HELPER
-    print("BEGIN in-place silent uninstall")
-    subprocess.run([helper, "/S", f"_?={app}"], check=True, cwd=cwd, env=nsis_env,
-                   stdin=subprocess.DEVNULL, timeout=90)
-    retained("after uninstall (exit 0)")
-    require(inventory(app, {HELPER: expected[HELPER]}) == (app_id, {HELPER: files[HELPER]}),
-            "unexpected survivor identity after uninstall")
-    helper.unlink()
+    with open_install_entry(app, directory=True):
+        require(inventory(app, expected) == (app_id, files), "B changed before uninstall")
+        print("BEGIN in-place silent B-only uninstall")
+        subprocess.run([helper, "/S", f"_?={app}"], check=True, cwd=cwd, env=nsis_env,
+                       stdin=subprocess.DEVNULL, timeout=90)
+        retained("after uninstall (exit 0)")
+        require(inventory(app, {HELPER: expected[HELPER]}) == (app_id, {HELPER: files[HELPER]}),
+                "unexpected survivor identity after uninstall")
+        helper.unlink()
     require(identity(app, directory=True) == app_id, "application directory changed")
     app.rmdir()
     absent(app)
@@ -281,7 +346,7 @@ def build(work, source, revision):
     return binary
 
 
-def prepare(work, roots, tools, label, revision):
+def prepare(work, roots, tools, label, revision, *, replace=False):
     source = SCRIPTS.parent / f"source-{label}"
     binary = build(work, source, revision)
     shaders = PAYLOAD["verify_embedded_shaders"](binary)
@@ -296,17 +361,18 @@ def prepare(work, roots, tools, label, revision):
     print(json.dumps({"build": label, "source": revision, "witness": os.environ["GITHUB_SHA"],
                       "target": PAYLOAD["TARGET"], "embedded_shader_count": shaders,
                       "entries": entries}, sort_keys=True))
-    nonce, digest, helper = PREFLIGHT["inspect"](folder, *tools, stage, entries, runtime=work)
+    nonce, digest, helper = PREFLIGHT["inspect"](folder, *tools, stage, entries, runtime=work, replace=replace)
     require(directory_ids(roots) == roots, "scratch changed during inspection")
-    return Package(label, {**entries, HELPER: helper}, nonce, digest, identity(folder / "setup.nsis"))
+    return Package(label, {**entries, HELPER: helper}, nonce, digest, identity(folder / "setup.nsis"), replace)
 
 
 def verify_pair(packages):
     a, b = packages
     require((a.label, b.label) == ("A", "B") and a.nonce != b.nonce and a.digest != b.digest
+            and a.expected.keys() == b.expected.keys()
             and all(a.expected[name]["sha256"] != b.expected[name]["sha256"]
                     for name in (EXE, PAYLOAD["MANIFEST"], HELPER)),
-            "expected distinct A and B binaries, manifests, setups, nonces and helpers")
+            "expected equal entry names and distinct A/B binaries, manifests, setups, nonces and helpers")
 
 
 def main():
@@ -319,7 +385,7 @@ def main():
     }.items():
         require(os.environ.get(name) == expected, f"refusing unexpected {name}")
     mode = os.environ["WITNESS_MODE"]
-    require(mode in ("inspect", "reopen-library"), "refusing unexpected mode")
+    require(mode in ("inspect", "overwrite-closed-app"), "refusing unexpected mode")
     require("CARBON_MICROSOFT_CLIENT_ID" not in os.environ, "registration must be absent at build")
     revision = os.environ["GITHUB_SHA"]
     root = Path(os.environ["RUNNER_TEMP"])
@@ -335,16 +401,17 @@ def main():
     require(work.parent == root, "unexpected scratch location")
     roots[work] = identity(work, directory=True)
     tools = PAYLOAD["NSIS"]["tools"](work)
-    packages = [prepare(work, roots, tools, label, sha) for label, sha in SOURCES.items()]
+    packages = [prepare(work, roots, tools, label, sha, replace=(label == "B" and mode == "overwrite-closed-app"))
+                for label, sha in SOURCES.items()]
     verify_pair(packages)
     if mode == "inspect":
         print("PASS both package inspections only. No setup, GPUI or uninstaller ran.")
         return
-    require(shutil.disk_usage(work).free > max(sum(e["size"] for e in p.expected.values())
-                                              for p in packages), "insufficient install scratch")
+    require(shutil.disk_usage(work).free > sum(e["size"] for p in packages for e in p.expected.values()),
+            "insufficient overwrite scratch")
     exercise(work, roots, packages)
-    print("PASS ordinary synthetic library reopened in both installed builds. "
-          "No Minecraft load, upgrade, standard-user, physical or release claim.")
+    print("PASS hosted unsigned closed-app overwrite, ordinary A/B library reopening and B-only removal. "
+          "No stale-file, locked-write recovery, interruption, rollback, standard-user, physical or release claim.")
 
 
 if __name__ == "__main__":

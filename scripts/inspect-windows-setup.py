@@ -16,7 +16,7 @@ SCRIPTS = Path(__file__).resolve().parent
 PAYLOAD = runpy.run_path(str(SCRIPTS / "qualify-windows-gpui-payload.py"))
 command = PAYLOAD["command"]
 require = PAYLOAD["require"]
-BRANCH = "refs/heads/codex/cdesk64-windows-reopen-witness"
+BRANCH = "refs/heads/codex/cdesk64-windows-overwrite-witness"
 HELPER = "Uninstall.exe"
 
 # This script never executes a generated binary. The separate runtime witness
@@ -30,7 +30,7 @@ RequestExecutionLevel user
 CRCCheck force
 SetCompressor /FINAL zlib
 SetDatablockOptimize off
-SetDateSave off
+SetDateSave off{allow_skip}
 InstallDir "$EXEDIR\app"
 
 Function .onInit
@@ -41,7 +41,7 @@ Function .onInit
   StrCmpS $0 "" refuse
   StrCmpS "$EXEDIR" "$0\{scratch}" 0 refuse
   StrCmpS "$INSTDIR" "$EXEDIR\app" 0 refuse
-  IfFileExists "$INSTDIR" refuse
+{destination_guard}
   Return
 refuse:
   SetErrorLevel 1
@@ -49,7 +49,7 @@ refuse:
 FunctionEnd
 
 Section
-  SetOverwrite off
+  SetOverwrite {overwrite}
   ClearErrors
   SetOutPath "$INSTDIR"
   IfErrors failed
@@ -88,15 +88,24 @@ SectionEnd
 """
 
 
-def recipe(scratch, inventory, nonce):
+def recipe(scratch, inventory, nonce, *, replace=False):
     names = sorted(inventory)
     require(re.fullmatch(r"[0-9a-f]{32}", nonce), "unexpected witness ID")
     require(re.fullmatch(r"carbon-preflight-[a-z0-9_]+", scratch), "unexpected scratch name")
     require(len(names) == 17 and HELPER not in inventory
             and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in names),
             "unexpected payload names")
+    destination_guard = '  IfFileExists "$INSTDIR" refuse'
+    if replace:
+        destination_guard = '\n'.join((
+            '  ReadEnvStr $0 "CARBON_DISPOSABLE_REPLACEMENT_ID"',
+            f'  StrCmpS $0 "{nonce}" 0 refuse',
+            f'  IfFileExists "$INSTDIR\\{HELPER}" 0 refuse',
+        ))
     return RECIPE.format(
         scratch=scratch, nonce=nonce, helper=HELPER,
+        allow_skip="\nAllowSkipFiles off" if replace else "",
+        destination_guard=destination_guard, overwrite="on" if replace else "off",
         files="\n".join(f'  File "stage\\{name}"' for name in names),
         deletes="\n".join(f'  Delete "$INSTDIR\\{name}"' for name in names),
     )
@@ -134,18 +143,20 @@ def verify_helper_listing(listing, size):
             "expected a separately recognizable NSIS 3 Unicode uninstaller")
 
 
-def inspect(work, compiler, inspector, stage, expected, *, runtime=None):
+def inspect(work, compiler, inspector, stage, expected, *, runtime=None, replace=False):
     source = work / "preflight.nsi"
     nonce = secrets.token_hex(16)
     # Compile separately, bind both setups to the same private runtime parent.
-    source.write_text(recipe((runtime or work).name, expected, nonce), encoding="ascii")
+    require(not replace or runtime is not None, "replacement needs a separate owned runtime root")
+    source.write_text(recipe((runtime or work).name, expected, nonce, replace=replace), encoding="ascii")
     command(work, compiler, "/NOCONFIG", "/WX", "/V2", source.name, timeout=240)
     setup = work / "setup.nsis"
     require(0 < setup.stat().st_size <= PAYLOAD["MAX_BYTES"], "unexpected setup size")
     verify_stub(setup)
     with setup.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    print(json.dumps({"setup_sha256": digest, "setup_size": setup.stat().st_size}))
+    print(json.dumps({"setup_sha256": digest, "setup_size": setup.stat().st_size,
+                      "replacement_recipe": replace}))
 
     def listing(path):
         return command(work, inspector, "l", "-tNsis", "-slt", "-sccUTF-8", path, timeout=120)
