@@ -323,6 +323,7 @@ try {
         try {
             Assert-OriginalRows 'live-frame-initial' -WaitForReady
             $proof = Invoke-WarmLiveFrameReceipt $liveReader
+            Assert-WarmLiveStreamActive $liveReader
             $app.Kill()
             if (!$app.WaitForExit(5000) -or !$liveReader.Completion.Wait(1000) -or !$liveReader.Lines.IsEmpty) {
                 Stop-WarmRaster 'live-frame-late-or-incomplete-stream'
@@ -333,7 +334,7 @@ try {
             exit 1
         }
         $proof | ConvertTo-Json -Depth 3 -Compress
-        if (!$proof.all_invalid_rows_proven_disjoint) { throw 'Live frame receipt did not prove every invalid row was outside the clip.' }
+        if (!$proof.all_invalid_rows_disjoint_in_earlier_frame) { throw 'Earlier shell frame did not account for every invalid cached row.' }
         return
     }
     if ($WarmArm) {

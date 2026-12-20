@@ -88,6 +88,12 @@ function Test-WarmLiveDisjoint($Frame, [int]$Index) {
         $edges[3] -le $clip[1] - 1 -or $edges[1] -ge $clip[3] + 1
 }
 
+function Assert-WarmLiveStreamActive($Reader) {
+    if ($Reader.Completion.IsCompleted -or $searchProcess.HasExited) {
+        Stop-WarmRaster 'live-frame-stream-stopped'
+    }
+}
+
 function Find-WarmLiveFrame($Reader, $Popup, $Crop, [int]$Index, [int]$DisjointIndex) {
     $native = [ServerTiming.Pointer]::ClientBounds($Popup.Hwnd)
     if (($native -join ',') -cne $Crop.native) { Stop-WarmRaster 'live-frame-client-changed' }
@@ -99,7 +105,7 @@ function Find-WarmLiveFrame($Reader, $Popup, $Crop, [int]$Index, [int]$DisjointI
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         Assert-WarmRasterWindow $Popup
-        if ($Reader.Completion.IsCompleted) { Stop-WarmRaster 'live-frame-stream-stopped' }
+        Assert-WarmLiveStreamActive $Reader
         while ($Reader.Lines.TryDequeue([ref]$line)) {
             $frame = Read-WarmLiveFrame $line $window $WarmArm @($native[2], $native[3])
             if (!$frame) { continue }
@@ -115,8 +121,48 @@ function Find-WarmLiveFrame($Reader, $Popup, $Crop, [int]$Index, [int]$DisjointI
         }
         Start-Sleep -Milliseconds 60
     } while ($clock.ElapsedMilliseconds -lt 1200)
+    Assert-WarmLiveStreamActive $Reader
     if (!$candidate) { Stop-WarmRaster 'live-frame-missing-transition' }
     $candidate
+}
+
+function Measure-WarmEarlierFrameRows($Items, [string[]]$ExpectedNames, [int]$ExpectedPid, $Frame) {
+    if ($ExpectedNames.Count -ne 1000) { Stop-WarmRaster 'live-frame-invalid-expected-set' }
+    $indices = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
+    for ($i = 0; $i -lt $ExpectedNames.Count; $i++) {
+        if (!$ExpectedNames[$i] -or !$indices.TryAdd($ExpectedNames[$i], $i)) {
+            Stop-WarmRaster 'live-frame-invalid-expected-set'
+        }
+    }
+    $seenNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $fixtureCount = 0
+    $rows = @(foreach ($item in $Items) {
+        $cached = $item.Cached
+        if ($cached.ProcessId -ne $ExpectedPid -or $cached.ControlType -ne [System.Windows.Automation.ControlType]::RadioButton) {
+            Stop-WarmRaster 'live-frame-row-ownership'
+        }
+        if (!$cached.Name -or !$seenNames.Add($cached.Name)) { Stop-WarmRaster 'live-frame-duplicate-or-unnamed-row' }
+        $index = 0
+        $known = $indices.TryGetValue($cached.Name, [ref]$index)
+        if ($known) { $fixtureCount++ }
+        @{ known = $known; index = $index; offscreen = $cached.IsOffscreen; rect = $cached.BoundingRectangle }
+    })
+    if ($fixtureCount -ne $ExpectedNames.Count) { Stop-WarmRaster 'live-frame-incomplete-fixture-set' }
+
+    # The frame precedes this cache. It can describe earlier shell positions,
+    # but there is no shared revision joining the frame to this snapshot.
+    $counts = [ordered]@{ invalid_rows = 0; exact_fixture_server = 0; shell_disjoint = 0; unknown_or_ambiguous = 0; shell_not_proven_disjoint = 0 }
+    foreach ($row in $rows) {
+        if ($row.offscreen -or (Test-WarmRasterVisibleRect $row.rect)) { continue }
+        $counts.invalid_rows++
+        if (!$row.known -or $row.index -eq 0) { $counts.unknown_or_ambiguous++; continue }
+        $counts.exact_fixture_server++
+        if (Test-WarmLiveDisjoint $Frame $row.index) { $counts.shell_disjoint++ }
+        else { $counts.shell_not_proven_disjoint++ }
+    }
+    $counts['all_invalid_rows_disjoint_in_earlier_frame'] = $counts.invalid_rows -gt 0 -and $counts.shell_disjoint -eq $counts.invalid_rows
+    $counts['current_snapshot_revision_matched'] = $false
+    $counts
 }
 
 function Invoke-WarmLiveFrameReceipt($Reader) {
@@ -140,10 +186,6 @@ function Invoke-WarmLiveFrameReceipt($Reader) {
     $head = Named-Control $popup.Element $all[0]
     $headCrop = Get-WarmRasterBounds $popup $head
     $frame = Find-WarmLiveFrame $Reader $popup $headCrop 0 999
-    $indices = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::Ordinal)
-    for ($i = 0; $i -lt $all.Count; $i++) { $indices.Add($all[$i], $i) }
-    $counts = [ordered]@{ invalid_rows = 0; exact_fixture_server = 0; shell_disjoint = 0; unknown_or_ambiguous = 0; shell_not_proven_disjoint = 0 }
-    $seen = [Collections.Generic.HashSet[int]]::new()
     $element = [System.Windows.Automation.AutomationElement]
     $cache = [System.Windows.Automation.CacheRequest]::new()
     $cache.Add($element::NameProperty)
@@ -153,28 +195,13 @@ function Invoke-WarmLiveFrameReceipt($Reader) {
     $cache.Add($element::BoundingRectangleProperty)
     $cache.Push()
     try {
-        foreach ($item in $popup.Element.FindAll($scope::Descendants, $radios)) {
-            $cached = $item.Cached
-            if ($cached.IsOffscreen -or (Test-WarmRasterVisibleRect $cached.BoundingRectangle)) { continue }
-            if ($cached.ProcessId -ne $searchProcess.Id -or $cached.ControlType -ne [System.Windows.Automation.ControlType]::RadioButton) {
-                Stop-WarmRaster 'live-frame-invalid-row-ownership'
-            }
-            $counts.invalid_rows++
-            $index = 0
-            if (!$indices.TryGetValue($cached.Name, [ref]$index) -or !$seen.Add($index) -or $index -eq 0) {
-                $counts.unknown_or_ambiguous++
-                continue
-            }
-            $counts.exact_fixture_server++
-            if (Test-WarmLiveDisjoint $frame $index) { $counts.shell_disjoint++ }
-            else { $counts.shell_not_proven_disjoint++ }
-        }
+        $counts = Measure-WarmEarlierFrameRows ($popup.Element.FindAll($scope::Descendants, $radios)) $all $searchProcess.Id $frame
     } finally { $cache.Pop() }
     Assert-OriginalRows 'live-frame-after-snapshot'
     Assert-WarmRasterWindow $popup
+    Assert-WarmLiveStreamActive $Reader
     if (!(Test-WarmRasterGeometry $headCrop (Get-WarmRasterBounds $popup $head)) -or !$Reader.Lines.IsEmpty) {
         Stop-WarmRaster 'live-frame-head-moved-or-late-record'
     }
-    $counts['all_invalid_rows_proven_disjoint'] = $counts.invalid_rows -gt 0 -and $counts.shell_disjoint -eq $counts.invalid_rows
     $counts
 }

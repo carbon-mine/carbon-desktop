@@ -194,7 +194,10 @@ jobs:
             throw ('No live shell proof: ' + $proof['reason'])
           }
           $keys = @('invalid_rows','exact_fixture_server','shell_disjoint','unknown_or_ambiguous','shell_not_proven_disjoint')
-          if ($proof.Count -ne 6 -or $proof['all_invalid_rows_proven_disjoint'] -isnot [bool]) { throw 'Malformed live shell receipt.' }
+          if ($proof.Count -ne 7 -or $proof['all_invalid_rows_disjoint_in_earlier_frame'] -isnot [bool] -or
+              $proof['current_snapshot_revision_matched'] -isnot [bool] -or $proof['current_snapshot_revision_matched']) {
+            throw 'Malformed live shell receipt.'
+          }
           $safe = [ordered]@{}
           foreach ($key in $keys) {
             $value = $proof[$key]
@@ -203,14 +206,16 @@ jobs:
             }
             $safe[$key] = $value
           }
-          $safe['all_invalid_rows_proven_disjoint'] = $proof['all_invalid_rows_proven_disjoint']
+          $safe['all_invalid_rows_disjoint_in_earlier_frame'] = $proof['all_invalid_rows_disjoint_in_earlier_frame']
+          $safe['current_snapshot_revision_matched'] = $false
           if ($safe.invalid_rows -ne ($safe.exact_fixture_server + $safe.unknown_or_ambiguous) -or
               $safe.exact_fixture_server -ne ($safe.shell_disjoint + $safe.shell_not_proven_disjoint) -or
-              $safe.all_invalid_rows_proven_disjoint -ne ($safe.invalid_rows -gt 0 -and $safe.invalid_rows -eq $safe.shell_disjoint)) {
+              $safe.all_invalid_rows_disjoint_in_earlier_frame -ne ($safe.invalid_rows -gt 0 -and $safe.invalid_rows -eq $safe.shell_disjoint)) {
             throw 'Inconsistent live shell counts.'
           }
           $safe | ConvertTo-Json -Compress
-          if ($status -ne 0 -or !$safe.all_invalid_rows_proven_disjoint) { throw 'Live shell exclusion remains unproven.' }
+          Write-Output 'Diagnostic only. Counts refer to an earlier ordered matching prepaint frame. Current raster exclusion requires a matching layout revision and remains unproven.'
+          if ($status -ne 0 -or !$safe.all_invalid_rows_disjoint_in_earlier_frame) { throw 'Earlier shell frame did not account for every invalid cached row.' }
 
   warm:
     if: github.ref == 'refs/heads/codex/cdesk131-hosted-timing-evidence' && (inputs.probe == 'warm' || inputs.probe == 'warm-timing')
