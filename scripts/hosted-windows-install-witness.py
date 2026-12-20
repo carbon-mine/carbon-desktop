@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Manual CDESK-64 hosted Windows x64 reinstall. Never ship or merge this branch."""
+"""Manual CDESK-64 ordinary Windows x64 reopen. Never ship or merge this branch."""
 
 import hashlib
 import json
@@ -12,6 +12,8 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
+import uuid
 from typing import NamedTuple
 
 
@@ -78,20 +80,72 @@ def inventory(app, expected):
     return directory, {name: key for name, (key, _) in files.items()}
 
 
-def seed(library):
-    # The startup probe opens a separate temporary comparison library.
-    # Only byte and identity retention of these synthetic files is measured.
-    game = library / "instances-v1/11111111-1111-4111-8111-111111111111/game"
-    sentinels = {
-        library / "personal/profiles.json": b'{"profiles":[],"fixture":"CDESK-64"}',
-        game / "options.txt": b"music:0.25\n",
-        game / "saves/Fixture/level.dat": b"CDESK-64 disposable save sentinel",
-    }
-    for path, data in sentinels.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("xb") as stream:
-            stream.write(data)
-    return sentinels
+def profile_helper(work, local, profile_id):
+    # This example belongs only to the evidence checkout. A and B have
+    # already been packaged from their own clean sources and inspected.
+    target = work / "target"
+    subprocess.run(["cargo", "build", "--locked", "-p", "carbon-profiles",
+                    "--example", "reopen_witness", "--target-dir", str(target)],
+                   cwd=SCRIPTS.parent, check=True, timeout=600)
+    helper = target / PAYLOAD["TARGET"] / "debug/examples/reopen_witness.exe"
+    require(helper.is_file() and not helper.is_symlink(), "missing evidence helper")
+    env = {key: os.environ[key] for key in ("SystemRoot", "WITNESS_MODE", "HOST_ENVIRONMENT")}
+    env.update(LOCALAPPDATA=str(local), RUNNER_TEMP=str(work.parent),
+               TEMP=str(work), TMP=str(work), PATH=str(Path(env["SystemRoot"]) / "System32"))
+
+    def run(action):
+        result = subprocess.run([helper, action, profile_id], cwd=work, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        require(result.returncode == 0 and result.stdout.strip() == f"PASS {action} {profile_id}".encode(),
+                f"stored profile {action} failed")
+
+    return run
+
+
+def empty_marker(path):
+    # Only the initialized marker and cooperative lock are legitimately empty.
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_size == 0 and info.st_nlink == 1
+            and info.st_ino and not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            "unexpected profile marker or lock")
+    return info.st_dev, info.st_ino
+
+
+def observe_installed(executable, cwd, launch, env, tag):
+    ready = launch / "ready"
+    absent(ready)
+    pwsh = shutil.which("pwsh.exe")
+    require(pwsh and Path(pwsh).is_absolute(), "missing PowerShell observer")
+    child = subprocess.Popen([executable, "--ready-file", ready], env=env, cwd=cwd,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            require(child.poll() is None, "installed launcher exited before readiness")
+            if ready.exists() and ready.lstat().st_size:
+                identity(ready)
+                require(ready.stat().st_size < 100, "oversize readiness marker")
+                if re.fullmatch(rb"CARBON_LIBRARY_READY [0-9]+\s*", ready.read_bytes()):
+                    break
+            time.sleep(0.1)
+        else:
+            raise TimeoutError("no ordinary populated frame")
+        observer_env = dict(env, HOST_ENVIRONMENT=os.environ["HOST_ENVIRONMENT"],
+                            WITNESS_MODE=os.environ["WITNESS_MODE"])
+        probe = subprocess.run(
+            [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
+             SCRIPTS / "check-installed-library.ps1", "-LauncherId", str(child.pid), "-Tag", tag],
+            cwd=cwd, env=observer_env, stdin=subprocess.DEVNULL, capture_output=True, timeout=85)
+        receipt = probe.stdout.strip()
+        if receipt in (b"FAIL window", b"FAIL home", b"FAIL library", b"FAIL world", b"FAIL settings"):
+            print(receipt.decode("ascii"))
+        require(probe.returncode == 0 and receipt == b"PASS stored library" and child.poll() is None,
+                "ordinary installed UIA observation failed")
+        print("PASS populated Home, selected Library instance, discovered save and persisted settings")
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        child.wait(timeout=10)
 
 
 def exercise(work, roots, packages):
@@ -100,25 +154,47 @@ def exercise(work, roots, packages):
     local, roaming = profile / "local", profile / "roaming"
     for path in (profile, local, roaming):
         path.mkdir()
+    roots.update(directory_ids([profile, local, roaming]))
     library = local / "CarbonDesktopGpui/library-v1"
-    sentinels = seed(library)
-    parents = {p for path in sentinels for p in path.parents if p.is_relative_to(profile)}
-    roots.update(directory_ids([*sorted(parents, key=lambda p: len(p.parts)), roaming]))
-    original = {path: fingerprint(path) for path in sentinels}
-    require(all(original[path][1]["sha256"] == hashlib.sha256(data).hexdigest()
-                for path, data in sentinels.items()), "wrong initial canary bytes")
+    profile_id = str(uuid.uuid4())
+    tag = profile_id[:8]
+    profile_operation = profile_helper(work, local, profile_id)
+    require(directory_ids(roots) == roots, "scratch changed during helper build")
+    absent(library.parent)
+    profile_operation("seed")
+    personal = library / "personal"
+    game = library / "instances-v1" / profile_id / "game"
+    files = {
+        "index": personal / "profiles.json",
+        "mode": personal / "library-mode.json",
+        "options": game / "options.txt",
+        "save": game / "saves" / f"Valley {tag}" / "level.dat",
+    }
+    parents = {p for path in files.values() for p in path.parents if p.is_relative_to(library.parent)}
+    roots.update(directory_ids(sorted(parents, key=lambda p: len(p.parts))))
+    markers = [personal / "initialized", personal / "profiles.lock"]
+    marker_ids = [empty_marker(p) for p in markers]
+    original = {name: fingerprint(path) for name, path in files.items()}
+    require(files["save"].read_bytes() == b"synthetic world inventory only"
+            and files["options"].read_bytes() == b"music:0.25\n", "wrong initial canary bytes")
+    print(json.dumps({"synthetic_id": profile_id, "files": original}, sort_keys=True))
 
     def retained(boundary):
         require(directory_ids(roots) == roots, "scratch or data directory identity changed")
-        require({path: fingerprint(path) for path in sentinels} == original, "canary mismatch")
-        print(f"PASS {boundary}: synthetic profile, settings and save bytes and identities retained")
+        absent(library / "account-client.json")
+        for pending in ("profiles.next", "library-mode.next", "pack-import.json", "pack-import.next"):
+            absent(personal / pending)
+        require([empty_marker(p) for p in markers] == marker_ids, "profile marker identity changed")
+        require({name: fingerprint(path) for name, path in files.items()} == original, "canary mismatch")
+        profile_operation("verify")
+        print(f"PASS {boundary}: stored profile, settings and save bytes and identities retained")
 
     for package in packages:
         print(f"BEGIN {package.label}: {SOURCES[package.label]} at the same app path")
-        cycle(work, roots, package, local, roaming, retained)
+        cycle(work, roots, package, local, roaming, retained, tag)
 
 
-def cycle(work, roots, package, local, roaming, retained):
+def cycle(work, roots, package, local, roaming, retained, tag):
     label, expected, nonce, setup_digest, setup_id = package
     temp, launch, cwd = (work / f"{name}-{label}" for name in ("tmp", "launch", "cwd"))
     for path in (temp, launch, cwd):
@@ -148,10 +224,9 @@ def cycle(work, roots, package, local, roaming, retained):
     app_id, files = inventory(app, expected)
     print("PASS installed 17 exact staged files and exact preflight helper")
 
-    startup = runpy.run_path(str(SCRIPTS / "check-gpui-startup.py"))
-    absent(launch / "ready")
-    startup["observe"](str(app / EXE), str(launch), env, cwd=cwd)
-    retained("after installed comparison launch and bounded process shutdown")
+    env["GPUI_DISABLE_DIRECT_COMPOSITION"] = "1"
+    observe_installed(app / EXE, cwd, launch, env, tag)
+    retained("after ordinary installed launch and bounded process shutdown")
     require(inventory(app, expected) == (app_id, files), "installed identity changed before uninstall")
 
     # NSIS _?= must be last and unquoted. It disables the temporary self-copy;
@@ -244,7 +319,8 @@ def main():
     }.items():
         require(os.environ.get(name) == expected, f"refusing unexpected {name}")
     mode = os.environ["WITNESS_MODE"]
-    require(mode in ("inspect", "reinstall-retention"), "refusing unexpected mode")
+    require(mode in ("inspect", "reopen-library"), "refusing unexpected mode")
+    require("CARBON_MICROSOFT_CLIENT_ID" not in os.environ, "registration must be absent at build")
     revision = os.environ["GITHUB_SHA"]
     root = Path(os.environ["RUNNER_TEMP"])
     require(os.name == "nt" and re.fullmatch(r"[0-9a-f]{40}", revision)
@@ -267,8 +343,8 @@ def main():
     require(shutil.disk_usage(work).free > max(sum(e["size"] for e in p.expected.values())
                                               for p in packages), "insufficient install scratch")
     exercise(work, roots, packages)
-    print("PASS hosted unsigned A removal and B reinstall with synthetic data retention. "
-          "No stored library reopening, upgrade, standard-user, physical or release claim.")
+    print("PASS ordinary synthetic library reopened in both installed builds. "
+          "No Minecraft load, upgrade, standard-user, physical or release claim.")
 
 
 if __name__ == "__main__":

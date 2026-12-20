@@ -16,7 +16,7 @@ SCRIPTS = Path(__file__).resolve().parent
 PAYLOAD = runpy.run_path(str(SCRIPTS / "qualify-windows-gpui-payload.py"))
 command = PAYLOAD["command"]
 require = PAYLOAD["require"]
-BRANCH = "refs/heads/codex/cdesk64-windows-reinstall-witness"
+BRANCH = "refs/heads/codex/cdesk64-windows-reopen-witness"
 HELPER = "Uninstall.exe"
 
 # This script never executes a generated binary. The separate runtime witness

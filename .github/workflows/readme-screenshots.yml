@@ -1,16 +1,16 @@
 # CDESK-64/128 disposable evidence only. Never merge this branch.
-name: CDESK-64 hosted Windows x64 two-build reinstall retention
+name: CDESK-64 Windows x64 ordinary stored library reopening
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Inspect both builds or explicitly install, launch and remove A then B
+        description: Inspect both packages or explicitly reopen one synthetic library in installed A and B
         type: choice
         default: inspect
         options:
           - inspect
-          - reinstall-retention
+          - reopen-library
 
 permissions:
   contents: read
@@ -20,7 +20,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'carbon-mine/carbon-desktop' &&
-      github.ref == 'refs/heads/codex/cdesk64-windows-reinstall-witness'
+      github.ref == 'refs/heads/codex/cdesk64-windows-reopen-witness'
     runs-on: windows-2025
     timeout-minutes: 65
     env:
@@ -45,10 +45,10 @@ jobs:
           set -euo pipefail
           test "$HOST_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
-          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-reinstall-witness
-          case "$WITNESS_MODE" in inspect|reinstall-retention) ;; *) exit 1 ;; esac
+          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-reopen-witness
+          case "$WITNESS_MODE" in inspect|reopen-library) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          base=05d7e1925c0e94cb0c08b3372d28c5f384b8c661
+          base=4cda11ece9b5bb9981cee87faedc42acabebcd43
           git merge-base --is-ancestor "$base" HEAD
           test "$(git rev-parse "$SOURCE_B^")" = "$SOURCE_A"
           git merge-base --is-ancestor "$SOURCE_B" c78cb80660ae719f8b00db30f758bd61e1ac8cea
@@ -60,6 +60,8 @@ jobs:
           test "$(git rev-parse HEAD:scripts/qualify-windows-gpui-payload.py)" = 070abef3eb8054a1102edaee6974fa9c2842fd47
           git diff --exit-code "$base" HEAD -- . \
             ':(exclude).github/workflows/readme-screenshots.yml' \
+            ':(exclude)crates/profiles/examples/reopen_witness.rs' \
+            ':(exclude)scripts/check-installed-library.ps1' \
             ':(exclude)scripts/hosted-windows-install-witness.py' \
             ':(exclude)scripts/inspect-windows-setup.py'
           printf 'Source %s at %s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
@@ -91,7 +93,7 @@ jobs:
           host=$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')
           test "$host" = "$CARGO_BUILD_TARGET"
 
-      - name: Build and inspect both packages, exercising retention only on explicit request
+      - name: Build and inspect both packages, reopening only on explicit request
         timeout-minutes: 60
         shell: pwsh
         env:
