@@ -16,11 +16,11 @@ SCRIPTS = Path(__file__).resolve().parent
 PAYLOAD = runpy.run_path(str(SCRIPTS / "qualify-windows-gpui-payload.py"))
 command = PAYLOAD["command"]
 require = PAYLOAD["require"]
-BRANCH = "refs/heads/codex/cdesk64-windows-install-preflight"
+BRANCH = "refs/heads/codex/cdesk64-windows-install-witness"
 HELPER = "Uninstall.exe"
 
-# This script never supplies the runtime opt-in. Any future execution harness
-# must separately check ownership, paths, hashes and process exit. The helper
+# This script never executes a generated binary. The separate runtime witness
+# checks ownership, paths, hashes and process exit. The helper
 # expects an in-place silent uninstall and leaves its own file for the harness.
 RECIPE = r"""
 Unicode true
@@ -88,14 +88,15 @@ SectionEnd
 """
 
 
-def recipe(scratch, inventory):
+def recipe(scratch, inventory, nonce):
     names = sorted(inventory)
+    require(re.fullmatch(r"[0-9a-f]{32}", nonce), "unexpected witness ID")
     require(re.fullmatch(r"carbon-preflight-[a-z0-9_]+", scratch), "unexpected scratch name")
     require(len(names) == 17 and HELPER not in inventory
             and all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in names),
             "unexpected payload names")
     return RECIPE.format(
-        scratch=scratch, nonce=secrets.token_hex(16), helper=HELPER,
+        scratch=scratch, nonce=nonce, helper=HELPER,
         files="\n".join(f'  File "stage\\{name}"' for name in names),
         deletes="\n".join(f'  Delete "$INSTDIR\\{name}"' for name in names),
     )
@@ -135,7 +136,8 @@ def verify_helper_listing(listing, size):
 
 def inspect(work, compiler, inspector, stage, expected):
     source = work / "preflight.nsi"
-    source.write_text(recipe(work.name, expected), encoding="ascii")
+    nonce = secrets.token_hex(16)
+    source.write_text(recipe(work.name, expected, nonce), encoding="ascii")
     command(work, compiler, "/NOCONFIG", "/WX", "/V2", source.name, timeout=240)
     setup = work / "setup.nsis"
     require(0 < setup.stat().st_size <= PAYLOAD["MAX_BYTES"], "unexpected setup size")
@@ -168,6 +170,7 @@ def inspect(work, compiler, inspector, stage, expected):
     print(json.dumps({"reconstructed_uninstaller": helper}))
     verify_stub(extracted / HELPER)
     verify_helper_listing(listing(extracted / HELPER), helper["size"])
+    return nonce, digest, helper
 
 
 def main():
