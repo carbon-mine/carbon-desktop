@@ -22,7 +22,10 @@ $progressCondition = [System.Windows.Automation.PropertyCondition]::new(
     $controlType::ProgressBar
 )
 $invariant = [Globalization.CultureInfo]::InvariantCulture
-$cancelTerminalMessage = 'Synthetic fixture activity cancelled. No game files, packages, runtime or network were used.'
+$cancelTerminalText = 'Synthetic fixture activity cancelled. No game files, packages, runtime or network were used.'
+# The large fixture seeds Forest sample. After the task retires, the
+# Activity status still names that target before the cancellation text.
+$cancelTerminalMessage = 'Forest sample {0} {1}' -f [char]0x00B7, $cancelTerminalText
 
 Add-Type -TypeDefinition @'
 using System;
@@ -566,6 +569,17 @@ function Invoke-CancelSample([int]$Round, [int]$Sample) {
 
 function Get-CancelTerminalFailure($Root) {
     if ((Count-Named-Control $Root $cancelTerminalMessage) -ne 1) { return 'terminal message missing or duplicated' }
+    $activityCondition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, 'Activity')
+    $footer = @($Root.FindAll($scope::Descendants, $activityCondition) | Where-Object {
+        $_.Current.Name -ceq 'Activity' -and $_.Current.ControlType -eq $controlType::Group
+    })
+    if ($footer.Count -ne 1) { return 'Activity footer missing or duplicated' }
+    $messageCondition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $cancelTerminalMessage)
+    $status = @($footer[0].FindAll($scope::Descendants, $messageCondition))
+    if ($status.Count -ne 1 -or $status[0].Current.Name -cne $cancelTerminalMessage -or
+        $status[0].Current.IsOffscreen -or $status[0].Current.ControlType -ne $controlType::StatusBar) {
+        return 'terminal message is not the visible Activity status'
+    }
     if ((Count-Progress $Root) -ne 0) { return 'progress indicator survived' }
     if ((Count-Named-Control $Root 'Cancel') -ne 0) { return 'Cancel command survived' }
     return $null
@@ -688,22 +702,54 @@ function New-StubUiaRoot {
     return $root
 }
 
+function New-StubCancelTerminalRoot {
+    param(
+        [string[]]$Messages = @(),
+        [string[]]$Commands = @(),
+        [int]$Progress = 0,
+        [switch]$OutsideFooter,
+        [switch]$WrongRole,
+        [switch]$Offscreen,
+        [switch]$DuplicateFooter
+    )
+    $root = New-StubUiaRoot $Commands $Progress
+    $statuses = New-StubUiaRoot $Messages
+    foreach ($node in $statuses.Nodes) {
+        $node.Current.ControlType = if ($WrongRole) { $controlType::Text } else { $controlType::StatusBar }
+        $node.Current.IsOffscreen = $Offscreen.IsPresent
+        $root.Nodes.Add($node) > $null
+    }
+    $footer = if ($OutsideFooter) { New-StubUiaRoot } else { $statuses }
+    $footerCurrent = [pscustomobject]@{ Name = 'Activity'; ControlType = $controlType::Group; IsOffscreen = $false }
+    $footer | Add-Member -NotePropertyName Current -NotePropertyValue $footerCurrent
+    $root.Nodes.Add($footer) > $null
+    if ($DuplicateFooter) { $root.Nodes.Add($footer) > $null }
+    $root
+}
+
 function Test-CancelTerminalWitnessStub {
     $cases = @(
-        [pscustomobject]@{ Label = 'settled surface'; Names = @($cancelTerminalMessage); Progress = 0; Expected = $null },
-        [pscustomobject]@{ Label = 'missing terminal message'; Names = @(); Progress = 0; Expected = 'terminal message' },
-        [pscustomobject]@{ Label = 'residual progress indicator'; Names = @($cancelTerminalMessage); Progress = 1; Expected = 'progress indicator' },
-        [pscustomobject]@{ Label = 'residual Cancel command'; Names = @($cancelTerminalMessage, 'Cancel'); Progress = 0; Expected = 'Cancel command' }
+        [pscustomobject]@{ Label = 'settled surface'; Root = New-StubCancelTerminalRoot $cancelTerminalMessage; Expected = $null },
+        [pscustomobject]@{ Label = 'missing terminal message'; Root = New-StubCancelTerminalRoot; Expected = 'terminal message' },
+        [pscustomobject]@{ Label = 'unqualified terminal text'; Root = New-StubCancelTerminalRoot $cancelTerminalText; Expected = 'terminal message' },
+        [pscustomobject]@{ Label = 'other fixture status'; Root = New-StubCancelTerminalRoot ($cancelTerminalMessage -creplace '^Forest sample', 'Coast sample'); Expected = 'terminal message' },
+        [pscustomobject]@{ Label = 'duplicate terminal status'; Root = New-StubCancelTerminalRoot @($cancelTerminalMessage, $cancelTerminalMessage); Expected = 'duplicated' },
+        [pscustomobject]@{ Label = 'duplicate Activity footer'; Root = New-StubCancelTerminalRoot $cancelTerminalMessage -DuplicateFooter; Expected = 'Activity footer' },
+        [pscustomobject]@{ Label = 'terminal text outside Activity'; Root = New-StubCancelTerminalRoot $cancelTerminalMessage -OutsideFooter; Expected = 'visible Activity status' },
+        [pscustomobject]@{ Label = 'ordinary text in Activity'; Root = New-StubCancelTerminalRoot $cancelTerminalMessage -WrongRole; Expected = 'visible Activity status' },
+        [pscustomobject]@{ Label = 'offscreen Activity status'; Root = New-StubCancelTerminalRoot $cancelTerminalMessage -Offscreen; Expected = 'visible Activity status' },
+        [pscustomobject]@{ Label = 'residual progress indicator'; Root = New-StubCancelTerminalRoot $cancelTerminalMessage -Progress 1; Expected = 'progress indicator' },
+        [pscustomobject]@{ Label = 'residual Cancel command'; Root = New-StubCancelTerminalRoot $cancelTerminalMessage -Commands 'Cancel'; Expected = 'Cancel command' }
     )
     foreach ($case in $cases) {
-        $failure = Get-CancelTerminalFailure (New-StubUiaRoot $case.Names $case.Progress)
+        $failure = Get-CancelTerminalFailure $case.Root
         if ($null -eq $case.Expected) {
             if ($failure) { throw "Cancel terminal witness stub control: the settled surface was rejected with '$failure'." }
         } elseif (!$failure -or $failure -notlike "*$($case.Expected)*") {
             throw "Cancel terminal witness stub control: '$($case.Label)' was not rejected as '$($case.Expected)' (got '$failure')."
         }
     }
-    Write-Output 'PASS cancel terminal witness stub controls: settled surface accepted; missing message, residual progress and residual Cancel rejected.'
+    Write-Output 'PASS cancel terminal witness stub controls: only the unique visible fixture StatusBar in Activity with progress and Cancel absent was accepted.'
 }
 
 function Test-ActivityWitnessStub {
