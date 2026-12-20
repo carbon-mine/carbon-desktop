@@ -48,6 +48,7 @@ function Read-WarmRasterFailure([string]$Stage, [System.Management.Automation.Er
             return "$Stage/popup-foreground-or-dpi-lost"
         }
     }
+    if ($Failure.FullyQualifiedErrorId -ceq 'MethodNotFound') { return "$Stage/powershell-method-unavailable" }
     # Unrecognized exceptions remain a distinct failure. Only known codes enter logs.
     return "$Stage/unclassified"
 }
@@ -120,7 +121,7 @@ function Get-WarmRasterBounds($Popup, $Control) {
     if ($width -lt 16 -or $height -lt 16) { Stop-WarmRaster 'uia-crop-too-small' }
     @{
         x = $left; y = $top; w = $width; h = $height
-        relative = @($left - $client.Left, $top - $client.Top, $width, $height)
+        relative = @(($left - $client.Left), ($top - $client.Top), $width, $height)
         midpoint_x = $left + [int][math]::Floor($width / 2)
         midpoint_y = $top + [int][math]::Floor($height / 2)
     }
