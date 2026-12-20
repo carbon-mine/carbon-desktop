@@ -4,7 +4,8 @@ param(
     [switch]$ExerciseKeyboardAccelerator,
     [switch]$AssertOwnerModality,
     [switch]$RequireEveryKind,
-    [switch]$RequireInteractiveDismiss
+    [switch]$RequireInteractiveDismiss,
+    [switch]$ExercisePackImport
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -2636,6 +2637,130 @@ public static class GpuiTestUia
             $migrationProcess.Kill()
             if (!$migrationProcess.WaitForExit(5000)) { throw 'The reopened migration process did not exit during cleanup.' }
         }
+    }
+
+    if ($ExercisePackImport) {
+        # CDESK-69: the .mrpack review handoff. The pack picker is the native
+        # Open File dialog, so the fixture is script-authored and local: one
+        # index with no downloads, overrides or remote URLs.
+        $packFixture = Join-Path $private 'pack-import-fixture.mrpack'
+        $packIndex = [ordered]@{
+            formatVersion = 1
+            game = 'minecraft'
+            versionId = '1.0.0'
+            name = 'UIA pack fixture'
+            dependencies = [ordered]@{ minecraft = '1.21.1' }
+            files = @()
+        } | ConvertTo-Json -Depth 5 -Compress
+        $packStream = [IO.File]::Open($packFixture, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite)
+        try {
+            $packArchive = [IO.Compression.ZipArchive]::new($packStream, [IO.Compression.ZipArchiveMode]::Create, $false)
+            try {
+                $packEntry = $packArchive.CreateEntry('modrinth.index.json', [IO.Compression.CompressionLevel]::Optimal)
+                $packWriter = [IO.StreamWriter]::new($packEntry.Open(), [Text.UTF8Encoding]::new($false))
+                try { $packWriter.Write($packIndex) } finally { $packWriter.Dispose() }
+            } finally { $packArchive.Dispose() }
+        } finally { $packStream.Dispose() }
+
+        # The pack picker is a file dialog: its one writable field is the File
+        # name edit (AutomationId 1148/FileNameControlHost), not a folder.
+        function Find-NativePackField($Dialog) {
+            $editType = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+            $comboType = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)
+            $inputs = $Dialog.FindAll($scope::Descendants, [System.Windows.Automation.OrCondition]::new($editType, $comboType))
+            $candidates = @{}
+            foreach ($field in $inputs) {
+                $current = $field.Current
+                if ($current.AutomationId -notin @('1148', 'FileNameControlHost') -and $current.Name -notmatch '^(File name)\s*:?$') { continue }
+                $target = $field
+                if ($current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) {
+                    # A labelled combo and its edit represent a single input.
+                    $children = @($field.FindAll($scope::Descendants, $editType) | Where-Object { Test-WritablePickerValue $_ })
+                    if ($children.Count -gt 1) { throw 'The native pack combo has multiple writable edits.' }
+                    if ($children.Count -eq 1) { $target = $children[0] }
+                }
+                if (Test-WritablePickerValue $target) {
+                    $candidates[($target.GetRuntimeId() -join '.')] = $target
+                }
+            }
+            if ($candidates.Count -gt 1) { throw 'The native pack picker exposed ambiguous file inputs.' }
+            if ($candidates.Count -eq 1) { return @($candidates.Values)[0] }
+        }
+
+        # 1. The disposable comparison library selects the same untouched row
+        # and records the two things a review must never change.
+        $packSearch = Wait-Value { Named-Control $main 'Find an instance' } 'The pack witness lost the search field.'
+        $packSearch.SetFocus()
+        Wait-Value { $packSearch.Current.HasKeyboardFocus } 'UIA focus did not reach the search field for the pack witness.' > $null
+        Set-Value $packSearch '099'
+        Wait-Value { (Read-Value $packSearch) -eq '099' } 'The pack witness search did not filter Review instance 099.' > $null
+        $packProfile = Wait-Value { Named-Control $main 'Review instance 099, Vanilla 24w14a' } 'The pack witness could not find Review instance 099.'
+        Select-Control $packProfile
+        Wait-Value { Named-Control $main 'Review instance 099' } 'The pack witness selection did not update the detail.' > $null
+        if (!$packProfile.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) {
+            throw 'The pack witness did not select Review instance 099.'
+        }
+        $packProfilesHash = (Get-FileHash -LiteralPath $profiles.FullName -Algorithm SHA256).Hash
+        $packInstances = Join-Path (Split-Path (Split-Path $profiles.FullName -Parent) -Parent) 'instances-v1'
+        $packInstanceCount = @(Get-ChildItem -LiteralPath $packInstances -Directory -Force -ErrorAction SilentlyContinue).Count
+
+        # 2. Ctrl+O is the documented opener. The focused control is the one
+        # that must report keyboard focus before the key is sent.
+        $packMainHwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
+        Confirm-KeyTargetForeground $packMainHwnd | Out-Host
+        $packSearch.SetFocus()
+        Wait-Value { $packSearch.Current.HasKeyboardFocus } 'The pack opener did not report keyboard focus before Ctrl+O.' > $null
+        [GpuiTestWindows]::Press(0x4F, $true)
+
+        # 3. Supply the one path a person would choose in the native file picker.
+        $packPickerTitle = 'Import a local Minecraft pack'
+        $packDialog = Wait-Value { Window-For $process $packPickerTitle } "The native pack picker '$packPickerTitle' did not appear."
+        $packDialogHwnd = [IntPtr]::new($packDialog.Current.NativeWindowHandle)
+        try {
+            $packField = Wait-Value { Find-NativePackField $packDialog } 'The native pack picker did not expose exactly one writable file name field.'
+            Set-Value $packField $packFixture
+            Wait-Value { (Read-Value $packField) -ceq $packFixture } 'The native pack field did not echo the full fixture path.' > $null
+            $packConfirm = Wait-Value { Find-FolderConfirmation $packDialog } 'The native pack picker did not enable exactly one confirmation button.'
+            if ((Read-Value $packField) -cne $packFixture) { throw 'The selected pack path changed before confirmation.' }
+            Invoke-Control $packConfirm
+            Wait-Value { -not [GpuiTestWindows]::IsWindow($packDialogHwnd) } 'The native pack picker did not close after confirmation.'
+        } finally {
+            if ([GpuiTestWindows]::IsWindow($packDialogHwnd)) { [GpuiTestWindows]::Close($packDialogHwnd) }
+        }
+
+        # 4. The review is an owned native popup, not a replacement HWND.
+        $packPopup = Get-OwnedPopup $process $main 'Import modpack' 'ImportPack' $packSearch
+        Save-Tree $packPopup.Element (Join-Path $evidence 'pack-import-popup.uia.txt') > $null
+
+        # 5. The authored identity and consequence are grounded in the review
+        # description, and Cancel is the routed dismiss action.
+        Wait-Value { Named-Control $packPopup.Element 'UIA pack fixture' } 'The pack review is missing its name.' > $null
+        Wait-Value { Named-Control $packPopup.Element 'Minecraft 1.21.1 · Pack 1.0.0' } 'The pack review is missing its Minecraft and pack version.' > $null
+        Wait-Value { Named-Control $packPopup.Element 'Import copies these overrides into a separate local instance.' } 'The pack review is missing its consequence.' > $null
+        Wait-Value {
+            $cancel = Find-Control $packPopup.Element 'Cancel' 'Button'
+            if ($cancel -and $cancel.Current.IsEnabled -and !$cancel.Current.IsOffscreen) { $cancel }
+        } 'The pack review is missing a visible enabled Cancel button.' > $null
+        'PASS Pack review opened with the authored fixture identity and a Cancel action.'
+
+        # 6. Cancel releases the owner without importing.
+        Invoke-PopupClose $packPopup @('Cancel') 'dismiss' > $null
+        Test-PopupReleased $process $main $packPopup 'ImportPack' 'dismiss' > $null
+
+        # 7. A cancelled review preserves the library and the selection.
+        if ((Get-FileHash -LiteralPath $profiles.FullName -Algorithm SHA256).Hash -cne $packProfilesHash) {
+            throw 'Cancelling the pack review changed profiles.json.'
+        }
+        $packInstanceCountAfter = @(Get-ChildItem -LiteralPath $packInstances -Directory -Force -ErrorAction SilentlyContinue).Count
+        if ($packInstanceCountAfter -ne $packInstanceCount) {
+            throw "Cancelling the pack review changed the instance-directory count from $packInstanceCount to $packInstanceCountAfter."
+        }
+        $packAfter = Wait-Value { Named-Control $main 'Review instance 099, Vanilla 24w14a' } 'The cancelled pack review lost Review instance 099.'
+        if (!$packAfter.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) {
+            throw 'The cancelled pack review changed the selected instance.'
+        }
+        Wait-Value { Named-Control $main 'Review instance 099' } 'The cancelled pack review changed the instance detail.' > $null
+        "PASS Pack review cancelled without changing profiles.json ($($packProfilesHash.Substring(0, 12))) or the $packInstanceCount instance directories."
     }
 } finally {
     if (!$process.HasExited) {
