@@ -1,16 +1,16 @@
 # CDESK-64/128 disposable evidence only. Never merge this branch.
-name: CDESK-64 hosted Windows x64 disposable installer witness
+name: CDESK-64 hosted Windows x64 two-build reinstall retention
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Inspect only or explicitly run the disposable unsigned setup, launcher and uninstaller
+        description: Inspect both builds or explicitly install, launch and remove A then B
         type: choice
         default: inspect
         options:
           - inspect
-          - install-launch-remove
+          - reinstall-retention
 
 permissions:
   contents: read
@@ -20,19 +20,21 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'carbon-mine/carbon-desktop' &&
-      github.ref == 'refs/heads/codex/cdesk64-windows-install-witness'
+      github.ref == 'refs/heads/codex/cdesk64-windows-reinstall-witness'
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 65
     env:
       RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
       CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
       WITNESS_MODE: ${{ inputs.mode || 'inspect' }}
+      SOURCE_A: a156bdaf920b94aa35bc9647d1ab7958068e2db4
+      SOURCE_B: d1f8f4d403a219977ae0050490392afcbdb4d45c
     steps:
       - name: Check out the dispatched evidence commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 16
+          fetch-depth: 64
           persist-credentials: false
 
       - name: Verify evidence-only tree and hosted x64 environment
@@ -43,20 +45,38 @@ jobs:
           set -euo pipefail
           test "$HOST_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
-          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-install-witness
-          case "$WITNESS_MODE" in inspect|install-launch-remove) ;; *) exit 1 ;; esac
+          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-reinstall-witness
+          case "$WITNESS_MODE" in inspect|reinstall-retention) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          base=c350a0362b50ee088f31097ae86ca3bb60f455d4
+          base=05d7e1925c0e94cb0c08b3372d28c5f384b8c661
           git merge-base --is-ancestor "$base" HEAD
+          test "$(git rev-parse "$SOURCE_B^")" = "$SOURCE_A"
+          git merge-base --is-ancestor "$SOURCE_B" c78cb80660ae719f8b00db30f758bd61e1ac8cea
+          git merge-base --is-ancestor c78cb80660ae719f8b00db30f758bd61e1ac8cea "$base"
+          git diff --exit-code "$SOURCE_A" "$SOURCE_B" -- Cargo.lock scripts/check-gpui-startup.py
+          git diff --exit-code "$SOURCE_A" "$base" -- LICENSE TERMS.md PRIVACY.md design-system third_party scripts/stage-gpui-review-directory.py
           # Exact helpers from the inert archive inspection 417842c (run 50585148773).
           test "$(git rev-parse HEAD:scripts/qualify-windows-nsis.py)" = dc8516710c8c2aff97b08e146859781d76e5f867
           test "$(git rev-parse HEAD:scripts/qualify-windows-gpui-payload.py)" = 070abef3eb8054a1102edaee6974fa9c2842fd47
           git diff --exit-code "$base" HEAD -- . \
             ':(exclude).github/workflows/readme-screenshots.yml' \
-            ':(exclude)scripts/check-gpui-startup.py' \
             ':(exclude)scripts/hosted-windows-install-witness.py' \
             ':(exclude)scripts/inspect-windows-setup.py'
           printf 'Source %s at %s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+
+      - name: Check out exact protected source A
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_A }}
+          path: source-A
+          persist-credentials: false
+
+      - name: Check out exact protected source B
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_B }}
+          path: source-B
+          persist-credentials: false
 
       - name: Install and verify matching Rust toolchain
         shell: bash
@@ -71,8 +91,11 @@ jobs:
           host=$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')
           test "$host" = "$CARGO_BUILD_TARGET"
 
-      - name: Build locked GPUI with bundled landscapes and shader bytecode
+      - name: Build and inspect both packages, exercising retention only on explicit request
+        timeout-minutes: 60
         shell: pwsh
+        env:
+          HOST_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $ErrorActionPreference = 'Stop'
           $sdkRoot = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits\10\bin'
@@ -82,25 +105,6 @@ jobs:
           }
           $env:GPUI_FXC_PATH = $requested
           (Get-Item -LiteralPath $requested).VersionInfo.FileVersion
-          cargo --config 'profile.dev.package.gpui.debug-assertions=false' --config 'profile.dev.package.gpui-component.debug-assertions=false' build --locked -p carbon-desktop-gpui
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Inspect generated setup, payload and uninstaller without executing them
-        if: env.WITNESS_MODE == 'inspect'
-        timeout-minutes: 15
-        shell: pwsh
-        env:
-          HOST_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B -u scripts/inspect-windows-setup.py
-
-      - name: Verify the package, install in private scratch, launch and remove
-        if: inputs.mode == 'install-launch-remove'
-        timeout-minutes: 20
-        shell: pwsh
-        env:
-          HOST_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          $ErrorActionPreference = 'Stop'
           $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
           $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
           Write-Output "Inherited runner token has effective Administrator membership = $admin. No elevation requested."

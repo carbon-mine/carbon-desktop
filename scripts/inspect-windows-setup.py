@@ -16,7 +16,7 @@ SCRIPTS = Path(__file__).resolve().parent
 PAYLOAD = runpy.run_path(str(SCRIPTS / "qualify-windows-gpui-payload.py"))
 command = PAYLOAD["command"]
 require = PAYLOAD["require"]
-BRANCH = "refs/heads/codex/cdesk64-windows-install-witness"
+BRANCH = "refs/heads/codex/cdesk64-windows-reinstall-witness"
 HELPER = "Uninstall.exe"
 
 # This script never executes a generated binary. The separate runtime witness
@@ -134,10 +134,11 @@ def verify_helper_listing(listing, size):
             "expected a separately recognizable NSIS 3 Unicode uninstaller")
 
 
-def inspect(work, compiler, inspector, stage, expected):
+def inspect(work, compiler, inspector, stage, expected, *, runtime=None):
     source = work / "preflight.nsi"
     nonce = secrets.token_hex(16)
-    source.write_text(recipe(work.name, expected, nonce), encoding="ascii")
+    # Compile separately, bind both setups to the same private runtime parent.
+    source.write_text(recipe((runtime or work).name, expected, nonce), encoding="ascii")
     command(work, compiler, "/NOCONFIG", "/WX", "/V2", source.name, timeout=240)
     setup = work / "setup.nsis"
     require(0 < setup.stat().st_size <= PAYLOAD["MAX_BYTES"], "unexpected setup size")
