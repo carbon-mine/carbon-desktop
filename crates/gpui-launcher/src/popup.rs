@@ -3,6 +3,7 @@ mod account;
 mod folders;
 mod home_geometry;
 mod home_targets;
+mod home_warm_scroll;
 mod migration;
 mod scenery;
 pub(crate) use folders::FoldersSnapshot;
@@ -1115,7 +1116,7 @@ impl Render for Popup {
             content = content.child(self.target_content(targets, cx));
         }
         if let Some(home) = &self.home {
-            content = content.child(self.home_target_content(home, cx));
+            content = content.child(self.home_target_content(home, window, cx));
         }
         if let Some(account) = &self.account {
             content = content.child(self.account_content(account, cx));

@@ -12,12 +12,15 @@
 # Each width can be run with either expected DPI. ExpectedDpi only labels the
 # result. Hosted Windows may report 96 DPI for every request. Use a host that
 # already reports 120 DPI for that cell of the matrix.
+# Add -WarmArm eager or -WarmArm leaf to a 96 DPI geometry command to exercise
+# an already painted popup via UIA ScrollItem. Use -RowCount 100 or 1000.
 param(
     [Parameter(Mandatory)][string]$Executable,
     [ValidateSet(100, 1000)][int]$RowCount = 100,
     [ValidateSet('svg', 'canvas')][string]$ServerMark = 'svg',
     [ValidateSet(330, 480)][int]$GeometryWidth,
-    [ValidateSet(96, 120)][int]$ExpectedDpi
+    [ValidateSet(96, 120)][int]$ExpectedDpi,
+    [ValidateSet('eager', 'leaf')][string]$WarmArm
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -37,7 +40,7 @@ function New-ServerSample {
         $rows[1].name = 'Geometry North Ridge Long Display Name With Several Extra Words To Truncate'
         $rows[1].address = 'long-geometry-witness.north-ridge.example.net:25565'
         $rows[2].name = 'Geometry current'
-        $rows[99].name = 'Geometry tail'
+        $rows[$RowCount - 1].name = 'Geometry tail'
         $current = 2
     }
     [ordered]@{ revision = [guid]::NewGuid().ToString()
@@ -143,7 +146,8 @@ $everything = [System.Windows.Automation.Condition]::TrueCondition
 $radios = [System.Windows.Automation.PropertyCondition]::new(
     $uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::RadioButton)
 $traceEnabled = !$GeometryWidth -and $env:CARBON_RESPONSIVENESS -ceq '1'
-if ($GeometryWidth -and ($RowCount -ne 100 -or $ServerMark -ne 'svg')) { throw 'The untimed geometry fixture uses 100 rows and SVG.' }
+if ($WarmArm -and (!$GeometryWidth -or $ExpectedDpi -ne 96)) { throw 'Warm scroll requires GeometryWidth and ExpectedDpi 96.' }
+if ($GeometryWidth -and ((!$WarmArm -and $RowCount -ne 100) -or $ServerMark -ne 'svg')) { throw 'The untimed geometry witness uses SVG and 100 rows unless a warm arm is requested.' }
 if ($ExpectedDpi -and !$GeometryWidth) { throw 'ExpectedDpi applies only to the geometry witness.' }
 if ($ServerMark -eq 'canvas' -and !$traceEnabled) { throw 'The Canvas experiment requires CARBON_RESPONSIVENESS=1.' }
 $work = [IO.Directory]::CreateTempSubdirectory('carbon-server-timing-').FullName
@@ -158,10 +162,12 @@ try {
     $start.EnvironmentVariables['TEMP'] = $start.EnvironmentVariables['TMP'] = $work
     $start.EnvironmentVariables['CARBON_EXPERIMENT_SERVER_MARK_CANVAS'] = if ($ServerMark -eq 'canvas') { '1' } else { '0' }
     [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_GEOMETRY')
+    [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_WARM_SCROLL')
     if ($GeometryWidth) {
         $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_GEOMETRY'] = [string]$GeometryWidth
         $start.EnvironmentVariables['CARBON_RESPONSIVENESS'] = '0'
     }
+    if ($WarmArm) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_WARM_SCROLL'] = $WarmArm }
     foreach ($arg in '--fixture-root', $root, '--seed-fixtures', 'default', '--seed-only') {
         $start.ArgumentList.Add($arg)
     }
@@ -204,6 +210,62 @@ try {
         $openNumber++
     }
     $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing search.'
+    if ($WarmArm) {
+        Assert-OriginalRows
+        $dpi = [ServerTiming.Display]::GetDpiForWindow($opened.Hwnd)
+        if ($dpi -ne 96) { throw "Warm scroll requires the hosted 96 DPI context, observed $dpi DPI." }
+        $popupBounds = $opened.Element.Current.BoundingRectangle
+        $reveal = @(
+            foreach ($index in ($RowCount - 1), 0, ($RowCount - 1)) {
+                $row = Named-Control $opened.Element $all[$index]
+                $row.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
+                $visible = Wait-Value {
+                    $candidate = Named-Control $opened.Element $all[$index]
+                    if ($candidate) {
+                        $rect = $candidate.Current.BoundingRectangle
+                        if ($rect.Width -gt 0 -and $rect.Height -gt 0 -and $popupBounds.IntersectsWith($rect)) { $candidate }
+                    }
+                } "Saved-server row $index did not reveal."
+                Read-ControlWitness $visible $popupBounds -Radio
+                Assert-OriginalRows
+            }
+        )
+        $edit.SetFocus()
+        Set-Value $edit 'no-such-server-probe'
+        [void](Wait-Value {
+            if ($edit.Current.HasKeyboardFocus -and (Read-Value $edit) -ceq 'no-such-server-probe' -and
+                @(Read-ServerRows).Count -eq 0 -and (Named-Control $opened.Element "No saved servers match 'no-such-server-probe'.")) { $true }
+        } 'The warm arm did not fall back to normal empty search.')
+        Set-Value $edit ''
+        [void](Wait-Value { (Read-Value $edit) -ceq '' -and @(Read-ServerRows).Count -eq $RowCount } 'Search did not restore every row.')
+        Assert-OriginalRows
+        $app.Kill()
+        if (!$app.WaitForExit(5000) -or !$output.Wait(1000)) { throw 'The warm process or its output did not finish.' }
+        $frames = @(
+            foreach ($line in ($output.Result -split '\r?\n')) {
+                if ($line -cmatch '^CARBON_SAVED_SERVER_WARM_SCROLL (.+)$') { $Matches[1] | ConvertFrom-Json }
+            }
+        )
+        # Record failures before exiting so a geometry mismatch cannot be lost
+        # with the disposable fixture.
+        [ordered]@{
+            scope = 'Warm scroll, UIA reveal and search focus. Native Tab traversal, activation, raster parity and phase timing pending.'
+            exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
+            dpi = $dpi; requested_width = $GeometryWidth; arm = $WarmArm; rows = $RowCount
+            frames = $frames; reveals = $reveal
+        } | ConvertTo-Json -Depth 8
+        if ($frames.Count -lt 4 -or !$frames[0].first -or $frames[0].bodies -ne $RowCount -or
+            @($frames | Where-Object { $_.arm -ne $WarmArm -or $_.rows -ne $RowCount -or
+                    $_.client[0] -ne $GeometryWidth -or $_.failed -or
+                    $_.overlap -or ($_.predicted -and !$_.pixel_edges_match) }).Count -ne 0) {
+            throw 'Missing warm frames, initial eager rows or exact offscreen shell geometry.'
+        }
+        $reduced = @($frames | Where-Object { $_.bodies -lt $RowCount -and $_.pixel_edges_match })
+        if (($WarmArm -eq 'leaf' -and !$reduced.Count) -or ($WarmArm -eq 'eager' -and $reduced.Count)) {
+            throw 'Unexpected warm placeholder coverage.'
+        }
+        return
+    }
     if ($GeometryWidth) {
         Assert-OriginalRows
         $dpi = [ServerTiming.Display]::GetDpiForWindow($opened.Hwnd)

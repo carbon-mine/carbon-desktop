@@ -16,6 +16,7 @@ const ORDINALS: [usize; 4] = [0, 1, 2, FIXTURE_ROWS - 1];
 pub(super) struct Capture {
     width: Pixels,
     emitted: Rc<Cell<bool>>,
+    warm: Option<super::home_warm_scroll::Probe>,
 }
 
 impl Capture {
@@ -38,6 +39,7 @@ impl Capture {
         Some(Self {
             width,
             emitted: Rc::default(),
+            warm: super::home_warm_scroll::Probe::from_env(),
         })
     }
 
@@ -46,7 +48,7 @@ impl Capture {
     }
 
     pub(super) fn begin(&self, count: usize, query: &str) -> Option<Frame> {
-        if self.emitted.get() || count != FIXTURE_ROWS || !query.is_empty() {
+        if self.warm.is_some() || self.emitted.get() || count != FIXTURE_ROWS || !query.is_empty() {
             return None;
         }
         Some(Frame {
@@ -54,6 +56,10 @@ impl Capture {
             width: self.width,
             emitted: self.emitted.clone(),
         })
+    }
+
+    pub(super) fn warm(&self) -> Option<&super::home_warm_scroll::Probe> {
+        self.warm.as_ref()
     }
 }
 

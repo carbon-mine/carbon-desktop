@@ -159,8 +159,11 @@ impl HomeTargets {
         cx: &mut Context<Popup>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search saved servers"));
-        cx.subscribe_in(&search, window, |_, _, event: &InputEvent, _, cx| {
+        cx.subscribe_in(&search, window, |popup, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
+                if let Some(warm) = popup.home.as_ref().and_then(HomeTargets::warm) {
+                    warm.invalidate();
+                }
                 cx.notify();
             }
         })
@@ -205,6 +208,9 @@ impl HomeTargets {
     fn refresh(&mut self, snapshot: HomeSnapshot, cx: &mut Context<Popup>) -> bool {
         if self.snapshot == snapshot {
             return false;
+        }
+        if let Some(warm) = self.warm() {
+            warm.invalidate();
         }
         let ready = matches!(&snapshot.targets, TargetsSnapshot::Ready(_));
         if ready {
@@ -272,6 +278,12 @@ impl HomeTargets {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| self.close_focus.clone())
+    }
+
+    fn warm(&self) -> Option<&home_warm_scroll::Probe> {
+        self.geometry
+            .as_ref()
+            .and_then(home_geometry::Capture::warm)
     }
 }
 
@@ -571,6 +583,7 @@ impl Popup {
     pub(super) fn home_target_content(
         &self,
         dialog: &HomeTargets,
+        window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let p = self.palette;
@@ -718,6 +731,7 @@ impl Popup {
                             dialog,
                             cx,
                             None,
+                            None,
                         ));
                     }
                     section = section.child(worlds);
@@ -759,7 +773,37 @@ impl Popup {
                         ));
                     }
                     let mut servers = div().flex().flex_col().gap_1();
-                    if let Some(frame) = dialog
+                    let configured_warm = dialog.warm();
+                    let warm = configured_warm.filter(|_| {
+                        query.is_empty()
+                            && !dialog.busy
+                            && !dialog.committed
+                            && dialog.message.is_none()
+                            && matches!(shown.len(), 100 | 1000)
+                            && shown
+                                .iter()
+                                .all(|(_, name, address)| name.is_ascii() && address.is_ascii())
+                    });
+                    if warm.is_none()
+                        && let Some(probe) = configured_warm
+                    {
+                        probe.invalidate();
+                    }
+                    if let Some(warm) = warm {
+                        let frame = warm.plan(window, &dialog.scroll, shown.len());
+                        for (ordinal, server) in shown.into_iter().enumerate() {
+                            servers = servers.child(self.home_server_option::<false>(
+                                server,
+                                active.id,
+                                list,
+                                dialog,
+                                cx,
+                                None,
+                                frame.placeholder(ordinal),
+                            ));
+                        }
+                        servers = frame.observe(servers);
+                    } else if let Some(frame) = dialog
                         .geometry
                         .as_ref()
                         .and_then(|capture| capture.begin(shown.len(), &query))
@@ -772,13 +816,14 @@ impl Popup {
                                 dialog,
                                 cx,
                                 frame.row(ordinal),
+                                None,
                             ));
                         }
                         servers = frame.observe(servers, dialog.scroll.clone());
                     } else {
                         for server in shown {
                             servers = servers.child(self.home_server_option::<false>(
-                                server, active.id, list, dialog, cx, None,
+                                server, active.id, list, dialog, cx, None, None,
                             ));
                         }
                     }
@@ -864,6 +909,10 @@ impl Popup {
         .within_scroller(&dialog.scroll)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Use the same server control for all evidence arms."
+    )]
     fn home_server_option<const CAPTURE: bool>(
         &self,
         (id, name, address): &(Uuid, String, String),
@@ -872,6 +921,7 @@ impl Popup {
         dialog: &HomeTargets,
         cx: &Context<Self>,
         geometry: Option<home_geometry::Row>,
+        placeholder: Option<Pixels>,
     ) -> accessibility::Semantic {
         let key = TargetKey::Server(*id);
         let selected = list.selected.as_ref() == Some(&key);
@@ -886,6 +936,7 @@ impl Popup {
             dialog,
             cx,
             geometry,
+            placeholder,
         )
     }
 
@@ -905,63 +956,69 @@ impl Popup {
         dialog: &HomeTargets,
         cx: &Context<Self>,
         geometry: Option<home_geometry::Row>,
+        placeholder: Option<Pixels>,
     ) -> accessibility::Semantic {
         let p = self.palette;
         let focus = dialog.focus_for_target(&key);
-        let mark = if dialog.trace.canvas_server_mark() && matches!(&key, TargetKey::Server(_)) {
-            server_mark_canvas(p).into_any_element()
-        } else {
-            home_mark(p, Icon::Instance).into_any_element()
-        };
-        let observe_text = |element: gpui::Div, label| {
+        let eager_body = || {
+            let mark = if dialog.trace.canvas_server_mark() && matches!(&key, TargetKey::Server(_))
+            {
+                server_mark_canvas(p).into_any_element()
+            } else {
+                home_mark(p, Icon::Instance).into_any_element()
+            };
+            let observe_text = |element: gpui::Div, label| {
+                if CAPTURE && let Some(sample) = geometry.as_ref() {
+                    return sample.clone().observe_text(element, label);
+                }
+                element
+            };
+            let mut column = div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .items_start()
+                .child(observe_text(
+                    div().w_full().truncate().child(name.clone()),
+                    home_geometry::Label::Name,
+                ))
+                .when_some(detail.clone(), |col, detail| {
+                    col.child(observe_text(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(detail),
+                        home_geometry::Label::Address,
+                    ))
+                });
             if CAPTURE && let Some(sample) = geometry.as_ref() {
-                return sample.clone().observe_text(element, label);
+                column = sample.clone().observe_labels(column);
             }
-            element
-        };
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .items_start()
-            .child(observe_text(
-                div().w_full().truncate().child(name.clone()),
-                home_geometry::Label::Name,
-            ))
-            .when_some(detail.clone(), |col, detail| {
-                col.child(observe_text(
+            let mut visual = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(mark)
+                .child(column);
+            if selected {
+                visual = visual.child(observe_text(
                     div()
-                        .w_full()
-                        .truncate()
+                        .flex_none()
                         .text_xs()
                         .text_color(p.muted)
-                        .child(detail),
-                    home_geometry::Label::Address,
-                ))
-            });
-        if CAPTURE && let Some(sample) = geometry.as_ref() {
-            column = sample.clone().observe_labels(column);
-        }
-        let mut visual = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .min_w_0()
-            .child(mark)
-            .child(column);
-        if selected {
-            visual = visual.child(observe_text(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child("Current"),
-                home_geometry::Label::Current,
-            ));
-        }
-        if CAPTURE && let Some(sample) = geometry.as_ref() {
-            visual = sample.clone().observe_body(visual, selected);
-        }
+                        .child("Current"),
+                    home_geometry::Label::Current,
+                ));
+            }
+            if CAPTURE && let Some(sample) = geometry.as_ref() {
+                visual = sample.clone().observe_body(visual, selected);
+            }
+            visual
+        };
+        let visual = placeholder.map_or_else(eager_body, |height| div().h(height).flex_none());
         let spoken = match &detail {
             Some(detail) => format!(
                 "{name}, {detail}{}",
