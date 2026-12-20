@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import runpy
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -28,15 +29,21 @@ NOTICES = runpy.run_path(str(SCRIPTS / "assemble-gpui-smoke-deb.py"))["NOTICES"]
 command = NSIS["command"]
 require = NSIS["require"]
 
-# Non-solid, uncompressed control for the compressed GPUI extraction mismatch.
-# https://nsis.sourceforge.io/Reference/SetCompress
+# 7-Zip 26.06 NsisIn.cpp:2398-2432 looks for a variable at the start of a
+# Unicode string to infer NSIS 3. That subtype affects Deflate decoding
+# (5074-5082). Test this hypothesis with inert InstallDir metadata only.
+VARIANTS = (
+    ("uncompressed", "SetCompress off", "Copy"),
+    ("original-zlib", "", "Deflate"),
+    ("metadata-zlib", r'InstallDir "$EXEDIR\CarbonArchiveEvidence"', "Deflate"),
+)
 ARCHIVE_SCRIPT = """
 Unicode true
 Name "Carbon Desktop GPUI archive evidence"
 OutFile "payload.nsis"
 RequestExecutionLevel user
 SetCompressor /FINAL zlib
-SetCompress off
+{directive}
 SetDatablockOptimize off
 SetDateSave off
 Function .onInit
@@ -100,25 +107,71 @@ def stage_payload(work, binary, revision):
     return stage, inventory
 
 
-def inspect_archive(work, compiler, inspector, stage, expected):
+def listing_details(listing, expected):
+    # Without -ba the archive has its own Path property above the item list.
+    header, separator, items = listing.partition("----------")
+    require(separator, "missing technical listing separator")
+    names = [line[7:] for line in items.splitlines() if line.startswith("Path = ")]
+    verify_names(names, expected)
+
+    def properties(block):
+        fields = {}
+        for line in block.splitlines():
+            key, delim, value = line.partition(" = ")
+            if delim:
+                fields[re.sub(r"[- ]", "", key.lower())] = value.strip()
+        return fields
+
+    archive = properties(header)
+    records = (properties(block) for block in re.split(r"(?m)(?=^Path = )", items))
+    binary = next(record for record in records if record.get("path") == EXE)
+    return {"type": archive.get("type"), "subtype": archive.get("subtype"),
+            "archive_method": archive.get("method"), "pe_method": binary.get("method"),
+            "pe_packed_size": binary.get("packedsize")}
+
+
+def inspect_archive(work, compiler, inspector, expected, variant, directive, method):
     # Control files stay outside the staged payload directory.
     recipe = work / "payload.nsi"
-    files = "\n".join(f'  File "stage\\{name}"' for name in sorted(expected))
-    recipe.write_text(ARCHIVE_SCRIPT.format(files=files), encoding="ascii")
+    files = "\n".join(f'  File "..\\stage\\{name}"' for name in sorted(expected))
+    recipe.write_text(ARCHIVE_SCRIPT.format(files=files, directive=directive), encoding="ascii")
     command(work, compiler, "/NOCONFIG", "/WX", "/V2", recipe.name, timeout=240)
     archive = work / "payload.nsis"
     require(0 < archive.stat().st_size <= MAX_BYTES, "unexpected archive size")
-    listing = command(work, inspector, "l", "-tNsis", "-slt", "-ba", "-sccUTF-8", archive, timeout=120)
-    names = [line[7:] for line in listing.splitlines() if line.startswith("Path = ")]
-    verify_names(names, expected)
+    listing = command(work, inspector, "l", "-tNsis", "-slt", "-sccUTF-8", archive, timeout=120)
+    details = listing_details(listing, expected)
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    print(json.dumps({"variant": variant, "archive_sha256": digest, **details}))
     extracted = work / "extracted"
     extracted.mkdir()
     command(work, inspector, "x", "-tNsis", "-y", f"-o{extracted}", archive, timeout=240)
     actual = entries(extracted)
     verify_inventory("extracted payload differs from verified stage", expected, actual)
-    verify_inventory("verified stage changed during archive inspection", expected, entries(stage))
-    with archive.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    require((details["type"] or "").lower() == "nsis" and details["subtype"],
+            "missing NSIS type or subtype")
+    require(details["pe_method"] == method, f"expected GPUI PE method {method}")
+
+
+def compare_archives(work, compiler, inspector, stage, expected):
+    failed = []
+    for variant, directive, method in VARIANTS:
+        print(f"BEGIN {variant}")
+        # Never reuse an archive or extracted files from another attempt.
+        with tempfile.TemporaryDirectory(dir=work) as scratch:
+            try:
+                inspect_archive(Path(scratch), compiler, inspector, expected, variant, directive, method)
+            except RuntimeError as error:
+                print(f"FAIL {variant}: {error}")
+                failed.append(variant)
+            except (subprocess.SubprocessError, OSError) as error:
+                print(f"FAIL {variant}: {type(error).__name__} exit={getattr(error, 'returncode', None)}")
+                failed.append(variant)
+        # Never proceed to another comparison if our shared input changed.
+        verify_inventory(f"{variant}: verified stage changed", expected, entries(stage))
+        if variant not in failed:
+            print(f"PASS {variant}: {len(expected)} exact names, lengths and SHA-256 digests")
+    require(not failed, f"archive inspection failed for {', '.join(failed)}")
 
 
 def verify_embedded_shaders(binary):
@@ -153,12 +206,10 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch:
         work = Path(scratch)
         stage, inventory = stage_payload(work, binary, revision)
-        archive_digest = inspect_archive(work, *NSIS["tools"](work), stage, inventory)
-    print(json.dumps({"revision": revision, "target": TARGET,
-                      "archive_sha256": archive_digest, "archive_compression": "none",
-                      "embedded_shader_count": shaders,
-                      "entries": inventory}, sort_keys=True))
-    print("PASS locked GPUI payload uncompressed archive inspection. No installer or game was executed.")
+        print(json.dumps({"revision": revision, "target": TARGET,
+                          "embedded_shader_count": shaders, "entries": inventory}, sort_keys=True))
+        compare_archives(work, *NSIS["tools"](work), stage, inventory)
+    print("PASS all three GPUI archive inspections. No installer or game was executed.")
 
 
 if __name__ == "__main__":
