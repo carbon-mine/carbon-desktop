@@ -15,6 +15,7 @@ const MAX_TIMED_FRAMES: usize = 6;
 pub(super) struct Probe {
     leaf: bool,
     timing: bool,
+    raster_geometry: bool,
     state: Rc<State>,
 }
 
@@ -58,6 +59,9 @@ impl Probe {
             leaf,
             timing: cfg!(windows)
                 && std::env::var_os("CARBON_EXPERIMENT_SAVED_SERVER_WARM_TIMING")
+                    .is_some_and(|value| value == "1"),
+            raster_geometry: cfg!(windows)
+                && std::env::var_os("CARBON_EXPERIMENT_SAVED_SERVER_RASTER_GEOMETRY")
                     .is_some_and(|value| value == "1"),
             state: Rc::default(),
         })
@@ -209,21 +213,32 @@ impl Frame {
                 let first = self.first;
                 let client = self.context.viewport;
                 let predicted = self.predicted.is_some();
-                let record = move |rows: &[Bounds<Pixels>]| json!({
-                    "arm": arm,
-                    "first": first,
-                    "rows": rows.len(),
-                    "bodies": rows.len().saturating_sub(omitted),
-                    "offset_y": f64::from(actual_offset.y),
-                    "client": [f64::from(client.width), f64::from(client.height)],
-                    "viewport": [f64::from(clip.size.width), f64::from(clip.size.height)],
-                    "clip_origin": [f64::from(clip.origin.x), f64::from(clip.origin.y)],
-                    "predicted": predicted,
-                    "pixel_edges_match": exact,
-                    "shell_edges": rows.iter().map(|row| edges(row).map(|edge| f64::from(edge) as i32)).collect::<Vec<_>>(),
-                    "overlap": overlap,
-                    "failed": failed,
-                });
+                let raster_window = if self.probe.raster_geometry {
+                    raster_window_id(window)
+                } else {
+                    None
+                };
+                let record = move |rows: &[Bounds<Pixels>]| {
+                    let mut result = json!({
+                        "arm": arm,
+                        "first": first,
+                        "rows": rows.len(),
+                        "bodies": rows.len().saturating_sub(omitted),
+                        "offset_y": f64::from(actual_offset.y),
+                        "client": [f64::from(client.width), f64::from(client.height)],
+                        "viewport": [f64::from(clip.size.width), f64::from(clip.size.height)],
+                        "clip_origin": [f64::from(clip.origin.x), f64::from(clip.origin.y)],
+                        "predicted": predicted,
+                        "pixel_edges_match": exact,
+                        "shell_edges": rows.iter().map(|row| edges(row).map(|edge| f64::from(edge) as i32)).collect::<Vec<_>>(),
+                        "overlap": overlap,
+                        "failed": failed,
+                    });
+                    if let Some(window_id) = raster_window.as_ref() {
+                        result["raster_window"] = json!(window_id);
+                    }
+                    result
+                };
                 if let Some(timing) = &self.timing {
                     // Hold the same raw geometry in both arms. Large JSON
                     // allocation and stdout happen after the adapter interval.
@@ -244,6 +259,21 @@ impl Frame {
             }
         })
     }
+}
+
+#[cfg(windows)]
+fn raster_window_id(window: &Window) -> Option<String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(raw) => Some(raw.hwnd.get().to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn raster_window_id(_: &Window) -> Option<String> {
+    None
 }
 
 fn intersects(row: &Bounds<Pixels>, clip: &Bounds<Pixels>) -> bool {

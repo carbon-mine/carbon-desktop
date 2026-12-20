@@ -35,6 +35,8 @@ function Read-RasterArm([int]$Width, [string]$Arm) {
     $witness = $receipt.qualification
     $states = @('head-resting', 'head-hovered', 'head-keyboard-focus', 'tail-after-scroll', 'tail-keyboard-focus')
     if ($witness.theme -cne 'dark' -or $witness.input -cne 'foreground-win32' -or
+        @($witness.native_client_px).Count -ne 2 -or $witness.native_client_px[0] -ne $Width -or
+        $witness.native_client_px[1] -le 0 -or
         !$witness.head_tab -or !$witness.tail_tab -or !$witness.activation) {
         throw "Missing native keyboard receipts for the $Arm arm at width $Width."
     }
@@ -45,7 +47,8 @@ function Read-RasterArm([int]$Width, [string]$Arm) {
     foreach ($crop in $witness.crops) {
         if ($crop.rgba_fnv64 -cnotmatch '^[0-9a-f]{16}$' -or @($crop.crop_px).Count -ne 4 -or
             $crop.crop_px[0] -lt 0 -or $crop.crop_px[1] -lt 0 -or
-            $crop.crop_px[2] -lt 16 -or $crop.crop_px[3] -lt 16 -or $crop.crop_px[2] -gt $Width) {
+            $crop.crop_px[2] -lt 16 -or $crop.crop_px[3] -lt 16 -or $crop.crop_px[2] -gt $Width -or
+            (!$witness.raster_error -and (@($crop.clip_px).Count -ne 4 -or $crop.scroll_offset_y -gt 0))) {
             throw "Invalid synthetic row crop for the $Arm arm at width $Width."
         }
     }

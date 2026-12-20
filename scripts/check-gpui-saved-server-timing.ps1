@@ -48,8 +48,10 @@ function New-ServerSample {
         $rows[$RowCount - 1].name = 'Geometry tail'
         $current = 2
     }
-    [ordered]@{ revision = [guid]::NewGuid().ToString()
+    $sample = [ordered]@{ revision = [guid]::NewGuid().ToString()
         selected = @{ kind = 'server'; id = $rows[$current].id }; destinations = $rows }
+    if ($QualifyWarmRaster) { $sample['world_labels'] = @{ Cove = 'Cove witness' } }
+    $sample
 }
 
 # Import only the existing definitions, never the correctness script's test body.
@@ -231,6 +233,9 @@ if ($MeasureWarmScroll -and !$WarmArm) { throw 'MeasureWarmScroll requires an ex
 if ($QualifyWarmRaster) {
     if (!$WarmArm -or $RowCount -ne 1000 -or $MeasureWarmScroll -or
         $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+        $env:GITHUB_REPOSITORY -cne 'carbon-mine/carbon-desktop' -or
+        $env:GITHUB_REF -cne 'refs/heads/codex/cdesk131-raster-keyboard-evidence' -or
+        $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
         $env:GPUI_DISABLE_DIRECT_COMPOSITION -cne '1') {
         throw 'Native raster/keyboard qualification needs an untimed 1000-row warm arm on the dedicated hosted Windows renderer.'
     }
@@ -253,12 +258,14 @@ try {
     [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_GEOMETRY')
     [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_WARM_SCROLL')
     [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_WARM_TIMING')
+    [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_RASTER_GEOMETRY')
     if ($GeometryWidth) {
         $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_GEOMETRY'] = [string]$GeometryWidth
         $start.EnvironmentVariables['CARBON_RESPONSIVENESS'] = '0'
     }
     if ($WarmArm) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_WARM_SCROLL'] = $WarmArm }
     if ($MeasureWarmScroll) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_WARM_TIMING'] = '1' }
+    if ($QualifyWarmRaster) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_RASTER_GEOMETRY'] = '1' }
     foreach ($arg in '--fixture-root', $root, '--seed-fixtures', 'default', '--seed-only') {
         $start.ArgumentList.Add($arg)
     }
@@ -359,10 +366,7 @@ try {
         $orderedRows = @(Read-ServerRows)
         $uiaDescendants = $opened.Element.FindAll($scope::Descendants, $everything).Count
         $qualification = if ($QualifyWarmRaster) {
-            if (![GpuiTestWindows]::HasProcess($opened.Hwnd, $searchProcess.Id) -or
-                [GpuiTestWindows]::Owner($opened.Hwnd) -ne $opened.MainHwnd) {
-                throw 'The disposable preflight popup was lost.'
-            }
+            Assert-WarmRasterOwner $opened
             [GpuiTestWindows]::Close($opened.Hwnd)
             [void](Wait-Value { ![GpuiTestWindows]::IsWindow($opened.Hwnd) } 'The warm preflight popup did not close.')
             $opened = Open-HomeSwitcher
@@ -377,6 +381,11 @@ try {
                 if ($line -cmatch '^CARBON_SAVED_SERVER_WARM_SCROLL (.+)$') { $Matches[1] | ConvertFrom-Json }
             }
         )
+        if ($QualifyWarmRaster) {
+            Confirm-WarmRasterGeometry $qualification $frames
+            foreach ($frame in $frames) { $frame.PSObject.Properties.Remove('raster_window') }
+            [void]$qualification.Remove('native_window')
+        }
         $timingRoutes = $null
         $timingError = $null
         if ($MeasureWarmScroll) {
