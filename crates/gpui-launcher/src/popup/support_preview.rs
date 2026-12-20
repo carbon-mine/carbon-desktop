@@ -66,9 +66,12 @@ impl Dialog {
         let work = cx.background_executor().spawn(async move {
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
-            build(snapshot, now_ms)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
+            match now_ms {
+                Some(now_ms) => build(snapshot, now_ms),
+                None => State::Failed,
+            }
         });
         cx.spawn_in(window, async move |popup, cx| {
             let state = work.await;
@@ -152,7 +155,7 @@ impl Dialog {
                     .focus_group(
                         body,
                         "support-preview-document",
-                        "Redacted support bundle contents",
+                        "Redacted support manifest and event log",
                         Role::Group,
                         &self.focus,
                     )

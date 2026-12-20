@@ -768,7 +768,7 @@ fn preview_text_truncates_on_line_boundary() {
     assert_eq!(tail, "\n");
     assert!(head.len() <= MAX_PREVIEW_TEXT_BYTES);
     assert!(head.ends_with('\n'));
-    assert!(text.len() <= MAX_PREVIEW_TEXT_BYTES + marker.len() + 1);
+    assert!(text.len() <= MAX_PREVIEW_TEXT_BYTES);
 
     let last_line = head
         .trim_end_matches('\n')
@@ -783,7 +783,7 @@ fn preview_text_truncates_on_line_boundary() {
         .split_once(READ_ONLY_TRUNCATION_MARKER)
         .expect("read-only marker is present");
     assert_eq!(tail, "\n");
-    assert!(head.len() <= MAX_PREVIEW_TEXT_BYTES);
+    assert!(read_only.len() <= MAX_PREVIEW_TEXT_BYTES);
     let last_line = head.lines().last().expect("one complete event");
     assert!(serde_json::from_str::<Value>(last_line)
         .unwrap()
@@ -807,6 +807,21 @@ fn preview_text_truncates_on_line_boundary() {
         .find("----- events.jsonl -----")
         .expect("events banner");
     assert!(redaction_at < manifest_at && manifest_at < events_at);
+}
+
+#[test]
+fn preview_text_reserves_space_for_the_marker_at_utf8_boundaries() {
+    for marker in [PREVIEW_TRUNCATION_MARKER, READ_ONLY_TRUNCATION_MARKER] {
+        let exact = format!("{}é", "a".repeat(MAX_PREVIEW_TEXT_BYTES - 'é'.len_utf8()));
+        assert_eq!(bound_preview_text(exact.clone(), marker), exact);
+
+        let head_budget = MAX_PREVIEW_TEXT_BYTES - marker.len() - 2;
+        let prefix = "a".repeat(head_budget - 1);
+        let overflow = format!("{prefix}é{}", "b".repeat(marker.len() + 2));
+        let bounded = bound_preview_text(overflow, marker);
+        assert!(bounded.len() <= MAX_PREVIEW_TEXT_BYTES);
+        assert_eq!(bounded, format!("{prefix}\n{marker}\n"));
+    }
 }
 
 #[test]
