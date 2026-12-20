@@ -25,7 +25,8 @@ param(
     [ValidateSet(96, 120)][int]$ExpectedDpi,
     [ValidateSet('eager', 'leaf')][string]$WarmArm,
     [switch]$MeasureWarmScroll,
-    [switch]$QualifyWarmRaster
+    [switch]$QualifyWarmRaster,
+    [switch]$ReadWarmLiveFrame
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -230,8 +231,9 @@ $radios = [System.Windows.Automation.PropertyCondition]::new(
 $traceEnabled = !$GeometryWidth -and $env:CARBON_RESPONSIVENESS -ceq '1'
 if ($WarmArm -and (!$GeometryWidth -or $ExpectedDpi -ne 96)) { throw 'Warm scroll requires GeometryWidth and ExpectedDpi 96.' }
 if ($MeasureWarmScroll -and !$WarmArm) { throw 'MeasureWarmScroll requires an explicit warm arm.' }
-if ($QualifyWarmRaster) {
+if ($QualifyWarmRaster -or $ReadWarmLiveFrame) {
     if (!$WarmArm -or $RowCount -ne 1000 -or $MeasureWarmScroll -or
+        ($QualifyWarmRaster -and $ReadWarmLiveFrame) -or
         $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
         $env:GITHUB_REPOSITORY -cne 'carbon-mine/carbon-desktop' -or
         $env:GITHUB_REF -cne 'refs/heads/codex/cdesk131-raster-keyboard-evidence' -or
@@ -240,6 +242,10 @@ if ($QualifyWarmRaster) {
         throw 'Native raster/keyboard qualification needs an untimed 1000-row warm arm on the dedicated hosted Windows renderer.'
     }
     . (Join-Path $PSScriptRoot 'check-gpui-saved-server-raster.ps1')
+}
+if ($ReadWarmLiveFrame) {
+    . (Join-Path $PSScriptRoot 'check-gpui-saved-server-live-frame.ps1')
+    Initialize-WarmFrameReader
 }
 if ($GeometryWidth -and ((!$WarmArm -and $RowCount -ne 100) -or $ServerMark -ne 'svg')) { throw 'The untimed geometry witness uses SVG and 100 rows unless a warm arm is requested.' }
 if ($ExpectedDpi -and !$GeometryWidth) { throw 'ExpectedDpi applies only to the geometry witness.' }
@@ -265,7 +271,7 @@ try {
     }
     if ($WarmArm) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_WARM_SCROLL'] = $WarmArm }
     if ($MeasureWarmScroll) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_WARM_TIMING'] = '1' }
-    if ($QualifyWarmRaster) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_RASTER_GEOMETRY'] = '1' }
+    if ($QualifyWarmRaster -or $ReadWarmLiveFrame) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_RASTER_GEOMETRY'] = '1' }
     foreach ($arg in '--fixture-root', $root, '--seed-fixtures', 'default', '--seed-only') {
         $start.ArgumentList.Add($arg)
     }
@@ -285,14 +291,16 @@ try {
     }
     [IO.File]::WriteAllText($targets, ($sample | ConvertTo-Json -Depth 5 -Compress))
     [IO.File]::WriteAllText((Join-Path $personal 'library-mode.json'), '{"version":1,"mode":"instances"}')
-    if ($QualifyWarmRaster) {
+    if ($QualifyWarmRaster -or $ReadWarmLiveFrame) {
         [IO.File]::WriteAllText((Join-Path $root 'shell-appearance.json'), '"dark"')
     }
     $targetsHashBefore = (Get-FileHash -LiteralPath $targets).Hash
     $start.ArgumentList.Clear()
     foreach ($arg in '--fixture-root', $root, '--ready-file', $ready) { $start.ArgumentList.Add($arg) }
     $app = $searchProcess = [Diagnostics.Process]::Start($start)
-    if ($traceEnabled -or $GeometryWidth) {
+    if ($ReadWarmLiveFrame) {
+        $liveReader = [ServerTiming.WarmFrameReader]::new($app.StandardOutput)
+    } elseif ($traceEnabled -or $GeometryWidth) {
         $output = $app.StandardOutput.ReadToEndAsync()
     } else {
         $app.BeginOutputReadLine()
@@ -311,6 +319,23 @@ try {
         $openNumber++
     }
     $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing search.'
+    if ($ReadWarmLiveFrame) {
+        try {
+            Assert-OriginalRows 'live-frame-initial' -WaitForReady
+            $proof = Invoke-WarmLiveFrameReceipt $liveReader
+            $app.Kill()
+            if (!$app.WaitForExit(5000) -or !$liveReader.Completion.Wait(1000) -or !$liveReader.Lines.IsEmpty) {
+                Stop-WarmRaster 'live-frame-late-or-incomplete-stream'
+            }
+        } catch {
+            $reason = Read-WarmRasterFailure 'live-frame' $_
+            @{ reason = $reason } | ConvertTo-Json -Compress
+            exit 1
+        }
+        $proof | ConvertTo-Json -Depth 3 -Compress
+        if (!$proof.all_invalid_rows_proven_disjoint) { throw 'Live frame receipt did not prove every invalid row was outside the clip.' }
+        return
+    }
     if ($WarmArm) {
         Assert-OriginalRows 'warm-initial' -WaitForReady
         $dpi = [ServerTiming.Display]::GetDpiForWindow($opened.Hwnd)

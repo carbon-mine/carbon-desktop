@@ -13,6 +13,7 @@ on:
           - warm
           - warm-timing
           - raster-keyboard
+          - raster-live-frame
         default: timing
         required: true
       warm_rows:
@@ -149,7 +150,7 @@ jobs:
           if ($mismatches.Count) { throw ($mismatches -join '; ') }
 
   raster-keyboard:
-    if: github.repository == 'carbon-mine/carbon-desktop' && github.ref == 'refs/heads/codex/cdesk131-raster-keyboard-evidence' && inputs.probe == 'raster-keyboard'
+    if: github.repository == 'carbon-mine/carbon-desktop' && github.ref == 'refs/heads/codex/cdesk131-raster-keyboard-evidence' && (inputs.probe == 'raster-keyboard' || inputs.probe == 'raster-live-frame')
     name: Compare saved-server raster and keyboard routes on hosted Windows x64
     runs-on: windows-2025
     timeout-minutes: 45
@@ -170,10 +171,46 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo build --locked -p carbon-desktop-gpui
       - name: Witness both observed widths and leave no captures
+        if: inputs.probe == 'raster-keyboard'
         timeout-minutes: 10
         shell: pwsh
         run: |
           scripts/compare-gpui-saved-server-raster.ps1 -Executable "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
+
+      - name: Observe an owned live shell frame without moving the pointer or taking captures
+        if: inputs.probe == 'raster-live-frame'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $private = [IO.Directory]::CreateTempSubdirectory('carbon-live-frame-').FullName
+          $exe = "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
+          $raw = @(pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable $exe `
+            -GeometryWidth 480 -ExpectedDpi 96 -RowCount 1000 -WarmArm eager -ReadWarmLiveFrame 2> (Join-Path $private 'stderr.txt'))
+          $status = $LASTEXITCODE
+          if ($raw.Count -ne 1 -or $raw[0].Length -gt 1024) { throw 'No bounded live shell receipt.' }
+          try { $proof = $raw[0] | ConvertFrom-Json -AsHashtable }
+          catch { throw 'Live shell receipt could not be decoded.' }
+          if ($proof.Count -eq 1 -and $proof['reason'] -cmatch '^live-frame/[a-z-]{1,64}$') {
+            throw ('No live shell proof: ' + $proof['reason'])
+          }
+          $keys = @('invalid_rows','exact_fixture_server','shell_disjoint','unknown_or_ambiguous','shell_not_proven_disjoint')
+          if ($proof.Count -ne 6 -or $proof['all_invalid_rows_proven_disjoint'] -isnot [bool]) { throw 'Malformed live shell receipt.' }
+          $safe = [ordered]@{}
+          foreach ($key in $keys) {
+            $value = $proof[$key]
+            if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0 -or $value -gt 1200) {
+              throw 'Malformed live shell count.'
+            }
+            $safe[$key] = $value
+          }
+          $safe['all_invalid_rows_proven_disjoint'] = $proof['all_invalid_rows_proven_disjoint']
+          if ($safe.invalid_rows -ne ($safe.exact_fixture_server + $safe.unknown_or_ambiguous) -or
+              $safe.exact_fixture_server -ne ($safe.shell_disjoint + $safe.shell_not_proven_disjoint) -or
+              $safe.all_invalid_rows_proven_disjoint -ne ($safe.invalid_rows -gt 0 -and $safe.invalid_rows -eq $safe.shell_disjoint)) {
+            throw 'Inconsistent live shell counts.'
+          }
+          $safe | ConvertTo-Json -Compress
+          if ($status -ne 0 -or !$safe.all_invalid_rows_proven_disjoint) { throw 'Live shell exclusion remains unproven.' }
 
   warm:
     if: github.ref == 'refs/heads/codex/cdesk131-hosted-timing-evidence' && (inputs.probe == 'warm' || inputs.probe == 'warm-timing')
