@@ -173,28 +173,61 @@ function Get-WarmRasterParkingPoint($Popup, $Control, $Row) {
     }
     $client = [System.Windows.Rect]::new($native[0], $native[1], $native[2], $native[3])
     $target = [System.Windows.Rect]::new($Row.x, $Row.y, $Row.w, $Row.h)
-    $targetName = $Control.Current.Name
+    $live = $Control.Current
+    $targetName = $live.Name
+    $radio = [System.Windows.Automation.ControlType]::RadioButton
+    if ($live.ProcessId -ne $searchProcess.Id -or $live.ControlType -ne $radio -or $live.IsOffscreen) {
+        Stop-WarmRaster 'parking-live-target-not-visible-radio'
+    }
     $targetMatches = 0
+    $cachedRadios = 0
+    $named = $offscreen = $wrongRole = $wrongProcess = $empty = $containsX = $containsY = 0
     $element = [System.Windows.Automation.AutomationElement]
     $cache = [System.Windows.Automation.CacheRequest]::new()
     $cache.Add($element::NameProperty)
+    $cache.Add($element::ControlTypeProperty)
     $cache.Add($element::ProcessIdProperty)
     $cache.Add($element::IsOffscreenProperty)
     $cache.Add($element::BoundingRectangleProperty)
     $cache.Push()
     try {
         $rows = @(foreach ($item in $Popup.Element.FindAll($scope::Descendants, $radios)) {
+            $cachedRadios++
             $current = $item.Cached
+            $matchesName = $current.Name -ceq $targetName
+            if ($matchesName) {
+                $named++
+                if ($current.IsOffscreen) { $offscreen++ }
+                if ($current.ControlType -ne $radio) { $wrongRole++ }
+                if ($current.ProcessId -ne $searchProcess.Id) { $wrongProcess++ }
+            }
             if ($current.IsOffscreen) { continue }
             if ($current.ProcessId -ne $searchProcess.Id) { Stop-WarmRaster 'parking-row-process-mismatch' }
             $rect = $current.BoundingRectangle
-            if ($current.Name -ceq $targetName -and $rect.Contains($target)) { $targetMatches++ }
+            if ($matchesName -and $current.ControlType -eq $radio) {
+                if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { $empty++ }
+                else {
+                    if ($rect.Left -le $target.Left -and $rect.Right -ge $target.Right) { $containsX++ }
+                    if ($rect.Top -le $target.Top -and $rect.Bottom -ge $target.Bottom) { $containsY++ }
+                    if ($rect.Contains($target)) { $targetMatches++ }
+                }
+            }
             $rect
         })
     } finally { $cache.Pop() }
-    if (!$rows.Count) { Stop-WarmRaster 'parking-visible-rows-missing' }
     if ($targetMatches -ne 1) {
-        Stop-WarmRaster 'parking-target-missing-from-visible-rows'
+        # A post-cache live read distinguishes a moving/stale provider view from
+        # a consistent live crop that is absent or different in cached UIA.
+        $liveState = 'unavailable'
+        try {
+            $again = Get-WarmRasterBounds $Popup $Control
+            $liveAgain = $Control.Current
+            $liveState = if ($liveAgain.Name -ceq $targetName -and $liveAgain.ControlType -eq $radio -and
+                $again.x -eq $Row.x -and $again.y -eq $Row.y -and $again.w -eq $Row.w -and $again.h -eq $Row.h) {
+                'same'
+            } else { 'changed' }
+        } catch { }
+        Stop-WarmRaster "parking-target-reconciliation(radios=$cachedRadios,visible=$($rows.Count),named=$named,offscreen=$offscreen,wrongRole=$wrongRole,wrongProcess=$wrongProcess,empty=$empty,x=$containsX,y=$containsY,exact=$targetMatches,live=$liveState)"
     }
     Select-WarmRasterParkingPoint $client $rows
 }
