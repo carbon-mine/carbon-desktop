@@ -18,10 +18,38 @@ use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 pub(super) fn move_no_replace(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATUS> {
+    assert!(matches!(leaf, "Forest.zip" | CONTENT_INSTALL_INDEX));
+    rename_fixture_leaf(stage, target, leaf)
+}
+
+pub(super) fn move_world_no_replace(
+    parent: &Dir,
+    target: &Dir,
+    expected: (u64, u64),
+) -> Result<(), NTSTATUS> {
+    use super::world_copy_publication::{STAGE, WORLD};
+    use cap_fs_ext::OpenOptionsMaybeDirExt;
+    use cap_std::fs::MetadataExt as _;
+
+    // The stage readers have closed. Open the directory itself synchronously
+    // with backup semantics, no delete sharing and the right to rename it.
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .maybe_dir(true)
+        .follow(FollowSymlinks::No)
+        .access_mode(FILE_GENERIC_READ | DELETE);
+    let stage = parent.open_with(STAGE, &opts).unwrap();
+    let meta = stage.metadata().unwrap();
+    assert!(meta.is_dir());
+    assert_eq!(meta.file_attributes() & 0x400, 0);
+    assert_eq!((meta.dev(), meta.ino()), expected);
+    rename_fixture_leaf(&stage, target, WORLD)
+}
+
+fn rename_fixture_leaf(stage: &File, target: &Dir, leaf: &str) -> Result<(), NTSTATUS> {
     // FileRenameInformation accepts a simple leaf relative to RootDirectory.
     // The Win32 FileRenameInfo wrapper returned ERROR_INVALID_PARAMETER on
     // both hosted architectures. Never retry with a process-relative name.
-    assert!(matches!(leaf, "Forest.zip" | CONTENT_INSTALL_INDEX));
     let name: Vec<u16> = leaf.encode_utf16().collect();
     let name_bytes = size_of_val(name.as_slice());
     let bytes = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;

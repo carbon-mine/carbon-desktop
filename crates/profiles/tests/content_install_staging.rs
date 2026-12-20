@@ -7,6 +7,8 @@
 //!
 //! Exercise the public `carbon_profiles` contract without fixture-local
 //! identity conversions or recovery decisions.
+//! The separate world_copy_publication fixture reuses the native rename
+//! helpers for directories, without applying the content journal to worlds.
 
 use carbon_profiles::{
     classify_content_install_recovery, inspect_content_install_journal, observe_content_file,
@@ -34,6 +36,10 @@ mod journal_publication;
 #[cfg(windows)]
 #[path = "content_install_staging/windows_no_replace.rs"]
 mod windows_no_replace;
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[path = "content_install_staging/world_copy_publication.rs"]
+mod world_copy_publication;
 
 const PACK_BYTES: &[u8] = b"synthetic staged resource pack";
 
