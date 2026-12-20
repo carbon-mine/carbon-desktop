@@ -64,6 +64,15 @@ def verify_names(names, expected):
     require(sorted(names) == sorted(expected), "archive entry inventory differs from stage")
 
 
+def verify_inventory(label, expected, observed):
+    mismatches = {
+        name: {"expected": expected.get(name), "observed": observed.get(name)}
+        for name in sorted(expected.keys() | observed.keys())
+        if expected.get(name) != observed.get(name)
+    }
+    require(not mismatches, f"{label}: {json.dumps(mismatches, sort_keys=True, ensure_ascii=True)}")
+
+
 def stage_payload(work, binary, revision):
     with binary.open("rb") as stream:
         binary_digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -103,8 +112,8 @@ def inspect_archive(work, compiler, inspector, stage, expected):
     extracted.mkdir()
     command(work, inspector, "x", "-tNsis", "-y", f"-o{extracted}", archive, timeout=240)
     actual = entries(extracted)
-    require(actual == expected, "extracted payload size or digest differs from verified stage")
-    require(entries(stage) == expected, "verified stage changed during archive inspection")
+    verify_inventory("extracted payload differs from verified stage", expected, actual)
+    verify_inventory("verified stage changed during archive inspection", expected, entries(stage))
     with archive.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
