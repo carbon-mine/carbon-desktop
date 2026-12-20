@@ -1,146 +1,100 @@
-name: README screenshots
+# Manual evidence branch only. Never merge this workflow.
+name: CDESK-61 Windows owner modality evidence
 
-# Capture only. The `Documentation site` workflow assembles this artifact with
-# `/docs/` and owns the single GitHub Pages deployment.
+on:
+  workflow_dispatch:
 
-on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  workflow_run:
-    workflows: [Desktop CI]
-    types: [completed]
-    branches: [main]
-
-permissions:
-  contents: read
-
-concurrency:
-  group: readme-screenshots-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-jobs:
-  capture:
-    name: Capture README screenshots
-    if: >-
-      github.event_name == 'pull_request' ||
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.event == 'push')
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'carbon-mine/carbon-desktop' &&
+      github.ref == 'refs/heads/codex/cdesk61-owner-modality-hosted-evidence'
     runs-on: windows-2025
-    timeout-minutes: 60
-    env:
-      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
-      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
-      CARGO_BUILD_JOBS: '2'
-      CARGO_TERM_COLOR: always
-      CAPTURE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha) }}
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '2'
+      GPUI_DISABLE_DIRECT_COMPOSITION: '1'
     steps:
-      - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check out exact dispatched source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
-          ref: ${{ env.CAPTURE_SHA }}
 
-      - name: Install the Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustc --version --verbose
-          cargo --version
-
-      - name: Build the native GPUI launcher
-        shell: bash
-        run: cargo build --locked -p carbon-desktop-gpui
-
-      - name: Capture README screenshots
-        shell: pwsh
+      - name: Verify the hosted witness scope
+        shell: bash
         env:
-          SOURCE_REF: ${{ github.ref }}
+          HOST_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/capture-readme-screenshots.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF
-
-      - name: Verify manifest and image files
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Get-Content -LiteralPath (Join-Path $out 'manifest.json') -Raw | ConvertFrom-Json
-          $ids = @($manifest.screenshots | ForEach-Object { $_.id })
-          $required = @('library-wide','library-compact','instance-compact')
-          foreach ($id in $required) {
-            if ($ids -notcontains $id) { throw "Missing screenshot id $id" }
-            $shot = $manifest.screenshots | Where-Object { $_.id -eq $id } | Select-Object -First 1
-            $file = Join-Path $out $shot.file
-            if (-not (Test-Path -LiteralPath $file)) { throw "Missing screenshot file $file" }
-            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne [string]$shot.sha256) { throw "Hash mismatch for $id" }
-            if ([int]$shot.width -lt 100 -or [int]$shot.height -lt 100) { throw "Unexpected size for $id" }
-          }
-          Write-Host "Verified $($ids.Count) screenshots"
-
-      - name: Upload screenshot artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: readme-screenshots-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/readme-screenshots
-          if-no-files-found: error
-          retention-days: 14
-
-      # CDESK-135 contrast evidence (paired dark/light). These steps run after the
-      # README upload so the README artifact is never affected; both use
-      # if: always() so a barrier manifest is still uploaded. Non-required.
-      # The dark run keeps the artifact root layout and the light pairing is
-      # written to the light/ subdirectory of the same stable artifact name.
-      - name: Capture contrast evidence (dark, paired)
-        if: always()
-        # Non-required evidence: a contrast failure must never fail this run or
-        # block the Documentation site deployment that consumes this artifact.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
-        run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance dark
+          set -euo pipefail
+          test "$HOST_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=afd83797e697d75ab76b2bfca53ebd709e57bba7
+          git merge-base --is-ancestor "$base" HEAD
+          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = 0a60142440874467913f402de6f7dea954a983e8
+          git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml'
 
-      - name: Capture contrast evidence (light, paired)
-        if: always()
-        # Same non-required contract as the dark run: record evidence, never gate.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
+      - name: Build the locked Windows x64 launcher
+        shell: bash
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path (Join-Path $env:RUNNER_TEMP 'contrast-evidence') 'light'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance light
-
-      - name: Upload contrast evidence artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: contrast-evidence-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/contrast-evidence
-          if-no-files-found: warn
-          retention-days: 14
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --locked -p carbon-desktop-gpui
+
+      - name: Witness owned Actions and the separate Migration dismissals
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $exe = (Resolve-Path -LiteralPath "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe").Path
+          $evidence = Join-Path $env:RUNNER_TEMP ('cdesk61-uia-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $evidence > $null
+          $log = Join-Path $evidence 'witness.log'
+          & pwsh -NoProfile -NonInteractive -File scripts/check-gpui-uia.ps1 -Executable $exe -EvidenceDirectory $evidence -AssertOwnerModality *> $log
+          $exitCode = $LASTEXITCODE
+          if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode." }
+
+          $proof = Get-Content -Raw -LiteralPath (Join-Path $evidence 'owner-modality.json') | ConvertFrom-Json
+          $actions = @($proof.Kinds | Where-Object Kind -CEQ 'Actions')
+          if ($actions.Count -ne 1 -or $actions[0].Result -cne 'verified' -or $actions[0].Window -cne 'More actions') {
+            throw 'Missing the unique verified Actions popup.'
+          }
+          $routes = @($actions[0].Routes)
+          if (($routes.Requested -join ',') -cne 'escape,dismiss,wm-close' -or
+              ($routes.Route -join ',') -cne 'escape,dismiss,wm-close' -or
+              @($routes | Where-Object {
+                $_.Dismiss -cne 'Close' -or $_.OwnerRoutedControl -cne 'More actions' -or
+                $_.OwnerControlEnabled -ne $true -or $_.Focus -ne $true
+              }).Count -ne 0) {
+            throw 'Actions did not prove Escape, Close and WM_CLOSE with opener restoration.'
+          }
+
+          $migration = @($proof.Kinds | Where-Object Kind -CEQ 'Migration')
+          if ($migration.Count -ne 1 -or $migration[0].Result -cne 'skipped' -or @($migration[0].Routes).Count -ne 0) {
+            throw 'Migration must stay outside the three-route catalog witness.'
+          }
+          $markers = @(
+            '^PASS Windows owner modality checklist verified=[0-9]+ skipped=[0-9]+; wrote owner-modality\.json and owner-modality\.md\.$'
+            '^Scope: compact Actions was witnessed at observed 96 DPI\. Other display scales remain unverified\.$'
+            '^PASS Windows UIA returned focus to the Home Import instance entry after Cancel and left the source and destination untouched\.$'
+            '^PASS Windows UIA refused the out-of-range migration rows, disabled Import instance, and closed with Escape back to Home\.$'
+          )
+          foreach ($pattern in $markers) {
+            if (@(Select-String -LiteralPath $log -Pattern $pattern -CaseSensitive).Count -ne 1) {
+              throw 'Missing or duplicate catalog, 96 DPI, or Migration witness marker.'
+            }
+          }
+
+          $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          Write-Output "PASS compact Actions at 96 DPI: Escape, Close, and WM_CLOSE restored the routed control and keyboard focus. Executable SHA-256 $sha."
+          Write-Output "PASS popup catalog: $($proof.VerifiedKinds) verified, $($proof.SkippedKinds) documented skips."
+          Write-Output 'PASS separate disposable Migration fixture: Cancel and Escape restored the opener and preserved the checked data.'
