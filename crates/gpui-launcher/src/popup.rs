@@ -4,6 +4,7 @@ mod folders;
 mod home_targets;
 mod migration;
 mod scenery;
+mod support_preview;
 pub(crate) use folders::FoldersSnapshot;
 pub(crate) use migration::MigrationDialog;
 pub(crate) use scenery::ScenePicker;
@@ -73,6 +74,7 @@ pub(crate) enum Kind {
     Settings(LibraryMode),
     Folders(FoldersSnapshot, FolderRequest),
     Actions(ActionsDialog),
+    SupportPreview(carbon_diagnostics::DiagnosticsSnapshot),
     CloseGuard,
 }
 
@@ -114,6 +116,7 @@ struct Popup {
     settings: Option<LibraryMode>,
     folders: Option<FolderDialog>,
     actions: Option<ActionsDialog>,
+    support_preview: Option<support_preview::Dialog>,
     notice: Option<&'static str>,
     close_guard: bool,
     stop_requested: bool,
@@ -139,6 +142,7 @@ fn title(kind: &Kind) -> &'static str {
         Kind::Settings(_) => "App settings",
         Kind::Folders(..) => "Library folders",
         Kind::Actions(_) => "More actions",
+        Kind::SupportPreview(_) => "Support bundle preview",
         Kind::CloseGuard => "Protected sample is running",
     }
 }
@@ -289,6 +293,7 @@ pub(crate) fn open(
         Kind::Settings(_) => (470., 330.),
         Kind::Folders(..) => (520., 430.),
         Kind::Actions(_) => (420., 260.),
+        Kind::SupportPreview(_) => (520., 330.),
         Kind::CloseGuard => (360., 186.),
     };
     let bounds = Bounds::centered_at(window.bounds().center(), size(width, px(height)));
@@ -379,6 +384,7 @@ impl Popup {
         let mut settings = None;
         let mut folders = None;
         let mut actions = None;
+        let mut support_preview = None;
         let mut migration = None;
         let mut close_guard = false;
         let (form, pack, notice, account) = match kind {
@@ -510,6 +516,11 @@ impl Popup {
                 actions = Some(dialog);
                 (None, None, None, None)
             }
+            Kind::SupportPreview(snapshot) => {
+                focus.focus(window);
+                support_preview = Some(support_preview::Dialog::new(snapshot, window, cx));
+                (None, None, None, None)
+            }
             Kind::CloseGuard => {
                 focus.focus(window);
                 close_guard = true;
@@ -574,6 +585,7 @@ impl Popup {
             settings,
             folders,
             actions,
+            support_preview,
             notice,
             close_guard,
             stop_requested: false,
@@ -1284,6 +1296,7 @@ impl Render for Popup {
             || self.settings.is_some()
             || self.folders.is_some()
             || self.actions.is_some()
+            || self.support_preview.is_some()
             || self
                 .targets
                 .as_ref()
@@ -1461,6 +1474,11 @@ impl Render for Popup {
             self.target_actions(targets, bar, cx)
         } else {
             bar
+        };
+        let content = if let Some(preview) = &self.support_preview {
+            preview.content(content, &self.accessibility, p, cx)
+        } else {
+            content.into_any_element()
         };
         self.accessibility.frame(
             body.child(content)

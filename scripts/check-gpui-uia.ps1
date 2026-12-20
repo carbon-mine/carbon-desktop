@@ -1366,6 +1366,10 @@ public static class GpuiTestUia
         if ($declared.Count -eq 0) { throw "Could not read the popup::Kind variants from $popupSource." }
         $table = @(
             [pscustomobject]@{
+                Kind = 'SupportPreview'; Variant = 'SupportPreview'; Title = 'Support bundle preview'; Dismiss = @('Close'); Reachable = $false
+                Reason = 'The support preview requires a dedicated diagnostic snapshot witness. This sweep does not qualify the preview or its dismissal routes.'
+            }
+            [pscustomobject]@{
                 Kind = 'Folders'; Variant = 'Folders'; Title = 'Library folders'; Dismiss = @('Close', 'Cancel folder change'); Reachable = $true; Reason = ''; TwoStageEscape = $true
                 Prepare = { Select-Surface $main 'Library' }
                 Open = { Open-Popup { $b = Find-Control $main 'New folder' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New folder action.' }

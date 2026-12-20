@@ -3081,6 +3081,15 @@ impl Launcher {
                 !enabled,
                 cx,
                 |this, _, cx| this.check_storage(cx),
+            ))
+            .child(self.command(
+                p,
+                "preview-support-bundle",
+                "Preview support bundle",
+                false,
+                self.popup.is_some() || self.picker_open,
+                cx,
+                Self::preview_support_bundle,
             ));
         let mut panel = col().pt_3();
         let Some(report) = inspection else {

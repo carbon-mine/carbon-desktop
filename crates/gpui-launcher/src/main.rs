@@ -2464,6 +2464,13 @@ impl Launcher {
         );
     }
 
+    fn preview_support_bundle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popup.is_none() && !self.picker_open {
+            let snapshot = self.diagnostics.snapshot();
+            popup::open(self, popup::Kind::SupportPreview(snapshot), window, cx);
+        }
+    }
+
     fn check_setup(&mut self, cx: &mut Context<Self>) {
         let Some(profile) = self.selected_profile().cloned() else {
             return;
