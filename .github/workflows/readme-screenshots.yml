@@ -1,146 +1,357 @@
-name: README screenshots
+name: CDESK-63 hosted synthetic loaded-sample witness
 
-# Capture only. The `Documentation site` workflow assembles this artifact with
-# `/docs/` and owns the single GitHub Pages deployment.
+# Disposable branch-only evidence. Do not merge or publish this workflow.
+on:
+  workflow_dispatch:
 
-on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  workflow_run:
-    workflows: [Desktop CI]
-    types: [completed]
-    branches: [main]
-
-permissions:
-  contents: read
-
-concurrency:
-  group: readme-screenshots-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-jobs:
-  capture:
-    name: Capture README screenshots
-    if: >-
-      github.event_name == 'pull_request' ||
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.event == 'push')
+permissions:
+  contents: read
+
+jobs:
+  liveness:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'carbon-mine/carbon-desktop' &&
+      github.ref == 'refs/heads/codex/cdesk63-loaded-sample-hosted-terminal-context'
     runs-on: windows-2025
-    timeout-minutes: 60
-    env:
-      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
-      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
-      CARGO_BUILD_JOBS: '2'
-      CARGO_TERM_COLOR: always
-      CAPTURE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha) }}
+    timeout-minutes: 55
+    env:
+      WITNESS_SOURCE: c4ec6f4f54902c41c6363f8bfc4195f0c6254cbd
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '2'
     steps:
-      - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check out the dispatched evidence commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
-          ref: ${{ env.CAPTURE_SHA }}
 
-      - name: Install the Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustc --version --verbose
-          cargo --version
-
-      - name: Build the native GPUI launcher
-        shell: bash
-        run: cargo build --locked -p carbon-desktop-gpui
-
-      - name: Capture README screenshots
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
+      - name: Verify the parent, workflow-only delta and hosted target
+        shell: bash
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/capture-readme-screenshots.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF
-
-      - name: Verify manifest and image files
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Get-Content -LiteralPath (Join-Path $out 'manifest.json') -Raw | ConvertFrom-Json
-          $ids = @($manifest.screenshots | ForEach-Object { $_.id })
-          $required = @('library-wide','library-compact','instance-compact')
-          foreach ($id in $required) {
-            if ($ids -notcontains $id) { throw "Missing screenshot id $id" }
-            $shot = $manifest.screenshots | Where-Object { $_.id -eq $id } | Select-Object -First 1
-            $file = Join-Path $out $shot.file
-            if (-not (Test-Path -LiteralPath $file)) { throw "Missing screenshot file $file" }
-            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne [string]$shot.sha256) { throw "Hash mismatch for $id" }
-            if ([int]$shot.width -lt 100 -or [int]$shot.height -lt 100) { throw "Unexpected size for $id" }
-          }
-          Write-Host "Verified $($ids.Count) screenshots"
-
-      - name: Upload screenshot artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: readme-screenshots-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/readme-screenshots
-          if-no-files-found: error
-          retention-days: 14
-
-      # CDESK-135 contrast evidence (paired dark/light). These steps run after the
-      # README upload so the README artifact is never affected; both use
-      # if: always() so a barrier manifest is still uploaded. Non-required.
-      # The dark run keeps the artifact root layout and the light pairing is
-      # written to the light/ subdirectory of the same stable artifact name.
-      - name: Capture contrast evidence (dark, paired)
-        if: always()
-        # Non-required evidence: a contrast failure must never fail this run or
-        # block the Documentation site deployment that consumes this artifact.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
-        run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance dark
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = carbon-mine/carbon-desktop
+          test "$GITHUB_REF" = refs/heads/codex/cdesk63-loaded-sample-hosted-terminal-context
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$WITNESS_SOURCE"
+          test "$(git diff --name-only "$WITNESS_SOURCE" HEAD)" = .github/workflows/readme-screenshots.yml
+          git diff --exit-code "$WITNESS_SOURCE" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml'
+          test -z "$(git status --porcelain)"
 
-      - name: Capture contrast evidence (light, paired)
-        if: always()
-        # Same non-required contract as the dark run: record evidence, never gate.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
+      - name: Build the locked native GPUI launcher
+        shell: bash
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path (Join-Path $env:RUNNER_TEMP 'contrast-evidence') 'light'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance light
-
-      - name: Upload contrast evidence artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: contrast-evidence-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/contrast-evidence
-          if-no-files-found: warn
-          retention-days: 14
+          set -euo pipefail
+          test -z "$(printenv CARBON_MICROSOFT_CLIENT_ID || true)"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          test "$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')" = "$CARGO_BUILD_TARGET"
+          cargo build --locked -p carbon-desktop-gpui
+
+      - name: Run the unchanged harness and record only redacted receipts
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          function Fail-Witness([string]$Code) {
+            $failure = [InvalidOperationException]::new('Hosted witness validation failed.')
+            $failure.Data['LivenessReason'] = $Code
+            throw $failure
+          }
+
+          function Read-StubPasses([string]$Stdout) {
+            [ordered]@{
+              cancel_terminal = [regex]::Matches($Stdout, '(?m)^PASS cancel terminal witness stub controls:').Count -eq 1
+              loaded_activity = [regex]::Matches($Stdout, '(?m)^PASS activity witness stub controls:').Count -eq 1
+            }
+          }
+
+          function Read-RedactedFailure([string]$Text, $StubPasses, [switch]$BeforeRunDirectory) {
+            $limit = 32768
+            if ($Text.Length -gt 2 * $limit) {
+              if (!$BeforeRunDirectory) { return 'harness-failure-unclassified' }
+              $Text = $Text.Substring(0, $limit) + [Environment]::NewLine + $Text.Substring($Text.Length - $limit)
+            }
+            if ($BeforeRunDirectory) {
+              if ([string]::IsNullOrWhiteSpace($Text)) { return 'early-no-process-diagnostics' }
+              if ($Text -match 'running scripts is disabled|PSSecurityException') { return 'early-script-policy-denied' }
+              if ($Text -match 'to the -File parameter does not exist|Processing -File .* failed') { return 'early-script-file-unavailable' }
+              if ($Text -match 'PowerShell (?:failed to initialize|cannot be started)|The shell cannot be started') {
+                return 'early-powershell-host-initialization'
+              }
+              if ($Text -match 'ParameterArgumentValidationError|NamedParameterNotFound|MissingMandatoryParameter|PositionalParameterNotFound|Cannot bind (argument|parameter)') {
+                return 'early-powershell-argument-binding'
+              }
+              if ($Text -match 'Cannot add type. Compilation errors occurred|Compiler errors occurred|\b(?:error )?CS\d{4}\b') {
+                return 'early-interop-compile-failed'
+              }
+              if ($Text -match 'TYPE_ALREADY_EXISTS|The type name .+ already exists') { return 'early-interop-type-already-exists' }
+              if ($Text -match 'Could not load file or assembly|Cannot find path [^\r\n]{0,160}(UIAutomationClient|UIAutomationTypes|WindowsBase)') {
+                return 'early-managed-assembly-unavailable'
+              }
+              if ($Text -match '\bGet-FileHash\b' -and $Text -match 'CommandNotFoundException') { return 'early-executable-hash-command-unavailable' }
+              if ($Text -match '\bFileReadError\b') { return 'early-executable-hash-file-read-failed' }
+              if ($Text -match '\bResolve-Path\b' -and $Text -match 'PathNotFound|ItemNotFoundException') {
+                return 'early-executable-path-missing'
+              }
+              if ($Text -match '\bGet-FileHash\b') { return 'early-executable-hash-operation-failed' }
+              if ($Text -match '\bResolve-Path\b') { return 'early-executable-path-operation-failed' }
+              if ($Text -match '\b(CreateDirectory|New-Item)\b') { return 'early-evidence-directory-create-failed' }
+              if ($Text -match 'cannot be retrieved because it has not been set|PropertyNotFoundStrict') {
+                return 'early-powershell-strict-mode'
+              }
+              return 'early-harness-failure-unclassified'
+            }
+            # Windows PowerShell wraps the Write-Error message at its output
+            # width. Use the harness message, excluding forwarded launcher stderr.
+            $Text = ($Text -replace '(?i)_x000[ad]_', ' ' -replace '\s+', ' ').Trim()
+            $envelope = [regex]::Match($Text, '\A(?<origin>(?:(?:\\\\\?\\)?[A-Za-z]:)?[^:]*?) +: +Responsiveness harness failed: *(?<message>.+?)(?: stderr:| \+ CategoryInfo *:)')
+            if (!$envelope.Success -or ($envelope.Groups['origin'].Value -replace '\s+', '') -notmatch '(?:^|[\\/])check-gpui-responsiveness\.ps1$') {
+              return 'harness-failure-unclassified'
+            }
+            $Text = $envelope.Groups['message'].Value
+            $cancelTerminal = [regex]::Match($Text, 'The cancelled activity did not reach its terminal UIA state: *(?<cause>terminal message missing or duplicated|progress indicator survived|Cancel command survived)?')
+            if ($cancelTerminal.Success) {
+              switch -CaseSensitive ($cancelTerminal.Groups['cause'].Value) {
+                'terminal message missing or duplicated' { return 'cancel-terminal-message-missing-or-duplicate' }
+                'progress indicator survived' { return 'cancel-terminal-progress-survived' }
+                'Cancel command survived' { return 'cancel-terminal-command-survived' }
+                default { return 'cancel-terminal-check-failed' }
+              }
+            }
+            $boundary = [regex]::Match($Text, "Synthetic activity was not running (before|after) the '(search-loaded|scroll|selection)' sample: activity is (absent|terminal|ambiguous)")
+            if ($boundary.Success) {
+              return ('liveness-{0}-{1}-{2}' -f $boundary.Groups[2].Value, $boundary.Groups[1].Value, $boundary.Groups[3].Value)
+            }
+            # Match actual failure sentences on stderr only. Successful stub
+            # receipts on stdout contain the same words in the plural.
+            if (!$StubPasses.cancel_terminal -and $Text -cmatch '\bCancel terminal witness stub control:') { return 'embedded-cancel-terminal-stub-failed' }
+            if (!$StubPasses.loaded_activity -and $Text -cmatch '\bActivity witness stub control:') { return 'embedded-loaded-activity-stub-failed' }
+            if ($Text -match 'disposable launcher (did not reach|lost) the foreground') { return 'foreground-unavailable' }
+            if ($Text -match 'GPUI (main window was unavailable|exited before UIA inspection|library controls are missing)') { return 'gpui-or-uia-unavailable' }
+            if ($Text -match 'Seeding the large fixture failed') { return 'fixture-seed-failed' }
+            if ($Text -match '(No CARBON_INTERACTION marker was observed|waiting for the .* marker)') { return 'app-marker-unavailable' }
+            if ($Text -match 'The synthetic activity command is missing|Start synthetic activity is unavailable') { return 'activity-start-control-unavailable' }
+            if ($Text -match 'UIA did not expose the filtered search result after physical typing') { return 'physical-search-filter-unobserved' }
+            if ($Text -match 'The full library did not return after clearing the search') { return 'reset-full-library-unobserved' }
+            if ($Text -match 'Search field is missing from UIA') { return 'search-field-unavailable' }
+            if ($Text -match 'Search field did not clear') { return 'search-field-did-not-clear' }
+            if ($Text -match 'UIA focus did not reach the requested control') { return 'uia-focus-unobserved' }
+            if ($Text -match 'No visible library row was exposed before the scroll sample|The list offset changed before the isolated scroll sequence|ScrollIntoView did not change the provider-owned row rectangle|Scroll failed: no row was available') { return 'scroll-baseline-or-reveal-unobserved' }
+            if ($Text -match 'No visible library row was available for the selection sample|UIA did not expose the selected row in the instance detail') { return 'selection-or-detail-unobserved' }
+            if ($Text -match 'Activity did not expose a progress indicator|Activity progress did not change after it appeared') { return 'activity-progress-unobserved' }
+            if ($Text -match 'Cancel is unavailable while the synthetic activity is running|The running activity did not expose exactly one|The running activity already satisfied the terminal cancel predicates') { return 'cancel-before-request-unobserved' }
+            if ($Text -match 'Cancel did not restore the Start synthetic activity command') { return 'cancel-did-not-restore-start-command' }
+            if ($Text -match 'Unexpected ready marker') { return 'invalid-app-ready-marker' }
+            if ($Text -match 'ElementNotAvailableException') { return 'uia-element-unavailable' }
+            if ($Text -match 'Unsupported Pattern|Exception calling "GetCurrentPattern"') { return 'uia-pattern-lookup-failed' }
+            if ($Text -match 'Exception calling "Invoke"') { return 'uia-invoke-failed' }
+            if ($Text -match 'Exception calling "(SetValue|SetFocus|Select|ScrollIntoView)"') { return 'uia-control-action-failed' }
+            if ($Text -match "PropertyNotFoundStrict|cannot be retrieved because it has not been set|The property '[A-Za-z][A-Za-z0-9_]{0,63}' cannot be found on this object") { return 'runtime-powershell-strict-mode' }
+            if ($Text -match 'Index was outside the bounds of the array') { return 'runtime-array-index' }
+            return 'harness-failure-unclassified'
+          }
+
+          function Read-EvidenceFile([string]$Path, [int]$Limit) {
+            $file = Get-Item -LiteralPath $Path
+            if ($file.PSIsContainer -or $file.LinkType -or $file.Length -lt 1 -or $file.Length -gt $Limit) {
+              Fail-Witness 'unexpected-evidence-file'
+            }
+            Get-Content -LiteralPath $file.FullName -Raw
+          }
+
+          function Read-RunCheckpoints([string]$Run) {
+            # These independent facts show how far a failed run got. They
+            # never count as paired samples, liveness or successful UI input.
+            $facts = [ordered]@{
+              seed_log_present = Test-Path -LiteralPath (Join-Path $Run 'seed-stdout.txt') -PathType Leaf
+              uia_tree_present = Test-Path -LiteralPath (Join-Path $Run 'uia-main-tree.txt') -PathType Leaf
+              ready_marker_valid = $false
+              app_marker_counts = $null
+            }
+            try {
+              $ready = Read-EvidenceFile (Join-Path $Run 'first-frame.txt') 128
+              $facts.ready_marker_valid = $ready -cmatch '\ACARBON_LIBRARY_READY [0-9]+\r?\n?\z'
+            } catch { }
+            try {
+              $app = Read-EvidenceFile (Join-Path $Run 'app-stdout.txt') 262144
+              $counts = [ordered]@{}
+              foreach ($phase in @('search-idle', 'search-loaded', 'scroll', 'selection', 'progress-repaint', 'cancel-ack')) {
+                $token = '(?m)^CARBON_INTERACTION ' + $phase + ' [0-9]+(?:\.[0-9]+)?\r?$'
+                $counts[$phase] = [regex]::Matches($app, $token).Count
+              }
+              $facts.app_marker_counts = $counts
+            } catch { }
+            $facts
+          }
+
+          function Read-CompletedSamples($Rows) {
+            $phases = @('search-idle', 'search-loaded', 'scroll', 'selection', 'progress-repaint', 'cancel-ack')
+            if (!$Rows.Count -or $Rows.Count -gt 8192 -or @($Rows | Where-Object { $_.phase -cnotin $phases }).Count) {
+              Fail-Witness 'unexpected-sample-catalogue'
+            }
+            $counts = [ordered]@{}
+            foreach ($phase in $phases) {
+              $phaseRows = @($Rows | Where-Object phase -CEQ $phase)
+              $coordinates = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+              foreach ($row in $phaseRows) {
+                if ($row.app_marker_ms -cnotmatch '^\d+(\.\d+)?$') { Fail-Witness 'missing-app-marker-value' }
+                if ($phase -ceq 'progress-repaint' -and $row.round -ceq '0' -and $row.sample -ceq '0') { continue }
+                if ($row.round -cnotmatch '^[1-3]$' -or $row.sample -cnotmatch '^[1-6]$' -or
+                    !$coordinates.Add("$($row.round)/$($row.sample)")) {
+                  Fail-Witness 'invalid-or-duplicate-sample-coordinate'
+                }
+              }
+              if ($coordinates.Count -ne 18) { Fail-Witness 'partial-sample-coordinates' }
+              $counts[$phase] = $phaseRows.Count
+            }
+            $counts
+          }
+
+          function Read-BudgetTable([string]$Summary, $Counts) {
+            $table = [ordered]@{}
+            foreach ($phase in $Counts.Keys) {
+              $pattern = '(?m)^\| ' + [regex]::Escape($phase) +
+                ' \| (?<n>\d+) \| \d+(?:\.\d+)? \| (?<p95>\d+(?:\.\d+)?) \| (?<budget>\d+) \| (?<verdict>PASS|FAIL \(p95\)) \| [^\r\n]+\r?$'
+              $entries = [regex]::Matches($Summary, $pattern)
+              if ($entries.Count -ne 1 -or [int]$entries[0].Groups['n'].Value -ne $Counts[$phase]) {
+                Fail-Witness 'missing-or-inconsistent-budget-row'
+              }
+              $values = $entries[0].Groups
+              $p95 = [double]::Parse($values['p95'].Value, [Globalization.CultureInfo]::InvariantCulture)
+              $budget = [int]$values['budget'].Value
+              $verdict = $values['verdict'].Value
+              if (($p95 -le $budget) -ne ($verdict -ceq 'PASS')) { Fail-Witness 'inconsistent-budget-verdict' }
+              $table[$phase] = [ordered]@{ app_marker_n = $Counts[$phase]; app_p95_ms = $p95; budget_ms = $budget; verdict = $verdict }
+            }
+            $table
+          }
+
+          $exe = (Resolve-Path -LiteralPath "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe").Path
+          $sha = (Get-FileHash -LiteralPath $exe).Hash
+          $runnerTemp = Get-Item -LiteralPath $env:RUNNER_TEMP
+          if (!$runnerTemp.PSIsContainer -or $runnerTemp.LinkType) { Fail-Witness 'unexpected-runner-temp' }
+          $scratch = (New-Item -ItemType Directory -Path (Join-Path $runnerTemp.FullName ('carbon-cdesk63-' + [guid]::NewGuid().ToString('N')))).FullName
+          $dirs = @{}
+          foreach ($name in 'evidence', 'profile', 'local', 'roaming', 'tmp') {
+            $dirs[$name] = (New-Item -ItemType Directory -Path (Join-Path $scratch $name)).FullName
+          }
+
+          # The unmodified harness writes its usual CSV, raw app and UIA files
+          # only in this isolated runner directory. There is no upload step.
+          $start = [Diagnostics.ProcessStartInfo]::new((Get-Command powershell.exe -CommandType Application).Source)
+          $start.UseShellExecute = $false
+          $start.RedirectStandardOutput = $true
+          $start.RedirectStandardError = $true
+          $start.WorkingDirectory = $scratch
+          # This ProcessStartInfo launches Windows PowerShell directly. Let it
+          # initialize its own edition's modules rather than inherit pwsh's
+          # module path, which can hide the Windows PowerShell Get-FileHash function.
+          [void]$start.Environment.Remove('PSModulePath')
+          $argsForHarness = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+            (Join-Path $env:GITHUB_WORKSPACE 'scripts/check-gpui-responsiveness.ps1'), '-Executable', $exe,
+            '-EvidenceDirectory', $dirs.evidence, '-Rounds', '3', '-SamplesPerRound', '6',
+            '-BuildCommit', $env:WITNESS_SOURCE, '-BuildProfile', 'debug')
+          foreach ($argument in $argsForHarness) { $start.ArgumentList.Add($argument) }
+          $start.Environment['TEMP'] = $start.Environment['TMP'] = $start.Environment['TMPDIR'] = $dirs.tmp
+          $start.Environment['USERPROFILE'] = $dirs.profile
+          $start.Environment['LOCALAPPDATA'] = $dirs.local
+          $start.Environment['APPDATA'] = $dirs.roaming
+
+          $receipt = [ordered]@{
+            source = $env:WITNESS_SOURCE; evidence_commit = $env:GITHUB_SHA; executable_sha256 = $sha
+            environment = 'hosted-Windows-x64'; rounds = 3; samples_per_round = 6
+            liveness = 'incomplete'; loaded_boundary_checks = $null; app_marker_budget = 'not-evaluated'
+            evidence_stage = 'before-run-directory'
+          }
+          $harnessExit = $null
+          $harness = $null
+          try {
+            try { $harness = [Diagnostics.Process]::Start($start) }
+            catch { Fail-Witness 'harness-process-unavailable' }
+            $out = $harness.StandardOutput.ReadToEndAsync()
+            $err = $harness.StandardError.ReadToEndAsync()
+            if (!$harness.WaitForExit(720000)) { Fail-Witness 'harness-timeout' }
+            $harnessExit = $harness.ExitCode
+            $receipt['harness_exit'] = $harnessExit
+            if (!$out.Wait(5000) -or !$err.Wait(5000)) { Fail-Witness 'incomplete-process-output' }
+
+            # Preserve the original process diagnostics privately for this
+            # runner lifetime. Never print its arbitrary stdout or stderr.
+            [IO.File]::WriteAllText((Join-Path $scratch 'harness-stdout.txt'), $out.Result)
+            [IO.File]::WriteAllText((Join-Path $scratch 'harness-stderr.txt'), $err.Result)
+            $stubPasses = Read-StubPasses $out.Result
+            $receipt['embedded_stubs'] = $stubPasses
+            $runs = @(Get-ChildItem -LiteralPath $dirs.evidence -Directory)
+            if (!$runs.Count) {
+              if ($harnessExit -eq 0) { Fail-Witness 'harness-success-without-run-directory' }
+              Fail-Witness (Read-RedactedFailure $err.Result $stubPasses -BeforeRunDirectory)
+            }
+            if ($runs.Count -ne 1 -or $runs[0].LinkType) { Fail-Witness 'unexpected-witness-run-directory' }
+            $receipt['evidence_stage'] = 'run-directory-created'
+            $csvPath = Join-Path $runs[0].FullName 'responsiveness.csv'
+            $summaryPath = Join-Path $runs[0].FullName 'summary.md'
+            if (!(Test-Path -LiteralPath $csvPath -PathType Leaf) -or !(Test-Path -LiteralPath $summaryPath -PathType Leaf)) {
+              $receipt['partial_checkpoints'] = Read-RunCheckpoints $runs[0].FullName
+              $reason = Read-RedactedFailure $err.Result $stubPasses
+              # A cancel-ack marker is emitted by the app. The harness waits
+              # for that marker and then checks the terminal UIA state.
+              $receipt['terminal_uia'] = if ($reason -clike 'cancel-terminal-*') { 'failed' } else { 'unverified' }
+              Fail-Witness $reason
+            }
+            if ((Get-FileHash -LiteralPath $exe).Hash -cne $sha) { Fail-Witness 'wrapper-executable-digest-changed' }
+            if ($out.Result -cnotmatch '(?m)^Wrote [^\r\n]+responsiveness\.csv\r?$' -or
+                $out.Result -cnotmatch '(?m)^Wrote [^\r\n]+summary\.md\r?$' -or
+                !$stubPasses.cancel_terminal -or !$stubPasses.loaded_activity) {
+              Fail-Witness 'incomplete-harness-receipts'
+            }
+            $summary = Read-EvidenceFile $summaryPath 65536
+            if (!$summary.Contains(('- Harness checkout: `{0}` (worktree: clean)' -f $env:GITHUB_SHA))) {
+              Fail-Witness 'summary-source-mismatch'
+            }
+            if (!$summary.Contains(('- Executable SHA-256: `{0}`' -f $sha))) {
+              Fail-Witness 'harness-executable-digest-mismatch'
+            }
+            $csv = Read-EvidenceFile $csvPath 8388608
+            $counts = Read-CompletedSamples @($csv | ConvertFrom-Csv)
+            $table = Read-BudgetTable $summary $counts
+            $budgetPassed = @($table.Values | Where-Object verdict -CNE 'PASS').Count -eq 0
+            $overall = [regex]::Matches($summary, '(?m)^\*\*Overall: (?<verdict>PASS|FAIL)\.\*\*[^\r\n]*\r?$')
+            if ($overall.Count -ne 1 -or $budgetPassed -ne ($overall[0].Groups['verdict'].Value -ceq 'PASS') -or
+                ($budgetPassed -and $harnessExit -ne 0) -or (!$budgetPassed -and ($harnessExit -ne 1 -or
+                  $out.Result -cnotmatch '(?m)^Responsiveness budgets failed:'))) {
+              Fail-Witness 'budget-and-harness-exit-disagree'
+            }
+
+            # The exact harness emits both files only after all sample loops,
+            # including both liveness boundaries for each of the three loaded phases.
+            $receipt['liveness'] = 'complete'
+            $receipt['evidence_stage'] = 'summary-and-csv-validated'
+            $receipt['loaded_boundary_checks'] = 108
+            $receipt['terminal_uia'] = 'completed-all-cancellations'
+            $receipt['app_marker_budget'] = $overall[0].Groups['verdict'].Value
+            $receipt['app_marker_metrics'] = $table
+          } catch {
+            $code = $_.Exception.Data['LivenessReason']
+            if (!$code) { $code = 'witness-validation-failed' }
+            $receipt['reason'] = $code
+          } finally {
+            if ($harness) {
+              if (!$harness.HasExited) {
+                $harness.Kill($true)
+                [void]$harness.WaitForExit(10000)
+              }
+              $harness.Dispose()
+            }
+          }
+          $receipt | ConvertTo-Json -Depth 5 -Compress | Write-Output
+          Write-Output 'Scope: discrete synthetic activity checks and app-side marker budgets on a hosted runner. Continuous activity between boundaries and compositor paint were unmeasured. No comparison run was made.'
+          if ($null -ne $harnessExit -and $harnessExit -ne 0) { exit $harnessExit }
+          if ($receipt.liveness -cne 'complete') { exit 1 }
