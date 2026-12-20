@@ -1,5 +1,5 @@
 # CDESK-64/128 disposable evidence only. Never merge this branch.
-name: CDESK-64 Windows archive tool qualification
+name: CDESK-64 hosted Windows x64 GPUI payload inspection
 
 on:
   workflow_dispatch:
@@ -12,9 +12,12 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'carbon-mine/carbon-desktop' &&
-      github.ref == 'refs/heads/codex/cdesk64-windows-nsis-evidence'
+      github.ref == 'refs/heads/codex/cdesk64-windows-gpui-payload-evidence'
     runs-on: windows-2025
-    timeout-minutes: 12
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
       - name: Check out the dispatched evidence commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,18 +34,36 @@ jobs:
           set -euo pipefail
           test "$HOST_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
-          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-nsis-evidence
+          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-gpui-payload-evidence
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          base=0c1d0663557187b0db3e0c757a462e0827ea8b89
+          base=d40d0703d662d90756945a4eeac6ff527d9d9e74
           git merge-base --is-ancestor "$base" HEAD
           git diff --exit-code "$base" HEAD -- . \
             ':(exclude).github/workflows/readme-screenshots.yml' \
-            ':(exclude)scripts/qualify-windows-nsis.py'
+            ':(exclude)scripts/qualify-windows-nsis.py' \
+            ':(exclude)scripts/qualify-windows-gpui-payload.py'
           printf 'Source %s at %s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
-      - name: Inspect a synthetic NSIS archive without executing it
-        timeout-minutes: 10
+      - name: Install and verify matching Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep "$((attempt * 15))"
+          done
+          rustc --version --verbose
+          host=$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')
+          test "$host" = "$CARGO_BUILD_TARGET"
+
+      - name: Build locked GPUI with bundled landscapes
+        shell: bash
+        run: cargo build --locked -p carbon-desktop-gpui
+
+      - name: Inspect the actual GPUI payload and notices without executing the archive
+        timeout-minutes: 15
         shell: pwsh
         env:
           HOST_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B -u scripts/qualify-windows-nsis.py
+        run: python -I -B -u scripts/qualify-windows-gpui-payload.py
