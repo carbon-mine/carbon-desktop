@@ -1,15 +1,24 @@
-name: Saved-server timing evidence
+name: Saved-server evidence
 
 # Temporary manual qualification branch. Do not merge this workflow.
 on:
   workflow_dispatch:
+    inputs:
+      probe:
+        description: Evidence to capture
+        type: choice
+        options:
+          - timing
+          - geometry
+        default: timing
+        required: true
 
 permissions:
   contents: read
 
 jobs:
   capture:
-    if: github.ref == 'refs/heads/codex/cdesk131-hosted-timing-evidence'
+    if: github.ref == 'refs/heads/codex/cdesk131-hosted-timing-evidence' && inputs.probe == 'timing'
     name: Measure saved-server picker on hosted Windows x64
     runs-on: windows-2025
     timeout-minutes: 45
@@ -62,3 +71,62 @@ jobs:
             }
             Write-Output "PASS pair $run matched semantic counts and representative UIA controls."
           }
+
+  geometry:
+    if: github.ref == 'refs/heads/codex/cdesk131-hosted-timing-evidence' && inputs.probe == 'geometry'
+    name: Capture eager saved-server geometry on hosted Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '2'
+      GPUI_DISABLE_DIRECT_COMPOSITION: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build the debug launcher
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --locked -p carbon-desktop-gpui
+      - name: Witness eager SVG geometry at both popup widths
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $exe = "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
+          $sha = (Get-FileHash -LiteralPath $exe).Hash
+          $expectedDpi = 96
+          $mismatches = @()
+          $normalClient = $normalViewport = $null
+          # Use the session's existing display settings. The 120 DPI witness
+          # belongs to a separate run on a host that already reports 120 DPI.
+          foreach ($width in 480, 330) {
+            $output = pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 `
+                -Executable $exe -GeometryWidth $width -ExpectedDpi $expectedDpi
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $report = ($output -join "`n") | ConvertFrom-Json
+            $atExpectedDpi = $report.observed_dpi -eq $expectedDpi
+            $client = [double]$report.geometry.client_size[0]
+            $viewport = [double]$report.geometry.scroll_viewport[2]
+            if ($report.exe_sha256 -cne $sha -or $report.expected_dpi -ne $expectedDpi -or
+                $report.dpi_matches_expected -ne $atExpectedDpi -or $report.geometry.requested_width -ne $width -or
+                @($report.geometry.rows).Count -ne 4 -or $client -le 0 -or $viewport -le 0) {
+              throw 'Unexpected executable, geometry request, DPI receipt, or row count.'
+            }
+            # Only the validated synthetic receipt enters the log, once per width.
+            Write-Output ($report | ConvertTo-Json -Depth 8 -Compress)
+            if (!$atExpectedDpi) {
+              $mismatches += "requested $width logical pixels at $expectedDpi DPI, observed $($report.observed_dpi) DPI"
+            }
+            if ($width -eq 480) {
+              $normalClient = $client
+              $normalViewport = $viewport
+            } elseif ($client -ge $normalClient -or $viewport -ge $normalViewport) {
+              $mismatches += "narrow client/viewport widths $client/$viewport were not smaller than $normalClient/$normalViewport logical pixels"
+            }
+          }
+          Write-Output 'Scope: eager layout boxes, UIA order and tail reveal. Native keyboard focus and Tab traversal remain pending.'
+          if ($mismatches.Count) { throw ($mismatches -join '; ') }
