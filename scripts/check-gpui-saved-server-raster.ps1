@@ -127,51 +127,76 @@ function Get-WarmRasterBounds($Popup, $Control) {
     }
 }
 
-# Parking needs a point, not every pixel of the anchor element. Clip the
-# anchor to the actual client and stay above the row that will be sampled.
-function Select-WarmRasterParkingPoint([System.Windows.Rect]$Client, [System.Windows.Rect]$Anchor, [double]$RowTop) {
-    if ($Client.IsEmpty -or $Anchor.IsEmpty -or
-        @(@($Anchor.Left, $Anchor.Top, $Anchor.Right, $Anchor.Bottom, $RowTop) |
-          Where-Object { ![double]::IsFinite($_) }).Count) {
-        Stop-WarmRaster 'parking-anchor-invalid-geometry'
-    }
+# All instance, world and server choices in the switcher are radio rows.
+# Conservatively exclude their entire vertical bands, even beside a row.
+function Select-WarmRasterParkingPoint([System.Windows.Rect]$Client, [System.Windows.Rect[]]$VisibleRows) {
     $margin = 4
-    $left = [math]::Max($Client.Left, $Anchor.Left)
-    $right = [math]::Min($Client.Right, $Anchor.Right)
-    $top = [math]::Max($Client.Top, $Anchor.Top)
-    $bottom = [math]::Min([math]::Min($Client.Bottom, $Anchor.Bottom), $RowTop)
-    $insideLeft = [math]::Ceiling($left + $margin)
-    $insideRight = [math]::Floor($right - $margin)
-    $insideTop = [math]::Ceiling($top + $margin)
-    $insideBottom = [math]::Floor($bottom - $margin)
-    if ($insideLeft -gt $insideRight -or $insideTop -gt $insideBottom) {
-        # Report only the size of the usable intersection, never screen position.
-        $width = [int][math]::Floor([math]::Max(0, $right - $left))
-        $height = [int][math]::Floor([math]::Max(0, $bottom - $top))
-        Stop-WarmRaster "parking-anchor-no-safe-point(width=$width,height=$height,margin=$margin)"
+    if ($Client.IsEmpty -or $Client.Width -lt 2 * $margin -or $Client.Height -lt 2 * $margin -or
+        !$VisibleRows.Count) { Stop-WarmRaster 'parking-client-or-row-bands-unavailable' }
+    $bands = @(foreach ($row in $VisibleRows) {
+        if ($row.IsEmpty -or $row.Width -le 0 -or $row.Height -le 0 -or
+            ![double]::IsFinite($row.Left) -or ![double]::IsFinite($row.Right) -or
+            ![double]::IsFinite($row.Top) -or ![double]::IsFinite($row.Bottom)) {
+            Stop-WarmRaster 'parking-visible-row-invalid-geometry'
+        }
+        if ($Client.IntersectsWith($row)) {
+            @{ top = [math]::Max($Client.Top, $row.Top); bottom = [math]::Min($Client.Bottom, $row.Bottom) }
+        }
+    })
+    if (!$bands.Count) { Stop-WarmRaster 'parking-no-row-bands-in-client' }
+    $next = $Client.Top
+    $largest = -1
+    $chosenY = $null
+    foreach ($band in @($bands | Sort-Object { $_.top }) + @(@{ top = $Client.Bottom; bottom = $Client.Bottom })) {
+        $start = [math]::Ceiling($next + $margin)
+        $end = [math]::Floor($band.top - $margin)
+        if ($end - $start -gt $largest) {
+            $largest = $end - $start
+            $chosenY = [int][math]::Floor(($start + $end) / 2)
+        }
+        $next = [math]::Max($next, $band.bottom)
     }
+    if ($null -eq $chosenY) { Stop-WarmRaster "parking-no-safe-client-band(rows=$($bands.Count),margin=$margin)" }
     @{
-        midpoint_x = [int][math]::Floor(($insideLeft + $insideRight) / 2)
-        midpoint_y = [int][math]::Floor(($insideTop + $insideBottom) / 2)
+        midpoint_x = [int][math]::Floor(($Client.Left + $Client.Right) / 2)
+        midpoint_y = $chosenY
+        parking = $true
     }
 }
 
 function Get-WarmRasterParkingPoint($Popup, $Control, $Row) {
     Assert-WarmRasterWindow $Popup
-    if ($null -eq $Control) { Stop-WarmRaster 'parking-anchor-missing' }
-    $current = $Control.Current
-    if ($current.ProcessId -ne $searchProcess.Id -or $current.IsOffscreen -or !$current.IsEnabled) {
-        Stop-WarmRaster 'parking-anchor-not-enabled-visible-in-popup-process'
-    }
     try { $native = [ServerTiming.Pointer]::ClientBounds($Popup.Hwnd) }
     catch { Stop-WarmRaster 'native-client-unavailable' }
     if ($native[2] -ne $GeometryWidth -or $native[3] -le 0) {
         Stop-WarmRaster 'parking-anchor-native-client-size'
     }
     $client = [System.Windows.Rect]::new($native[0], $native[1], $native[2], $native[3])
-    $point = Select-WarmRasterParkingPoint $client $current.BoundingRectangle $Row.y
-    $point['parking_control'] = $Control
-    $point
+    $target = [System.Windows.Rect]::new($Row.x, $Row.y, $Row.w, $Row.h)
+    $targetName = $Control.Current.Name
+    $targetMatches = 0
+    $element = [System.Windows.Automation.AutomationElement]
+    $cache = [System.Windows.Automation.CacheRequest]::new()
+    $cache.Add($element::NameProperty)
+    $cache.Add($element::ProcessIdProperty)
+    $cache.Add($element::IsOffscreenProperty)
+    $cache.Add($element::BoundingRectangleProperty)
+    $cache.Push()
+    try {
+        $rows = @(foreach ($item in $Popup.Element.FindAll($scope::Descendants, $radios)) {
+            $current = $item.Cached
+            if ($current.IsOffscreen) { continue }
+            if ($current.ProcessId -ne $searchProcess.Id) { Stop-WarmRaster 'parking-row-process-mismatch' }
+            $rect = $current.BoundingRectangle
+            if ($current.Name -ceq $targetName -and $rect.Contains($target)) { $targetMatches++ }
+            $rect
+        })
+    } finally { $cache.Pop() }
+    if (!$rows.Count) { Stop-WarmRaster 'parking-visible-rows-missing' }
+    if ($targetMatches -ne 1) {
+        Stop-WarmRaster 'parking-target-missing-from-visible-rows'
+    }
+    Select-WarmRasterParkingPoint $client $rows
 }
 
 function Assert-WarmRasterPointer($Popup, $Bounds) {
@@ -215,8 +240,8 @@ function Read-WarmRasterCrop($Popup, $Control, [string]$State, $ExpectedPointer,
         Assert-WarmRasterWindow $Popup
         Assert-WarmRasterPointer $Popup $ExpectedPointer
         $bounds = Get-WarmRasterBounds $Popup $Control
-        if ($ExpectedPointer.ContainsKey('parking_control')) {
-            $anchor = Get-WarmRasterParkingPoint $Popup $ExpectedPointer.parking_control $bounds
+        if ($ExpectedPointer.ContainsKey('parking')) {
+            $anchor = Get-WarmRasterParkingPoint $Popup $Control $bounds
             if ($anchor.midpoint_x -ne $ExpectedPointer.midpoint_x -or $anchor.midpoint_y -ne $ExpectedPointer.midpoint_y) {
                 Stop-WarmRaster 'parking-anchor-moved-during-sampling'
             }
@@ -366,7 +391,7 @@ function Invoke-WarmRasterKeyboard {
         # search anchor at either observed window width.
         Reveal-WarmRasterRow $popup $all[0]
         $edit.SetFocus()
-        $search = Wait-WarmFocusedControl $popup 'Search saved servers'
+        [void](Wait-WarmFocusedControl $popup 'Search saved servers')
         $first = Named-Control $popup.Element $all[0]
         $rasterStage = 'cursor-origin'
         try {
@@ -375,19 +400,19 @@ function Invoke-WarmRasterKeyboard {
             if (!$restorePointer) { Stop-WarmRaster 'cursor-read-unavailable' }
             $rasterStage = 'head-pointer-anchor'
             $firstRect = Get-WarmRasterBounds $popup $first
-            $rasterStage = 'search-pointer-anchor'
-            $searchPoint = Get-WarmRasterParkingPoint $popup $search $firstRect
+            $rasterStage = 'head-pointer-parking'
+            $headPoint = Get-WarmRasterParkingPoint $popup $first $firstRect
             $rasterStage = 'head-resting'
-            Set-WarmRasterPointer $popup $searchPoint
-            $resting = Read-WarmRasterCrop $popup $first $rasterStage $searchPoint
+            Set-WarmRasterPointer $popup $headPoint
+            $resting = Read-WarmRasterCrop $popup $first $rasterStage $headPoint
             $crops.Add($resting)
             $rasterStage = 'head-hovered'
             Set-WarmRasterPointer $popup $firstRect
             $hovered = Read-WarmRasterCrop $popup $first $rasterStage $firstRect $resting
             $crops.Add($hovered)
             $rasterStage = 'head-unhovered'
-            Set-WarmRasterPointer $popup $searchPoint
-            $unhovered = Read-WarmRasterCrop $popup $first $rasterStage $searchPoint $hovered
+            Set-WarmRasterPointer $popup $headPoint
+            $unhovered = Read-WarmRasterCrop $popup $first $rasterStage $headPoint $hovered
             if ($unhovered.rgba_fnv64 -cne $resting.rgba_fnv64) { Stop-WarmRaster 'resting-crop-not-reversible' }
         } catch {
             $rasterError = Read-WarmRasterFailure $rasterStage $_
@@ -396,7 +421,7 @@ function Invoke-WarmRasterKeyboard {
         Send-WarmKey $popup 'Search saved servers' 0x09
         $first = Wait-WarmFocusedControl $popup $all[0]
         if (!$rasterError) {
-            try { $crops.Add((Read-WarmRasterCrop $popup $first 'head-keyboard-focus' $searchPoint $resting)) }
+            try { $crops.Add((Read-WarmRasterCrop $popup $first 'head-keyboard-focus' $headPoint $resting)) }
             catch { $rasterError = Read-WarmRasterFailure 'head-keyboard-focus' $_ }
         }
         if ((Get-FileHash -LiteralPath $targets).Hash -cne $targetsHashBefore) {
@@ -418,11 +443,11 @@ function Invoke-WarmRasterKeyboard {
                 $rasterStage = 'tail-row-crop'
                 $tail = Named-Control $popup.Element $all[-1]
                 $tailRect = Get-WarmRasterBounds $popup $tail
-                $rasterStage = 'tail-pointer-anchor'
-                $previousPoint = Get-WarmRasterParkingPoint $popup $previous $tailRect
-                Set-WarmRasterPointer $popup $previousPoint
+                $rasterStage = 'tail-pointer-parking'
+                $tailPoint = Get-WarmRasterParkingPoint $popup $tail $tailRect
+                Set-WarmRasterPointer $popup $tailPoint
                 $rasterStage = 'tail-after-scroll'
-                $tailUnfocused = Read-WarmRasterCrop $popup $tail $rasterStage $previousPoint
+                $tailUnfocused = Read-WarmRasterCrop $popup $tail $rasterStage $tailPoint
                 $crops.Add($tailUnfocused)
             } catch { $rasterError = Read-WarmRasterFailure $rasterStage $_ }
         }
@@ -432,7 +457,7 @@ function Invoke-WarmRasterKeyboard {
         Send-WarmKey $popup $all[-2] 0x09
         $tail = Wait-WarmFocusedControl $popup $all[-1]
         if (!$rasterError) {
-            try { $crops.Add((Read-WarmRasterCrop $popup $tail 'tail-keyboard-focus' $previousPoint $tailUnfocused)) }
+            try { $crops.Add((Read-WarmRasterCrop $popup $tail 'tail-keyboard-focus' $tailPoint $tailUnfocused)) }
             catch { $rasterError = Read-WarmRasterFailure 'tail-keyboard-focus' $_ }
         }
         if ((Get-FileHash -LiteralPath $targets).Hash -cne $targetsHashBefore) {
