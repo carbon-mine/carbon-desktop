@@ -1,146 +1,83 @@
-name: README screenshots
+# CDESK-64/128 disposable evidence only. Never merge this branch.
+name: CDESK-64 Windows x64 setup and uninstaller inspection only
 
-# Capture only. The `Documentation site` workflow assembles this artifact with
-# `/docs/` and owns the single GitHub Pages deployment.
+on:
+  workflow_dispatch:
 
-on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  workflow_run:
-    workflows: [Desktop CI]
-    types: [completed]
-    branches: [main]
-
-permissions:
-  contents: read
-
-concurrency:
-  group: readme-screenshots-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-jobs:
-  capture:
-    name: Capture README screenshots
-    if: >-
-      github.event_name == 'pull_request' ||
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.event == 'push')
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'carbon-mine/carbon-desktop' &&
+      github.ref == 'refs/heads/codex/cdesk64-windows-install-preflight'
     runs-on: windows-2025
-    timeout-minutes: 60
-    env:
-      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
-      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
-      CARGO_BUILD_JOBS: '2'
-      CARGO_TERM_COLOR: always
-      CAPTURE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha) }}
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
-      - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check out the dispatched evidence commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 16
           persist-credentials: false
-          ref: ${{ env.CAPTURE_SHA }}
 
-      - name: Install the Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustc --version --verbose
-          cargo --version
-
-      - name: Build the native GPUI launcher
-        shell: bash
-        run: cargo build --locked -p carbon-desktop-gpui
-
-      - name: Capture README screenshots
-        shell: pwsh
+      - name: Verify evidence-only tree and hosted x64 environment
+        shell: bash
         env:
-          SOURCE_REF: ${{ github.ref }}
+          HOST_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/capture-readme-screenshots.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF
-
-      - name: Verify manifest and image files
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Get-Content -LiteralPath (Join-Path $out 'manifest.json') -Raw | ConvertFrom-Json
-          $ids = @($manifest.screenshots | ForEach-Object { $_.id })
-          $required = @('library-wide','library-compact','instance-compact')
-          foreach ($id in $required) {
-            if ($ids -notcontains $id) { throw "Missing screenshot id $id" }
-            $shot = $manifest.screenshots | Where-Object { $_.id -eq $id } | Select-Object -First 1
-            $file = Join-Path $out $shot.file
-            if (-not (Test-Path -LiteralPath $file)) { throw "Missing screenshot file $file" }
-            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne [string]$shot.sha256) { throw "Hash mismatch for $id" }
-            if ([int]$shot.width -lt 100 -or [int]$shot.height -lt 100) { throw "Unexpected size for $id" }
-          }
-          Write-Host "Verified $($ids.Count) screenshots"
-
-      - name: Upload screenshot artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: readme-screenshots-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/readme-screenshots
-          if-no-files-found: error
-          retention-days: 14
-
-      # CDESK-135 contrast evidence (paired dark/light). These steps run after the
-      # README upload so the README artifact is never affected; both use
-      # if: always() so a barrier manifest is still uploaded. Non-required.
-      # The dark run keeps the artifact root layout and the light pairing is
-      # written to the light/ subdirectory of the same stable artifact name.
-      - name: Capture contrast evidence (dark, paired)
-        if: always()
-        # Non-required evidence: a contrast failure must never fail this run or
-        # block the Documentation site deployment that consumes this artifact.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
-        run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance dark
+          set -euo pipefail
+          test "$HOST_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
+          test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-install-preflight
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=c78cb80660ae719f8b00db30f758bd61e1ac8cea
+          git merge-base --is-ancestor "$base" HEAD
+          # Exact helpers from the inert archive inspection 417842c (run 50585148773).
+          test "$(git rev-parse HEAD:scripts/qualify-windows-nsis.py)" = dc8516710c8c2aff97b08e146859781d76e5f867
+          test "$(git rev-parse HEAD:scripts/qualify-windows-gpui-payload.py)" = 070abef3eb8054a1102edaee6974fa9c2842fd47
+          git diff --exit-code "$base" HEAD -- . \
+            ':(exclude).github/workflows/readme-screenshots.yml' \
+            ':(exclude)scripts/qualify-windows-nsis.py' \
+            ':(exclude)scripts/qualify-windows-gpui-payload.py' \
+            ':(exclude)scripts/inspect-windows-setup.py'
+          printf 'Source %s at %s/%s/actions/runs/%s/attempts/%s\n' "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
-      - name: Capture contrast evidence (light, paired)
-        if: always()
-        # Same non-required contract as the dark run: record evidence, never gate.
-        continue-on-error: true
+      - name: Install and verify matching Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep "$((attempt * 15))"
+          done
+          rustc --version --verbose
+          host=$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')
+          test "$host" = "$CARGO_BUILD_TARGET"
+
+      - name: Build locked GPUI with bundled landscapes and shader bytecode
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRoot = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits\10\bin'
+          $requested = Join-Path $sdkRoot '10.0.26100.0\x64\fxc.exe'
+          if (-not (Test-Path -LiteralPath $requested -PathType Leaf)) {
+            throw 'Required Windows SDK 10.0.26100.0 x64 shader compiler is missing'
+          }
+          $env:GPUI_FXC_PATH = $requested
+          (Get-Item -LiteralPath $requested).VersionInfo.FileVersion
+          cargo --config 'profile.dev.package.gpui.debug-assertions=false' --config 'profile.dev.package.gpui-component.debug-assertions=false' build --locked -p carbon-desktop-gpui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Inspect generated setup, payload and uninstaller without executing them
+        timeout-minutes: 15
         shell: pwsh
         env:
-          SOURCE_REF: ${{ github.ref }}
-        run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path (Join-Path $env:RUNNER_TEMP 'contrast-evidence') 'light'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance light
-
-      - name: Upload contrast evidence artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: contrast-evidence-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/contrast-evidence
-          if-no-files-found: warn
-          retention-days: 14
+          HOST_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B -u scripts/inspect-windows-setup.py
