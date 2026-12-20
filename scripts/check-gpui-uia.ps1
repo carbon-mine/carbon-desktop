@@ -1400,6 +1400,10 @@ public static class GpuiTestUia
                 Reason = 'The support preview requires a dedicated diagnostic snapshot witness. This sweep does not qualify the preview or its dismissal routes.'
             }
             [pscustomobject]@{
+                Kind = 'CatalogVersion'; Variant = 'CatalogVersion'; Title = 'Sample version details'; Dismiss = @('Close'); Reachable = $false
+                Reason = 'The sample version popup requires both the dev-catalog-review feature and an owned --comparison-review library. This default-build sweep lacks the feature and does not qualify the popup.'
+            }
+            [pscustomobject]@{
                 Kind = 'Folders'; Variant = 'Folders'; Title = 'Library folders'; Dismiss = @('Close', 'Cancel folder change'); Reachable = $true; Reason = ''; TwoStageEscape = $true
                 Prepare = { Select-Surface $main 'Library' }
                 Open = { Open-Popup { $b = Find-Control $main 'New folder' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New folder action.' }

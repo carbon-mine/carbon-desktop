@@ -2691,6 +2691,10 @@ impl Launcher {
                     .text_color(p.muted)
                     .child("Read-only inventory of local mods, resource packs and shader packs."),
             );
+        #[cfg(feature = "dev-catalog-review")]
+        if let Some(samples) = self.version_samples(p, cx) {
+            panel = panel.child(samples);
+        }
         match self.content.as_ref() {
             Some(ContentState::Ready { scan, .. }) => {
                 panel = panel.child(self.mods_inventory(&scan.mods, p));

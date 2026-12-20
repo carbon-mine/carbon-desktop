@@ -1,0 +1,42 @@
+{
+  "id": "Build001",
+  "project_id": "Demo0001",
+  "game_versions": [
+    "26.3",
+    "1.21.1"
+  ],
+  "loaders": [],
+  "files": [
+    {
+      "filename": "sample-1.jar",
+      "url": "https://catalog.example.invalid/sample-1.jar",
+      "primary": true,
+      "size": 33,
+      "hashes": {
+        "sha1": "3484b7adec3de8c4df12a4618b08cd5eab4fafc0",
+        "sha512": "4b490fa5a03aa49c9ed655aa6c7548465edc3e0dcb809f1f4fe5a55d1aa36f6f7561b0900aacf6b2f0383ad667287fd63e36fe38ab5d1d1397de98d3f1e4b17e"
+      }
+    }
+  ],
+  "dependencies": [
+    {
+      "dependency_type": "required",
+      "project_id": "Base0001",
+      "version_id": "Part0001"
+    },
+    {
+      "dependency_type": "optional",
+      "project_id": "More0001",
+      "version_id": "More0002"
+    },
+    {
+      "dependency_type": "incompatible",
+      "project_id": "Base0001",
+      "version_id": "Part0001"
+    },
+    {
+      "dependency_type": "embedded",
+      "file_name": "included.jar"
+    }
+  ]
+}
