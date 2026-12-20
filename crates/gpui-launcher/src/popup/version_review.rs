@@ -11,8 +11,8 @@ use carbon_catalog::{
 use carbon_compat::{GameVersion, RuntimeTarget};
 use carbon_profiles::{LibraryMode, Profile};
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, ScrollHandle, Stateful, Task, Window, div, point,
-    prelude::*, px,
+    AnyElement, Context, Div, Entity, FocusHandle, ScrollHandle, Stateful, Subscription, Task,
+    WeakEntity, Window, div, point, prelude::*, px,
 };
 use gpui_component::StyledExt;
 use uuid::Uuid;
@@ -224,6 +224,18 @@ impl Review {
         self.state = State::Closed;
     }
 
+    // Invalidation is terminal for this ticket, even if Back later restores
+    // the same instance. A new selection must open its own review.
+    fn invalidate_if_changed(&mut self, selected: Option<&Profile>) -> bool {
+        if matches!(self.state, State::Loading | State::Ready(_))
+            && selected != Some(&self.request.profile)
+        {
+            self.state = State::SelectionChanged;
+            return true;
+        }
+        false
+    }
+
     fn complete(
         &mut self,
         ticket: &Request,
@@ -245,12 +257,31 @@ impl Review {
 pub(super) struct Dialog {
     review: Review,
     task: Option<Task<()>>,
+    _changes: Option<Subscription>,
     focus: FocusHandle,
     scroll: ScrollHandle,
 }
 
 impl Dialog {
-    pub(super) fn new(request: Request, window: &mut Window, cx: &mut Context<Popup>) -> Self {
+    pub(super) fn new(
+        request: Request,
+        owner: Option<Entity<Launcher>>,
+        window: &mut Window,
+        cx: &mut Context<Popup>,
+    ) -> Self {
+        // History can change in the launcher on hosts without native owner
+        // disabling. Invalidate immediately even if the popup is otherwise idle.
+        let changes = owner.map(|owner| {
+            cx.observe(&owner, |popup, owner, cx| {
+                if let Some(dialog) = &mut popup.version_review
+                    && dialog
+                        .review
+                        .invalidate_if_changed(owner.read(cx).sample_profile())
+                {
+                    cx.notify();
+                }
+            })
+        });
         let ticket = request.clone();
         let work = cx.background_executor().spawn(async move {
             let result = ticket.read(ticket.sample.bytes());
@@ -285,8 +316,22 @@ impl Dialog {
                 state: State::Loading,
             },
             task: Some(task),
+            _changes: changes,
             focus,
             scroll: ScrollHandle::new(),
+        }
+    }
+
+    // A paint can precede the owner notification. Only a completed result
+    // needs this check; the launcher is still being edited during initial open.
+    pub(super) fn check_ready(&mut self, owner: &WeakEntity<Launcher>, cx: &Context<Popup>) {
+        if matches!(self.review.state, State::Ready(_)) {
+            let owner = owner.upgrade();
+            self.review.invalidate_if_changed(
+                owner
+                    .as_ref()
+                    .and_then(|owner| owner.read(cx).sample_profile()),
+            );
         }
     }
 
@@ -512,6 +557,35 @@ mod tests {
         assert_eq!(rows(&value), Some(vec![]));
         value.as_object_mut().unwrap().remove("dependencies");
         assert_eq!(rows(&value), None);
+    }
+
+    #[test]
+    fn leaving_the_selection_invalidates_pending_and_ready_results_permanently() {
+        let selected = profile();
+        let ticket = Request::new(&selected, Sample::First);
+        let mut edited = selected.clone();
+        edited.version = VanillaVersion::Release1_21_1;
+        for stale in [None, Some(profile()), Some(edited)] {
+            for ready in [false, true] {
+                let mut review = Review {
+                    request: ticket.clone(),
+                    state: State::Loading,
+                };
+                let result = || ticket.read(ticket.sample.bytes());
+                if ready {
+                    assert!(review.complete(&ticket, Some(&selected), result()));
+                    assert!(matches!(review.state, State::Ready(_)));
+                }
+                assert!(!review.invalidate_if_changed(Some(&selected)));
+                assert!(review.invalidate_if_changed(stale.as_ref()));
+                assert!(!review.invalidate_if_changed(Some(&selected)));
+                assert!(!review.complete(&ticket, Some(&selected), result()));
+                assert!(matches!(review.state, State::SelectionChanged));
+                review.close();
+                assert!(!review.invalidate_if_changed(None));
+                assert!(matches!(review.state, State::Closed));
+            }
+        }
     }
 
     #[test]

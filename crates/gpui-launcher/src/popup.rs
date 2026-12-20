@@ -535,7 +535,12 @@ impl Popup {
             }
             #[cfg(feature = "dev-catalog-review")]
             Kind::CatalogVersion(request) => {
-                version_review = Some(version_review::Dialog::new(*request, window, cx));
+                version_review = Some(version_review::Dialog::new(
+                    *request,
+                    owner.upgrade(),
+                    window,
+                    cx,
+                ));
                 (None, None, None, None)
             }
             Kind::CloseGuard => {
@@ -936,6 +941,10 @@ impl Popup {
 
 impl Render for Popup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "dev-catalog-review")]
+        if let Some(dialog) = &mut self.version_review {
+            dialog.check_ready(&self.owner, cx);
+        }
         let p = self.palette;
         let body = div()
             .flex()
