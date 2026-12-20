@@ -91,12 +91,33 @@ impl Dialog {
         }
     }
 
+    pub(super) fn scroll_by_key(
+        &self,
+        key: &str,
+        initial_focus: &FocusHandle,
+        window: &Window,
+    ) -> bool {
+        if !matches!(self.state, State::Ready { .. })
+            || !(initial_focus.is_focused(window) || self.focus.is_focused(window))
+        {
+            return false;
+        }
+        let offset = self.scroll.offset();
+        let max = f32::from(self.scroll.max_offset().height);
+        let page = f32::from(self.scroll.bounds().size.height);
+        let Some(target) = super::validation_scroll_target(key, f32::from(offset.y), max, page)
+        else {
+            return false;
+        };
+        self.scroll.set_offset(point(offset.x, px(target)));
+        true
+    }
+
     pub(super) fn content(
         &self,
         body: Stateful<Div>,
         a11y: &Accessibility,
         palette: Palette,
-        cx: &Context<Popup>,
     ) -> AnyElement {
         let note = "Nothing has been saved or sent.";
         let body = body.child(a11y.text(
@@ -113,25 +134,9 @@ impl Dialog {
             ),
             State::Failed => ("The redacted preview could not be prepared.", Role::Alert),
             State::Ready { summary, text } => {
-                let scroll = self.scroll.clone();
                 let body = body
                     .track_focus(&self.focus)
                     .track_scroll(&self.scroll)
-                    .on_key_down(cx.listener(move |_, event: &gpui::KeyDownEvent, _, cx| {
-                        let offset = scroll.offset();
-                        let max = f32::from(scroll.max_offset().height);
-                        let page = f32::from(scroll.bounds().size.height);
-                        if let Some(target) = super::validation_scroll_target(
-                            &event.keystroke.key,
-                            f32::from(offset.y),
-                            max,
-                            page,
-                        ) {
-                            scroll.set_offset(point(offset.x, px(target)));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }))
                     .child(a11y.text(
                         div().text_sm().child(summary.clone()),
                         "support-preview-summary",

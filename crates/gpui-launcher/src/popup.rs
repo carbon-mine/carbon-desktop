@@ -888,6 +888,17 @@ impl Render for Popup {
             .text_color(self.palette.ink())
             .track_focus(&self.focus)
             .key_context("CarbonPopup")
+            .when(self.support_preview.is_some(), |body| {
+                // The popup keeps its initial focus while the read-only document loads.
+                body.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if let Some(preview) = &this.support_preview
+                        && preview.scroll_by_key(&event.keystroke.key, &this.focus, window)
+                    {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+            })
             .on_action(cx.listener(|this, _: &Close, window, cx| {
                 if !this.importing {
                     this.dismiss(window, cx);
@@ -1476,7 +1487,7 @@ impl Render for Popup {
             bar
         };
         let content = if let Some(preview) = &self.support_preview {
-            preview.content(content, &self.accessibility, p, cx)
+            preview.content(content, &self.accessibility, p)
         } else {
             content.into_any_element()
         };
