@@ -1435,6 +1435,8 @@ public static class GpuiTestUia
         if ($missing.Count -gt 0) { throw "popup::Kind has variants without a modality row: $($missing -join ', ')." }
         if ($stale.Count -gt 0) { throw "Modality rows reference kinds that popup::Kind no longer declares: $($stale -join ', ')." }
 
+        $cloneScope = 'The copy starts with these instance preferences. Saved worlds and other game files stay in the original instance.'
+        $cloneScopeName = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $cloneScope)
         $routes = @('escape', 'dismiss', 'wm-close')
         $results = New-Object System.Collections.Generic.List[object]
         foreach ($row in $table) {
@@ -1451,6 +1453,24 @@ public static class GpuiTestUia
                 & $row.Prepare
                 $opener = & $row.Open
                 $opened = Get-OwnedPopup $process $main $row.Title $row.Kind $opener
+                if ($route -eq 'escape' -and $row.Kind -eq 'Profile(Clone)') {
+                    $scopeText = Wait-Value {
+                        $labels = $opened.Element.FindAll($scope::Descendants, $cloneScopeName)
+                        if ($labels.Count -gt 1) { throw 'Clone instance exposes duplicate scope guidance.' }
+                        if ($labels.Count -eq 1) { $labels.Item(0) }
+                    } 'Clone instance did not expose the full copy scope guidance.'
+                    if ($scopeText.Current.Name -cne $cloneScope -or
+                        $scopeText.Current.ControlType -ne [System.Windows.Automation.ControlType]::Text) {
+                        throw 'Clone instance copy scope guidance is not exposed as the expected UIA Text label.'
+                    }
+                    'PASS Windows UIA Clone instance exposes exactly one copy scope Text label.'
+                } elseif ($route -eq 'escape' -and $row.Kind -eq 'Profile(Edit)') {
+                    Wait-Value { Named-Control $opened.Element 'Minecraft version' } 'Edit instance form did not become available for the scope check.' > $null
+                    if ($opened.Element.FindAll($scope::Descendants, $cloneScopeName).Count -ne 0) {
+                        throw 'Edit instance unexpectedly exposes Clone copy scope guidance.'
+                    }
+                    'PASS Windows UIA Edit instance omits Clone copy scope guidance.'
+                }
                 $closed = if ($route -eq 'escape' -and $row.PSObject.Properties['TwoStageEscape'] -and $row.TwoStageEscape) {
                     Invoke-FolderEscapeWitness $opened
                 } else {
