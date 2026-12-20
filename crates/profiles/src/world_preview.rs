@@ -12,13 +12,33 @@ pub enum Destination {
     Multiplayer(ServerAddress),
 }
 
-/// Session-wide increasing sequence assigned by the game-entry observer.
+/// Confirmed-entry sequence assigned by the observer across an instance's runs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntryKey {
     pub instance: Uuid,
     pub sequence: u64,
     pub destination: Destination,
     pub dimension: String,
+}
+
+/// Outcome delivered at the preview boundary. Only an independently confirmed
+/// entry carries the observed destination and its order.
+#[derive(Debug)]
+pub enum EntryObservation {
+    ProcessStarted,
+    ConnectionAttempted,
+    Failed,
+    Confirmed { key: EntryKey, display_name: String },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntryUpdate {
+    /// The observation did not establish a visit.
+    Unchanged,
+    /// The confirmed entry was older than or equal to the latest visit.
+    Stale,
+    /// A new confirmed visit was recorded.
+    Recorded,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +80,23 @@ impl<Image> WorldPreviews<Image> {
     /// A missing entry means Carbon has no verified observation in this session.
     pub fn latest(&self, instance: Uuid) -> Option<&WorldVisit<Image>> {
         self.visits.get(&instance)
+    }
+
+    /// Consume an observation supplied by the caller. This store does not
+    /// independently establish that an entry occurred.
+    pub fn observe_entry(&mut self, observation: EntryObservation) -> EntryUpdate {
+        match observation {
+            EntryObservation::ProcessStarted
+            | EntryObservation::ConnectionAttempted
+            | EntryObservation::Failed => EntryUpdate::Unchanged,
+            EntryObservation::Confirmed { key, display_name } => {
+                if self.record_confirmed_entry(key, display_name) {
+                    EntryUpdate::Recorded
+                } else {
+                    EntryUpdate::Stale
+                }
+            }
+        }
     }
 
     /// An actual world-entry event, including a dimension switch or in-game join.
@@ -116,6 +153,78 @@ mod tests {
             destination: Destination::LocalWorld("Forest".into()),
             dimension: dimension.into(),
         }
+    }
+
+    #[test]
+    fn only_confirmed_observations_replace_the_latest_visit_and_map() {
+        let instance = Uuid::new_v4();
+        let forest = entry(instance, 1, "minecraft:overworld");
+        let mut previews = WorldPreviews::default();
+        assert_eq!(
+            previews.observe_entry(EntryObservation::Confirmed {
+                key: forest.clone(),
+                display_name: "Forest".into(),
+            }),
+            EntryUpdate::Recorded
+        );
+        assert!(previews.update_map(
+            &forest,
+            3,
+            WorldMap::Drawable {
+                coverage: Coverage::Partial,
+                image: "forest tiles",
+            }
+        ));
+
+        for event in [
+            EntryObservation::ProcessStarted,
+            EntryObservation::ConnectionAttempted,
+            EntryObservation::Failed,
+        ] {
+            assert_eq!(previews.observe_entry(event), EntryUpdate::Unchanged);
+            let visit = previews.latest(instance).unwrap();
+            assert_eq!(visit.key, forest);
+            assert_eq!(visit.display_name, "Forest");
+            assert_eq!(visit.map_revision, Some(3));
+            assert!(matches!(
+                visit.map,
+                WorldMap::Drawable {
+                    coverage: Coverage::Partial,
+                    image: "forest tiles",
+                }
+            ));
+        }
+
+        // Model a later in-game destination change during the already started
+        // run. The fixture supplies its own confirmation separately.
+        let server = EntryKey {
+            destination: Destination::Multiplayer(
+                ServerAddress::parse("play.example.org").unwrap(),
+            ),
+            ..entry(instance, 2, "minecraft:the_nether")
+        };
+        assert_eq!(
+            previews.observe_entry(EntryObservation::Confirmed {
+                key: server.clone(),
+                display_name: "Lantern Bay".into(),
+            }),
+            EntryUpdate::Recorded
+        );
+        assert!(!previews.update_map(&forest, 4, WorldMap::Unreadable));
+        for late in [forest, server.clone()] {
+            assert_eq!(
+                previews.observe_entry(EntryObservation::Confirmed {
+                    key: late,
+                    display_name: "Stale observation".into(),
+                }),
+                EntryUpdate::Stale
+            );
+        }
+        let visit = previews.latest(instance).unwrap();
+        assert_eq!(visit.key, server);
+        assert_eq!(visit.display_name, "Lantern Bay");
+        assert_eq!(visit.map_revision, None);
+        assert!(matches!(visit.map, WorldMap::NoCapture));
     }
 
     #[test]
