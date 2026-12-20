@@ -46,6 +46,7 @@ const MAX_EVENTS_JSONL_BYTES: usize = 2 * 1024 * 1024;
 /// Fixed marker appended when the preview text is truncated.
 const PREVIEW_TRUNCATION_MARKER: &str =
     "… preview truncated at 65536 bytes; the written bundle is complete.";
+const READ_ONLY_TRUNCATION_MARKER: &str = "… preview truncated at 65536 bytes.";
 
 /// Non-sensitive application context for one export.
 ///
@@ -150,12 +151,28 @@ impl SupportBundlePreview {
     /// larger than [`MAX_PREVIEW_TEXT_BYTES`] is cut on a line boundary and gets
     /// a fixed truncation marker; the written archive is never truncated.
     pub fn preview_text(&self) -> String {
+        self.preview_files(
+            &[
+                manifest::REDACTION_NAME,
+                manifest::MANIFEST_NAME,
+                manifest::EVENTS_NAME,
+            ],
+            PREVIEW_TRUNCATION_MARKER,
+        )
+    }
+
+    /// Show the verified manifest and events in a read-only UI.
+    /// The archive's redaction summary is reserved for the export.
+    pub fn read_only_preview_text(&self) -> String {
+        self.preview_files(
+            &[manifest::MANIFEST_NAME, manifest::EVENTS_NAME],
+            READ_ONLY_TRUNCATION_MARKER,
+        )
+    }
+
+    fn preview_files(&self, names: &[&str], truncation_marker: &str) -> String {
         let mut text = String::new();
-        for name in [
-            manifest::REDACTION_NAME,
-            manifest::MANIFEST_NAME,
-            manifest::EVENTS_NAME,
-        ] {
+        for &name in names {
             let Some(bytes) = self.file_bytes(name) else {
                 continue;
             };
@@ -180,7 +197,7 @@ impl SupportBundlePreview {
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(PREVIEW_TRUNCATION_MARKER);
+        text.push_str(truncation_marker);
         text.push('\n');
         text
     }

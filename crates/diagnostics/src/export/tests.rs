@@ -778,6 +778,21 @@ fn preview_text_truncates_on_line_boundary() {
     let value: Value = serde_json::from_str(last_line).expect("last line is complete JSON");
     assert!(value.get("ts_ms").is_some());
 
+    let read_only = preview.read_only_preview_text();
+    let (head, tail) = read_only
+        .split_once(READ_ONLY_TRUNCATION_MARKER)
+        .expect("read-only marker is present");
+    assert_eq!(tail, "\n");
+    assert!(head.len() <= MAX_PREVIEW_TEXT_BYTES);
+    let last_line = head.lines().last().expect("one complete event");
+    assert!(serde_json::from_str::<Value>(last_line)
+        .unwrap()
+        .get("ts_ms")
+        .is_some());
+    assert!(!read_only.contains("This file was written"));
+    assert!(!read_only.contains("the written bundle"));
+    assert!(!read_only.contains("----- redaction.md -----"));
+
     let small = super::preview(&full_snapshot(), context())
         .expect("preview")
         .preview_text();

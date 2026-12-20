@@ -5,13 +5,14 @@ use super::Popup;
 use crate::{accessibility::Accessibility, theme::Palette};
 use accesskit::Role;
 use carbon_diagnostics::{
-    DiagnosticEvent, DiagnosticsSnapshot,
+    DiagnosticsSnapshot,
     export::{self, BundleContext, ExportError},
 };
 use gpui::{
     AnyElement, Context, Div, FocusHandle, ScrollHandle, SharedString, Stateful, Window, div,
     point, prelude::*, px,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) struct Dialog {
     state: State,
@@ -29,7 +30,7 @@ enum State {
     Failed,
 }
 
-fn build(snapshot: DiagnosticsSnapshot) -> State {
+fn build(snapshot: DiagnosticsSnapshot, now_ms: u64) -> State {
     let context = BundleContext {
         app_version: env!("CARGO_PKG_VERSION"),
         build_profile: if cfg!(debug_assertions) {
@@ -39,7 +40,7 @@ fn build(snapshot: DiagnosticsSnapshot) -> State {
         },
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        now_ms: snapshot.events().last().map_or(0, DiagnosticEvent::ts_ms),
+        now_ms,
     };
     match export::preview(&snapshot, context) {
         Ok(preview) => State::Ready {
@@ -49,7 +50,7 @@ fn build(snapshot: DiagnosticsSnapshot) -> State {
                 preview.total_bytes(),
             )
             .into(),
-            text: preview.preview_text().into(),
+            text: preview.read_only_preview_text().into(),
         },
         Err(ExportError::EmptyWindow) => State::Empty,
         Err(_) => State::Failed,
@@ -62,9 +63,13 @@ impl Dialog {
         window: &mut Window,
         cx: &mut Context<Popup>,
     ) -> Self {
-        let work = cx
-            .background_executor()
-            .spawn(async move { build(snapshot) });
+        let work = cx.background_executor().spawn(async move {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            build(snapshot, now_ms)
+        });
         cx.spawn_in(window, async move |popup, cx| {
             let state = work.await;
             // The weak entity and original window are both required to update.
@@ -90,10 +95,11 @@ impl Dialog {
         palette: Palette,
         cx: &Context<Popup>,
     ) -> AnyElement {
+        let note = "Nothing has been saved or sent.";
         let body = body.child(a11y.text(
-            div().text_sm().child("This preview stays on this device."),
+            div().text_sm().child(note),
             "support-preview-note",
-            "This preview stays on this device.",
+            note,
             Role::Label,
         ));
         let (status, role) = match &self.state {
@@ -172,14 +178,18 @@ mod tests {
     #[test]
     fn shows_empty_or_the_bounded_redacted_preview() {
         let buffer = DiagnosticsBuffer::default();
-        assert!(matches!(build(buffer.snapshot()), State::Empty));
+        assert!(matches!(build(buffer.snapshot(), 42), State::Empty));
         buffer.record_code(12, DiagnosticCode::JvmReady);
-        let State::Ready { summary, text } = build(buffer.snapshot()) else {
+        let State::Ready { summary, text } = build(buffer.snapshot(), 42) else {
             panic!("expected a typed diagnostic to produce a preview");
         };
         assert!(summary.starts_with("Diagnostic events retained · 1"));
-        assert!(text.contains("----- redaction.md -----"));
+        assert!(text.contains("----- manifest.json -----"));
         assert!(text.contains("----- events.jsonl -----"));
+        assert!(text.contains("\"created_at_ms\":42"));
+        assert!(text.contains("\"ts_ms\":12"));
+        assert!(!text.contains("This file was written"));
+        assert!(!text.contains("----- redaction.md -----"));
         assert!(text.len() <= export::MAX_PREVIEW_TEXT_BYTES);
     }
 }
