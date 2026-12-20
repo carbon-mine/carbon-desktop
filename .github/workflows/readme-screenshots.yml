@@ -13,6 +13,20 @@ on:
           - warm
         default: timing
         required: true
+      warm_rows:
+        description: Saved-server rows for the warm probe
+        type: choice
+        options:
+          - '100'
+          - '1000'
+        default: '100'
+      warm_width:
+        description: Logical popup width for the warm probe
+        type: choice
+        options:
+          - '480'
+          - '330'
+        default: '480'
 
 permissions:
   contents: read
@@ -155,14 +169,23 @@ jobs:
       - name: Compare warm shell geometry and UIA routes
         timeout-minutes: 8
         shell: pwsh
+        env:
+          CARBON_WARM_ROWS: ${{ inputs.warm_rows }}
+          CARBON_WARM_WIDTH: ${{ inputs.warm_width }}
         run: |
           function As-Json($Value) { ConvertTo-Json -InputObject $Value -Depth 8 -Compress }
+          if ($env:CARBON_WARM_ROWS -cnotin ('100', '1000') -or $env:CARBON_WARM_WIDTH -cnotin ('480', '330')) {
+            throw 'Warm probe requires a supported row count and logical width.'
+          }
+          $rows = [int]$env:CARBON_WARM_ROWS
+          $width = [int]$env:CARBON_WARM_WIDTH
+          $half = $rows / 2
           $exe = "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
           $sha = (Get-FileHash -LiteralPath $exe).Hash
           $receipts = @{}
           foreach ($arm in 'eager', 'leaf') {
             $output = pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 `
-                -Executable $exe -GeometryWidth 480 -ExpectedDpi 96 -RowCount 100 -WarmArm $arm
+                -Executable $exe -GeometryWidth $width -ExpectedDpi 96 -RowCount $rows -WarmArm $arm
             $exit = $LASTEXITCODE
             if (!$output) { throw "The $arm arm emitted no warm SVG receipt (exit $exit)." }
             $report = ($output -join "`n") | ConvertFrom-Json
@@ -175,16 +198,19 @@ jobs:
             }))
             if ($exit -ne 0) { exit $exit }
             if ($report.probe -cne 'warm-svg' -or $report.exe_sha256 -cne $sha -or $report.arm -cne $arm -or
-                $report.dpi -ne 96 -or $report.requested_width -ne 480 -or $report.rows -ne 100 -or
-                $report.uia_descendants -lt 100 -or @($report.ordered_rows).Count -ne 100 -or
+                $report.dpi -ne 96 -or $report.requested_width -ne $width -or $report.rows -ne $rows -or
+                $report.uia_descendants -lt $rows -or @($report.ordered_rows).Count -ne $rows -or
                 @($report.reveals).Count -ne 3 -or @($report.frames).Count -lt 4 -or
-                !$report.frames[0].first -or $report.frames[0].bodies -ne 100) {
+                !$report.frames[0].first -or $report.frames[0].bodies -ne $rows) {
               throw "Unexpected synthetic fixture or warm receipt for the $arm arm."
             }
             foreach ($frame in $report.frames) {
-              if ($frame.arm -cne $arm -or $frame.rows -ne 100 -or $frame.client[0] -ne 480 -or
-                  @($frame.shell_edges).Count -ne 100 -or $frame.failed -or $frame.overlap -or
-                  ($frame.predicted -and !$frame.pixel_edges_match) -or ($arm -eq 'eager' -and $frame.bodies -ne 100)) {
+              if ($frame.client[0] -ne $width -or $frame.viewport[0] -ne $width -or $frame.viewport[1] -le 0) {
+                throw "Requested client and viewport width $width, observed $($frame.client[0])/$($frame.viewport[0]) in the $arm arm."
+              }
+              if ($frame.arm -cne $arm -or $frame.rows -ne $rows -or
+                  @($frame.shell_edges).Count -ne $rows -or $frame.failed -or $frame.overlap -or
+                  ($frame.predicted -and !$frame.pixel_edges_match) -or ($arm -eq 'eager' -and $frame.bodies -ne $rows)) {
                 throw "Invalid shell geometry or frame scope for the $arm arm."
               }
             }
@@ -198,7 +224,7 @@ jobs:
             throw 'UIA row order, tree size, or reveal names, selection, focus or relative bounds differed.'
           }
           $matched = 0
-          foreach ($frame in $leaf.frames | Where-Object { $_.predicted -and $_.pixel_edges_match -and $_.bodies -le 50 }) {
+          foreach ($frame in $leaf.frames | Where-Object { $_.predicted -and $_.pixel_edges_match -and $_.bodies -le $half }) {
             $base = @($eager.frames | Where-Object {
                 $_.predicted -and $_.offset_y -eq $frame.offset_y -and
                 (As-Json $_.client) -ceq (As-Json $frame.client) -and
@@ -212,6 +238,6 @@ jobs:
             }
             $matched++
           }
-          if (!$matched) { throw 'No matched scroll frame retained all shell edges while omitting at least 50 bodies.' }
-          Write-Output "Matched $matched reduced frame(s) and all three UIA reveal endpoints."
-          Write-Output 'Diagnostic only. Raster, phase timing, native Tab/activation, 1000-row and 330-logical-pixel warm trials remain pending.'
+          if (!$matched) { throw "No matched scroll frame retained all $rows shell rectangles while omitting at least $half bodies." }
+          Write-Output "Matched $matched reduced frame(s) and all three UIA reveal endpoints for $rows rows at $width logical pixels and 96 DPI."
+          Write-Output 'Diagnostic only. Raster, phase timing and native Tab/activation remain pending.'
