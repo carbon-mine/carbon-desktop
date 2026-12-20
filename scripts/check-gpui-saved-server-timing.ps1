@@ -239,6 +239,8 @@ try {
         Set-Value $edit ''
         [void](Wait-Value { (Read-Value $edit) -ceq '' -and @(Read-ServerRows).Count -eq $RowCount } 'Search did not restore every row.')
         Assert-OriginalRows
+        $orderedRows = @(Read-ServerRows)
+        $uiaDescendants = $opened.Element.FindAll($scope::Descendants, $everything).Count
         $app.Kill()
         if (!$app.WaitForExit(5000) -or !$output.Wait(1000)) { throw 'The warm process or its output did not finish.' }
         $frames = @(
@@ -249,10 +251,12 @@ try {
         # Record failures before exiting so a geometry mismatch cannot be lost
         # with the disposable fixture.
         [ordered]@{
+            probe = 'warm-svg'
             scope = 'Warm scroll, UIA reveal and search focus. Native Tab traversal, activation, raster parity and phase timing pending.'
             exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
             dpi = $dpi; requested_width = $GeometryWidth; arm = $WarmArm; rows = $RowCount
             frames = $frames; reveals = $reveal
+            ordered_rows = $orderedRows; uia_descendants = $uiaDescendants
         } | ConvertTo-Json -Depth 8
         if ($frames.Count -lt 4 -or !$frames[0].first -or $frames[0].bodies -ne $RowCount -or
             @($frames | Where-Object { $_.arm -ne $WarmArm -or $_.rows -ne $RowCount -or

@@ -169,9 +169,12 @@ impl Frame {
                         .zip(&rows)
                         .all(|(expected, actual)| edges(expected) == edges(actual))
             });
-            let failed =
-                omitted != 0 && (overlap || !exact || !stable_clip || self.offset != actual_offset);
+            let invalid_count = rows.len() != self.placeholders.len();
+            let failed = invalid_count
+                || (omitted != 0 && (overlap || !exact || !stable_clip || self.offset != actual_offset));
             if failed {
+                // Evidence only: this provisional frame may already contain
+                // a visible gap. Reject the run and return to eager next frame.
                 state.failed.set(true);
                 window.on_next_frame(|window, _| window.refresh());
             }
@@ -186,12 +189,13 @@ impl Frame {
                     "arm": if self.probe.leaf { "leaf" } else { "eager" },
                     "first": self.first,
                     "rows": rows.len(),
-                    "bodies": rows.len() - omitted,
+                    "bodies": rows.len().saturating_sub(omitted),
                     "offset_y": f64::from(actual_offset.y),
                     "client": [f64::from(self.context.viewport.width), f64::from(self.context.viewport.height)],
                     "viewport": [f64::from(clip.size.width), f64::from(clip.size.height)],
                     "predicted": self.predicted.is_some(),
                     "pixel_edges_match": exact,
+                    "shell_edges": rows.iter().map(|row| edges(row).map(|edge| f64::from(edge) as i32)).collect::<Vec<_>>(),
                     "overlap": overlap,
                     "failed": failed,
                 });
