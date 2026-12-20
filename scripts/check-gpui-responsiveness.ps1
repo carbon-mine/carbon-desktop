@@ -581,19 +581,99 @@ function Assert-CancelTerminalState($Root) {
     throw "The cancelled activity did not reach its terminal UIA state: $failure"
 }
 
-function New-StubUiaRoot([string[]]$Names, [int]$Progress) {
+# Discrete activity witness. Each check classifies the synthetic activity
+# surface at one instant, immediately before and after a sampling function.
+# Liveness needs exactly one visible progress bar and exactly one visible,
+# enabled, invokable Cancel button, so a stale cancellation notice from a prior activity
+# cannot override unambiguous current activity, and an offscreen, disabled or
+# duplicate Cancel cannot stand in for a live one. It cannot observe the
+# interval between two checks: an activity that ended and restarted, or a
+# transient repaint that hid the controls, would be invisible. The app-side
+# markers and the terminal assertions in Invoke-CancelSample remain the
+# authoritative evidence.
+function Get-VisibleEnabledInvokableButton($Root, [string]$Name) {
+    $condition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $Name)
+    foreach ($node in $Root.FindAll($scope::Descendants, $condition)) {
+        $current = $node.Current
+        if ($current.IsOffscreen -or !$current.IsEnabled -or
+            $current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { continue }
+        $invoke = $null
+        if ($node.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke) -and
+            $null -ne $invoke) { $node }
+    }
+}
+
+function Get-ActivityFailure($Root) {
+    $progress = Count-Progress $Root
+    $cancel = @(Get-VisibleEnabledInvokableButton $Root 'Cancel')
+    $terminal = Count-Named-Control $Root $cancelTerminalMessage
+    if ($terminal -gt 1) { return "activity is ambiguous: $terminal terminal cancellation messages" }
+    if ($progress -gt 1) { return "activity is ambiguous: $progress progress indicators" }
+    if ($cancel.Count -gt 1) { return "activity is ambiguous: $($cancel.Count) Cancel commands" }
+    if ($progress -eq 1 -and $cancel.Count -eq 1) { return $null }
+    if ($terminal -eq 1) { return 'activity is terminal: the cancellation message is present' }
+    if ($progress -eq 0) { return 'activity is absent: no progress indicator' }
+    return 'activity is absent: no visible enabled invokable Cancel button'
+}
+
+function Assert-ActivityActive([string]$Phase, [string]$Boundary, [int]$TimeoutMilliseconds = 2000) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $failure = $null
+    do {
+        $failure = Get-ActivityFailure $script:main
+        if (!$failure) { return }
+        # Terminal and ambiguous surfaces cannot recover by waiting. Only an
+        # absent reading may be a transient UIA repaint, and it is bounded.
+        if ($failure -notlike 'activity is absent:*') {
+            throw "Synthetic activity was not running $Boundary the '$Phase' sample: $failure."
+        }
+        if ($watch.ElapsedMilliseconds -ge $TimeoutMilliseconds) { break }
+        Start-Sleep -Milliseconds 40
+    } while ($true)
+    throw "Synthetic activity was not running $Boundary the '$Phase' sample: $failure (still absent after $TimeoutMilliseconds ms)."
+}
+
+function New-StubUiaRoot {
+    param(
+        [string[]]$Names = @(),
+        [int]$Progress = 0,
+        [string[]]$OffscreenNames = @(),
+        [string[]]$DisabledNames = @(),
+        [string[]]$TextNames = @(),
+        [string[]]$NonInvokingNames = @()
+    )
     $nodes = [Collections.ArrayList]::new()
     foreach ($name in $Names) {
-        $nodes.Add([pscustomobject]@{ Current = [pscustomobject]@{
-            Name = $name
-            IsOffscreen = $false
-            ControlType = [pscustomobject]@{ ProgrammaticName = 'ControlType.Button' }
-        } }) > $null
+        $type = if ($TextNames -contains $name) {
+            [System.Windows.Automation.ControlType]::Text
+        } else { [System.Windows.Automation.ControlType]::Button }
+        $node = [pscustomobject]@{
+            Current = [pscustomobject]@{
+                Name = $name
+                IsOffscreen = $OffscreenNames -contains $name
+                IsEnabled = !($DisabledNames -contains $name)
+                ControlType = $type
+            }
+            SupportsInvoke = !($NonInvokingNames -contains $name)
+        }
+        $node | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+            param($Pattern, [ref]$Value)
+            # Text can advertise Invoke in this mock, so the type and pattern
+            # checks are independently necessary.
+            if ($this.SupportsInvoke -and $Pattern -eq [System.Windows.Automation.InvokePattern]::Pattern) {
+                $Value.Value = [pscustomobject]@{}
+                return $true
+            }
+            $Value.Value = $null
+            return $false
+        }
+        $nodes.Add($node) > $null
     }
     for ($i = 0; $i -lt $Progress; $i++) {
         $nodes.Add([pscustomobject]@{ Current = [pscustomobject]@{
             Name = ''
             IsOffscreen = $false
+            IsEnabled = $true
             ControlType = [pscustomobject]@{ ProgrammaticName = 'ControlType.ProgressBar' }
         } }) > $null
     }
@@ -624,6 +704,56 @@ function Test-CancelTerminalWitnessStub {
         }
     }
     Write-Output 'PASS cancel terminal witness stub controls: settled surface accepted; missing message, residual progress and residual Cancel rejected.'
+}
+
+function Test-ActivityWitnessStub {
+    $cases = @(
+        [pscustomobject]@{ Label = 'running activity'; Names = @('Cancel'); Progress = 1; Offscreen = @(); Disabled = @(); Expected = $null },
+        [pscustomobject]@{ Label = 'stale terminal notice with running activity'; Names = @($cancelTerminalMessage, 'Cancel'); Progress = 1; Offscreen = @(); Disabled = @(); Expected = $null },
+        [pscustomobject]@{ Label = 'absent activity'; Names = @(); Progress = 0; Offscreen = @(); Disabled = @(); Expected = 'absent' },
+        [pscustomobject]@{ Label = 'terminal activity'; Names = @($cancelTerminalMessage); Progress = 0; Offscreen = @(); Disabled = @(); Expected = 'terminal' },
+        [pscustomobject]@{ Label = 'offscreen Cancel'; Names = @('Cancel'); Progress = 1; Offscreen = @('Cancel'); Disabled = @(); Expected = 'absent' },
+        [pscustomobject]@{ Label = 'disabled Cancel'; Names = @('Cancel'); Progress = 1; Offscreen = @(); Disabled = @('Cancel'); Expected = 'absent' },
+        [pscustomobject]@{ Label = 'duplicate-visible Cancel'; Names = @('Cancel', 'Cancel'); Progress = 1; Offscreen = @(); Disabled = @(); Expected = 'ambiguous' },
+        [pscustomobject]@{ Label = 'duplicate terminal messages'; Names = @($cancelTerminalMessage, $cancelTerminalMessage); Progress = 0; Offscreen = @(); Disabled = @(); Expected = 'ambiguous' },
+        [pscustomobject]@{ Label = 'ambiguous progress'; Names = @('Cancel'); Progress = 2; Offscreen = @(); Disabled = @(); Expected = 'ambiguous' }
+    )
+    foreach ($case in $cases) {
+        $failure = Get-ActivityFailure (New-StubUiaRoot $case.Names $case.Progress $case.Offscreen $case.Disabled)
+        if ($null -eq $case.Expected) {
+            if ($failure) { throw "Activity witness stub control: '$($case.Label)' was rejected with '$failure'." }
+        } elseif (!$failure -or $failure -notlike "*$($case.Expected)*") {
+            throw "Activity witness stub control: '$($case.Label)' was not rejected as '$($case.Expected)' (got '$failure')."
+        }
+    }
+    $expectFailure = {
+        param([string]$Label, $Root, [string]$Boundary, [string]$Expected)
+        $script:main = $Root
+        $message = $null
+        try { Assert-ActivityActive 'stub' $Boundary 0 } catch { $message = $_.Exception.Message }
+        if (!$message) { throw "Activity witness stub control: '$Label' was accepted." }
+        if ($message -notlike "*$Boundary the 'stub' sample*$Expected*") {
+            throw "Activity witness stub control: '$Label' failed without '$Expected' phase context (got '$message')."
+        }
+    }
+    $originalMain = $script:main
+    try {
+        $script:main = New-StubUiaRoot @('Cancel') 1
+        Assert-ActivityActive 'stub' 'before' 0
+        $script:main = New-StubUiaRoot @($cancelTerminalMessage, 'Cancel') 1
+        Assert-ActivityActive 'stub' 'after' 0
+        & $expectFailure 'terminal surface' (New-StubUiaRoot @($cancelTerminalMessage) 0) 'after' 'terminal'
+        & $expectFailure 'offscreen Cancel surface' (New-StubUiaRoot @('Cancel') 1 @('Cancel')) 'before' 'absent'
+        & $expectFailure 'disabled Cancel surface' (New-StubUiaRoot @('Cancel') 1 @() @('Cancel')) 'before' 'absent'
+        & $expectFailure 'Cancel text with InvokePattern' (New-StubUiaRoot @('Cancel') 1 -TextNames 'Cancel') 'before' 'no visible enabled invokable Cancel button'
+        & $expectFailure 'Cancel button without InvokePattern' (New-StubUiaRoot @('Cancel') 1 -NonInvokingNames 'Cancel') 'after' 'no visible enabled invokable Cancel button'
+        & $expectFailure 'duplicate-visible Cancel surface' (New-StubUiaRoot @('Cancel', 'Cancel') 1) 'before' 'ambiguous'
+        & $expectFailure 'absent surface' (New-StubUiaRoot @() 0) 'before' 'absent'
+        & $expectFailure 'ambiguous surface' (New-StubUiaRoot @('Cancel') 2) 'before' 'ambiguous'
+    } finally {
+        $script:main = $originalMain
+    }
+    Write-Output 'PASS activity witness stub controls: running surfaces accepted; absent, terminal, offscreen, disabled, text-only, non-invoking, duplicate and ambiguous surfaces rejected with phase context.'
 }
 
 function Get-Percentile([double[]]$Values, [double]$Percentile) {
@@ -680,6 +810,7 @@ $script:stderrPath = $stderrPath
 $script:runWatch = [Diagnostics.Stopwatch]::StartNew()
 
 Test-CancelTerminalWitnessStub
+Test-ActivityWitnessStub
 
 $seedArguments = @(
     '--seed-fixtures', 'large',
@@ -777,10 +908,16 @@ try {
             Drain-ProgressMarkers
             $startActionMilliseconds = Start-Activity $windowHandle
             Invoke-ProgressSample $round $sample $startActionMilliseconds
+            Assert-ActivityActive 'search-loaded' 'before'
             Invoke-SearchSample 'search-loaded' $round $sample $windowHandle
+            Assert-ActivityActive 'search-loaded' 'after'
             Reset-Search
+            Assert-ActivityActive 'scroll' 'before'
             Invoke-ScrollSample $round $sample $windowHandle
+            Assert-ActivityActive 'scroll' 'after'
+            Assert-ActivityActive 'selection' 'before'
             Invoke-SelectionSample $round $sample
+            Assert-ActivityActive 'selection' 'after'
             Invoke-CancelSample $round $sample
         }
     }
