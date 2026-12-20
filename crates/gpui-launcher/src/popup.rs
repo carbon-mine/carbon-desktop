@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 mod account;
 mod folders;
+mod home_geometry;
 mod home_targets;
 mod migration;
 mod scenery;
@@ -278,7 +279,14 @@ pub(crate) fn open(
     let parent_hwnd = native_handle(window);
     let attached = Rc::new(Cell::new(false));
     let result = attached.clone();
-    let width = px(480.);
+    let geometry = if matches!(&kind, Kind::HomeTargets(..)) {
+        home_geometry::Capture::from_fixture(&root_path)
+    } else {
+        None
+    };
+    let width = geometry
+        .as_ref()
+        .map_or(px(480.), |capture| capture.width());
     let (height, minimum_height) = match &kind {
         Kind::Icon(_) => (466., 330.),
         Kind::Profile(..) => (417., 340.),
@@ -337,6 +345,7 @@ pub(crate) fn open(
                     palette,
                     native_owner.ok().flatten(),
                     restore_focus,
+                    geometry,
                     window,
                     cx,
                 )
@@ -378,6 +387,7 @@ impl Popup {
         palette: super::theme::Palette,
         native_owner: Option<isize>,
         restore_focus: Option<FocusHandle>,
+        geometry: Option<home_geometry::Capture>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -495,6 +505,7 @@ impl Popup {
                 home = Some(HomeTargets::new(
                     snapshot,
                     trace,
+                    geometry,
                     owner.upgrade(),
                     window,
                     cx,

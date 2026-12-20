@@ -133,6 +133,7 @@ impl From<&InstanceTargets> for TargetList {
 pub(super) struct HomeTargets {
     snapshot: HomeSnapshot,
     trace: HomeSwitcherTrace,
+    geometry: Option<home_geometry::Capture>,
     pub(super) scroll: ScrollHandle,
     close_focus: FocusHandle,
     import_focus: FocusHandle,
@@ -152,6 +153,7 @@ impl HomeTargets {
     pub(super) fn new(
         snapshot: HomeSnapshot,
         trace: HomeSwitcherTrace,
+        geometry: Option<home_geometry::Capture>,
         owner: Option<Entity<Launcher>>,
         window: &mut Window,
         cx: &mut Context<Popup>,
@@ -166,6 +168,7 @@ impl HomeTargets {
         let mut dialog = Self {
             snapshot,
             trace,
+            geometry,
             scroll: ScrollHandle::new(),
             close_focus: cx.focus_handle().tab_stop(true),
             import_focus: cx.focus_handle().tab_stop(true),
@@ -704,7 +707,7 @@ impl Popup {
                         let key = TargetKey::World(folder.clone());
                         let selected = list.selected.as_ref() == Some(&key);
                         let detail = (folder != name).then(|| folder.clone());
-                        worlds = worlds.child(self.home_target_option(
+                        worlds = worlds.child(self.home_target_option::<false>(
                             SharedString::from(format!("switcher-world-{folder}")),
                             name.clone(),
                             detail,
@@ -714,6 +717,7 @@ impl Popup {
                             selected,
                             dialog,
                             cx,
+                            None,
                         ));
                     }
                     section = section.child(worlds);
@@ -755,20 +759,28 @@ impl Popup {
                         ));
                     }
                     let mut servers = div().flex().flex_col().gap_1();
-                    for (id, name, address) in shown {
-                        let key = TargetKey::Server(*id);
-                        let selected = list.selected.as_ref() == Some(&key);
-                        servers = servers.child(self.home_target_option(
-                            SharedString::from(format!("switcher-server-{id}")),
-                            name.clone(),
-                            Some(address.clone()),
-                            key,
-                            active.id,
-                            list.revision,
-                            selected,
-                            dialog,
-                            cx,
-                        ));
+                    if let Some(frame) = dialog
+                        .geometry
+                        .as_ref()
+                        .and_then(|capture| capture.begin(shown.len(), &query))
+                    {
+                        for (ordinal, server) in shown.into_iter().enumerate() {
+                            servers = servers.child(self.home_server_option::<true>(
+                                server,
+                                active.id,
+                                list,
+                                dialog,
+                                cx,
+                                frame.row(ordinal),
+                            ));
+                        }
+                        servers = frame.observe(servers, dialog.scroll.clone());
+                    } else {
+                        for server in shown {
+                            servers = servers.child(self.home_server_option::<false>(
+                                server, active.id, list, dialog, cx, None,
+                            ));
+                        }
                     }
                     section = section.child(servers);
                 }
@@ -839,23 +851,49 @@ impl Popup {
         );
         let id = SharedString::from(format!("switcher-instance-{}", row.id));
         let instance = row.id;
-        self.home_choice(
+        self.home_choice::<false>(
             id,
             visual,
             &spoken,
             selected,
             focus,
             cx,
+            None,
             move |this, window, cx| this.choose_instance(instance, window, cx),
         )
         .within_scroller(&dialog.scroll)
+    }
+
+    fn home_server_option<const CAPTURE: bool>(
+        &self,
+        (id, name, address): &(Uuid, String, String),
+        instance: Uuid,
+        list: &TargetList,
+        dialog: &HomeTargets,
+        cx: &Context<Self>,
+        geometry: Option<home_geometry::Row>,
+    ) -> accessibility::Semantic {
+        let key = TargetKey::Server(*id);
+        let selected = list.selected.as_ref() == Some(&key);
+        self.home_target_option::<CAPTURE>(
+            SharedString::from(format!("switcher-server-{id}")),
+            name.clone(),
+            Some(address.clone()),
+            key,
+            instance,
+            list.revision,
+            selected,
+            dialog,
+            cx,
+            geometry,
+        )
     }
 
     #[expect(
         clippy::too_many_arguments,
         reason = "Keep a target's visual row, spoken name, focus and commit together."
     )]
-    fn home_target_option(
+    fn home_target_option<const CAPTURE: bool>(
         &self,
         id: SharedString,
         name: String,
@@ -866,6 +904,7 @@ impl Popup {
         selected: bool,
         dialog: &HomeTargets,
         cx: &Context<Self>,
+        geometry: Option<home_geometry::Row>,
     ) -> accessibility::Semantic {
         let p = self.palette;
         let focus = dialog.focus_for_target(&key);
@@ -874,38 +913,54 @@ impl Popup {
         } else {
             home_mark(p, Icon::Instance).into_any_element()
         };
+        let observe_text = |element: gpui::Div, label| {
+            if CAPTURE && let Some(sample) = geometry.as_ref() {
+                return sample.clone().observe_text(element, label);
+            }
+            element
+        };
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .items_start()
+            .child(observe_text(
+                div().w_full().truncate().child(name.clone()),
+                home_geometry::Label::Name,
+            ))
+            .when_some(detail.clone(), |col, detail| {
+                col.child(observe_text(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(detail),
+                    home_geometry::Label::Address,
+                ))
+            });
+        if CAPTURE && let Some(sample) = geometry.as_ref() {
+            column = sample.clone().observe_labels(column);
+        }
         let mut visual = div()
             .flex()
             .items_center()
             .gap_2()
             .min_w_0()
             .child(mark)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .items_start()
-                    .child(div().w_full().truncate().child(name.clone()))
-                    .when_some(detail.clone(), |col, detail| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child(detail),
-                        )
-                    }),
-            );
+            .child(column);
         if selected {
-            visual = visual.child(
+            visual = visual.child(observe_text(
                 div()
                     .flex_none()
                     .text_xs()
                     .text_color(p.muted)
                     .child("Current"),
-            );
+                home_geometry::Label::Current,
+            ));
+        }
+        if CAPTURE && let Some(sample) = geometry.as_ref() {
+            visual = sample.clone().observe_body(visual, selected);
         }
         let spoken = match &detail {
             Some(detail) => format!(
@@ -914,13 +969,14 @@ impl Popup {
             ),
             None => format!("{name}{}", if selected { ", current" } else { "" }),
         };
-        self.home_choice(
+        self.home_choice::<CAPTURE>(
             id,
             visual,
             &spoken,
             selected,
             focus,
             cx,
+            geometry,
             move |this, window, cx| this.choose_target(instance, key.clone(), revision, window, cx),
         )
         .within_scroller(&dialog.scroll)
@@ -930,7 +986,7 @@ impl Popup {
         clippy::too_many_arguments,
         reason = "Reuse one accessible native row control for both lists."
     )]
-    fn home_choice(
+    fn home_choice<const CAPTURE: bool>(
         &self,
         id: SharedString,
         visual: impl IntoElement,
@@ -938,6 +994,7 @@ impl Popup {
         selected: bool,
         focus: FocusHandle,
         cx: &Context<Self>,
+        geometry: Option<home_geometry::Row>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> accessibility::Semantic {
         let p = self.palette;
@@ -945,7 +1002,11 @@ impl Popup {
         let click = f.clone();
         let key = f.clone();
         let weak = cx.weak_entity();
-        let row = div()
+        let mut row = div();
+        if CAPTURE && let Some(sample) = geometry {
+            row = sample.observe_shell(row);
+        }
+        let row = row
             .id(id.clone())
             .track_focus(&focus)
             .w_full()

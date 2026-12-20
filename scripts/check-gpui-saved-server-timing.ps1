@@ -6,10 +6,18 @@
 # pwsh process with WaitForExit(...) and call Kill($true) on it on timeout.
 # Discard timed-out runs. Forced termination may leave the temporary fixture.
 # No timing gate, physical presentation, background timing or packaged-build evidence.
+# Untimed geometry on a Windows host already using the desired DPI:
+# pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable target/debug/carbon-desktop-gpui.exe -GeometryWidth 480 -ExpectedDpi 96
+# pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 -Executable target/debug/carbon-desktop-gpui.exe -GeometryWidth 330 -ExpectedDpi 120
+# Each width can be run with either expected DPI. ExpectedDpi only labels the
+# result. Hosted Windows may report 96 DPI for every request. Use a host that
+# already reports 120 DPI for that cell of the matrix.
 param(
     [Parameter(Mandatory)][string]$Executable,
     [ValidateSet(100, 1000)][int]$RowCount = 100,
-    [ValidateSet('svg', 'canvas')][string]$ServerMark = 'svg'
+    [ValidateSet('svg', 'canvas')][string]$ServerMark = 'svg',
+    [ValidateSet(330, 480)][int]$GeometryWidth,
+    [ValidateSet(96, 120)][int]$ExpectedDpi
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -23,8 +31,17 @@ function New-ServerSample {
             address = if ($i -eq 42) { 'mango.example.net:25565' } else { 'server-{0:D3}.example.net:25565' -f $i }
         }
     }
+    $current = $RowCount - 51
+    if ($GeometryWidth) {
+        $rows[0].name = 'Oak'
+        $rows[1].name = 'Geometry North Ridge Long Display Name With Several Extra Words To Truncate'
+        $rows[1].address = 'long-geometry-witness.north-ridge.example.net:25565'
+        $rows[2].name = 'Geometry current'
+        $rows[99].name = 'Geometry tail'
+        $current = 2
+    }
     [ordered]@{ revision = [guid]::NewGuid().ToString()
-        selected = @{ kind = 'server'; id = $rows[$RowCount - 51].id }; destinations = $rows }
+        selected = @{ kind = 'server'; id = $rows[$current].id }; destinations = $rows }
 }
 
 # Import only the existing definitions, never the correctness script's test body.
@@ -76,7 +93,8 @@ function Assert-SearchFocus {
 function Read-ServerRows {
     foreach ($row in $opened.Element.FindAll($scope::Descendants, $radios)) {
         $name = $row.Current.Name
-        if ($name -cmatch '^(Saved server |Mango patch,)') { $name }
+        if ($name -cmatch '^(Saved server |Mango patch,)' -or
+            ($GeometryWidth -and $name -cmatch '^(Oak,|Geometry )')) { $name }
     }
 }
 
@@ -124,7 +142,9 @@ $scope = [System.Windows.Automation.TreeScope]
 $everything = [System.Windows.Automation.Condition]::TrueCondition
 $radios = [System.Windows.Automation.PropertyCondition]::new(
     $uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::RadioButton)
-$traceEnabled = $env:CARBON_RESPONSIVENESS -ceq '1'
+$traceEnabled = !$GeometryWidth -and $env:CARBON_RESPONSIVENESS -ceq '1'
+if ($GeometryWidth -and ($RowCount -ne 100 -or $ServerMark -ne 'svg')) { throw 'The untimed geometry fixture uses 100 rows and SVG.' }
+if ($ExpectedDpi -and !$GeometryWidth) { throw 'ExpectedDpi applies only to the geometry witness.' }
 if ($ServerMark -eq 'canvas' -and !$traceEnabled) { throw 'The Canvas experiment requires CARBON_RESPONSIVENESS=1.' }
 $work = [IO.Directory]::CreateTempSubdirectory('carbon-server-timing-').FullName
 $app = $null
@@ -137,6 +157,11 @@ try {
     $start.RedirectStandardOutput = $true # Keep launcher markers out of the JSON result.
     $start.EnvironmentVariables['TEMP'] = $start.EnvironmentVariables['TMP'] = $work
     $start.EnvironmentVariables['CARBON_EXPERIMENT_SERVER_MARK_CANVAS'] = if ($ServerMark -eq 'canvas') { '1' } else { '0' }
+    [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_GEOMETRY')
+    if ($GeometryWidth) {
+        $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_GEOMETRY'] = [string]$GeometryWidth
+        $start.EnvironmentVariables['CARBON_RESPONSIVENESS'] = '0'
+    }
     foreach ($arg in '--fixture-root', $root, '--seed-fixtures', 'default', '--seed-only') {
         $start.ArgumentList.Add($arg)
     }
@@ -160,7 +185,7 @@ try {
     $start.ArgumentList.Clear()
     foreach ($arg in '--fixture-root', $root, '--ready-file', $ready) { $start.ArgumentList.Add($arg) }
     $app = $searchProcess = [Diagnostics.Process]::Start($start)
-    if ($traceEnabled) {
+    if ($traceEnabled -or $GeometryWidth) {
         $output = $app.StandardOutput.ReadToEndAsync()
     } else {
         $app.BeginOutputReadLine()
@@ -179,6 +204,70 @@ try {
         $openNumber++
     }
     $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing search.'
+    if ($GeometryWidth) {
+        Assert-OriginalRows
+        $dpi = [ServerTiming.Display]::GetDpiForWindow($opened.Hwnd)
+        if (!$dpi) { throw 'The disposable popup did not report a DPI.' }
+        $popupBounds = $opened.Element.Current.BoundingRectangle
+        $semantic = @(
+            foreach ($index in 0, 1, 2, 99) {
+                Read-ControlWitness (Named-Control $opened.Element $all[$index]) $popupBounds -Radio
+            }
+        )
+        $tail = Named-Control $opened.Element $all[99]
+        $tailRect = $tail.Current.BoundingRectangle
+        $tailIntersects = $tailRect.Width -gt 0 -and $tailRect.Height -gt 0 -and $popupBounds.IntersectsWith($tailRect)
+        if ($semantic.Count -ne 4 -or $semantic[0].selected -or $semantic[1].selected -or
+            !$semantic[2].selected -or $semantic[3].selected -or $tailIntersects) {
+            throw 'Expected four radios, only index 2 selected and the tail initially offscreen.'
+        }
+        $tail.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
+        [void](Wait-Value {
+            $row = Named-Control $opened.Element $all[99]
+            if ($row) {
+                $rect = $row.Current.BoundingRectangle
+                if ($rect.Width -gt 0 -and $rect.Height -gt 0 -and $popupBounds.IntersectsWith($rect)) { $row }
+            }
+        } 'The offscreen tail did not reveal through UIA ScrollItem.')
+        $tailRevealed = Read-ControlWitness (Named-Control $opened.Element $all[99]) $popupBounds -Radio
+        Assert-OriginalRows
+        $app.Kill()
+        if (!$app.WaitForExit(5000) -or !$output.Wait(1000)) { throw 'The geometry process or its output did not finish.' }
+        $captures = @(
+            foreach ($line in ($output.Result -split '\r?\n')) {
+                if ($line -cmatch '^CARBON_SAVED_SERVER_GEOMETRY (.+)$') { $Matches[1] | ConvertFrom-Json }
+            }
+        )
+        if ($captures.Count -ne 1 -or $captures[0].requested_width -ne $GeometryWidth -or
+            [math]::Abs($captures[0].scale - $dpi / 96.0) -gt 0.01 -or
+            $captures[0].client_size[0] -le 0 -or $captures[0].scroll_viewport[2] -le 0 -or
+            (($captures[0].rows | ForEach-Object index) -join ',') -cne '0,1,2,99') {
+            throw 'Missing or invalid eager geometry record for this fixture.'
+        }
+        foreach ($row in $captures[0].rows) {
+            if ($row.row[2] -le 0 -or $row.row[3] -le 0 -or $row.body[2] -le 0 -or
+                $row.mark[2] -le 0 -or $row.name[3] -le 0 -or $row.address[3] -le 0 -or
+                $row.name_text[3] -le 0 -or $row.address_text[3] -le 0 -or
+                $row.selected -ne ($row.index -eq 2) -or
+                ($null -ne $row.current) -ne $row.selected -or ($null -ne $row.current_text) -ne $row.selected) {
+                throw "Invalid geometry or current indicator for fixture row $($row.index)."
+            }
+        }
+        if ($captures[0].rows[3].row[1] -lt ($captures[0].scroll_viewport[1] + $captures[0].scroll_viewport[3])) {
+            throw 'The first captured layout did not place the tail below its viewport.'
+        }
+        [ordered]@{
+            scope = 'Untimed eager SVG layout boxes in popup-local logical pixels, with Windows UIA route evidence'
+            exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
+            observed_dpi = $dpi
+            expected_dpi = if ($ExpectedDpi) { $ExpectedDpi }
+            dpi_matches_expected = if ($ExpectedDpi) { $dpi -eq $ExpectedDpi }
+            geometry = $captures[0]
+            initial_uia = $semantic
+            revealed_tail_uia = $tailRevealed
+        } | ConvertTo-Json -Depth 8
+        return
+    }
     $edit.SetFocus()
     [void](Wait-Value { $edit.Current.HasKeyboardFocus } 'Search did not receive focus.')
     Assert-OriginalRows
