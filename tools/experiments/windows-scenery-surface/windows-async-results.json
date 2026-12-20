@@ -1,0 +1,299 @@
+{
+  "date_local": "2026-12-10",
+  "environment": "Windows 11 x64, native Intel Iris Xe 8086:46a6, GPUI 0.2.2 dev build, MSVC /O2, 1024x608 client at 96 DPI, 960x540 conversion, one visible window",
+  "process_sampling": "one CPU core = one CPU-second per wall-second; median private committed MiB during seconds 3 to 52",
+  "study_exe_sha256": "edbbe006f298c048f7244cf6bee0e0e6bbef7143007e2b73ece6324d74ace62e",
+  "candidate_sha256": "7c5af56ce83f6eef463ceddcf22ccae066eb27ea5cc7fd8a0ab66bfa04b618b1",
+  "runs_in_execution_order": [
+    {
+      "run": "async-one",
+      "duration_seconds": 53,
+      "total_frames": 3171,
+      "gpui_paints": 8719,
+      "cpu_readbacks": 0,
+      "steady_cpu_cores": 0.23865936694886308,
+      "steady_private_MiB": 287.23828125,
+      "first_selected_or_ready_ms": 148.859,
+      "wrap_gaps_ms": [
+        18.043,
+        17.852
+      ],
+      "async_stats": {
+        "high_water": 4,
+        "slots": 5,
+        "underrun_paints": 0,
+        "decoded": 3175,
+        "discarded": 0,
+        "p50_ms": 18.036,
+        "p95_ms": 18.491,
+        "max_consume_ms": 0.356
+      }
+    },
+    {
+      "run": "sync-one",
+      "duration_seconds": 53,
+      "total_frames": 3173,
+      "gpui_paints": 8723,
+      "cpu_readbacks": 0,
+      "steady_cpu_cores": 0.27179745308859743,
+      "steady_private_MiB": 268.69921875,
+      "first_selected_or_ready_ms": 36.045,
+      "wrap_gaps_ms": [
+        23.269,
+        24.186
+      ]
+    },
+    {
+      "run": "sync-two",
+      "duration_seconds": 53,
+      "total_frames": 3174,
+      "gpui_paints": 8725,
+      "cpu_readbacks": 0,
+      "steady_cpu_cores": 0.277232681261614,
+      "steady_private_MiB": 268.453125,
+      "first_selected_or_ready_ms": 35.23,
+      "wrap_gaps_ms": [
+        24.084,
+        26.76
+      ]
+    },
+    {
+      "run": "async-two",
+      "duration_seconds": 53,
+      "total_frames": 3173,
+      "gpui_paints": 8724,
+      "cpu_readbacks": 0,
+      "steady_cpu_cores": 0.26372655196373807,
+      "steady_private_MiB": 287.53515625,
+      "first_selected_or_ready_ms": 125.738,
+      "wrap_gaps_ms": [
+        18.107,
+        17.852
+      ],
+      "async_stats": {
+        "high_water": 4,
+        "slots": 5,
+        "underrun_paints": 0,
+        "decoded": 3177,
+        "discarded": 1,
+        "p50_ms": 18.037,
+        "p95_ms": 18.517,
+        "max_consume_ms": 2.12
+      }
+    }
+  ],
+  "held_captures": {
+    "width": 930,
+    "height": 510,
+    "different_pixels_between_arms": {
+      "opening": 0,
+      "closing": 0,
+      "restarted": 0
+    },
+    "compared_to_software": {
+      "opening": {
+        "MAE": 3.683156069730404,
+        "p99_channel_error": 16.0,
+        "correlation": 0.9970104680973987
+      },
+      "closing": {
+        "MAE": 3.6290460309368906,
+        "p99_channel_error": 15.0,
+        "correlation": 0.997131377611908
+      },
+      "restarted": {
+        "MAE": 3.683156069730404,
+        "p99_channel_error": 16.0,
+        "correlation": 0.9970104680973987
+      },
+      "first_and_restarted_identical": true,
+      "visible_video_pixels": 462964,
+      "seam": {
+        "source": {
+          "MAE": 0.6618786773917626,
+          "p99_channel_error": 4.0,
+          "correlation": 0.9998015123142928
+        },
+        "candidate": {
+          "MAE": 1.598962338324362,
+          "p99_channel_error": 6.0,
+          "correlation": 0.9992378973034246
+        },
+        "native": {
+          "MAE": 1.5901430780795052,
+          "p99_channel_error": 6.0,
+          "correlation": 0.9993064966383838
+        }
+      }
+    }
+  },
+  "lifecycle": {
+    "suspensions": [
+      {
+        "condition": "paused",
+        "suspended": {
+          "reason": "space",
+          "active": 0,
+          "epoch": 2,
+          "paused": 1,
+          "hidden": 0,
+          "minimized": 0,
+          "presented": 242,
+          "sequence": 241,
+          "decoded": 246,
+          "paints": 666
+        },
+        "restored": {
+          "reason": "space",
+          "active": 1,
+          "epoch": 3,
+          "paused": 0,
+          "hidden": 0,
+          "minimized": 0,
+          "presented": 242,
+          "sequence": 241,
+          "decoded": 246,
+          "paints": 823
+        },
+        "retired_worker_epoch": 1,
+        "next_presented_sequence": 242,
+        "extra_decoded_while_suspended": 0,
+        "interval_s": 2.219652400002815,
+        "idle_cpu_cores": 0.04223634295166266,
+        "private_idle_MiB": 264.1953125,
+        "resume_observation_ms": 567.5754999974743
+      },
+      {
+        "condition": "hidden",
+        "suspended": {
+          "reason": "showwindow",
+          "active": 0,
+          "epoch": 4,
+          "paused": 0,
+          "hidden": 1,
+          "minimized": 0,
+          "presented": 265,
+          "sequence": 264,
+          "decoded": 514,
+          "paints": 955
+        },
+        "restored": {
+          "reason": "showwindow",
+          "active": 1,
+          "epoch": 5,
+          "paused": 0,
+          "hidden": 0,
+          "minimized": 0,
+          "presented": 265,
+          "sequence": 264,
+          "decoded": 515,
+          "paints": 956
+        },
+        "retired_worker_epoch": 3,
+        "next_presented_sequence": 265,
+        "extra_decoded_while_suspended": 0,
+        "interval_s": 2.0006855000028736,
+        "idle_cpu_cores": 0.007809823183092774,
+        "private_idle_MiB": 300.56640625,
+        "resume_observation_ms": 603.2107999999425
+      },
+      {
+        "condition": "minimized",
+        "suspended": {
+          "reason": "size",
+          "active": 0,
+          "epoch": 6,
+          "paused": 0,
+          "hidden": 0,
+          "minimized": 1,
+          "presented": 287,
+          "sequence": 286,
+          "decoded": 806,
+          "paints": 1084
+        },
+        "restored": {
+          "reason": "size",
+          "active": 1,
+          "epoch": 7,
+          "paused": 0,
+          "hidden": 0,
+          "minimized": 0,
+          "presented": 287,
+          "sequence": 286,
+          "decoded": 806,
+          "paints": 1084
+        },
+        "retired_worker_epoch": 5,
+        "next_presented_sequence": 287,
+        "extra_decoded_while_suspended": 0,
+        "interval_s": 2.0005833000032,
+        "idle_cpu_cores": 0.04686133289218702,
+        "private_idle_MiB": 297.28125,
+        "resume_observation_ms": 683.4784000020591
+      }
+    ],
+    "restored_source_index": 331,
+    "restored_pixels": {
+      "MAE": 3.423505931346714,
+      "p99_channel_error": 14.0,
+      "correlation": 0.9976681098045744
+    },
+    "paused_snapshots_equal": true,
+    "rapid_hide_show_pairs": 5,
+    "final_rapid_epoch": 17
+  },
+  "process_retention": {
+    "surface": [
+      {
+        "phase": "visible",
+        "interval_s": 2.0002356999975746,
+        "cpu_cores": 0.2343473821612965,
+        "private_MiB": 278.33203125,
+        "gpu_local_bytes": 173473792,
+        "gpu_nonlocal_bytes": 0
+      },
+      {
+        "phase": "hidden",
+        "interval_s": 2.000396499999624,
+        "cpu_cores": 0.007810951478870782,
+        "private_MiB": 278.33203125,
+        "gpu_local_bytes": 173473792,
+        "gpu_nonlocal_bytes": 0
+      },
+      {
+        "phase": "restored",
+        "interval_s": 2.0008631000018795,
+        "cpu_cores": 0.30455606882821096,
+        "private_MiB": 265.76953125,
+        "gpu_local_bytes": 173473792,
+        "gpu_nonlocal_bytes": 0
+      }
+    ],
+    "async": [
+      {
+        "phase": "visible",
+        "interval_s": 2.0009646999969846,
+        "cpu_cores": 0.20302706989314315,
+        "private_MiB": 297.48046875,
+        "gpu_local_bytes": 193232896,
+        "gpu_nonlocal_bytes": 0
+      },
+      {
+        "phase": "hidden",
+        "interval_s": 2.0001336999994237,
+        "cpu_cores": 0.0,
+        "private_MiB": 263.85546875,
+        "gpu_local_bytes": 41996288,
+        "gpu_nonlocal_bytes": 0
+      },
+      {
+        "phase": "restored",
+        "interval_s": 2.0004840000037802,
+        "cpu_cores": 0.2811819539666086,
+        "private_MiB": 321.0859375,
+        "gpu_local_bytes": 217473024,
+        "gpu_nonlocal_bytes": 0
+      }
+    ]
+  }
+}
