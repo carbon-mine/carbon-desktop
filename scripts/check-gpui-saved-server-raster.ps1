@@ -106,11 +106,15 @@ function Assert-WarmRasterWindow($Popup) {
 function Get-WarmRasterBounds($Popup, $Control) {
     if ($null -eq $Control) { Stop-WarmRaster 'uia-control-missing' }
     $current = $Control.Current
+    $name = $current.Name
     $rect = $current.BoundingRectangle
     try { $native = [ServerTiming.Pointer]::ClientBounds($Popup.Hwnd) }
     catch { Stop-WarmRaster 'native-client-unavailable' }
     $client = [System.Windows.Rect]::new($native[0], $native[1], $native[2], $native[3])
     if ($current.ProcessId -ne $searchProcess.Id) { Stop-WarmRaster 'uia-crop-process-mismatch' }
+    if ($current.ControlType -ne [System.Windows.Automation.ControlType]::RadioButton -or !$name) {
+        Stop-WarmRaster 'uia-crop-identity-mismatch'
+    }
     if ($native[2] -ne $GeometryWidth -or $native[3] -le 0) { Stop-WarmRaster 'uia-crop-native-client-size' }
     if ($current.IsOffscreen -or $rect.IsEmpty -or !$client.Contains($rect)) {
         Stop-WarmRaster 'uia-crop-outside-client'
@@ -123,11 +127,17 @@ function Get-WarmRasterBounds($Popup, $Control) {
     if ($width -lt 16 -or $height -lt 16) { Stop-WarmRaster 'uia-crop-too-small' }
     @{
         x = $left; y = $top; w = $width; h = $height
-        native = ($native -join ','); raw = $rect
+        native = ($native -join ','); raw = $rect; name = $name
         relative = @(($left - $client.Left), ($top - $client.Top), $width, $height)
         midpoint_x = $left + [int][math]::Floor($width / 2)
         midpoint_y = $top + [int][math]::Floor($height / 2)
     }
+}
+
+function Test-WarmRasterVisibleRect([System.Windows.Rect]$Rect) {
+    !$Rect.IsEmpty -and $Rect.Width -gt 0 -and $Rect.Height -gt 0 -and
+        [double]::IsFinite($Rect.Left) -and [double]::IsFinite($Rect.Right) -and
+        [double]::IsFinite($Rect.Top) -and [double]::IsFinite($Rect.Bottom)
 }
 
 # All instance, world and server choices in the switcher are radio rows.
@@ -137,9 +147,7 @@ function Select-WarmRasterParkingPoint([System.Windows.Rect]$Client, [System.Win
     if ($Client.IsEmpty -or $Client.Width -lt 2 * $margin -or $Client.Height -lt 2 * $margin -or
         !$VisibleRows.Count) { Stop-WarmRaster 'parking-client-or-row-bands-unavailable' }
     $bands = @(foreach ($row in $VisibleRows) {
-        if ($row.IsEmpty -or $row.Width -le 0 -or $row.Height -le 0 -or
-            ![double]::IsFinite($row.Left) -or ![double]::IsFinite($row.Right) -or
-            ![double]::IsFinite($row.Top) -or ![double]::IsFinite($row.Bottom)) {
+        if (!(Test-WarmRasterVisibleRect $row)) {
             Stop-WarmRaster 'parking-visible-row-invalid-geometry'
         }
         if ($Client.IntersectsWith($row)) {
@@ -178,14 +186,16 @@ function Get-WarmRasterParkingPoint($Popup, $Control, $Row) {
     $client = [System.Windows.Rect]::new($native[0], $native[1], $native[2], $native[3])
     $target = [System.Windows.Rect]::new($Row.x, $Row.y, $Row.w, $Row.h)
     $live = $Control.Current
-    $targetName = $live.Name
+    $targetName = $Row.name
     $radio = [System.Windows.Automation.ControlType]::RadioButton
-    if ($live.ProcessId -ne $searchProcess.Id -or $live.ControlType -ne $radio -or $live.IsOffscreen) {
+    if ($live.ProcessId -ne $searchProcess.Id -or $live.ControlType -ne $radio -or
+        $live.Name -cne $targetName -or $live.IsOffscreen) {
         Stop-WarmRaster 'parking-live-target-not-visible-radio'
     }
     $targetMatches = 0
+    $cachedTarget = $null
     $cachedRadios = 0
-    $named = $offscreen = $wrongRole = $wrongProcess = $empty = $containsX = $containsY = 0
+    $named = $offscreen = $wrongRole = $wrongProcess = $containsX = $containsY = 0
     $element = [System.Windows.Automation.AutomationElement]
     $cache = [System.Windows.Automation.CacheRequest]::new()
     $cache.Add($element::NameProperty)
@@ -208,46 +218,54 @@ function Get-WarmRasterParkingPoint($Popup, $Control, $Row) {
             if ($current.IsOffscreen) { continue }
             if ($current.ProcessId -ne $searchProcess.Id) { Stop-WarmRaster 'parking-row-process-mismatch' }
             $rect = $current.BoundingRectangle
+            if (!(Test-WarmRasterVisibleRect $rect)) { Stop-WarmRaster 'parking-visible-row-invalid-geometry' }
             if ($matchesName -and $current.ControlType -eq $radio) {
-                if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { $empty++ }
-                else {
-                    if ($rect.Left -le $target.Left -and $rect.Right -ge $target.Right) { $containsX++ }
-                    if ($rect.Top -le $target.Top -and $rect.Bottom -ge $target.Bottom) { $containsY++ }
-                    if ($rect.Contains($target) -and $rect.Equals($Row.raw)) { $targetMatches++ }
-                }
+                $cachedTarget = $rect
+                if ($rect.Left -le $target.Left -and $rect.Right -ge $target.Right) { $containsX++ }
+                if ($rect.Top -le $target.Top -and $rect.Bottom -ge $target.Bottom) { $containsY++ }
+                if ($rect.Contains($target) -and $rect.Equals($Row.raw)) { $targetMatches++ }
             }
             $rect
         })
     } finally { $cache.Pop() }
+    $diagnostic = "radios=$cachedRadios,visible=$($rows.Count),named=$named,offscreen=$offscreen,wrongRole=$wrongRole,wrongProcess=$wrongProcess,x=$containsX,y=$containsY,exact=$targetMatches"
+    if ($named -ne 1 -or $offscreen -or $wrongRole -or $wrongProcess -or $null -eq $cachedTarget) {
+        Stop-WarmRaster "parking-target-identity-mismatch($diagnostic)"
+    }
     if ($targetMatches -ne 1) {
-        # A post-cache live read distinguishes a moving/stale provider view from
-        # a consistent live crop that is absent or different in cached UIA.
-        $liveState = 'unavailable'
-        try {
-            $again = Get-WarmRasterBounds $Popup $Control
-            $liveAgain = $Control.Current
-            $liveState = if ($liveAgain.Name -ceq $targetName -and $liveAgain.ControlType -eq $radio -and
-                (Test-WarmRasterGeometry $again $Row)) {
-                'same'
-            } else { 'changed' }
-        } catch { }
-        Stop-WarmRaster "parking-target-reconciliation(radios=$cachedRadios,visible=$($rows.Count),named=$named,offscreen=$offscreen,wrongRole=$wrongRole,wrongProcess=$wrongProcess,empty=$empty,x=$containsX,y=$containsY,exact=$targetMatches,live=$liveState)"
+        Assert-WarmRasterWindow $Popup
+        $again = Get-WarmRasterBounds $Popup $Control
+        Assert-WarmRasterSameContext $Row $again
+        # Only a fresh, valid live crop agreeing with the exact cached row
+        # proves motion. A persistent or unexplained disagreement cannot retry.
+        if (!(Test-WarmRasterGeometry $again $Row) -and $cachedTarget.Equals($again.raw)) {
+            Stop-WarmRaster 'parking-target-moved-during-acquisition'
+        }
+        $liveState = if (Test-WarmRasterGeometry $again $Row) { 'same' } else { 'changed' }
+        Stop-WarmRaster "parking-target-reconciliation($diagnostic,live=$liveState)"
     }
     Select-WarmRasterParkingPoint $client $rows
 }
 
 function Test-WarmRasterGeometry($First, $Second) {
-    $First.native -ceq $Second.native -and $First.raw.Equals($Second.raw) -and
+    $First.name -ceq $Second.name -and $First.native -ceq $Second.native -and $First.raw.Equals($Second.raw) -and
         $First.x -eq $Second.x -and $First.y -eq $Second.y -and
         $First.w -eq $Second.w -and $First.h -eq $Second.h
 }
 
-function Read-WarmRasterScene($Popup, $Control) {
+function Assert-WarmRasterSameContext($First, $Second) {
+    if ($First.name -cne $Second.name) { Stop-WarmRaster 'parking-target-identity-changed-during-acquisition' }
+    if ($First.native -cne $Second.native) { Stop-WarmRaster 'parking-client-moved-during-acquisition' }
+}
+
+function Read-WarmRasterScene($Popup, $Control, $Initial = $null) {
     Assert-WarmRasterWindow $Popup
     $before = Get-WarmRasterBounds $Popup $Control
+    if ($Initial) { Assert-WarmRasterSameContext $Initial $before }
     $parking = Get-WarmRasterParkingPoint $Popup $Control $before
     Assert-WarmRasterWindow $Popup
     $after = Get-WarmRasterBounds $Popup $Control
+    Assert-WarmRasterSameContext $before $after
     if (!(Test-WarmRasterGeometry $before $after)) { Stop-WarmRaster 'parking-target-moved-during-acquisition' }
     @{ row = $after; parking = $parking }
 }
@@ -256,13 +274,15 @@ function Get-SettledWarmRasterScene($Popup, $Control) {
     # UIA focus can be visible before GPUI's queued focus-reveal scroll. No
     # pointer movement or pixel reading is allowed until two coherent reads
     # agree. A failed/moved read discards the prior candidate entirely.
+    Assert-WarmRasterWindow $Popup
+    $initial = Get-WarmRasterBounds $Popup $Control
     $prior = $null
     $lastFailure = 'geometry-did-not-settle'
     for ($attempt = 0; $attempt -lt 8; $attempt++) {
-        try { $scene = Read-WarmRasterScene $Popup $Control }
+        try { $scene = Read-WarmRasterScene $Popup $Control $initial }
         catch {
             $lastFailure = Read-WarmRasterFailure 'acquire' $_
-            if ($lastFailure -cnotmatch '^acquire/(parking-(target-reconciliation\(.*|(?:client|target)-moved-during-acquisition)|uia-crop-outside-client)$') { throw }
+            if ($lastFailure -cne 'acquire/parking-target-moved-during-acquisition') { throw }
             $prior = $null
             Start-Sleep -Milliseconds 120
             continue
