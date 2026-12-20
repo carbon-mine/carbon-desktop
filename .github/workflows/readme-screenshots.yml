@@ -1,146 +1,103 @@
-name: README screenshots
+# CDESK-38: manual feature checks and UIA. This evidence branch must never merge.
+name: CDESK-38 offline catalog popup UIA on Windows x64
 
-# Capture only. The `Documentation site` workflow assembles this artifact with
-# `/docs/` and owns the single GitHub Pages deployment.
+on:
+  workflow_dispatch:
 
-on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  workflow_run:
-    workflows: [Desktop CI]
-    types: [completed]
-    branches: [main]
-
-permissions:
-  contents: read
-
-concurrency:
-  group: readme-screenshots-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-jobs:
-  capture:
-    name: Capture README screenshots
-    if: >-
-      github.event_name == 'pull_request' ||
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.event == 'push')
+permissions:
+  contents: read
+
+jobs:
+  feature:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'carbon-mine/carbon-desktop' &&
+      github.ref == 'refs/heads/codex/cdesk38-catalog-smoke'
     runs-on: windows-2025
     timeout-minutes: 60
-    env:
-      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
-      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
-      CARGO_BUILD_JOBS: '2'
-      CARGO_TERM_COLOR: always
-      CAPTURE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
     steps:
-      - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check out the dispatched evidence commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
-          ref: ${{ env.CAPTURE_SHA }}
 
-      - name: Install the Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustc --version --verbose
-          cargo --version
-
-      - name: Build the native GPUI launcher
-        shell: bash
-        run: cargo build --locked -p carbon-desktop-gpui
-
-      - name: Capture README screenshots
-        shell: pwsh
+      - name: Require the exact parent, smoke-only delta and native hosted runner
         env:
-          SOURCE_REF: ${{ github.ref }}
+          HOST_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/capture-readme-screenshots.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF
-
-      - name: Verify manifest and image files
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Get-Content -LiteralPath (Join-Path $out 'manifest.json') -Raw | ConvertFrom-Json
-          $ids = @($manifest.screenshots | ForEach-Object { $_.id })
-          $required = @('library-wide','library-compact','instance-compact')
-          foreach ($id in $required) {
-            if ($ids -notcontains $id) { throw "Missing screenshot id $id" }
-            $shot = $manifest.screenshots | Where-Object { $_.id -eq $id } | Select-Object -First 1
-            $file = Join-Path $out $shot.file
-            if (-not (Test-Path -LiteralPath $file)) { throw "Missing screenshot file $file" }
-            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne [string]$shot.sha256) { throw "Hash mismatch for $id" }
-            if ([int]$shot.width -lt 100 -or [int]$shot.height -lt 100) { throw "Unexpected size for $id" }
-          }
-          Write-Host "Verified $($ids.Count) screenshots"
-
-      - name: Upload screenshot artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: readme-screenshots-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/readme-screenshots
-          if-no-files-found: error
-          retention-days: 14
-
-      # CDESK-135 contrast evidence (paired dark/light). These steps run after the
-      # README upload so the README artifact is never affected; both use
-      # if: always() so a barrier manifest is still uploaded. Non-required.
-      # The dark run keeps the artifact root layout and the light pairing is
-      # written to the light/ subdirectory of the same stable artifact name.
-      - name: Capture contrast evidence (dark, paired)
-        if: always()
-        # Non-required evidence: a contrast failure must never fail this run or
-        # block the Documentation site deployment that consumes this artifact.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
-        run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance dark
+          set -euo pipefail
+          test "$HOST_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
+          test "$GITHUB_REF" = refs/heads/codex/cdesk38-catalog-smoke
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=8f2c9879a0e1bcdf8f8aa737c731a9722640bfb3
+          test "$(git show -s --format=%P HEAD)" = "$base"
+          expected=$(printf '%s\n' .github/workflows/readme-screenshots.yml scripts/check-gpui-catalog-review.ps1)
+          test "$(git diff --name-only "$base" HEAD)" = "$expected"
+          test -z "$(git status --porcelain)"
+          printf 'Testing %s via smoke-only %s, run %s attempt %s\n' "$base" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
 
-      - name: Capture contrast evidence (light, paired)
-        if: always()
-        # Same non-required contract as the dark run: record evidence, never gate.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
+      - name: Set up the x64 fixture compiler used by Desktop CI
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21.0.13.1+2'
+          architecture: x64
+          overwrite-settings: false
+
+      - name: Verify native Java and pinned Rust with Clippy
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path (Join-Path $env:RUNNER_TEMP 'contrast-evidence') 'light'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance light
-
-      - name: Upload contrast evidence artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: contrast-evidence-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/contrast-evidence
-          if-no-files-found: warn
-          retention-days: 14
+          set -euo pipefail
+          javac -version
+          java -XshowSettings:properties -version 2>&1 | tr -d '\r' |
+            grep -E '^[[:space:]]*os\.arch = amd64$'
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep "$((attempt * 15))"
+          done
+          rustc --version --verbose
+          test "$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')" = "$CARGO_BUILD_TARGET"
+
+      - name: Build with the offline catalog review feature
+        run: cargo build --locked -p carbon-desktop-gpui --features dev-catalog-review
+
+      - name: Test the package and require the five catalog review tests
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/catalog-version-checks.log"
+          cargo test --locked -p carbon-desktop-gpui --features dev-catalog-review 2>&1 |
+            tr -d '\r' | tee "$log"
+          for test_name in \
+            data::tests::catalog_review_requires_the_owned_comparison_library \
+            popup::version_review::tests::sample_ids_are_exact_and_relations_do_not_change_target_matching \
+            popup::version_review::tests::only_complete_mandatory_identities_can_conflict_across_versions \
+            popup::version_review::tests::leaving_the_selection_invalidates_pending_and_ready_results_permanently \
+            popup::version_review::tests::only_the_original_pending_selection_can_receive_a_result_once
+          do
+            grep -Fx "test $test_name ... ok" "$log"
+          done
+
+      - name: Lint the feature with warnings denied
+        run: cargo clippy --locked -p carbon-desktop-gpui --features dev-catalog-review --all-targets -- -D warnings
+
+      - name: Check private ordinary startup and both comparison samples with UIA
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          HOST_ENVIRONMENT: ${{ runner.environment }}
+          GPUI_DISABLE_DIRECT_COMPOSITION: '1'
+        run: ./scripts/check-gpui-catalog-review.ps1
+
+      - name: Verify tracked source was preserved
+        run: git diff --exit-code HEAD --
