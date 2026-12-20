@@ -46,6 +46,7 @@ const MAX_EVENTS_JSONL_BYTES: usize = 2 * 1024 * 1024;
 /// Fixed marker appended when the preview text is truncated.
 const PREVIEW_TRUNCATION_MARKER: &str =
     "… preview truncated at 65536 bytes; the written bundle is complete.";
+const READ_ONLY_TRUNCATION_MARKER: &str = "… preview truncated at 65536 bytes.";
 
 /// Non-sensitive application context for one export.
 ///
@@ -147,15 +148,31 @@ impl SupportBundlePreview {
     /// Deterministic, bounded text preview in fixed file order.
     ///
     /// The order is `redaction.md`, `manifest.json`, `events.jsonl`. A bundle
-    /// larger than [`MAX_PREVIEW_TEXT_BYTES`] is cut on a line boundary and gets
-    /// a fixed truncation marker; the written archive is never truncated.
+    /// larger than [`MAX_PREVIEW_TEXT_BYTES`] is cut with a fixed marker inside
+    /// the cap, preferring a complete line. The written archive is never truncated.
     pub fn preview_text(&self) -> String {
+        self.preview_files(
+            &[
+                manifest::REDACTION_NAME,
+                manifest::MANIFEST_NAME,
+                manifest::EVENTS_NAME,
+            ],
+            PREVIEW_TRUNCATION_MARKER,
+        )
+    }
+
+    /// Show the verified manifest and events in a read-only UI.
+    /// The archive's redaction summary is reserved for the export.
+    pub fn read_only_preview_text(&self) -> String {
+        self.preview_files(
+            &[manifest::MANIFEST_NAME, manifest::EVENTS_NAME],
+            READ_ONLY_TRUNCATION_MARKER,
+        )
+    }
+
+    fn preview_files(&self, names: &[&str], truncation_marker: &str) -> String {
         let mut text = String::new();
-        for name in [
-            manifest::REDACTION_NAME,
-            manifest::MANIFEST_NAME,
-            manifest::EVENTS_NAME,
-        ] {
+        for &name in names {
             let Some(bytes) = self.file_bytes(name) else {
                 continue;
             };
@@ -167,23 +184,28 @@ impl SupportBundlePreview {
             text.push_str("\n\n");
         }
 
-        if text.len() <= MAX_PREVIEW_TEXT_BYTES {
-            return text;
-        }
-
-        let mut cut = MAX_PREVIEW_TEXT_BYTES;
-        while cut > 0 && !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let cut = text[..cut].rfind('\n').map_or(cut, |line| line + 1);
-        text.truncate(cut);
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(PREVIEW_TRUNCATION_MARKER);
-        text.push('\n');
-        text
+        bound_preview_text(text, truncation_marker)
     }
+}
+
+fn bound_preview_text(mut text: String, truncation_marker: &str) -> String {
+    if text.len() <= MAX_PREVIEW_TEXT_BYTES {
+        return text;
+    }
+
+    // Reserve both the optional line break and the marker's final newline.
+    let mut cut = MAX_PREVIEW_TEXT_BYTES - truncation_marker.len() - 2;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let cut = text[..cut].rfind('\n').map_or(cut, |line| line + 1);
+    text.truncate(cut);
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(truncation_marker);
+    text.push('\n');
+    text
 }
 
 /// Overwrite posture for one write.
