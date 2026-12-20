@@ -66,8 +66,8 @@ public static class GpuiTestWindows {
     }
     // The launcher has no Windows minimum-track hint (main.rs passes
     // window_min_size None), so a compact layout width can be requested
-    // directly. DPI and frame thickness are read from the window itself rather
-    // than assumed, and the caller restores the captured outer size.
+    // directly. The disposable witness is scoped to observed 96 DPI and
+    // restores the captured outer size after each dismissal route.
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window, out RECT rect);
     public static int[] ClientSize(IntPtr window) {
@@ -80,14 +80,18 @@ public static class GpuiTestWindows {
         if (!GetWindowRect(window, out rect)) return null;
         return new[] { rect.Right - rect.Left, rect.Bottom - rect.Top };
     }
-    public static bool ResizeClient(IntPtr window, int width, int height) {
+    public static bool ResizeClient(IntPtr window, uint pid, string title, int width, int height) {
         RECT windowRect, clientRect;
         if (!GetWindowRect(window, out windowRect) || !GetClientRect(window, out clientRect)) return false;
         int frameWidth = (windowRect.Right - windowRect.Left) - (clientRect.Right - clientRect.Left);
         int frameHeight = (windowRect.Bottom - windowRect.Top) - (clientRect.Bottom - clientRect.Top);
-        return SetWindowPos(window, IntPtr.Zero, 0, 0, width + frameWidth, height + frameHeight, 0x0002 | 0x0004 | 0x0010);
+        return ResizeWindow(window, pid, title, width + frameWidth, height + frameHeight);
     }
-    public static bool ResizeWindow(IntPtr window, int width, int height) {
+    public static bool ResizeWindow(IntPtr window, uint pid, string title, int width, int height) {
+        // Recheck the saved launcher identity after any geometry calls and
+        // immediately before the only native resize used by this witness.
+        if (window == IntPtr.Zero || Owner(window) != IntPtr.Zero || Title(window) != title ||
+            GetDpiForWindow(window) != 96 || !IsWindow(window) || !HasProcess(window, pid)) return false;
         return SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, 0x0002 | 0x0004 | 0x0010);
     }
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
@@ -1421,7 +1425,7 @@ public static class GpuiTestUia
                     Wait-Value { Find-Control $popup 'Clone instance' 'Button' } 'The compact More actions popup did not own the overflowed Clone instance.' > $null
                     $opener
                 }
-                Finally = { Exit-CompactOverflow }
+                Finally = { param([bool]$VerifyRestoredUi) Exit-CompactOverflow $VerifyRestoredUi }
             }
             [pscustomobject]@{
                 Kind = 'Targets'; Variant = 'Targets'; Title = 'Launch targets'; Dismiss = @('Close', 'Cancel'); Reachable = $true; Reason = ''
@@ -1508,36 +1512,36 @@ public static class GpuiTestUia
         # Compact stage and moves the rest into More actions (view.rs
         # inline_budget), so the overflow owns Clone instance. layout.rs makes a
         # content width of 736..1007 Compact; 880 is mid-band and still above
-        # is_narrow. Only the proved disposable launcher HWND is resized, using
-        # its own DPI and frame thickness, and the captured outer size is
-        # restored before the row reports.
+        # is_narrow. Use observed 96 DPI and the measured frame thickness to
+        # reach that width, then restore the outer size after each route.
         $script:compactSaved = $null
         function Enter-CompactOverflow {
             $hwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
-            if ($hwnd -eq [IntPtr]::Zero -or ![GpuiTestWindows]::IsWindow($hwnd) -or
-                ![GpuiTestWindows]::HasProcess($hwnd, $process.Id)) {
+            if ($process.HasExited -or $hwnd -eq [IntPtr]::Zero -or $hwnd -ne $mainHwnd -or
+                ![GpuiTestWindows]::IsWindow($hwnd) -or ![GpuiTestWindows]::HasProcess($hwnd, $process.Id) -or
+                [GpuiTestWindows]::Title($hwnd) -cne $mainTitle -or !$mainTitle) {
                 throw 'The compact overflow fixture is not the disposable launcher window.'
             }
             $dpi = [GpuiTestWindows]::GetDpiForWindow($hwnd)
-            if ($dpi -eq 0) { $dpi = 96 }
+            if ($dpi -eq 0) { throw 'The compact overflow fixture did not report a window DPI.' }
+            if ($dpi -ne 96) { throw "The compact overflow witness requires observed 96 DPI, got $dpi DPI. Other display scales remain unverified." }
             $client = [GpuiTestWindows]::ClientSize($hwnd)
             $outer = [GpuiTestWindows]::WindowSize($hwnd)
-            if ($null -eq $client -or $null -eq $outer) { throw 'The compact overflow fixture has no window geometry.' }
-            $logicalWidth = [math]::Round($client[0] * 96 / $dpi)
-            if ($null -eq $script:compactSaved) {
-                $script:compactSaved = [pscustomobject]@{ Hwnd = $hwnd; Outer = $outer; LogicalWidth = $logicalWidth }
-            } elseif ($script:compactSaved.Hwnd -ne $hwnd) {
-                throw 'The compact overflow fixture changed launcher windows between routes.'
+            if (!$client -or !$outer -or $client[0] -le 0 -or $client[1] -le 0 -or
+                $outer[0] -le 0 -or $outer[1] -le 0) { throw 'The compact overflow fixture has no window geometry.' }
+            if ($null -ne $script:compactSaved) { throw 'The previous compact overflow route has not restored the launcher.' }
+            $script:compactSaved = [pscustomobject]@{
+                Hwnd = $hwnd; ProcessId = $process.Id; Title = $mainTitle; Outer = $outer; ClientWidth = $client[0]
             }
-            $target = if ($logicalWidth -ge 736 -and $logicalWidth -lt 1008) {
-                $client[0]
-            } else {
-                [int][math]::Round(880 * $dpi / 96)
-            }
-            if (![GpuiTestWindows]::ResizeClient($hwnd, $target, $client[1])) {
+            $target = 880
+            if (![GpuiTestWindows]::ResizeClient($hwnd, $process.Id, $mainTitle, $target, $client[1])) {
                 throw 'The compact overflow fixture refused the client resize.'
             }
             Wait-Value {
+                if ($process.HasExited -or ![GpuiTestWindows]::IsWindow($hwnd) -or
+                    ![GpuiTestWindows]::HasProcess($hwnd, $process.Id) -or [GpuiTestWindows]::GetDpiForWindow($hwnd) -ne 96) {
+                    throw 'The compact overflow fixture lost its launcher window or 96 DPI context.'
+                }
                 $now = [GpuiTestWindows]::ClientSize($hwnd)
                 if ($now -and [math]::Abs($now[0] - $target) -le 2) { $now }
             } 'The compact overflow fixture did not reach the requested client width.' > $null
@@ -1549,18 +1553,26 @@ public static class GpuiTestUia
                 throw 'Clone instance stayed inline at the compact width, so More actions is not its overflow.'
             }
         }
-        function Exit-CompactOverflow {
+        function Exit-CompactOverflow([bool]$VerifyRestoredUi) {
             if ($null -eq $script:compactSaved) { return }
             $saved = $script:compactSaved
             $script:compactSaved = $null
-            if (![GpuiTestWindows]::ResizeWindow($saved.Hwnd, $saved.Outer[0], $saved.Outer[1])) {
-                throw 'The compact overflow fixture could not restore its window size.'
+            if ($process.HasExited -or ![GpuiTestWindows]::IsWindow($saved.Hwnd) -or
+                ![GpuiTestWindows]::HasProcess($saved.Hwnd, $saved.ProcessId)) {
+                throw 'The compact overflow fixture lost its owned launcher before restoring the window size.'
+            }
+            if (![GpuiTestWindows]::ResizeWindow($saved.Hwnd, $saved.ProcessId, $saved.Title, $saved.Outer[0], $saved.Outer[1])) {
+                throw 'The compact overflow fixture could not restore the owned 96 DPI launcher window size.'
             }
             Wait-Value {
+                if ($process.HasExited -or ![GpuiTestWindows]::IsWindow($saved.Hwnd) -or
+                    ![GpuiTestWindows]::HasProcess($saved.Hwnd, $saved.ProcessId)) {
+                    throw 'The compact overflow fixture lost its owned launcher during size restoration.'
+                }
                 $now = [GpuiTestWindows]::WindowSize($saved.Hwnd)
                 if ($now -and $now[0] -eq $saved.Outer[0] -and $now[1] -eq $saved.Outer[1]) { $true }
             } 'The compact overflow fixture did not restore its window size.' > $null
-            if ($saved.LogicalWidth -ge 1008) {
+            if ($VerifyRestoredUi -and $saved.ClientWidth -ge 1008) {
                 Wait-Value {
                     if (Find-Control $main 'More actions' 'Button') { return $false }
                     Find-Control $main 'Clone instance' 'Button'
@@ -1586,8 +1598,9 @@ public static class GpuiTestUia
                 continue
             }
             $routeRecords = New-Object System.Collections.Generic.List[object]
-            try {
-                foreach ($route in $routes) {
+            foreach ($route in $routes) {
+                $routeFailed = $false
+                try {
                     & $row.Prepare
                     $opener = & $row.Open
                     $opened = Get-OwnedPopup $process $main $row.Title $row.Kind $opener
@@ -1612,9 +1625,19 @@ public static class GpuiTestUia
                         Foreground = $released.Foreground
                         Focus = $released.Focus
                     })
+                } catch {
+                    $routeFailed = $true
+                    throw
+                } finally {
+                    if ($row.PSObject.Properties['Finally']) {
+                        try {
+                            & $row.Finally (!$routeFailed)
+                        } catch {
+                            if (!$routeFailed) { throw }
+                            Write-Warning "Cleanup after $($row.Kind) $route also failed: $($_.Exception.Message)" -WarningAction Continue
+                        }
+                    }
                 }
-            } finally {
-                if ($row.PSObject.Properties['Finally']) { & $row.Finally }
             }
             $hwnds = @($routeRecords | ForEach-Object { $_.Hwnd } | Sort-Object -Unique)
             [void]$results.Add([pscustomobject]@{
@@ -1626,6 +1649,9 @@ public static class GpuiTestUia
                 Routes = $routeRecords
             })
             "PASS owner modality $($row.Kind) window='$($row.Title)' owner=$mainHwnd routes=escape,dismiss,wm-close"
+            if ($row.Kind -eq 'Actions') {
+                'Scope: compact Actions was witnessed at observed 96 DPI. Other display scales remain unverified.'
+            }
         }
 
         $settingsRow = $table | Where-Object { $_.Kind -eq 'Settings' } | Select-Object -First 1
