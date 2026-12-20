@@ -22,10 +22,10 @@ jobs:
       GPUI_DISABLE_DIRECT_COMPOSITION: '1'
     steps:
       - name: Check out exact dispatched source
-        uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Verify the hosted witness scope
@@ -65,7 +65,7 @@ jobs:
           if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode." }
 
           $opened = '^PASS Pack review opened with the authored fixture identity and a Cancel action\.$'
-          $cancelled = '^PASS Pack review cancelled without changing profiles\.json \([0-9a-f]{12}\) or the \d+ instance directories\.$'
+          $cancelled = '^PASS Pack review cancelled without changing profiles\.json \([0-9A-Fa-f]{12}\) or the \d+ instance directories\.$'
           foreach ($pattern in @($opened, $cancelled)) {
             $hits = @(Select-String -LiteralPath $log -Pattern $pattern -CaseSensitive)
             if ($hits.Count -ne 1) { throw "Missing or duplicate required receipt: $pattern" }
