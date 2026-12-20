@@ -49,9 +49,13 @@ docs/policy change before implementation slices rely on it.
   a separate disposable fixture with Cancel/Escape only and no `WM_CLOSE` claim.
   Evidence is test-only and narrowly qualified (96 DPI, disposable launcher
   fixture, compact Actions only; other display scales and SupportPreview remain
-  unverified). Cited runs: Desktop CI 50596171295 (+ gate, head `afd8379`) and
-  hosted witness 50596494897 (head `210dff5`, PASS, as recorded; predates final
-  #427 PR head `afd8379`).
+  unverified). Cited runs: Desktop CI 50596171295 (+ gate, PR head `afd8379`).
+  Separate hosted witness 50596494897 (workflow_dispatch, head `210dff5`,
+  PASS, as recorded) ran on a tree one commit ahead of `afd8379` that changed
+  only `.github/workflows/readme-screenshots.yml`; that dispatched workflow
+  pinned/verified `scripts/check-gpui-uia.ps1` to the `afd8379` script blob
+  (`0a601424`). This is bounded evidence from that separate evidence-branch
+  run, not the PR #427 head CI run for `afd8379`.
 - **#428 (merged, `43f2b9b`, PR head `d932398`)** - adds a read-only redacted
   support-bundle preview (`SupportPreview`) built off the UI thread from a
   redacted diagnostics snapshot (`export::preview` / `read_only_preview_text`,
