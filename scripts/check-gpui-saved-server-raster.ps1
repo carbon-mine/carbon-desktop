@@ -12,6 +12,8 @@ function Initialize-WarmRaster {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     public static extern bool SetCursorPos(int x, int y);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
+    public static extern System.IntPtr WindowFromPoint(Point point);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool GetClientRect(System.IntPtr hwnd, out Rect rect);
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool ClientToScreen(System.IntPtr hwnd, ref Point point);
@@ -23,6 +25,47 @@ function Initialize-WarmRaster {
         return new[] { origin.X, origin.Y, rect.Right - rect.Left, rect.Bottom - rect.Top };
     }
 '@
+}
+
+function Stop-WarmRaster([string]$Code) {
+    $failure = [InvalidOperationException]::new('Saved-server raster qualification could not prove this state.')
+    $failure.Data['CarbonWarmRasterCode'] = $Code
+    throw $failure
+}
+
+function Read-WarmRasterFailure([string]$Stage, [System.Management.Automation.ErrorRecord]$Failure) {
+    for ($exception = $Failure.Exception; $null -ne $exception; $exception = $exception.InnerException) {
+        if ($exception.Data.Contains('CarbonWarmRasterCode')) {
+            return "$Stage/$($exception.Data['CarbonWarmRasterCode'])"
+        }
+        if ($exception -is [System.Windows.Automation.ElementNotAvailableException]) {
+            return "$Stage/uia-element-unavailable"
+        }
+        if ($exception.Message -ceq 'Native input/raster witness lost the disposable Quick switcher or its disabled owner.') {
+            return "$Stage/popup-identity-lost"
+        }
+        if ($exception.Message -ceq 'Native input/raster witness requires the foreground 96 DPI disposable popup.') {
+            return "$Stage/popup-foreground-or-dpi-lost"
+        }
+    }
+    # Unrecognized exceptions remain a distinct failure. Only known codes enter logs.
+    return "$Stage/unclassified"
+}
+
+function Read-WarmCaptureFailure([System.Management.Automation.ErrorRecord]$Failure) {
+    for ($exception = $Failure.Exception; $null -ne $exception; $exception = $exception.InnerException) {
+        switch -CaseSensitive ($exception.Message) {
+            'The captured region is a single color; the window surface was not rendered.' { return 'uniform' }
+            'The region lies outside the window.' { return 'window-rect-clip' }
+            'GetWindowRect failed' { return 'window-rect-unavailable' }
+            'GetWindowDC failed' { return 'window-dc-unavailable' }
+            'CreateCompatibleDC failed' { return 'memory-dc-unavailable' }
+            'CreateDIBSection failed' { return 'bitmap-unavailable' }
+            'PrintWindow and BitBlt capture failed' { return 'both-capture-apis-failed' }
+            'GDI flush failed after capture' { return 'gdi-flush-failed' }
+        }
+    }
+    return 'unclassified-capture'
 }
 
 function Assert-WarmRasterOwner($Popup) {
@@ -60,19 +103,21 @@ function Assert-WarmRasterWindow($Popup) {
 }
 
 function Get-WarmRasterBounds($Popup, $Control) {
+    if ($null -eq $Control) { Stop-WarmRaster 'uia-control-missing' }
     $rect = $Control.Current.BoundingRectangle
-    $native = [ServerTiming.Pointer]::ClientBounds($Popup.Hwnd)
+    try { $native = [ServerTiming.Pointer]::ClientBounds($Popup.Hwnd) }
+    catch { Stop-WarmRaster 'native-client-unavailable' }
     $client = [System.Windows.Rect]::new($native[0], $native[1], $native[2], $native[3])
     if ($Control.Current.ProcessId -ne $searchProcess.Id -or $Control.Current.IsOffscreen -or
         $rect.IsEmpty -or !$client.Contains($rect) -or $native[2] -ne $GeometryWidth -or $native[3] -le 0) {
-        throw 'The raster witness control is outside the disposable popup.'
+        Stop-WarmRaster 'uia-crop-outside-client'
     }
     # Fractional UIA edges are inset so every sampled pixel is inside the row.
     $left = [int][math]::Ceiling($rect.Left)
     $top = [int][math]::Ceiling($rect.Top)
     $width = [int][math]::Floor($rect.Right) - $left
     $height = [int][math]::Floor($rect.Bottom) - $top
-    if ($width -lt 16 -or $height -lt 16) { throw 'The raster witness crop is unexpectedly small.' }
+    if ($width -lt 16 -or $height -lt 16) { Stop-WarmRaster 'uia-crop-too-small' }
     @{
         x = $left; y = $top; w = $width; h = $height
         relative = @($left - $client.Left, $top - $client.Top, $width, $height)
@@ -81,39 +126,72 @@ function Get-WarmRasterBounds($Popup, $Control) {
     }
 }
 
-function Set-WarmRasterPointer($Popup, $Bounds) {
-    Assert-WarmRasterWindow $Popup
-    if (![ServerTiming.Pointer]::SetCursorPos($Bounds.midpoint_x, $Bounds.midpoint_y)) {
-        throw 'The hosted session did not permit moving the pointer inside the disposable popup.'
+function Assert-WarmRasterPointer($Popup, $Bounds) {
+    $location = [ServerTiming.Pointer+Point]::new()
+    if (![ServerTiming.Pointer]::GetCursorPos([ref]$location)) { Stop-WarmRaster 'cursor-read-unavailable' }
+    if ($location.X -ne $Bounds.midpoint_x -or $location.Y -ne $Bounds.midpoint_y) {
+        Stop-WarmRaster 'cursor-not-at-expected-point'
+    }
+    if ([ServerTiming.Pointer]::WindowFromPoint($location) -ne $Popup.Hwnd) {
+        Stop-WarmRaster 'cursor-point-not-hit-testing-popup'
     }
 }
 
-function Read-WarmRasterCrop($Popup, $Control, [string]$State, $Reference = $null) {
+function Set-WarmRasterPointer($Popup, $Bounds) {
+    Assert-WarmRasterWindow $Popup
+    if (![ServerTiming.Pointer]::SetCursorPos($Bounds.midpoint_x, $Bounds.midpoint_y)) {
+        Stop-WarmRaster 'cursor-write-unavailable'
+    }
+}
+
+function Read-WarmRasterCrop($Popup, $Control, [string]$State, $ExpectedPointer, $Reference = $null) {
     Assert-WarmRasterWindow $Popup
     $priorHash = $null
+    $valid = 0
+    $uniform = 0
+    $captureFailed = 0
+    $failureCodes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $sameAsReference = 0
     $boundsBefore = Get-WarmRasterBounds $Popup $Control
     if ($null -ne $Reference -and ($boundsBefore.relative -join ',') -cne ($Reference.crop_px -join ',')) {
-        throw "The $State crop is not the same relative region as its reference."
+        Stop-WarmRaster 'crop-differs-from-reference'
     }
     for ($repeat = 0; $repeat -lt 16; $repeat++) {
         Start-Sleep -Milliseconds 120
         Assert-WarmRasterWindow $Popup
+        Assert-WarmRasterPointer $Popup $ExpectedPointer
         $bounds = Get-WarmRasterBounds $Popup $Control
         if (($bounds.relative -join ',') -cne ($boundsBefore.relative -join ',')) {
-            throw "The $State crop moved while sampling its pixels."
+            Stop-WarmRaster 'crop-moved-during-sampling'
         }
         try {
             $hash = '{0:x16}' -f [GpuiTestWindows]::RegionHash($Popup.Hwnd, $bounds.x, $bounds.y, $bounds.w, $bounds.h)
         } catch {
+            $captureCode = Read-WarmCaptureFailure $_
+            if ($captureCode -ceq 'uniform') { $uniform++ }
+            else {
+                $captureFailed++
+                [void]$failureCodes.Add($captureCode)
+            }
             $priorHash = $null
             continue
         }
-        if ($hash -ceq $priorHash -and ($null -eq $Reference -or $hash -cne $Reference.rgba_fnv64)) {
+        $valid++
+        $distinguished = $null -eq $Reference -or $hash -cne $Reference.rgba_fnv64
+        if (!$distinguished) { $sameAsReference++ }
+        if ($hash -ceq $priorHash -and $distinguished) {
             return [ordered]@{ state = $State; crop_px = $bounds.relative; rgba_fnv64 = $hash }
         }
         $priorHash = $hash
     }
-    throw "No stable nonuniform window-owned pixels distinguished the $State crop in the hosted capture."
+    $reason = if (!$valid) {
+        if ($uniform -eq 16) { 'capture-uniform' }
+        elseif ($captureFailed -eq 16) { 'capture-api-failed' }
+        else { 'capture-unavailable' }
+    } elseif ($sameAsReference -eq $valid) { 'capture-did-not-distinguish-reference' }
+    else { 'capture-did-not-settle' }
+    $apiCodes = ($failureCodes | Sort-Object -CaseSensitive) -join '+'
+    Stop-WarmRaster "$reason(valid=$valid,uniform=$uniform,failed=$captureFailed,unchanged=$sameAsReference,api=$apiCodes)"
 }
 
 function Wait-WarmFocusedControl($Popup, [string]$Name) {
@@ -169,7 +247,7 @@ function Confirm-WarmRasterGeometry($Witness, $Frames) {
                 ($WarmArm -ceq 'eager' -or $_.bodies -le 500)))
         })
         if (!$matching.Count) {
-            $Witness.raster_error = "The $($crop.state) crop did not match a full unclipped row in the live popup geometry."
+            $Witness.raster_error = "$($crop.state)/raster-crop-not-entire-visible-shell-row"
             return
         }
         $frame = $matching[0]
@@ -228,30 +306,36 @@ function Invoke-WarmRasterKeyboard {
         $edit.SetFocus()
         $search = Wait-WarmFocusedControl $popup 'Search saved servers'
         $first = Named-Control $popup.Element $all[0]
+        $rasterStage = 'cursor-origin'
         try {
             $pointer = [ServerTiming.Pointer+Point]::new()
             $restorePointer = [ServerTiming.Pointer]::GetCursorPos([ref]$pointer)
-            if (!$restorePointer) { throw 'Missing cursor.' }
+            if (!$restorePointer) { Stop-WarmRaster 'cursor-read-unavailable' }
+            $rasterStage = 'search-pointer-anchor'
             $searchRect = Get-WarmRasterBounds $popup $search
+            $rasterStage = 'head-pointer-anchor'
             $firstRect = Get-WarmRasterBounds $popup $first
+            $rasterStage = 'head-resting'
             Set-WarmRasterPointer $popup $searchRect
-            $resting = Read-WarmRasterCrop $popup $first 'head-resting'
-            Set-WarmRasterPointer $popup $firstRect
-            $hovered = Read-WarmRasterCrop $popup $first 'head-hovered' $resting
-            Set-WarmRasterPointer $popup $searchRect
-            $unhovered = Read-WarmRasterCrop $popup $first 'head-unhovered' $hovered
-            if ($unhovered.rgba_fnv64 -cne $resting.rgba_fnv64) { throw 'The resting crop was not reversible.' }
+            $resting = Read-WarmRasterCrop $popup $first $rasterStage $searchRect
             $crops.Add($resting)
+            $rasterStage = 'head-hovered'
+            Set-WarmRasterPointer $popup $firstRect
+            $hovered = Read-WarmRasterCrop $popup $first $rasterStage $firstRect $resting
             $crops.Add($hovered)
+            $rasterStage = 'head-unhovered'
+            Set-WarmRasterPointer $popup $searchRect
+            $unhovered = Read-WarmRasterCrop $popup $first $rasterStage $searchRect $hovered
+            if ($unhovered.rgba_fnv64 -cne $resting.rgba_fnv64) { Stop-WarmRaster 'resting-crop-not-reversible' }
         } catch {
-            $rasterError = 'Head resting/hover captures were unavailable or unstable.'
+            $rasterError = Read-WarmRasterFailure $rasterStage $_
         }
 
         Send-WarmKey $popup 'Search saved servers' 0x09
         $first = Wait-WarmFocusedControl $popup $all[0]
         if (!$rasterError) {
-            try { $crops.Add((Read-WarmRasterCrop $popup $first 'head-keyboard-focus' $resting)) }
-            catch { $rasterError = 'The head keyboard-focus crop did not distinguish the known resting pixels.' }
+            try { $crops.Add((Read-WarmRasterCrop $popup $first 'head-keyboard-focus' $searchRect $resting)) }
+            catch { $rasterError = Read-WarmRasterFailure 'head-keyboard-focus' $_ }
         }
         if ((Get-FileHash -LiteralPath $targets).Hash -cne $targetsHashBefore) {
             throw 'Tab onto a destination modified the saved targets.'
@@ -269,12 +353,14 @@ function Invoke-WarmRasterKeyboard {
         $previous = Named-Control $popup.Element $all[-2]
         if (!$rasterError) {
             try {
+                $rasterStage = 'tail-pointer-anchor'
                 $previousRect = Get-WarmRasterBounds $popup $previous
                 Set-WarmRasterPointer $popup $previousRect
                 $tail = Named-Control $popup.Element $all[-1]
-                $tailUnfocused = Read-WarmRasterCrop $popup $tail 'tail-after-scroll'
+                $rasterStage = 'tail-after-scroll'
+                $tailUnfocused = Read-WarmRasterCrop $popup $tail $rasterStage $previousRect
                 $crops.Add($tailUnfocused)
-            } catch { $rasterError = 'The tail crop after scrolling was unavailable or unstable.' }
+            } catch { $rasterError = Read-WarmRasterFailure $rasterStage $_ }
         }
 
         $previous.SetFocus()
@@ -282,8 +368,8 @@ function Invoke-WarmRasterKeyboard {
         Send-WarmKey $popup $all[-2] 0x09
         $tail = Wait-WarmFocusedControl $popup $all[-1]
         if (!$rasterError) {
-            try { $crops.Add((Read-WarmRasterCrop $popup $tail 'tail-keyboard-focus' $tailUnfocused)) }
-            catch { $rasterError = 'The tail keyboard-focus crop did not distinguish the known unfocused pixels.' }
+            try { $crops.Add((Read-WarmRasterCrop $popup $tail 'tail-keyboard-focus' $previousRect $tailUnfocused)) }
+            catch { $rasterError = Read-WarmRasterFailure 'tail-keyboard-focus' $_ }
         }
         if ((Get-FileHash -LiteralPath $targets).Hash -cne $targetsHashBefore) {
             throw 'Scrolling and focusing the last row modified the saved targets.'
