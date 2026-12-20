@@ -4,7 +4,8 @@ param(
     [switch]$ExerciseKeyboardAccelerator,
     [switch]$AssertOwnerModality,
     [switch]$RequireEveryKind,
-    [switch]$RequireInteractiveDismiss
+    [switch]$RequireInteractiveDismiss,
+    [switch]$SupportPreviewEvidence
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -93,6 +94,47 @@ public static class GpuiTestWindows {
         if (window == IntPtr.Zero || Owner(window) != IntPtr.Zero || Title(window) != title ||
             GetDpiForWindow(window) != 96 || !IsWindow(window) || !HasProcess(window, pid)) return false;
         return SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, 0x0002 | 0x0004 | 0x0010);
+    }
+    public static bool ResizeSupportPreview(IntPtr window, uint pid, IntPtr owner, int height) {
+        int[] outer = WindowSize(window), client = ClientSize(window);
+        if (outer == null || client == null || owner == IntPtr.Zero || !IsWindow(owner) ||
+            !HasProcess(owner, pid) || !IsWindow(window) || Owner(window) != owner ||
+            !HasProcess(window, pid) || Title(window) != "Support bundle preview" ||
+            GetDpiForWindow(window) != 96) return false;
+        return SetWindowPos(window, IntPtr.Zero, 0, 0, 480 + outer[0] - client[0],
+            height + outer[1] - client[1], 0x0002 | 0x0004 | 0x0010);
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public RECT CaretRect;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window, ref POINT point);
+    public static int[] SupportClientGeometry(IntPtr window) {
+        var origin = new POINT();
+        int[] size = ClientSize(window);
+        if (size == null || !ClientToScreen(window, ref origin)) return null;
+        return new[] { origin.X, origin.Y, size[0], size[1] };
+    }
+    public static bool SupportPopupHasNativeFocus(IntPtr window, uint expectedPid, IntPtr owner) {
+        if (owner == IntPtr.Zero || !HasProcess(owner, expectedPid) || IsWindowEnabled(owner) ||
+            !IsWindowVisible(window) || !IsWindowEnabled(window) || Owner(window) != owner ||
+            Title(window) != "Support bundle preview" || GetDpiForWindow(window) != 96 ||
+            GetForegroundWindow() != window) return false;
+        uint pid;
+        uint thread = GetWindowThreadProcessId(window, out pid);
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        return thread != 0 && pid == expectedPid && GetGUIThreadInfo(thread, ref info) &&
+            info.Active == window && info.Focus == window && GetForegroundWindow() == window;
+    }
+    public static bool PostSupportPaging(IntPtr window, uint pid, IntPtr owner, int key) {
+        if ((key != 0x21 && key != 0x22) || !SupportPopupHasNativeFocus(window, pid, owner)) return false;
+        return PostMessageW(window, 0x0100, new IntPtr(key), new IntPtr(1)) &&
+            PostMessageW(window, 0x0101, new IntPtr(key), new IntPtr(unchecked((int)0xC0000001)));
     }
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, uint msg, IntPtr w, IntPtr l);
@@ -930,6 +972,12 @@ function Save-Tree($Element, [string]$Path) {
     }
     $lines | Set-Content -Encoding utf8 $Path
     $nodes.Count
+}
+
+if ($SupportPreviewEvidence) {
+    . (Join-Path $PSScriptRoot 'check-support-preview-hosted.ps1')
+    Invoke-SupportPreviewEvidence $Executable $EvidenceDirectory
+    return
 }
 
 $exe = (Resolve-Path -LiteralPath $Executable).Path
