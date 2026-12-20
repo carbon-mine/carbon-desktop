@@ -57,9 +57,19 @@ jobs:
           host=$(rustc --version --verbose | tr -d '\r' | sed -n 's/^host: //p')
           test "$host" = "$CARGO_BUILD_TARGET"
 
-      - name: Build locked GPUI with bundled landscapes
-        shell: bash
-        run: cargo build --locked -p carbon-desktop-gpui
+      - name: Build locked GPUI with bundled landscapes and shader bytecode
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRoot = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Windows Kits\10\bin'
+          $requested = Join-Path $sdkRoot '10.0.26100.0\x64\fxc.exe'
+          if (-not (Test-Path -LiteralPath $requested -PathType Leaf)) {
+            throw 'Required Windows SDK 10.0.26100.0 x64 shader compiler is missing'
+          }
+          $env:GPUI_FXC_PATH = $requested
+          (Get-Item -LiteralPath $requested).VersionInfo.FileVersion
+          cargo --config 'profile.dev.package.gpui.debug-assertions=false' --config 'profile.dev.package.gpui-component.debug-assertions=false' build --locked -p carbon-desktop-gpui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Inspect the actual GPUI payload and notices without executing the archive
         timeout-minutes: 15

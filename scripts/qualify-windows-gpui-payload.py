@@ -4,8 +4,10 @@
 
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
+import re
 import runpy
 import stat
 import sys
@@ -107,6 +109,22 @@ def inspect_archive(work, compiler, inspector, stage, expected):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verify_embedded_shaders(binary):
+    bindings = list((binary.parent / "build").glob("gpui-*/out/shaders_bytes.rs"))
+    require(len(bindings) == 1, "expected one emitted GPUI shader binding")
+    source = bindings[0].read_text(encoding="utf-8")
+    definitions = re.findall(r"^const ([A-Z_]+_(?:VERTEX|FRAGMENT)_BYTES): &\[u8\] = &\[(.*?)\];",
+                             source, re.MULTILINE | re.DOTALL)
+    require(len(definitions) == 16 and len({name for name, _ in definitions}) == 16,
+            "expected sixteen named GPUI shader definitions")
+    with binary.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        for name, numbers in definitions:
+            bytecode = bytes(int(value) for value in numbers.split(",") if value.strip())
+            require(bytecode.startswith(b"DXBC") and image.find(bytecode) >= 0,
+                    f"compiled shader missing from the GPUI PE: {name}")
+    return len(definitions)
+
+
 def main():
     for key, expected in {
         "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
@@ -119,12 +137,14 @@ def main():
     binary = REPO / "target" / TARGET / "debug" / EXE
     require(binary.is_file() and not binary.is_symlink() and 0 < binary.stat().st_size <= MAX_BYTES,
             "missing or invalid locked GPUI executable")
+    shaders = verify_embedded_shaders(binary)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch:
         work = Path(scratch)
         stage, inventory = stage_payload(work, binary, revision)
         archive_digest = inspect_archive(work, *NSIS["tools"](work), stage, inventory)
     print(json.dumps({"revision": revision, "target": TARGET,
-                      "archive_sha256": archive_digest, "entries": inventory}, sort_keys=True))
+                      "archive_sha256": archive_digest, "embedded_shader_count": shaders,
+                      "entries": inventory}, sort_keys=True))
     print("PASS locked GPUI payload archive inspection. No installer or game was executed.")
 
 
