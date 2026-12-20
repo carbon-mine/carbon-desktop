@@ -584,23 +584,28 @@ function Assert-CancelTerminalState($Root) {
 # Discrete activity witness. Each check classifies the synthetic activity
 # surface at one instant, immediately before and after a sampling function.
 # Liveness needs exactly one visible progress bar and exactly one visible,
-# enabled Cancel command, so a stale cancellation notice from a prior activity
+# enabled, invokable Cancel button, so a stale cancellation notice from a prior activity
 # cannot override unambiguous current activity, and an offscreen, disabled or
 # duplicate Cancel cannot stand in for a live one. It cannot observe the
 # interval between two checks: an activity that ended and restarted, or a
 # transient repaint that hid the controls, would be invisible. The app-side
 # markers and the terminal assertions in Invoke-CancelSample remain the
 # authoritative evidence.
-function Get-VisibleEnabledNamedControl($Root, [string]$Name) {
+function Get-VisibleEnabledInvokableButton($Root, [string]$Name) {
     $condition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $Name)
-    return @($Root.FindAll($scope::Descendants, $condition) | Where-Object {
-        !$_.Current.IsOffscreen -and $_.Current.IsEnabled
-    })
+    foreach ($node in $Root.FindAll($scope::Descendants, $condition)) {
+        $current = $node.Current
+        if ($current.IsOffscreen -or !$current.IsEnabled -or
+            $current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { continue }
+        $invoke = $null
+        if ($node.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke) -and
+            $null -ne $invoke) { $node }
+    }
 }
 
 function Get-ActivityFailure($Root) {
     $progress = Count-Progress $Root
-    $cancel = @(Get-VisibleEnabledNamedControl $Root 'Cancel')
+    $cancel = @(Get-VisibleEnabledInvokableButton $Root 'Cancel')
     $terminal = Count-Named-Control $Root $cancelTerminalMessage
     if ($terminal -gt 1) { return "activity is ambiguous: $terminal terminal cancellation messages" }
     if ($progress -gt 1) { return "activity is ambiguous: $progress progress indicators" }
@@ -608,7 +613,7 @@ function Get-ActivityFailure($Root) {
     if ($progress -eq 1 -and $cancel.Count -eq 1) { return $null }
     if ($terminal -eq 1) { return 'activity is terminal: the cancellation message is present' }
     if ($progress -eq 0) { return 'activity is absent: no progress indicator' }
-    return 'activity is absent: no visible enabled Cancel command'
+    return 'activity is absent: no visible enabled invokable Cancel button'
 }
 
 function Assert-ActivityActive([string]$Phase, [string]$Boundary, [int]$TimeoutMilliseconds = 2000) {
@@ -633,16 +638,36 @@ function New-StubUiaRoot {
         [string[]]$Names = @(),
         [int]$Progress = 0,
         [string[]]$OffscreenNames = @(),
-        [string[]]$DisabledNames = @()
+        [string[]]$DisabledNames = @(),
+        [string[]]$TextNames = @(),
+        [string[]]$NonInvokingNames = @()
     )
     $nodes = [Collections.ArrayList]::new()
     foreach ($name in $Names) {
-        $nodes.Add([pscustomobject]@{ Current = [pscustomobject]@{
-            Name = $name
-            IsOffscreen = $OffscreenNames -contains $name
-            IsEnabled = !($DisabledNames -contains $name)
-            ControlType = [pscustomobject]@{ ProgrammaticName = 'ControlType.Button' }
-        } }) > $null
+        $type = if ($TextNames -contains $name) {
+            [System.Windows.Automation.ControlType]::Text
+        } else { [System.Windows.Automation.ControlType]::Button }
+        $node = [pscustomobject]@{
+            Current = [pscustomobject]@{
+                Name = $name
+                IsOffscreen = $OffscreenNames -contains $name
+                IsEnabled = !($DisabledNames -contains $name)
+                ControlType = $type
+            }
+            SupportsInvoke = !($NonInvokingNames -contains $name)
+        }
+        $node | Add-Member -MemberType ScriptMethod -Name TryGetCurrentPattern -Value {
+            param($Pattern, [ref]$Value)
+            # Text can advertise Invoke in this mock, so the type and pattern
+            # checks are independently necessary.
+            if ($this.SupportsInvoke -and $Pattern -eq [System.Windows.Automation.InvokePattern]::Pattern) {
+                $Value.Value = [pscustomobject]@{}
+                return $true
+            }
+            $Value.Value = $null
+            return $false
+        }
+        $nodes.Add($node) > $null
     }
     for ($i = 0; $i -lt $Progress; $i++) {
         $nodes.Add([pscustomobject]@{ Current = [pscustomobject]@{
@@ -720,13 +745,15 @@ function Test-ActivityWitnessStub {
         & $expectFailure 'terminal surface' (New-StubUiaRoot @($cancelTerminalMessage) 0) 'after' 'terminal'
         & $expectFailure 'offscreen Cancel surface' (New-StubUiaRoot @('Cancel') 1 @('Cancel')) 'before' 'absent'
         & $expectFailure 'disabled Cancel surface' (New-StubUiaRoot @('Cancel') 1 @() @('Cancel')) 'before' 'absent'
+        & $expectFailure 'Cancel text with InvokePattern' (New-StubUiaRoot @('Cancel') 1 -TextNames 'Cancel') 'before' 'no visible enabled invokable Cancel button'
+        & $expectFailure 'Cancel button without InvokePattern' (New-StubUiaRoot @('Cancel') 1 -NonInvokingNames 'Cancel') 'after' 'no visible enabled invokable Cancel button'
         & $expectFailure 'duplicate-visible Cancel surface' (New-StubUiaRoot @('Cancel', 'Cancel') 1) 'before' 'ambiguous'
         & $expectFailure 'absent surface' (New-StubUiaRoot @() 0) 'before' 'absent'
         & $expectFailure 'ambiguous surface' (New-StubUiaRoot @('Cancel') 2) 'before' 'ambiguous'
     } finally {
         $script:main = $originalMain
     }
-    Write-Output 'PASS activity witness stub controls: running and stale-terminal surfaces accepted; absent, terminal, offscreen, disabled, duplicate-visible and ambiguous surfaces rejected with phase context.'
+    Write-Output 'PASS activity witness stub controls: running surfaces accepted; absent, terminal, offscreen, disabled, text-only, non-invoking, duplicate and ambiguous surfaces rejected with phase context.'
 }
 
 function Get-Percentile([double[]]$Values, [double]$Percentile) {
