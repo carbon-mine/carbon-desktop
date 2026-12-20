@@ -64,6 +64,32 @@ public static class GpuiTestWindows {
         // Let the native child enforce its configured minimum at the current DPI.
         return SetWindowPos(window, IntPtr.Zero, 0, 0, 1, 1, 0x0002 | 0x0004 | 0x0010);
     }
+    // The launcher has no Windows minimum-track hint (main.rs passes
+    // window_min_size None), so a compact layout width can be requested
+    // directly. DPI and frame thickness are read from the window itself rather
+    // than assumed, and the caller restores the captured outer size.
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window, out RECT rect);
+    public static int[] ClientSize(IntPtr window) {
+        RECT rect;
+        if (!GetClientRect(window, out rect)) return null;
+        return new[] { rect.Right - rect.Left, rect.Bottom - rect.Top };
+    }
+    public static int[] WindowSize(IntPtr window) {
+        RECT rect;
+        if (!GetWindowRect(window, out rect)) return null;
+        return new[] { rect.Right - rect.Left, rect.Bottom - rect.Top };
+    }
+    public static bool ResizeClient(IntPtr window, int width, int height) {
+        RECT windowRect, clientRect;
+        if (!GetWindowRect(window, out windowRect) || !GetClientRect(window, out clientRect)) return false;
+        int frameWidth = (windowRect.Right - windowRect.Left) - (clientRect.Right - clientRect.Left);
+        int frameHeight = (windowRect.Bottom - windowRect.Top) - (clientRect.Bottom - clientRect.Top);
+        return SetWindowPos(window, IntPtr.Zero, 0, 0, width + frameWidth, height + frameHeight, 0x0002 | 0x0004 | 0x0010);
+    }
+    public static bool ResizeWindow(IntPtr window, int width, int height) {
+        return SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, 0x0002 | 0x0004 | 0x0010);
+    }
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, uint msg, IntPtr w, IntPtr l);
     public static void PressInWindow(IntPtr window, int key) {
@@ -1386,6 +1412,18 @@ public static class GpuiTestUia
                 Open = { Open-Popup { $b = Find-Control $main 'Clone instance' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the Clone instance action.' }
             }
             [pscustomobject]@{
+                Kind = 'Actions'; Variant = 'Actions'; Title = 'More actions'; Dismiss = @('Close'); Reachable = $true; Reason = ''
+                Prepare = { Select-Instance; Select-DetailTab $main 'Settings' }
+                Open = {
+                    Enter-CompactOverflow
+                    $opener = Open-Popup { Wait-Invokable $main 'More actions' } 'Missing the compact More actions overflow.'
+                    $popup = Wait-Value { Window-For $process 'More actions' } 'The More actions popup did not appear.'
+                    Wait-Value { Find-Control $popup 'Clone instance' 'Button' } 'The compact More actions popup did not own the overflowed Clone instance.' > $null
+                    $opener
+                }
+                Finally = { Exit-CompactOverflow }
+            }
+            [pscustomobject]@{
                 Kind = 'Targets'; Variant = 'Targets'; Title = 'Launch targets'; Dismiss = @('Close', 'Cancel'); Reachable = $true; Reason = ''
                 Prepare = { Select-Instance; Select-DetailTab $main 'Overview' }
                 Open = { Open-Popup { $b = Find-ControlPrefix $main 'Targets' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the launch targets action.' }
@@ -1436,6 +1474,10 @@ public static class GpuiTestUia
                 Reason = 'Only opened after the native OS file chooser returns a pack; driving platform file dialogs is out of scope for this UIA check.'
             }
             [pscustomobject]@{
+                Kind = 'Migration'; Variant = 'Migration'; Title = 'Import instance'; Dismiss = @('Cancel'); Reachable = $false
+                Reason = 'Witnessed by the separate disposable migration fixture process later in this script: it verifies Cancel and Escape only and makes no WM_CLOSE claim.'
+            }
+            [pscustomobject]@{
                 Kind = 'CloseGuard'; Variant = 'CloseGuard'; Title = 'Protected sample is running'; Dismiss = @('Keep Carbon open'); Reachable = $false
                 Reason = 'Requires a running sandboxed sample with protects_session, which needs a protected game launch rather than a disposable review library.'
             }
@@ -1462,6 +1504,70 @@ public static class GpuiTestUia
             Start-Sleep -Milliseconds 300
         }
 
+        # The Settings command row keeps one secondary action inline in the
+        # Compact stage and moves the rest into More actions (view.rs
+        # inline_budget), so the overflow owns Clone instance. layout.rs makes a
+        # content width of 736..1007 Compact; 880 is mid-band and still above
+        # is_narrow. Only the proved disposable launcher HWND is resized, using
+        # its own DPI and frame thickness, and the captured outer size is
+        # restored before the row reports.
+        $script:compactSaved = $null
+        function Enter-CompactOverflow {
+            $hwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
+            if ($hwnd -eq [IntPtr]::Zero -or ![GpuiTestWindows]::IsWindow($hwnd) -or
+                ![GpuiTestWindows]::HasProcess($hwnd, $process.Id)) {
+                throw 'The compact overflow fixture is not the disposable launcher window.'
+            }
+            $dpi = [GpuiTestWindows]::GetDpiForWindow($hwnd)
+            if ($dpi -eq 0) { $dpi = 96 }
+            $client = [GpuiTestWindows]::ClientSize($hwnd)
+            $outer = [GpuiTestWindows]::WindowSize($hwnd)
+            if ($null -eq $client -or $null -eq $outer) { throw 'The compact overflow fixture has no window geometry.' }
+            $logicalWidth = [math]::Round($client[0] * 96 / $dpi)
+            if ($null -eq $script:compactSaved) {
+                $script:compactSaved = [pscustomobject]@{ Hwnd = $hwnd; Outer = $outer; LogicalWidth = $logicalWidth }
+            } elseif ($script:compactSaved.Hwnd -ne $hwnd) {
+                throw 'The compact overflow fixture changed launcher windows between routes.'
+            }
+            $target = if ($logicalWidth -ge 736 -and $logicalWidth -lt 1008) {
+                $client[0]
+            } else {
+                [int][math]::Round(880 * $dpi / 96)
+            }
+            if (![GpuiTestWindows]::ResizeClient($hwnd, $target, $client[1])) {
+                throw 'The compact overflow fixture refused the client resize.'
+            }
+            Wait-Value {
+                $now = [GpuiTestWindows]::ClientSize($hwnd)
+                if ($now -and [math]::Abs($now[0] - $target) -le 2) { $now }
+            } 'The compact overflow fixture did not reach the requested client width.' > $null
+            Wait-Value {
+                $button = Find-Control $main 'More actions' 'Button'
+                if ($button -and $button.Current.IsEnabled) { $button }
+            } 'The compact Settings row did not overflow into More actions.' > $null
+            if (Find-Control $main 'Clone instance' 'Button') {
+                throw 'Clone instance stayed inline at the compact width, so More actions is not its overflow.'
+            }
+        }
+        function Exit-CompactOverflow {
+            if ($null -eq $script:compactSaved) { return }
+            $saved = $script:compactSaved
+            $script:compactSaved = $null
+            if (![GpuiTestWindows]::ResizeWindow($saved.Hwnd, $saved.Outer[0], $saved.Outer[1])) {
+                throw 'The compact overflow fixture could not restore its window size.'
+            }
+            Wait-Value {
+                $now = [GpuiTestWindows]::WindowSize($saved.Hwnd)
+                if ($now -and $now[0] -eq $saved.Outer[0] -and $now[1] -eq $saved.Outer[1]) { $true }
+            } 'The compact overflow fixture did not restore its window size.' > $null
+            if ($saved.LogicalWidth -ge 1008) {
+                Wait-Value {
+                    if (Find-Control $main 'More actions' 'Button') { return $false }
+                    Find-Control $main 'Clone instance' 'Button'
+                } 'The restored Settings row did not return Clone instance inline.' > $null
+            }
+        }
+
         $covered = @($table | ForEach-Object { $_.Variant } | Sort-Object -Unique)
         $missing = @($declared | Where-Object { $covered -notcontains $_ })
         $stale = @($covered | Where-Object { $declared -notcontains $_ })
@@ -1480,31 +1586,35 @@ public static class GpuiTestUia
                 continue
             }
             $routeRecords = New-Object System.Collections.Generic.List[object]
-            foreach ($route in $routes) {
-                & $row.Prepare
-                $opener = & $row.Open
-                $opened = Get-OwnedPopup $process $main $row.Title $row.Kind $opener
-                $closed = if ($route -eq 'escape' -and $row.PSObject.Properties['TwoStageEscape'] -and $row.TwoStageEscape) {
-                    Invoke-FolderEscapeWitness $opened
-                } else {
-                    Invoke-PopupClose $opened $row.Dismiss $route
+            try {
+                foreach ($route in $routes) {
+                    & $row.Prepare
+                    $opener = & $row.Open
+                    $opened = Get-OwnedPopup $process $main $row.Title $row.Kind $opener
+                    $closed = if ($route -eq 'escape' -and $row.PSObject.Properties['TwoStageEscape'] -and $row.TwoStageEscape) {
+                        Invoke-FolderEscapeWitness $opened
+                    } else {
+                        Invoke-PopupClose $opened $row.Dismiss $route
+                    }
+                    $released = Test-PopupReleased $process $main $opened $row.Kind $route
+                    if ($RequireInteractiveDismiss -and !$released.Foreground) {
+                        throw "$($row.Kind) did not restore launcher foreground after $($closed.Route)."
+                    }
+                    [void]$routeRecords.Add([pscustomobject]@{
+                        Requested = $route
+                        Route = $closed.Route
+                        Attempts = $closed.Attempts
+                        Hwnd = $opened.Hwnd
+                        Dismiss = ($row.Dismiss -join '|')
+                        OwnerUiaRootEnabled = $opened.OwnerUiaRootEnabled
+                        OwnerRoutedControl = $opened.OwnerRoutedControlName
+                        OwnerControlEnabled = $released.OwnerControlEnabled
+                        Foreground = $released.Foreground
+                        Focus = $released.Focus
+                    })
                 }
-                $released = Test-PopupReleased $process $main $opened $row.Kind $route
-                if ($RequireInteractiveDismiss -and !$released.Foreground) {
-                    throw "$($row.Kind) did not restore launcher foreground after $($closed.Route)."
-                }
-                [void]$routeRecords.Add([pscustomobject]@{
-                    Requested = $route
-                    Route = $closed.Route
-                    Attempts = $closed.Attempts
-                    Hwnd = $opened.Hwnd
-                    Dismiss = ($row.Dismiss -join '|')
-                    OwnerUiaRootEnabled = $opened.OwnerUiaRootEnabled
-                    OwnerRoutedControl = $opened.OwnerRoutedControlName
-                    OwnerControlEnabled = $released.OwnerControlEnabled
-                    Foreground = $released.Foreground
-                    Focus = $released.Focus
-                })
+            } finally {
+                if ($row.PSObject.Properties['Finally']) { & $row.Finally }
             }
             $hwnds = @($routeRecords | ForEach-Object { $_.Hwnd } | Sort-Object -Unique)
             [void]$results.Add([pscustomobject]@{
