@@ -106,6 +106,18 @@ function Test-Selected($Element) {
     $Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected
 }
 
+function Wait-SelectedTab($Root, [string]$Name) {
+    # Surface navigation replaces the header. Resolve the tab again after each paint.
+    [void](Wait-Value {
+        try {
+            $tab = Get-Exact $Root $Name TabItem
+            if ($tab) { Test-Selected $tab } else { $false }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            $false
+        }
+    } 'Expected selected tab missing.')
+}
+
 function Assert-NoSamples {
     foreach ($label in ($controls + $heading)) {
         $condition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $label)
@@ -242,7 +254,7 @@ function Test-Content {
     Assert-Window $main $launcherTitle 0
     Select-Control $tab
     $script:stage = 'selected Content'
-    [void](Wait-Value { Test-Selected $tab } 'Content not selected.')
+    Wait-SelectedTab $main Content
     [void](Wait-Exact $main Content Text)
     [void](Wait-Exact $main 'Refresh content' Button)
     if (!$comparison) {
@@ -319,7 +331,8 @@ function Invoke-Library([string]$Mode, $Private) {
             $surface = Wait-Exact $main Library TabItem
             Assert-NoSamples
             Select-Control $surface
-            [void](Wait-Value { Test-Selected $surface } 'Library not selected.')
+            $script:stage = 'ordinary Library selection'
+            Wait-SelectedTab $main Library
         }
         if ($Mode -ne 'seed') { Test-Content }
         $script:stage = "$Mode close"

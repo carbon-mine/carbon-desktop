@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Require the exact parent, smoke-only delta and native hosted runner
@@ -41,7 +41,9 @@ jobs:
           test "$GITHUB_REF" = refs/heads/codex/cdesk38-catalog-smoke
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           base=8f2c9879a0e1bcdf8f8aa737c731a9722640bfb3
-          test "$(git show -s --format=%P HEAD)" = "$base"
+          previous=aed58c1a4c7ab8cf943863e1b9f5e5ddcd942ed6
+          test "$(git show -s --format=%P HEAD)" = "$previous"
+          test "$(git show -s --format=%P "$previous")" = "$base"
           expected=$(printf '%s\n' .github/workflows/readme-screenshots.yml scripts/check-gpui-catalog-review.ps1)
           test "$(git diff --name-only "$base" HEAD)" = "$expected"
           test -z "$(git status --porcelain)"
