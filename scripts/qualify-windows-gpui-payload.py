@@ -32,11 +32,13 @@ require = NSIS["require"]
 # 7-Zip 26.06 NsisIn.cpp:2398-2432 looks for a variable at the start of a
 # Unicode string to infer NSIS 3. That subtype affects Deflate decoding
 # (5074-5082). Test this hypothesis with inert InstallDir metadata only.
+METADATA_ZLIB = ("metadata-zlib", r'InstallDir "$EXEDIR\CarbonArchiveEvidence"', "Deflate")
 VARIANTS = (
     ("uncompressed", "SetCompress off", "Copy"),
     ("original-zlib", "", "Deflate"),
-    ("metadata-zlib", r'InstallDir "$EXEDIR\CarbonArchiveEvidence"', "Deflate"),
+    METADATA_ZLIB,
 )
+INSPECTIONS = {"compare": VARIANTS, "qualify": (METADATA_ZLIB,)}
 ARCHIVE_SCRIPT = """
 Unicode true
 Name "Carbon Desktop GPUI archive evidence"
@@ -151,16 +153,23 @@ def inspect_archive(work, compiler, inspector, expected, variant, directive, met
     require((details["type"] or "").lower() == "nsis" and details["subtype"],
             "missing NSIS type or subtype")
     require(details["pe_method"] == method, f"expected GPUI PE method {method}")
+    return details
 
 
-def compare_archives(work, compiler, inspector, stage, expected):
+def inspect_recipes(work, compiler, inspector, stage, expected, inspection):
     failed = []
-    for variant, directive, method in VARIANTS:
+    for variant, directive, method in INSPECTIONS[inspection]:
         print(f"BEGIN {variant}")
         # Never reuse an archive or extracted files from another attempt.
         with tempfile.TemporaryDirectory(dir=work) as scratch:
             try:
-                inspect_archive(Path(scratch), compiler, inspector, expected, variant, directive, method)
+                details = inspect_archive(Path(scratch), compiler, inspector, expected,
+                                          variant, directive, method)
+                if inspection == "qualify":
+                    require(details["subtype"] == "NSIS-3 Unicode",
+                            "expected NSIS-3 Unicode for metadata-zlib")
+                    require(details["archive_method"] == "Deflate",
+                            "expected Deflate archive for metadata-zlib")
             except RuntimeError as error:
                 print(f"FAIL {variant}: {error}")
                 failed.append(variant)
@@ -198,6 +207,8 @@ def main():
         "RUNNER_OS": "Windows", "RUNNER_ARCH": "X64",
     }.items():
         require(os.environ.get(key) == expected, f"refuse unexpected {key}")
+    inspection = os.environ["INSPECTION"]
+    require(inspection in INSPECTIONS, "refuse unexpected inspection mode")
     revision = os.environ["GITHUB_SHA"]
     binary = REPO / "target" / TARGET / "debug" / EXE
     require(binary.is_file() and not binary.is_symlink() and 0 < binary.stat().st_size <= MAX_BYTES,
@@ -206,10 +217,11 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch:
         work = Path(scratch)
         stage, inventory = stage_payload(work, binary, revision)
-        print(json.dumps({"revision": revision, "target": TARGET,
+        print(json.dumps({"inspection": inspection, "revision": revision, "target": TARGET,
                           "embedded_shader_count": shaders, "entries": inventory}, sort_keys=True))
-        compare_archives(work, *NSIS["tools"](work), stage, inventory)
-    print("PASS all three GPUI archive inspections. No installer or game was executed.")
+        inspect_recipes(work, *NSIS["tools"](work), stage, inventory, inspection)
+    scope = "all three GPUI archive inspections" if inspection == "compare" else "metadata-zlib only"
+    print(f"PASS {scope}. No installer or game was executed.")
 
 
 if __name__ == "__main__":

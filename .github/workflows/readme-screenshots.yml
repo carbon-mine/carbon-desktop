@@ -3,6 +3,14 @@ name: CDESK-64 hosted Windows x64 GPUI payload inspection
 
 on:
   workflow_dispatch:
+    inputs:
+      inspection:
+        description: Compare all three recipes or qualify only the inert metadata-zlib archive
+        type: choice
+        default: compare
+        options:
+          - compare
+          - qualify
 
 permissions:
   contents: read
@@ -18,6 +26,7 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
       CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      INSPECTION: ${{ inputs.inspection || 'compare' }}
     steps:
       - name: Check out the dispatched evidence commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +44,7 @@ jobs:
           test "$HOST_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
           test "$GITHUB_REF" = refs/heads/codex/cdesk64-windows-gpui-payload-evidence
+          case "$INSPECTION" in compare|qualify) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           base=d40d0703d662d90756945a4eeac6ff527d9d9e74
           git merge-base --is-ancestor "$base" HEAD
