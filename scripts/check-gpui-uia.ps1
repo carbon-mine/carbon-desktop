@@ -4,7 +4,8 @@ param(
     [switch]$ExerciseKeyboardAccelerator,
     [switch]$AssertOwnerModality,
     [switch]$RequireEveryKind,
-    [switch]$RequireInteractiveDismiss
+    [switch]$RequireInteractiveDismiss,
+    [switch]$SupportPreviewEvidence
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -93,6 +94,15 @@ public static class GpuiTestWindows {
         if (window == IntPtr.Zero || Owner(window) != IntPtr.Zero || Title(window) != title ||
             GetDpiForWindow(window) != 96 || !IsWindow(window) || !HasProcess(window, pid)) return false;
         return SetWindowPos(window, IntPtr.Zero, 0, 0, width, height, 0x0002 | 0x0004 | 0x0010);
+    }
+    public static bool ResizeSupportPreview(IntPtr window, uint pid, IntPtr owner, int height) {
+        int[] outer = WindowSize(window), client = ClientSize(window);
+        if (outer == null || client == null || owner == IntPtr.Zero || !IsWindow(owner) ||
+            !HasProcess(owner, pid) || !IsWindow(window) || Owner(window) != owner ||
+            !HasProcess(window, pid) || Title(window) != "Support bundle preview" ||
+            GetDpiForWindow(window) != 96) return false;
+        return SetWindowPos(window, IntPtr.Zero, 0, 0, 480 + outer[0] - client[0],
+            height + outer[1] - client[1], 0x0002 | 0x0004 | 0x0010);
     }
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr window, uint msg, IntPtr w, IntPtr l);
@@ -930,6 +940,12 @@ function Save-Tree($Element, [string]$Path) {
     }
     $lines | Set-Content -Encoding utf8 $Path
     $nodes.Count
+}
+
+if ($SupportPreviewEvidence) {
+    . (Join-Path $PSScriptRoot 'check-support-preview-hosted.ps1')
+    Invoke-SupportPreviewEvidence $Executable $EvidenceDirectory
+    return
 }
 
 $exe = (Resolve-Path -LiteralPath $Executable).Path

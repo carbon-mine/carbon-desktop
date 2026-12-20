@@ -3398,6 +3398,45 @@ fn main() -> anyhow::Result<()> {
             anyhow::bail!("--dev-account-simulation requires opening the window, not --seed-only.");
         }
     }
+    // Never-merge hosted evidence hook. Use only the separately seeded fixture.
+    let support_preview_seed = match std::env::var("CARBON_SUPPORT_PREVIEW_FIXTURE").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("populated") => {
+            let fixture = fixture_root
+                .as_deref()
+                .context("Expected an explicit support fixture root")?;
+            let root = dev_fixtures::guard(fixture)?.path;
+            let runner_temp =
+                PathBuf::from(std::env::var_os("RUNNER_TEMP").context("Missing runner scratch")?)
+                    .canonicalize()?;
+            let private = root.parent().context("Missing private fixture parent")?;
+            let name = private
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let nonce = name.strip_prefix("carbon-support-").unwrap_or_default();
+            anyhow::ensure!(
+                cfg!(all(windows, target_arch = "x86_64"))
+                    && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                    && std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("workflow_dispatch")
+                    && std::env::var("HOST_ENVIRONMENT").as_deref() == Ok("github-hosted")
+                    && std::env::var("GITHUB_REPOSITORY").as_deref()
+                        == Ok("carbon-mine/carbon-desktop")
+                    && std::env::var("GITHUB_REF").as_deref()
+                        == Ok("refs/heads/codex/cdesk52-hosted-preview-evidence")
+                    && fixture_set.is_none()
+                    && !dev_account_simulation
+                    && root.file_name().is_some_and(|leaf| leaf == "fixture")
+                    && private.parent() == Some(runner_temp.as_path())
+                    && nonce.len() == 32
+                    && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && dev_fixtures::reopen_set(&root)? == dev_fixtures::Set::Default,
+                "Support preview evidence requires the guarded hosted fixture"
+            );
+            true
+        }
+        _ => anyhow::bail!("Unknown support preview evidence control"),
+    };
     // Capture-only: allow window resizing for deterministic screenshot capture.
     // Must never be set by an installed build. Requires explicit --fixture-root.
     let screenshot_mode = fixture_root.is_some()
@@ -3530,7 +3569,7 @@ fn main() -> anyhow::Result<()> {
                 let view = cx.new(|cx| {
                     #[cfg(target_os = "linux")]
                     shell::keep_main_windowed(window, fitted_size, cx);
-                    Launcher::new(
+                    let launcher = Launcher::new(
                         data,
                         (began, ready_file),
                         start,
@@ -3538,7 +3577,16 @@ fn main() -> anyhow::Result<()> {
                         fixture_activity,
                         window,
                         cx,
-                    )
+                    );
+                    if support_preview_seed {
+                        for index in 0..24 {
+                            launcher.diagnostics.record_code(
+                                1_700_000_000_000 + index,
+                                carbon_diagnostics::DiagnosticCode::JvmReady,
+                            );
+                        }
+                    }
+                    launcher
                 });
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
