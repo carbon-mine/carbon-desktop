@@ -1105,6 +1105,39 @@ try {
         Where-Object name -eq 'AccessKit verification fixture'
     if (@($saved).Count -ne 1) { throw 'No unique profile was persisted by the actual app action.' }
     Select-Control (Wait-Value { Named-Control $main 'Settings' } 'Missing instance settings.')
+    # The default hosted flow has already opened the newly saved vanilla
+    # instance. Check the two real dialogs and cancel both without saving.
+    $profilesBeforeScopeCheck = (Get-FileHash -LiteralPath $profiles.FullName).Hash
+    $cloneScope = 'The copy starts with these instance preferences. Saved worlds and other game files stay in the original instance.'
+    $cloneScopeName = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $cloneScope)
+    $cloneOpener = Open-Popup { Wait-Invokable $main 'Clone instance' } 'Missing the Clone instance action.'
+    $cloneDialog = Get-OwnedPopup $process $main 'Clone instance' 'Profile(Clone)' $cloneOpener
+    $scopeText = Wait-Value {
+        $labels = $cloneDialog.Element.FindAll($scope::Descendants, $cloneScopeName)
+        if ($labels.Count -gt 1) { throw 'Clone instance exposes duplicate scope guidance.' }
+        if ($labels.Count -eq 1) { $labels.Item(0) }
+    } 'Clone instance did not expose the full copy scope guidance.'
+    if ($scopeText.Current.Name -cne $cloneScope -or
+        $scopeText.Current.ControlType -ne [System.Windows.Automation.ControlType]::Text) {
+        throw 'Clone instance copy scope guidance is not exposed as the expected UIA Text label.'
+    }
+    Invoke-PopupClose $cloneDialog @('Cancel') 'dismiss' > $null
+    Test-PopupReleased $process $main $cloneDialog 'Profile(Clone)' 'dismiss' > $null
+    'PASS Windows UIA Clone instance exposes exactly one copy scope Text label.'
+
+    $editOpener = Open-Popup { Wait-Invokable $main 'Edit instance' } 'Missing the Edit instance action.'
+    $editDialog = Get-OwnedPopup $process $main 'Edit instance' 'Profile(Edit)' $editOpener
+    Wait-Value { Named-Control $editDialog.Element 'Minecraft version' } 'Edit instance form did not become available for the scope check.' > $null
+    if ($editDialog.Element.FindAll($scope::Descendants, $cloneScopeName).Count -ne 0) {
+        throw 'Edit instance unexpectedly exposes Clone copy scope guidance.'
+    }
+    Invoke-PopupClose $editDialog @('Cancel') 'dismiss' > $null
+    Test-PopupReleased $process $main $editDialog 'Profile(Edit)' 'dismiss' > $null
+    if ((Get-FileHash -LiteralPath $profiles.FullName).Hash -cne $profilesBeforeScopeCheck) {
+        throw 'The cancelled Clone or Edit dialog changed the disposable profile index.'
+    }
+    'PASS Windows UIA Edit instance omits Clone copy scope guidance and both dialogs leave profiles unchanged.'
+
     function Open-IconPicker {
         Invoke-Control (Wait-Value {
             $button = Named-Control $main 'Change icon'
