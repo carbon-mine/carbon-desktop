@@ -423,13 +423,26 @@ impl Accessibility {
     }
 
     pub fn frame(&self, element: impl IntoElement, blocked: bool) -> Semantic {
+        self.frame_with_warm_timing(element, blocked, None)
+    }
+
+    pub(crate) fn frame_with_warm_timing(
+        &self,
+        element: impl IntoElement,
+        blocked: bool,
+        timing: Option<crate::home_switcher_trace::WarmTiming>,
+    ) -> Semantic {
+        let element = element.into_any_element();
+        let element = if let Some(timing) = timing.as_ref() {
+            timing.wrap_frame(element)
+        } else {
+            self.0.home_switcher_trace.wrap_ready_frame(element)
+        };
         self.wrap(
-            self.0
-                .home_switcher_trace
-                .wrap_ready_frame(element.into_any_element()),
+            element,
             String::new(),
             Node::new(Role::Window),
-            Binding::Frame(blocked),
+            Binding::Frame(blocked, timing),
         )
     }
 
@@ -455,7 +468,7 @@ impl Accessibility {
 enum Binding {
     None,
     Group(Option<FocusHandle>),
-    Frame(bool),
+    Frame(bool, Option<crate::home_switcher_trace::WarmTiming>),
     Button(ElementId, Invoke),
     TrackedControl(FocusHandle, Invoke),
     Input(Entity<InputState>, FocusHandle, Invoke),
@@ -568,10 +581,11 @@ impl Element for Semantic {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Binding::Frame(blocked) = self.binding {
+        if let Binding::Frame(blocked, timing) = &self.binding {
             self.state.frame.replace(Frame::default());
             self.element.paint(window, cx);
-            self.state.publish(bounds, blocked, window, cx);
+            self.state
+                .publish(bounds, *blocked, window, cx, timing.clone());
             return;
         }
 
@@ -722,7 +736,11 @@ impl State {
         blocked: bool,
         window: &mut Window,
         _cx: &mut App,
+        timing: Option<crate::home_switcher_trace::WarmTiming>,
     ) {
+        if let Some(timing) = &timing {
+            timing.mark("tree_start");
+        }
         let ready_tree = self.home_switcher_trace.is_first_ready_tree();
         if ready_tree {
             self.home_switcher_trace.mark("ready_tree_start");
@@ -740,23 +758,43 @@ impl State {
         if !unchanged && let Ok(mut snapshot) = self.pinned_snapshot.lock() {
             snapshot.replace(update.clone());
         }
+        let nodes = update.nodes.len();
         if ready_tree {
-            self.home_switcher_trace
-                .ready_tree_prepared(update.nodes.len());
+            self.home_switcher_trace.ready_tree_prepared(nodes);
+        }
+        if let Some(timing) = &timing {
+            timing.mark("tree_end");
         }
         #[cfg(any(windows, target_os = "linux"))]
         let state = self.clone();
         #[cfg(any(windows, target_os = "linux"))]
         window.defer(_cx, move |_window, _| {
             #[cfg(windows)]
-            if !unchanged {
-                let events = {
-                    let Platform::Windows(adapter) = &mut *state.platform.borrow_mut();
-                    adapter.update_if_active(|| update)
-                };
-                // UIA may synchronously make a new WM_GETOBJECT request.
-                if let Some(events) = events {
-                    events.raise();
+            {
+                if let Some(timing) = &timing {
+                    timing.mark("adapter_start");
+                }
+                let mut applied = false;
+                if !unchanged {
+                    let events = {
+                        let Platform::Windows(adapter) = &mut *state.platform.borrow_mut();
+                        if timing.is_some() {
+                            adapter.update_if_active(|| {
+                                applied = true;
+                                update
+                            })
+                        } else {
+                            adapter.update_if_active(|| update)
+                        }
+                    };
+                    // UIA may synchronously make a new WM_GETOBJECT request.
+                    if let Some(events) = events {
+                        events.raise();
+                    }
+                }
+                if let Some(timing) = &timing {
+                    timing.mark("adapter_end");
+                    timing.finish(nodes, applied);
                 }
             }
             #[cfg(target_os = "linux")]

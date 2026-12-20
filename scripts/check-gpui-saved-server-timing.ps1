@@ -14,13 +14,15 @@
 # already reports 120 DPI for that cell of the matrix.
 # Add -WarmArm eager or -WarmArm leaf to a 96 DPI geometry command to exercise
 # an already painted popup via UIA ScrollItem. Use -RowCount 100 or 1000.
+# Add -MeasureWarmScroll to time the three matched reveals after eager warmup.
 param(
     [Parameter(Mandatory)][string]$Executable,
     [ValidateSet(100, 1000)][int]$RowCount = 100,
     [ValidateSet('svg', 'canvas')][string]$ServerMark = 'svg',
     [ValidateSet(330, 480)][int]$GeometryWidth,
     [ValidateSet(96, 120)][int]$ExpectedDpi,
-    [ValidateSet('eager', 'leaf')][string]$WarmArm
+    [ValidateSet('eager', 'leaf')][string]$WarmArm,
+    [switch]$MeasureWarmScroll
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -131,6 +133,54 @@ function Read-ControlWitness($Control, $PopupBounds, [switch]$Radio) {
     }
 }
 
+function Join-WarmRevealTiming($Frames, $Reveals, $Observations) {
+    $timedFrames = @($Frames | Where-Object { $_.PSObject.Properties['timing'] })
+    $next = 0
+    for ($route = 0; $route -lt $Observations.Count; $route++) {
+        $observation = $Observations[$route]
+        $uia = $Reveals[$route].popup_relative_uia_px
+        $matched = $null
+        while ($next -lt $timedFrames.Count) {
+            $frame = $timedFrames[$next++]
+            if ($frame.first -or !$frame.predicted -or !$frame.pixel_edges_match -or !$frame.timing.adapter_applied) { continue }
+            $edge = $frame.shell_edges[$observation.index]
+            $left = [math]::Max($edge[0], $frame.clip_origin[0])
+            $top = [math]::Max($edge[1], $frame.clip_origin[1])
+            $right = [math]::Min($edge[2], ($frame.clip_origin[0] + $frame.viewport[0]))
+            $bottom = [math]::Min($edge[3], ($frame.clip_origin[1] + $frame.viewport[1]))
+            if ($right -gt $left -and $bottom -gt $top -and
+                ((@($left, $top, ($right - $left), ($bottom - $top)) -join ',') -ceq (($uia) -join ','))) {
+                $matched = $frame
+                break
+            }
+        }
+        if (!$matched) { throw "No active-adapter warm frame matched reveal $route of row $($observation.index)." }
+        $phases = $matched.timing.phases_ns
+        $previous = -1
+        foreach ($key in 'request_start', 'request_end', 'prepaint_start', 'prepaint_end',
+                'child_paint_start', 'child_paint_end', 'tree_start', 'tree_end', 'adapter_start', 'adapter_end') {
+            $point = $phases.PSObject.Properties[$key]
+            if (!$point -or $null -eq $point.Value -or $point.Value -lt $previous) { throw "Missing or out-of-order warm phase $key." }
+            $previous = $point.Value
+        }
+        [ordered]@{
+            index = $observation.index; offset_y = $matched.offset_y; bodies = $matched.bodies
+            tree_nodes = $matched.timing.tree_nodes
+            phases_ns = [ordered]@{
+                request_layout = $phases.request_end - $phases.request_start
+                layout_gap = $phases.prepaint_start - $phases.request_end
+                prepaint = $phases.prepaint_end - $phases.prepaint_start
+                layout_through_prepaint = $phases.prepaint_end - $phases.request_start
+                child_paint_and_semantic_collection = $phases.child_paint_end - $phases.child_paint_start
+                tree_prepare = $phases.tree_end - $phases.tree_start
+                adapter_wait = $phases.adapter_start - $phases.tree_end
+                adapter_update_and_events = $phases.adapter_end - $phases.adapter_start
+            }
+            external = $observation
+        }
+    }
+}
+
 if (!$IsWindows) { throw 'This probe requires Windows UI Automation.' }
 $exe = Get-Item -LiteralPath $Executable
 if ($exe.Name -ne 'carbon-desktop-gpui.exe' -or $exe.Directory.Name -ne 'debug') {
@@ -147,6 +197,7 @@ $radios = [System.Windows.Automation.PropertyCondition]::new(
     $uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::RadioButton)
 $traceEnabled = !$GeometryWidth -and $env:CARBON_RESPONSIVENESS -ceq '1'
 if ($WarmArm -and (!$GeometryWidth -or $ExpectedDpi -ne 96)) { throw 'Warm scroll requires GeometryWidth and ExpectedDpi 96.' }
+if ($MeasureWarmScroll -and !$WarmArm) { throw 'MeasureWarmScroll requires an explicit warm arm.' }
 if ($GeometryWidth -and ((!$WarmArm -and $RowCount -ne 100) -or $ServerMark -ne 'svg')) { throw 'The untimed geometry witness uses SVG and 100 rows unless a warm arm is requested.' }
 if ($ExpectedDpi -and !$GeometryWidth) { throw 'ExpectedDpi applies only to the geometry witness.' }
 if ($ServerMark -eq 'canvas' -and !$traceEnabled) { throw 'The Canvas experiment requires CARBON_RESPONSIVENESS=1.' }
@@ -163,11 +214,13 @@ try {
     $start.EnvironmentVariables['CARBON_EXPERIMENT_SERVER_MARK_CANVAS'] = if ($ServerMark -eq 'canvas') { '1' } else { '0' }
     [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_GEOMETRY')
     [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_WARM_SCROLL')
+    [void]$start.EnvironmentVariables.Remove('CARBON_EXPERIMENT_SAVED_SERVER_WARM_TIMING')
     if ($GeometryWidth) {
         $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_GEOMETRY'] = [string]$GeometryWidth
         $start.EnvironmentVariables['CARBON_RESPONSIVENESS'] = '0'
     }
     if ($WarmArm) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_WARM_SCROLL'] = $WarmArm }
+    if ($MeasureWarmScroll) { $start.EnvironmentVariables['CARBON_EXPERIMENT_SAVED_SERVER_WARM_TIMING'] = '1' }
     foreach ($arg in '--fixture-root', $root, '--seed-fixtures', 'default', '--seed-only') {
         $start.ArgumentList.Add($arg)
     }
@@ -215,17 +268,39 @@ try {
         $dpi = [ServerTiming.Display]::GetDpiForWindow($opened.Hwnd)
         if ($dpi -ne 96) { throw "Warm scroll requires the hosted 96 DPI context, observed $dpi DPI." }
         $popupBounds = $opened.Element.Current.BoundingRectangle
+        $observations = [System.Collections.Generic.List[object]]::new()
         $reveal = @(
             foreach ($index in ($RowCount - 1), 0, ($RowCount - 1)) {
                 $row = Named-Control $opened.Element $all[$index]
-                $row.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
-                $visible = Wait-Value {
+                $pattern = $row.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern)
+                if ($MeasureWarmScroll) {
+                    $before = $row.Current.BoundingRectangle
+                    if ($before.Width -gt 0 -and $before.Height -gt 0 -and $popupBounds.IntersectsWith($before)) {
+                        throw "Warm timing requires row $index to be outside the viewport before its reveal."
+                    }
+                    $watch = [Diagnostics.Stopwatch]::StartNew()
+                }
+                $pattern.ScrollIntoView()
+                if ($MeasureWarmScroll) { $actionMs = $watch.Elapsed.TotalMilliseconds }
+                $readVisible = {
                     $candidate = Named-Control $opened.Element $all[$index]
                     if ($candidate) {
                         $rect = $candidate.Current.BoundingRectangle
                         if ($rect.Width -gt 0 -and $rect.Height -gt 0 -and $popupBounds.IntersectsWith($rect)) { $candidate }
                     }
-                } "Saved-server row $index did not reveal."
+                }
+                if ($MeasureWarmScroll) {
+                    $measured = Wait-Measured $readVisible "Saved-server row $index did not reveal."
+                    $elapsed = $watch.Elapsed.TotalMilliseconds
+                    $visible = $measured.Value
+                    $observations.Add([ordered]@{
+                        index = $index; scroll_item_call_ms = $actionMs; action_to_uia_visible_ms = $elapsed
+                        after_call_ms = $elapsed - $actionMs; polls = $measured.QueryMs.Count; query_ms = $measured.QueryMs
+                        poll_sleep_ms = 120
+                    })
+                } else {
+                    $visible = Wait-Value $readVisible "Saved-server row $index did not reveal."
+                }
                 Read-ControlWitness $visible $popupBounds -Radio
                 Assert-OriginalRows
             }
@@ -248,15 +323,27 @@ try {
                 if ($line -cmatch '^CARBON_SAVED_SERVER_WARM_SCROLL (.+)$') { $Matches[1] | ConvertFrom-Json }
             }
         )
+        $timingRoutes = $null
+        $timingError = $null
+        if ($MeasureWarmScroll) {
+            try { $timingRoutes = @(Join-WarmRevealTiming $frames $reveal $observations) }
+            catch { $timingError = $_ }
+        }
         # Record failures before exiting so a geometry mismatch cannot be lost
         # with the disposable fixture.
         [ordered]@{
             probe = 'warm-svg'
-            scope = 'Warm scroll, UIA reveal and search focus. Native Tab traversal, activation, raster parity and phase timing pending.'
+            scope = if ($MeasureWarmScroll) {
+                'Matched warm scroll layout, semantic publication and UIA polling. Native Tab traversal, activation and raster parity pending.'
+            } else {
+                'Warm scroll, UIA reveal and search focus. Native Tab traversal, activation, raster parity and phase timing pending.'
+            }
             exe_sha256 = (Get-FileHash -LiteralPath $exe.FullName).Hash
             dpi = $dpi; requested_width = $GeometryWidth; arm = $WarmArm; rows = $RowCount
             frames = $frames; reveals = $reveal
             ordered_rows = $orderedRows; uia_descendants = $uiaDescendants
+            timed = $MeasureWarmScroll.IsPresent; timing_routes = $timingRoutes
+            timing_error = if ($timingError) { $timingError.Exception.Message }
         } | ConvertTo-Json -Depth 8
         if ($frames.Count -lt 4 -or !$frames[0].first -or $frames[0].bodies -ne $RowCount -or
             @($frames | Where-Object { $_.arm -ne $WarmArm -or $_.rows -ne $RowCount -or
@@ -268,6 +355,7 @@ try {
         if (($WarmArm -eq 'leaf' -and !$reduced.Count) -or ($WarmArm -eq 'eager' -and $reduced.Count)) {
             throw 'Unexpected warm placeholder coverage.'
         }
+        if ($timingError) { throw $timingError }
         return
     }
     if ($GeometryWidth) {

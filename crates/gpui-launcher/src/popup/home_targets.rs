@@ -585,6 +585,7 @@ impl Popup {
         dialog: &HomeTargets,
         window: &Window,
         cx: &Context<Self>,
+        warm_timing: &mut Option<crate::home_switcher_trace::WarmTiming>,
     ) -> gpui::Div {
         let p = self.palette;
         let snapshot = &dialog.snapshot;
@@ -791,6 +792,7 @@ impl Popup {
                     }
                     if let Some(warm) = warm {
                         let frame = warm.plan(window, &dialog.scroll, shown.len());
+                        *warm_timing = frame.timing();
                         for (ordinal, server) in shown.into_iter().enumerate() {
                             servers = servers.child(self.home_server_option::<false>(
                                 server,

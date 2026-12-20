@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Branch-only sizing witness for a stable, already-painted saved-server list.
 
+use crate::home_switcher_trace::{WarmTiming, emit_warm_scroll};
 use gpui::{Bounds, Div, Pixels, Point, ScrollHandle, Size, TextStyle, Window, px, rems};
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
-    io::Write,
     rc::Rc,
 };
+
+const MAX_TIMED_FRAMES: usize = 6;
 
 #[derive(Clone)]
 pub(super) struct Probe {
     leaf: bool,
+    timing: bool,
     state: Rc<State>,
 }
 
@@ -20,6 +23,7 @@ struct State {
     eager: RefCell<Option<Observation>>,
     last_offset: Cell<Option<Point<Pixels>>>,
     reports: Cell<usize>,
+    timed_frames: Cell<usize>,
     failed: Cell<bool>,
 }
 
@@ -52,6 +56,9 @@ impl Probe {
         };
         Some(Self {
             leaf,
+            timing: cfg!(windows)
+                && std::env::var_os("CARBON_EXPERIMENT_SAVED_SERVER_WARM_TIMING")
+                    .is_some_and(|value| value == "1"),
             state: Rc::default(),
         })
     }
@@ -113,6 +120,13 @@ impl Probe {
         // the same coordinate space as the fixed-height mark.
         let line = |size| context.text.line_height.to_pixels(size, context.rem);
         let body_height = (line(context.text.font_size) + line(rems(0.75).into())).max(px(26.));
+        let timed_frames = self.state.timed_frames.get();
+        let timing = if self.timing && predicted.is_some() && timed_frames < MAX_TIMED_FRAMES {
+            self.state.timed_frames.set(timed_frames + 1);
+            Some(WarmTiming::new())
+        } else {
+            None
+        };
         Frame {
             probe: self.clone(),
             context,
@@ -122,6 +136,7 @@ impl Probe {
             placeholders,
             body_height,
             first,
+            timing,
         }
     }
 }
@@ -135,11 +150,16 @@ pub(super) struct Frame {
     placeholders: Vec<bool>,
     body_height: Pixels,
     first: bool,
+    timing: Option<WarmTiming>,
 }
 
 impl Frame {
     pub(super) fn placeholder(&self, index: usize) -> Option<Pixels> {
         self.placeholders[index].then_some(self.body_height)
+    }
+
+    pub(super) fn timing(&self) -> Option<WarmTiming> {
+        self.timing.clone()
     }
 
     pub(super) fn observe(self, list: Div) -> Div {
@@ -185,23 +205,33 @@ impl Frame {
             let reports = state.reports.get();
             if failed || (reports < 12 && (self.first || moved)) {
                 state.reports.set(reports + 1);
-                let record = json!({
-                    "arm": if self.probe.leaf { "leaf" } else { "eager" },
-                    "first": self.first,
+                let arm = if self.probe.leaf { "leaf" } else { "eager" };
+                let first = self.first;
+                let client = self.context.viewport;
+                let predicted = self.predicted.is_some();
+                let record = move |rows: &[Bounds<Pixels>]| json!({
+                    "arm": arm,
+                    "first": first,
                     "rows": rows.len(),
                     "bodies": rows.len().saturating_sub(omitted),
                     "offset_y": f64::from(actual_offset.y),
-                    "client": [f64::from(self.context.viewport.width), f64::from(self.context.viewport.height)],
+                    "client": [f64::from(client.width), f64::from(client.height)],
                     "viewport": [f64::from(clip.size.width), f64::from(clip.size.height)],
-                    "predicted": self.predicted.is_some(),
+                    "clip_origin": [f64::from(clip.origin.x), f64::from(clip.origin.y)],
+                    "predicted": predicted,
                     "pixel_edges_match": exact,
                     "shell_edges": rows.iter().map(|row| edges(row).map(|edge| f64::from(edge) as i32)).collect::<Vec<_>>(),
                     "overlap": overlap,
                     "failed": failed,
                 });
-                let mut stdout = std::io::stdout().lock();
-                let _ = writeln!(stdout, "CARBON_SAVED_SERVER_WARM_SCROLL {record}");
-                let _ = stdout.flush();
+                if let Some(timing) = &self.timing {
+                    // Hold the same raw geometry in both arms. Large JSON
+                    // allocation and stdout happen after the adapter interval.
+                    let captured = rows.clone();
+                    timing.attach(move || record(&captured));
+                } else {
+                    emit_warm_scroll(record(&rows));
+                }
             }
             if omitted == 0 && rows.len() == self.context.rows {
                 state.eager.replace(Some(Observation {

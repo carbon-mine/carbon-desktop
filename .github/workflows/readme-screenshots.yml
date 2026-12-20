@@ -11,6 +11,7 @@ on:
           - timing
           - geometry
           - warm
+          - warm-timing
         default: timing
         required: true
       warm_rows:
@@ -147,7 +148,7 @@ jobs:
           if ($mismatches.Count) { throw ($mismatches -join '; ') }
 
   warm:
-    if: github.ref == 'refs/heads/codex/cdesk131-hosted-timing-evidence' && inputs.probe == 'warm'
+    if: github.ref == 'refs/heads/codex/cdesk131-hosted-timing-evidence' && (inputs.probe == 'warm' || inputs.probe == 'warm-timing')
     name: Compare eager and leaf bodies on hosted Windows x64
     runs-on: windows-2025
     timeout-minutes: 45
@@ -172,6 +173,7 @@ jobs:
         env:
           CARBON_WARM_ROWS: ${{ inputs.warm_rows }}
           CARBON_WARM_WIDTH: ${{ inputs.warm_width }}
+          CARBON_WARM_PROBE: ${{ inputs.probe }}
         run: |
           function As-Json($Value) { ConvertTo-Json -InputObject $Value -Depth 8 -Compress }
           if ($env:CARBON_WARM_ROWS -cnotin ('100', '1000') -or $env:CARBON_WARM_WIDTH -cnotin ('480', '330')) {
@@ -180,64 +182,106 @@ jobs:
           $rows = [int]$env:CARBON_WARM_ROWS
           $width = [int]$env:CARBON_WARM_WIDTH
           $half = $rows / 2
+          $assay = $env:CARBON_WARM_PROBE -ceq 'warm-timing'
+          if ($assay -and $rows -ne 1000) { throw 'The warm timing assay requires the 1000-row fixture.' }
+          $source = $null
+          if ($assay) {
+            $source = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or !$env:GITHUB_SHA -or $source -cne $env:GITHUB_SHA) {
+              throw 'The warm timing checkout does not match the dispatched SHA.'
+            }
+          }
+          $timingArgs = @()
+          if ($assay) { $timingArgs += '-MeasureWarmScroll' }
+          $pairs = if ($assay) { 4 } else { 1 }
           $exe = "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe"
           $sha = (Get-FileHash -LiteralPath $exe).Hash
-          $receipts = @{}
-          foreach ($arm in 'eager', 'leaf') {
-            $output = pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 `
-                -Executable $exe -GeometryWidth $width -ExpectedDpi 96 -RowCount $rows -WarmArm $arm
-            $exit = $LASTEXITCODE
-            if (!$output) { throw "The $arm arm emitted no warm SVG receipt (exit $exit)." }
-            $report = ($output -join "`n") | ConvertFrom-Json
-            # Keep per-row geometry for exact comparisons in memory. Only the
-            # synthetic endpoint and frame summaries enter the log.
-            Write-Output (As-Json ([ordered]@{
-                arm = $arm; exit = $exit; dpi = $report.dpi; width = $report.requested_width; rows = $report.rows
-                uia_descendants = $report.uia_descendants; reveals = $report.reveals
-                frames = @($report.frames | Select-Object offset_y, client, viewport, bodies, predicted, pixel_edges_match, overlap, failed)
-            }))
-            if ($exit -ne 0) { exit $exit }
-            if ($report.probe -cne 'warm-svg' -or $report.exe_sha256 -cne $sha -or $report.arm -cne $arm -or
-                $report.dpi -ne 96 -or $report.requested_width -ne $width -or $report.rows -ne $rows -or
-                $report.uia_descendants -lt $rows -or @($report.ordered_rows).Count -ne $rows -or
-                @($report.reveals).Count -ne 3 -or @($report.frames).Count -lt 4 -or
-                !$report.frames[0].first -or $report.frames[0].bodies -ne $rows) {
-              throw "Unexpected synthetic fixture or warm receipt for the $arm arm."
-            }
-            foreach ($frame in $report.frames) {
-              if ($frame.client[0] -ne $width -or $frame.viewport[0] -ne $width -or $frame.viewport[1] -le 0) {
-                throw "Requested client and viewport width $width, observed $($frame.client[0])/$($frame.viewport[0]) in the $arm arm."
+          for ($pair = 1; $pair -le $pairs; $pair++) {
+            $receipts = @{}
+            $order = if ($pair % 2) { 'eager', 'leaf' } else { 'leaf', 'eager' }
+            foreach ($arm in $order) {
+              $output = pwsh -NoProfile -File scripts/check-gpui-saved-server-timing.ps1 `
+                  -Executable $exe -GeometryWidth $width -ExpectedDpi 96 -RowCount $rows -WarmArm $arm @timingArgs
+              $exit = $LASTEXITCODE
+              if (!$output) { throw "The $arm arm emitted no warm SVG receipt (exit $exit)." }
+              $report = ($output -join "`n") | ConvertFrom-Json
+              # Keep per-row geometry for exact comparisons in memory. Only the
+              # synthetic endpoint and frame summaries enter the log.
+              Write-Output (As-Json ([ordered]@{
+                  pair = $pair; arm = $arm; exit = $exit; dpi = $report.dpi; width = $report.requested_width; rows = $report.rows
+                  uia_descendants = $report.uia_descendants; reveals = $report.reveals
+                  timing_error = $report.timing_error
+                  frames = @($report.frames | Select-Object offset_y, client, viewport, bodies, predicted, pixel_edges_match, overlap, failed)
+              }))
+              if ($exit -ne 0) { exit $exit }
+              if ($report.probe -cne 'warm-svg' -or $report.exe_sha256 -cne $sha -or $report.arm -cne $arm -or
+                  $report.dpi -ne 96 -or $report.requested_width -ne $width -or $report.rows -ne $rows -or
+                  $report.timed -ne $assay -or ($assay -and @($report.timing_routes).Count -ne 3) -or
+                  $report.uia_descendants -lt $rows -or @($report.ordered_rows).Count -ne $rows -or
+                  @($report.reveals).Count -ne 3 -or @($report.frames).Count -lt 4 -or
+                  !$report.frames[0].first -or $report.frames[0].bodies -ne $rows) {
+                throw "Unexpected synthetic fixture or warm receipt for the $arm arm."
               }
-              if ($frame.arm -cne $arm -or $frame.rows -ne $rows -or
-                  @($frame.shell_edges).Count -ne $rows -or $frame.failed -or $frame.overlap -or
-                  ($frame.predicted -and !$frame.pixel_edges_match) -or ($arm -eq 'eager' -and $frame.bodies -ne $rows)) {
-                throw "Invalid shell geometry or frame scope for the $arm arm."
+              foreach ($frame in $report.frames) {
+                if ($frame.client[0] -ne $width -or $frame.viewport[0] -ne $width -or $frame.viewport[1] -le 0) {
+                  throw "Requested client and viewport width $width, observed $($frame.client[0])/$($frame.viewport[0]) in the $arm arm."
+                }
+                if ($frame.arm -cne $arm -or $frame.rows -ne $rows -or
+                    @($frame.shell_edges).Count -ne $rows -or $frame.failed -or $frame.overlap -or
+                    ($frame.predicted -and !$frame.pixel_edges_match) -or ($arm -eq 'eager' -and $frame.bodies -ne $rows)) {
+                  throw "Invalid shell geometry or frame scope for the $arm arm."
+                }
+              }
+              $receipts[$arm] = $report
+            }
+            $eager = $receipts.eager
+            $leaf = $receipts.leaf
+            if ((As-Json $eager.ordered_rows) -cne (As-Json $leaf.ordered_rows) -or
+                $eager.uia_descendants -ne $leaf.uia_descendants -or
+                (As-Json $eager.reveals) -cne (As-Json $leaf.reveals)) {
+              throw 'UIA row order, tree size, or reveal names, selection, focus or relative bounds differed.'
+            }
+            $matched = 0
+            $matchedOffsets = [System.Collections.Generic.HashSet[double]]::new()
+            foreach ($frame in $leaf.frames | Where-Object { $_.predicted -and $_.pixel_edges_match -and $_.bodies -le $half }) {
+              $base = @($eager.frames | Where-Object {
+                  $_.predicted -and $_.offset_y -eq $frame.offset_y -and
+                  (As-Json $_.client) -ceq (As-Json $frame.client) -and
+                  (As-Json $_.viewport) -ceq (As-Json $frame.viewport)
+              })
+              if (!$base.Count) { continue }
+              foreach ($sample in $base) {
+                if ((As-Json $sample.shell_edges) -cne (As-Json $frame.shell_edges)) {
+                  throw "The ordered snapped shell rectangles differed at offset $($frame.offset_y)."
+                }
+              }
+              $matched++
+              [void]$matchedOffsets.Add([double]$frame.offset_y)
+            }
+            if (!$matched) { throw "No matched scroll frame retained all $rows shell rectangles while omitting at least $half bodies." }
+            Write-Output "Matched $matched reduced frame(s) and all three UIA reveal endpoints for $rows rows at $width logical pixels and 96 DPI."
+            if ($assay) {
+              foreach ($route in 0..2) {
+                $baseline = $eager.timing_routes[$route]
+                $candidate = $leaf.timing_routes[$route]
+                $index = if ($route -eq 1) { 0 } else { $rows - 1 }
+                if ($baseline.index -ne $index -or $candidate.index -ne $index -or
+                    $baseline.offset_y -ne $candidate.offset_y -or $baseline.bodies -ne $rows -or
+                    !$matchedOffsets.Contains([double]$candidate.offset_y) -or
+                    $candidate.bodies -gt $half -or $baseline.tree_nodes -lt $rows -or
+                    $baseline.tree_nodes -ne $candidate.tree_nodes -or
+                    $baseline.phases_ns.layout_through_prepaint -le 0 -or $candidate.phases_ns.layout_through_prepaint -le 0) {
+                  throw "Timing routes did not match the verified shell, tree and scroll position in pair $pair, route $route."
+                }
+                Write-Output (As-Json ([ordered]@{
+                    source_sha = $source; pair = $pair; order = $order; width = $width; rows = $rows; route = $route; index = $index
+                    eager = $baseline; leaf = $candidate
+                }))
               }
             }
-            $receipts[$arm] = $report
           }
-          $eager = $receipts.eager
-          $leaf = $receipts.leaf
-          if ((As-Json $eager.ordered_rows) -cne (As-Json $leaf.ordered_rows) -or
-              $eager.uia_descendants -ne $leaf.uia_descendants -or
-              (As-Json $eager.reveals) -cne (As-Json $leaf.reveals)) {
-            throw 'UIA row order, tree size, or reveal names, selection, focus or relative bounds differed.'
+          if ($assay) {
+            Write-Output 'Warm only. The request/prepaint gap includes framework layout work, and external UIA observations include polling. Raster and native Tab/activation remain pending.'
+          } else {
+            Write-Output 'Diagnostic only. Raster, phase timing and native Tab/activation remain pending.'
           }
-          $matched = 0
-          foreach ($frame in $leaf.frames | Where-Object { $_.predicted -and $_.pixel_edges_match -and $_.bodies -le $half }) {
-            $base = @($eager.frames | Where-Object {
-                $_.predicted -and $_.offset_y -eq $frame.offset_y -and
-                (As-Json $_.client) -ceq (As-Json $frame.client) -and
-                (As-Json $_.viewport) -ceq (As-Json $frame.viewport)
-            })
-            if (!$base.Count) { continue }
-            foreach ($sample in $base) {
-              if ((As-Json $sample.shell_edges) -cne (As-Json $frame.shell_edges)) {
-                throw "The ordered snapped shell rectangles differed at offset $($frame.offset_y)."
-              }
-            }
-            $matched++
-          }
-          if (!$matched) { throw "No matched scroll frame retained all $rows shell rectangles while omitting at least $half bodies." }
-          Write-Output "Matched $matched reduced frame(s) and all three UIA reveal endpoints for $rows rows at $width logical pixels and 96 DPI."
-          Write-Output 'Diagnostic only. Raster, phase timing and native Tab/activation remain pending.'

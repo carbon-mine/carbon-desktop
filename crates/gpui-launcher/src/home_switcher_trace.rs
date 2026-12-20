@@ -98,7 +98,7 @@ impl HomeSwitcherTrace {
         if self.is_first_ready_tree() {
             ReadyFrame {
                 body,
-                trace: self.clone(),
+                trace: FrameTrace::Ready(self.clone()),
             }
             .into_any()
         } else {
@@ -114,11 +114,82 @@ impl HomeSwitcherTrace {
     }
 }
 
-// Only the opt-in Ready frame gets this wrapper. Its child paint returns to
-// the outer accessibility frame, which then prepares and publishes the tree.
+type ScrollReceipt = Box<dyn FnOnce() -> serde_json::Value>;
+
+#[derive(Clone)]
+pub(crate) struct WarmTiming(Rc<WarmCapture>);
+
+struct WarmCapture {
+    start: Instant,
+    phases_ns: RefCell<BTreeMap<&'static str, u128>>,
+    receipt: RefCell<Option<ScrollReceipt>>,
+}
+
+impl WarmTiming {
+    pub(crate) fn new() -> Self {
+        Self(Rc::new(WarmCapture {
+            start: Instant::now(),
+            phases_ns: RefCell::default(),
+            receipt: RefCell::default(),
+        }))
+    }
+
+    pub(crate) fn mark(&self, phase: &'static str) {
+        let elapsed = self.0.start.elapsed().as_nanos();
+        self.0.phases_ns.borrow_mut().insert(phase, elapsed);
+    }
+
+    pub(crate) fn wrap_frame(&self, body: AnyElement) -> AnyElement {
+        ReadyFrame {
+            body,
+            trace: FrameTrace::Warm(self.clone()),
+        }
+        .into_any()
+    }
+
+    pub(crate) fn attach(&self, receipt: impl FnOnce() -> serde_json::Value + 'static) {
+        self.0.receipt.replace(Some(Box::new(receipt)));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn finish(&self, nodes: usize, applied: bool) {
+        if let Some(receipt) = self.0.receipt.take() {
+            let mut evidence = receipt();
+            evidence["timing"] = serde_json::json!({
+                "phases_ns": &*self.0.phases_ns.borrow(),
+                "tree_nodes": nodes,
+                "adapter_applied": applied,
+            });
+            emit_warm_scroll(evidence);
+        }
+    }
+}
+
+pub(crate) fn emit_warm_scroll(evidence: serde_json::Value) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "CARBON_SAVED_SERVER_WARM_SCROLL {evidence}");
+    let _ = stdout.flush();
+}
+
+enum FrameTrace {
+    Ready(HomeSwitcherTrace),
+    Warm(WarmTiming),
+}
+
+impl FrameTrace {
+    fn mark(&self, ready: &'static str, warm: &'static str) {
+        match self {
+            Self::Ready(trace) => trace.mark(ready),
+            Self::Warm(trace) => trace.mark(warm),
+        }
+    }
+}
+
+// Only opted-in frames use this pass-through. The outer accessibility frame
+// still collects child paint and prepares/publishes the tree as before.
 struct ReadyFrame {
     body: AnyElement,
-    trace: HomeSwitcherTrace,
+    trace: FrameTrace,
 }
 
 impl IntoElement for ReadyFrame {
@@ -148,9 +219,11 @@ impl Element for ReadyFrame {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        self.trace.mark("ready_frame_request_layout_start");
+        self.trace
+            .mark("ready_frame_request_layout_start", "request_start");
         let layout = self.body.request_layout(window, cx);
-        self.trace.mark("ready_frame_request_layout_return");
+        self.trace
+            .mark("ready_frame_request_layout_return", "request_end");
         (layout, ())
     }
 
@@ -163,9 +236,11 @@ impl Element for ReadyFrame {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.trace.mark("ready_frame_prepaint_start");
+        self.trace
+            .mark("ready_frame_prepaint_start", "prepaint_start");
         self.body.prepaint(window, cx);
-        self.trace.mark("ready_frame_prepaint_return");
+        self.trace
+            .mark("ready_frame_prepaint_return", "prepaint_end");
     }
 
     fn paint(
@@ -178,8 +253,10 @@ impl Element for ReadyFrame {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.trace.mark("ready_frame_child_paint_start");
+        self.trace
+            .mark("ready_frame_child_paint_start", "child_paint_start");
         self.body.paint(window, cx);
-        self.trace.mark("ready_frame_child_paint_return");
+        self.trace
+            .mark("ready_frame_child_paint_return", "child_paint_end");
     }
 }

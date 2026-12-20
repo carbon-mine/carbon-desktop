@@ -908,6 +908,7 @@ impl Popup {
 impl Render for Popup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        let mut warm_timing = None;
         let body = div()
             .flex()
             .flex_col()
@@ -1116,7 +1117,7 @@ impl Render for Popup {
             content = content.child(self.target_content(targets, cx));
         }
         if let Some(home) = &self.home {
-            content = content.child(self.home_target_content(home, window, cx));
+            content = content.child(self.home_target_content(home, window, cx, &mut warm_timing));
         }
         if let Some(account) = &self.account {
             content = content.child(self.account_content(account, cx));
@@ -1502,12 +1503,13 @@ impl Render for Popup {
         } else {
             bar
         };
-        self.accessibility.frame(
+        self.accessibility.frame_with_warm_timing(
             body.child(content)
                 .children(validation_band)
                 .children(form_validation)
                 .child(bar),
             false,
+            warm_timing,
         )
     }
 }
