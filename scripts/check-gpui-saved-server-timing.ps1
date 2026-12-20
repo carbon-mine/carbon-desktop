@@ -103,11 +103,38 @@ function Read-ServerRows {
     }
 }
 
-function Assert-OriginalRows {
-    if ((Read-Value $edit) -cne '' -or (@(Read-ServerRows) -join '|') -cne ($all -join '|') -or
-        (Get-FileHash -LiteralPath $targets).Hash -ne $before) {
-        throw 'Unexpected initial query, saved order, current selection or persisted targets.'
-    }
+function Assert-OriginalRows([string]$Stage = 'baseline', [switch]$WaitForReady) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $queryEmpty = (Read-Value $edit) -ceq ''
+        $actual = @(Read-ServerRows)
+        $common = [math]::Min($actual.Count, $all.Count)
+        $mismatch = -1
+        for ($position = 0; $position -lt $common; $position++) {
+            if ($actual[$position] -cne $all[$position]) {
+                $mismatch = $position
+                break
+            }
+        }
+        if ($mismatch -lt 0 -and $actual.Count -ne $all.Count) { $mismatch = $common }
+        $hashMatches = (Get-FileHash -LiteralPath $targets).Hash -ceq $targetsHashBefore
+        if ($hashMatches -and $queryEmpty -and $mismatch -lt 0) { return }
+        # A changed file is never a readiness condition. Only the deferred UIA
+        # snapshot may settle, and only at the explicitly untimed boundaries.
+        if (!$hashMatches -or !$WaitForReady -or $deadline.ElapsedMilliseconds -ge 12000) { break }
+        Start-Sleep -Milliseconds 120
+    } while ($true)
+    $current = @(for ($position = 0; $position -lt $actual.Count; $position++) {
+        if ($actual[$position] -clike '*, current') { $position }
+    })
+    $expectedCurrent = @(for ($position = 0; $position -lt $all.Count; $position++) {
+        if ($all[$position] -clike '*, current') { $position }
+    })
+    throw ('Saved-server fixture state differed. ' + ([ordered]@{
+        stage = $Stage; query_empty = $queryEmpty; targets_hash_matches = $hashMatches
+        expected_rows = $all.Count; actual_rows = $actual.Count; first_mismatch = $mismatch
+        current_label_count = $current.Count; current_labels_match = ($current -join ',') -ceq ($expectedCurrent -join ',')
+    } | ConvertTo-Json -Compress))
 }
 
 # These sample points are outside the measured reopen. Geometry describes the
@@ -240,7 +267,7 @@ try {
     }
     [IO.File]::WriteAllText($targets, ($sample | ConvertTo-Json -Depth 5 -Compress))
     [IO.File]::WriteAllText((Join-Path $personal 'library-mode.json'), '{"version":1,"mode":"instances"}')
-    $before = (Get-FileHash -LiteralPath $targets).Hash
+    $targetsHashBefore = (Get-FileHash -LiteralPath $targets).Hash
     $start.ArgumentList.Clear()
     foreach ($arg in '--fixture-root', $root, '--ready-file', $ready) { $start.ArgumentList.Add($arg) }
     $app = $searchProcess = [Diagnostics.Process]::Start($start)
@@ -264,18 +291,20 @@ try {
     }
     $edit = Wait-Value { Named-Control $opened.Element 'Search saved servers' } 'Missing search.'
     if ($WarmArm) {
-        Assert-OriginalRows
+        Assert-OriginalRows 'warm-initial' -WaitForReady
         $dpi = [ServerTiming.Display]::GetDpiForWindow($opened.Hwnd)
         if ($dpi -ne 96) { throw "Warm scroll requires the hosted 96 DPI context, observed $dpi DPI." }
         $popupBounds = $opened.Element.Current.BoundingRectangle
         $observations = [System.Collections.Generic.List[object]]::new()
         $reveal = @(
-            foreach ($index in ($RowCount - 1), 0, ($RowCount - 1)) {
+            foreach ($route in 0..2) {
+                $index = if ($route -eq 1) { 0 } else { $RowCount - 1 }
                 $row = Named-Control $opened.Element $all[$index]
                 $pattern = $row.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern)
                 if ($MeasureWarmScroll) {
-                    $before = $row.Current.BoundingRectangle
-                    if ($before.Width -gt 0 -and $before.Height -gt 0 -and $popupBounds.IntersectsWith($before)) {
+                    $beforeRevealBounds = $row.Current.BoundingRectangle
+                    if ($beforeRevealBounds.Width -gt 0 -and $beforeRevealBounds.Height -gt 0 -and
+                        $popupBounds.IntersectsWith($beforeRevealBounds)) {
                         throw "Warm timing requires row $index to be outside the viewport before its reveal."
                     }
                     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -302,7 +331,7 @@ try {
                     $visible = Wait-Value $readVisible "Saved-server row $index did not reveal."
                 }
                 Read-ControlWitness $visible $popupBounds -Radio
-                Assert-OriginalRows
+                Assert-OriginalRows "warm-post-reveal-${route}-row-$index"
             }
         )
         $edit.SetFocus()
@@ -312,8 +341,7 @@ try {
                 @(Read-ServerRows).Count -eq 0 -and (Named-Control $opened.Element "No saved servers match 'no-such-server-probe'.")) { $true }
         } 'The warm arm did not fall back to normal empty search.')
         Set-Value $edit ''
-        [void](Wait-Value { (Read-Value $edit) -ceq '' -and @(Read-ServerRows).Count -eq $RowCount } 'Search did not restore every row.')
-        Assert-OriginalRows
+        Assert-OriginalRows 'warm-search-cleared' -WaitForReady
         $orderedRows = @(Read-ServerRows)
         $uiaDescendants = $opened.Element.FindAll($scope::Descendants, $everything).Count
         $app.Kill()
