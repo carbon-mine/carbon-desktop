@@ -62,10 +62,57 @@ jobs:
           $log = Join-Path $evidence 'witness.log'
           & pwsh -NoProfile -NonInteractive -File scripts/check-gpui-uia.ps1 -Executable $exe -EvidenceDirectory $evidence -ExercisePackImport *> $log
           $exitCode = $LASTEXITCODE
-          if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode." }
 
           $opened = '^PASS Pack review opened with the authored fixture identity and a Cancel action\.$'
           $cancelled = '^PASS Pack review cancelled without changing profiles\.json \([0-9A-Fa-f]{12}\) or the \d+ instance directories\.$'
+          $openedHits = @()
+          $cancelledHits = @()
+          if (Test-Path -LiteralPath $log) {
+            $openedHits = @(Select-String -LiteralPath $log -Pattern $opened -CaseSensitive -ErrorAction SilentlyContinue)
+            $cancelledHits = @(Select-String -LiteralPath $log -Pattern $cancelled -CaseSensitive -ErrorAction SilentlyContinue)
+          }
+
+          # Fixed safe stage receipts only (no raw log, no artifacts).
+          if ($openedHits.Count -eq 1) { Write-Output $openedHits[0].Line }
+          if ($cancelledHits.Count -eq 1) { Write-Output $cancelledHits[0].Line }
+
+          $category = 'prerequisite-before-pack-import'
+          if ($openedHits.Count -ge 1 -and $cancelledHits.Count -lt 1) {
+            $category = 'owned-review-opened-cancel-or-restore-incomplete'
+          } elseif ($openedHits.Count -lt 1 -and (Test-Path -LiteralPath $log)) {
+            $nativePickerPatterns = @(
+              "The native pack picker 'Import a local Minecraft pack' did not appear.",
+              'The native pack picker did not expose exactly one writable file name field.',
+              'The native pack picker did not enable exactly one confirmation button.',
+              'The native pack field did not echo the full fixture path.',
+              'The selected pack path changed before confirmation.',
+              'The native pack picker did not close after confirmation.'
+            )
+            $ownedReviewPatterns = @(
+              'The pack review is missing its name.',
+              'The pack review is missing its Minecraft and pack version.',
+              'The pack review is missing its consequence.',
+              'The pack review is missing a visible enabled Cancel button.',
+              'Missing owned pack-import popup UIA tree evidence.'
+            )
+            $nativePickerHit = $false
+            foreach ($p in $nativePickerPatterns) {
+              if (@(Select-String -LiteralPath $log -Pattern $p -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $nativePickerHit = $true; break }
+            }
+            $ownedReviewHit = $false
+            foreach ($p in $ownedReviewPatterns) {
+              if (@(Select-String -LiteralPath $log -Pattern $p -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $ownedReviewHit = $true; break }
+            }
+            if ($nativePickerHit) { $category = 'native-pack-picker-or-confirmation' }
+            elseif ($ownedReviewHit) { $category = 'owned-review' }
+            else { $category = 'prerequisite-before-pack-import' }
+          }
+
+          Write-Output "CDESK-69 witness category: $category"
+          Write-Output ("CDESK-69 witness receipts: opened={0} cancelled={1} exit={2}" -f $openedHits.Count, $cancelledHits.Count, $exitCode)
+
+          if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode ($category)." }
+
           foreach ($pattern in @($opened, $cancelled)) {
             $hits = @(Select-String -LiteralPath $log -Pattern $pattern -CaseSensitive)
             if ($hits.Count -ne 1) { throw "Missing or duplicate required receipt: $pattern" }
