@@ -7,7 +7,7 @@ use crate::accessibility;
 use crate::icons::Icon;
 use crate::theme::Palette;
 use carbon_profiles::{InstanceTargets, Profile, TargetKey};
-use gpui::{FocusHandle, ScrollHandle, SharedString, Subscription, canvas};
+use gpui::{FocusHandle, Pixels, ScrollHandle, SharedString, Subscription, canvas};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
