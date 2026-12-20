@@ -16,6 +16,8 @@ use std::{
 pub struct DataRoot {
     pub path: PathBuf,
     _temporary: Option<tempfile::TempDir>,
+    #[cfg(feature = "dev-catalog-review")]
+    comparison: bool,
 }
 
 impl DataRoot {
@@ -25,6 +27,8 @@ impl DataRoot {
         Self {
             path,
             _temporary: None,
+            #[cfg(feature = "dev-catalog-review")]
+            comparison: false,
         }
     }
 
@@ -71,7 +75,18 @@ impl DataRoot {
         Ok(Self {
             path,
             _temporary: session,
+            #[cfg(feature = "dev-catalog-review")]
+            comparison: comparison && seed,
         })
+    }
+
+    #[cfg(feature = "dev-catalog-review")]
+    pub(super) fn owns_comparison_library(&self) -> bool {
+        self.comparison
+            && self
+                ._temporary
+                .as_ref()
+                .is_some_and(|session| self.path == session.path().join("library"))
     }
 }
 
@@ -312,6 +327,17 @@ mod tests {
 
     fn seeded_review_root() -> DataRoot {
         DataRoot::open(true, true, false).unwrap()
+    }
+
+    #[cfg(feature = "dev-catalog-review")]
+    #[test]
+    fn catalog_review_requires_the_owned_comparison_library() {
+        let mut root = DataRoot::open(true, true, true).unwrap();
+        assert!(root.owns_comparison_library());
+        assert!(!DataRoot::at(root.path.clone()).owns_comparison_library());
+        assert!(!seeded_review_root().owns_comparison_library());
+        root.path.push("another-library");
+        assert!(!root.owns_comparison_library());
     }
 
     #[test]

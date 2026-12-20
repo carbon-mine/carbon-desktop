@@ -5,6 +5,8 @@ mod home_targets;
 mod migration;
 mod scenery;
 mod support_preview;
+#[cfg(feature = "dev-catalog-review")]
+mod version_review;
 pub(crate) use folders::FoldersSnapshot;
 pub(crate) use migration::MigrationDialog;
 pub(crate) use scenery::ScenePicker;
@@ -75,6 +77,8 @@ pub(crate) enum Kind {
     Folders(FoldersSnapshot, FolderRequest),
     Actions(ActionsDialog),
     SupportPreview(carbon_diagnostics::DiagnosticsSnapshot),
+    #[cfg(feature = "dev-catalog-review")]
+    CatalogVersion(Box<version_review::Request>),
     CloseGuard,
 }
 
@@ -117,6 +121,8 @@ struct Popup {
     folders: Option<FolderDialog>,
     actions: Option<ActionsDialog>,
     support_preview: Option<support_preview::Dialog>,
+    #[cfg(feature = "dev-catalog-review")]
+    version_review: Option<version_review::Dialog>,
     notice: Option<&'static str>,
     close_guard: bool,
     stop_requested: bool,
@@ -143,6 +149,8 @@ fn title(kind: &Kind) -> &'static str {
         Kind::Folders(..) => "Library folders",
         Kind::Actions(_) => "More actions",
         Kind::SupportPreview(_) => "Support bundle preview",
+        #[cfg(feature = "dev-catalog-review")]
+        Kind::CatalogVersion(_) => "Sample version details",
         Kind::CloseGuard => "Protected sample is running",
     }
 }
@@ -294,6 +302,8 @@ pub(crate) fn open(
         Kind::Folders(..) => (520., 430.),
         Kind::Actions(_) => (420., 260.),
         Kind::SupportPreview(_) => (520., 330.),
+        #[cfg(feature = "dev-catalog-review")]
+        Kind::CatalogVersion(_) => (520., 330.),
         Kind::CloseGuard => (360., 186.),
     };
     let bounds = Bounds::centered_at(window.bounds().center(), size(width, px(height)));
@@ -385,6 +395,8 @@ impl Popup {
         let mut folders = None;
         let mut actions = None;
         let mut support_preview = None;
+        #[cfg(feature = "dev-catalog-review")]
+        let mut version_review = None;
         let mut migration = None;
         let mut close_guard = false;
         let (form, pack, notice, account) = match kind {
@@ -521,6 +533,11 @@ impl Popup {
                 support_preview = Some(support_preview::Dialog::new(snapshot, window, cx));
                 (None, None, None, None)
             }
+            #[cfg(feature = "dev-catalog-review")]
+            Kind::CatalogVersion(request) => {
+                version_review = Some(version_review::Dialog::new(*request, window, cx));
+                (None, None, None, None)
+            }
             Kind::CloseGuard => {
                 focus.focus(window);
                 close_guard = true;
@@ -544,6 +561,10 @@ impl Popup {
                     launcher.keep_sample_open();
                 }
                 launcher.popup = None;
+                #[cfg(feature = "dev-catalog-review")]
+                if let Some(dialog) = &this.version_review {
+                    dialog.restore_opener(launcher);
+                }
                 if had_targets {
                     launcher.refresh_targets(cx);
                     // The cached world projection copies target labels and the
@@ -586,6 +607,8 @@ impl Popup {
             folders,
             actions,
             support_preview,
+            #[cfg(feature = "dev-catalog-review")]
+            version_review,
             notice,
             close_guard,
             stop_requested: false,
@@ -713,6 +736,10 @@ impl Popup {
         if self.importing {
             return;
         }
+        #[cfg(feature = "dev-catalog-review")]
+        if let Some(dialog) = &mut self.version_review {
+            dialog.cancel();
+        }
         // A cancelled folder stage returns to the folder list even when its
         // opener cannot take focus; only the list itself closes the dialog.
         match self.folders.as_mut().map(FolderDialog::cancel_stage) {
@@ -739,6 +766,36 @@ impl Popup {
             return;
         }
         self.account_dismiss(window, cx);
+    }
+
+    fn has_preview(&self) -> bool {
+        #[cfg(feature = "dev-catalog-review")]
+        if self.version_review.is_some() {
+            return true;
+        }
+        self.support_preview.is_some()
+    }
+
+    fn scroll_preview(&self, key: &str, window: &Window) -> bool {
+        #[cfg(feature = "dev-catalog-review")]
+        if let Some(review) = &self.version_review {
+            return review.scroll_by_key(key, &self.focus, window);
+        }
+        self.support_preview
+            .as_ref()
+            .is_some_and(|preview| preview.scroll_by_key(key, &self.focus, window))
+    }
+
+    fn preview_content(&self, body: gpui::Stateful<gpui::Div>) -> gpui::AnyElement {
+        #[cfg(feature = "dev-catalog-review")]
+        if let Some(review) = &self.version_review {
+            return review.content(body, &self.accessibility, self.palette);
+        }
+        if let Some(preview) = &self.support_preview {
+            preview.content(body, &self.accessibility, self.palette)
+        } else {
+            body.into_any_element()
+        }
     }
 
     fn scroll_validation(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -888,12 +945,10 @@ impl Render for Popup {
             .text_color(self.palette.ink())
             .track_focus(&self.focus)
             .key_context("CarbonPopup")
-            .when(self.support_preview.is_some(), |body| {
+            .when(self.has_preview(), |body| {
                 // The popup keeps its initial focus while the read-only document loads.
                 body.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if let Some(preview) = &this.support_preview
-                        && preview.scroll_by_key(&event.keystroke.key, &this.focus, window)
-                    {
+                    if this.scroll_preview(&event.keystroke.key, window) {
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -1307,7 +1362,7 @@ impl Render for Popup {
             || self.settings.is_some()
             || self.folders.is_some()
             || self.actions.is_some()
-            || self.support_preview.is_some()
+            || self.has_preview()
             || self
                 .targets
                 .as_ref()
@@ -1486,11 +1541,7 @@ impl Render for Popup {
         } else {
             bar
         };
-        let content = if let Some(preview) = &self.support_preview {
-            preview.content(content, &self.accessibility, p)
-        } else {
-            content.into_any_element()
-        };
+        let content = self.preview_content(content);
         self.accessibility.frame(
             body.child(content)
                 .children(validation_band)
