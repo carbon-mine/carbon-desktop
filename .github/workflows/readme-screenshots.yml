@@ -77,38 +77,39 @@ jobs:
           if ($cancelledHits.Count -eq 1) { Write-Output $cancelledHits[0].Line }
 
           $category = 'prerequisite-before-pack-import'
+          $detail = 'none'
           if ($openedHits.Count -ge 1 -and $cancelledHits.Count -lt 1) {
             $category = 'owned-review-opened-cancel-or-restore-incomplete'
+            $detail = 'opened-no-cancel-receipt'
           } elseif ($openedHits.Count -lt 1 -and (Test-Path -LiteralPath $log)) {
             $nativePickerPatterns = @(
-              "The native pack picker 'Import a local Minecraft pack' did not appear.",
-              'The native pack picker did not expose exactly one writable file name field.',
-              'The native pack picker did not enable exactly one confirmation button.',
-              'The native pack field did not echo the full fixture path.',
-              'The selected pack path changed before confirmation.',
-              'The native pack picker did not close after confirmation.'
+              @{ code = 'native-pack-picker-dialog-missing'; pattern = "The native pack picker 'Import a local Minecraft pack' did not appear." },
+              @{ code = 'native-pack-picker-file-field-missing'; pattern = 'The native pack picker did not expose exactly one writable file name field.' },
+              @{ code = 'native-pack-picker-confirm-button-missing'; pattern = 'The native pack picker did not enable exactly one confirmation button.' },
+              @{ code = 'native-pack-picker-path-echo-mismatch'; pattern = 'The native pack field did not echo the full fixture path.' },
+              @{ code = 'native-pack-picker-path-changed-before-confirm'; pattern = 'The selected pack path changed before confirmation.' },
+              @{ code = 'native-pack-picker-close-after-confirm-missing'; pattern = 'The native pack picker did not close after confirmation.' }
             )
             $ownedReviewPatterns = @(
-              'The pack review is missing its name.',
-              'The pack review is missing its Minecraft and pack version.',
-              'The pack review is missing its consequence.',
-              'The pack review is missing a visible enabled Cancel button.',
-              'Missing owned pack-import popup UIA tree evidence.'
+              @{ code = 'owned-review-name-missing'; pattern = 'The pack review is missing its name.' },
+              @{ code = 'owned-review-version-missing'; pattern = 'The pack review is missing its Minecraft and pack version.' },
+              @{ code = 'owned-review-consequence-missing'; pattern = 'The pack review is missing its consequence.' },
+              @{ code = 'owned-review-cancel-missing'; pattern = 'The pack review is missing a visible enabled Cancel button.' },
+              @{ code = 'owned-review-popup-tree-missing'; pattern = 'Missing owned pack-import popup UIA tree evidence.' }
             )
-            $nativePickerHit = $false
-            foreach ($p in $nativePickerPatterns) {
-              if (@(Select-String -LiteralPath $log -Pattern $p -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $nativePickerHit = $true; break }
+            foreach ($entry in $nativePickerPatterns) {
+              if (@(Select-String -LiteralPath $log -Pattern $entry.pattern -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $category = 'native-pack-picker-or-confirmation'; $detail = $entry.code; break }
             }
-            $ownedReviewHit = $false
-            foreach ($p in $ownedReviewPatterns) {
-              if (@(Select-String -LiteralPath $log -Pattern $p -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $ownedReviewHit = $true; break }
+            if ($detail -eq 'none') {
+              foreach ($entry in $ownedReviewPatterns) {
+                if (@(Select-String -LiteralPath $log -Pattern $entry.pattern -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $category = 'owned-review'; $detail = $entry.code; break }
+              }
             }
-            if ($nativePickerHit) { $category = 'native-pack-picker-or-confirmation' }
-            elseif ($ownedReviewHit) { $category = 'owned-review' }
-            else { $category = 'prerequisite-before-pack-import' }
+            if ($detail -eq 'none') { $category = 'prerequisite-before-pack-import' }
           }
 
           Write-Output "CDESK-69 witness category: $category"
+          Write-Output "CDESK-69 witness detail: $detail"
           Write-Output ("CDESK-69 witness receipts: opened={0} cancelled={1} exit={2}" -f $openedHits.Count, $cancelledHits.Count, $exitCode)
 
           if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode ($category)." }
