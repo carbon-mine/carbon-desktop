@@ -16,7 +16,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 55
     env:
-      WITNESS_SOURCE: 08a13f393fdc12cb5465bfb3f334e207a676bccb
+      WITNESS_SOURCE: e3324e34ab19bd43ea7f61220e7c1bcb738e049e
       RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
       CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
       CARGO_BUILD_JOBS: '2'
@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
 
       - name: Verify the parent, workflow-only delta and hosted target
@@ -40,6 +40,9 @@ jobs:
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git show -s --format=%P HEAD)" = "$WITNESS_SOURCE"
+          previous=b26fca97a75a9deba197993ae316cdd390d76ef6
+          test "$(git show -s --format=%P "$WITNESS_SOURCE")" = "$previous"
+          test "$(git diff --name-only "$previous" "$WITNESS_SOURCE")" = scripts/check-gpui-responsiveness.ps1
           test "$(git diff --name-only "$WITNESS_SOURCE" HEAD)" = .github/workflows/readme-screenshots.yml
           git diff --exit-code "$WITNESS_SOURCE" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml'
           test -z "$(git status --porcelain)"
@@ -167,6 +170,17 @@ jobs:
               Fail-Witness 'unexpected-evidence-file'
             }
             Get-Content -LiteralPath $file.FullName -Raw
+          }
+
+          function Read-HarnessFailureLine([string]$Run) {
+            $file = Get-Item -LiteralPath (Join-Path $Run 'harness-failure-line.txt') -ErrorAction SilentlyContinue
+            if (!$file -or $file.PSIsContainer -or $file.LinkType -or $file.Length -lt 1 -or $file.Length -gt 4) { return }
+            try {
+              $value = Get-Content -LiteralPath $file.FullName -Raw -ErrorAction Stop
+              if ($value -cmatch '\A[1-9][0-9]{0,3}\z') { return [int]$value }
+            } catch {
+              # Keep the original classified failure when the optional receipt is missing or unreadable.
+            }
           }
 
           function Read-RunCheckpoints([string]$Run) {
@@ -303,6 +317,9 @@ jobs:
             if (!(Test-Path -LiteralPath $csvPath -PathType Leaf) -or !(Test-Path -LiteralPath $summaryPath -PathType Leaf)) {
               $receipt['partial_checkpoints'] = Read-RunCheckpoints $runs[0].FullName
               $reason = Read-RedactedFailure $err.Result $stubPasses
+              if ($reason -ceq 'runtime-powershell-strict-mode') {
+                $receipt['harness_source_line'] = Read-HarnessFailureLine $runs[0].FullName
+              }
               # A cancel-ack marker is emitted by the app. The harness waits
               # for that marker and then checks the terminal UIA state.
               $receipt['terminal_uia'] = if ($reason -clike 'cancel-terminal-*') { 'failed' } else { 'unverified' }
