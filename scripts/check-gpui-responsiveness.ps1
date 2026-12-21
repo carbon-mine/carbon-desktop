@@ -194,11 +194,11 @@ function Find-Progress($Root) {
 }
 
 function Count-Progress($Root) {
-    $nodes = @($Root.FindAll($scope::Descendants, $everything))
+    $bars = @($Root.FindAll($scope::Descendants, $progressCondition))
     $count = 0
-    foreach ($item in $nodes) {
-        if ($item.Current.IsOffscreen) { continue }
-        if ($item.Current.ControlType.ProgrammaticName -eq 'ControlType.ProgressBar') { $count++ }
+    foreach ($bar in $bars) {
+        if ($bar.Current.IsOffscreen) { continue }
+        $count++
     }
     return $count
 }
@@ -688,14 +688,39 @@ function New-StubUiaRoot {
             Name = ''
             IsOffscreen = $false
             IsEnabled = $true
-            ControlType = [pscustomobject]@{ ProgrammaticName = 'ControlType.ProgressBar' }
+            ControlType = $controlType::ProgressBar
         } }) > $null
     }
     $root = [pscustomobject]@{ Nodes = $nodes }
     $root | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
         param($TreeScope, $Condition)
         if ($Condition -is [System.Windows.Automation.PropertyCondition]) {
-            return @($this.Nodes | Where-Object { $_.Current.Name -eq $Condition.Value })
+            if ($Condition.Property -eq [System.Windows.Automation.AutomationElement]::NameProperty) {
+                return @($this.Nodes | Where-Object { $_.Current.Name -eq $Condition.Value })
+            }
+            if ($Condition.Property -eq [System.Windows.Automation.AutomationElement]::ControlTypeProperty) {
+                $wanted = $Condition.Value
+                $wantedId = $null
+                $wantedName = $null
+                if ($wanted -is [int]) { $wantedId = $wanted } else {
+                    try { $wantedId = $wanted.Id } catch { $wantedId = $null }
+                    try { $wantedName = $wanted.ProgrammaticName } catch { $wantedName = $null }
+                }
+                return @($this.Nodes | Where-Object {
+                    $ct = $_.Current.ControlType
+                    if ($null -eq $ct) { $false }
+                    elseif ($ct -eq $wanted) { $true }
+                    else {
+                        $ctId = $null
+                        $ctName = $null
+                        try { $ctId = $ct.Id } catch { $ctId = $null }
+                        try { $ctName = $ct.ProgrammaticName } catch { $ctName = $null }
+                        (($null -ne $wantedId) -and ($null -ne $ctId) -and ($ctId -eq $wantedId)) -or
+                        (($null -ne $wantedName) -and ($null -ne $ctName) -and ($ctName -eq $wantedName))
+                    }
+                })
+            }
+            return @()
         }
         return @($this.Nodes)
     }
