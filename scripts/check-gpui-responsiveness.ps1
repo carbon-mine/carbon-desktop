@@ -1110,6 +1110,18 @@ try {
 }
 
 if ($failure) {
+    # A hosted evidence wrapper may read this bounded locator after a failure.
+    # Keep exception text and paths out of the receipt and out of timing samples.
+    $origin = $failure.InvocationInfo
+    if ($origin -and $origin.ScriptName -eq $PSCommandPath -and
+        $origin.ScriptLineNumber -ge 1 -and $origin.ScriptLineNumber -le 9999) {
+        try {
+            [IO.File]::WriteAllText((Join-Path $runDirectory 'harness-failure-line.txt'),
+                $origin.ScriptLineNumber.ToString([Globalization.CultureInfo]::InvariantCulture))
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            # The optional locator must not replace the original failure.
+        }
+    }
     $errorText = "Responsiveness harness failed: $($failure.Exception.Message)"
     if (Test-Path -LiteralPath $stderrPath) {
         $tail = (Get-Content -LiteralPath $stderrPath -Tail 20) -join ' '
