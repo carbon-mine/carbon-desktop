@@ -16,7 +16,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 55
     env:
-      WITNESS_SOURCE: e3324e34ab19bd43ea7f61220e7c1bcb738e049e
+      WITNESS_SOURCE: 63b2c5b5809ce4fdcf1d0c130e0e8dcdb7726fbe
       RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
       CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
       CARGO_BUILD_JOBS: '2'
@@ -40,7 +40,7 @@ jobs:
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git show -s --format=%P HEAD)" = "$WITNESS_SOURCE"
-          previous=b26fca97a75a9deba197993ae316cdd390d76ef6
+          previous=9f15cbd641c2dabd39f4951ada33d41645b03932
           test "$(git show -s --format=%P "$WITNESS_SOURCE")" = "$previous"
           test "$(git diff --name-only "$previous" "$WITNESS_SOURCE")" = scripts/check-gpui-responsiveness.ps1
           test "$(git diff --name-only "$WITNESS_SOURCE" HEAD)" = .github/workflows/readme-screenshots.yml
