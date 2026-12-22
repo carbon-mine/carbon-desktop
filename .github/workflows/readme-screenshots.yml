@@ -112,6 +112,14 @@ jobs:
           Write-Output "CDESK-69 witness detail: $detail"
           Write-Output ("CDESK-69 witness receipts: opened={0} cancelled={1} exit={2}" -f $openedHits.Count, $cancelledHits.Count, $exitCode)
 
+          if (Test-Path -LiteralPath (Join-Path $evidence 'pack-picker-structure.json')) {
+            try {
+              $structure = Get-Content -LiteralPath (Join-Path $evidence 'pack-picker-structure.json') -Raw | ConvertFrom-Json
+              $validated = $structure.windowClass -eq '#32770' -and $structure.expectedOwner -and $structure.expectedProcess -and $structure.expectedTitle
+              Write-Output ("CDESK-69 pack picker structure: controls={0} knownMatches={1} writable={2} unavailable={3} validation={4}" -f @($structure.controls).Count, $structure.knownFieldMatches, $structure.writableCount, $structure.unavailable, $(if ($validated) { 'ok' } else { 'rejected' }))
+            } catch { Write-Output 'CDESK-69 pack picker structure: unreadable' }
+          }
+
           if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode ($category)." }
 
           foreach ($pattern in @($opened, $cancelled)) {

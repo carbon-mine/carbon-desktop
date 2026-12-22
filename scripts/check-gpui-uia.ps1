@@ -2284,6 +2284,102 @@ public static class GpuiTestUia
         Write-Host "Picker structure saved for $($report.controls.Count) controls, $($report.confirmationCount) confirmation matches, $($report.unavailable) unavailable."
     }
 
+    # The pack picker reuses the same collector, but its known identity is the
+    # file-name field Find-NativePackField accepts, so the structure report
+    # separates exact file-name host matches at the child-window level, labelled
+    # edit and combo descendants, and how many expose a writable value pattern.
+    # Only allowlisted tokens, booleans and counts are recorded; names, values,
+    # paths and window dumps stay out of the report.
+    function Write-PackPickerDiagnostics($Dialog, $Process, [string]$Title, $Main) {
+        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+        $hwnd = [IntPtr]::new($Dialog.Current.NativeWindowHandle)
+        $origin = $Dialog.Current.BoundingRectangle
+        $aliases = @{}
+        $knownHosts = @('FileNameControlHost', 'FileNameControl', 'FileNameEdit', 'FileNameCombo')
+        $report = [ordered]@{
+            windowClass = Get-PickerStructureToken ([GpuiTestWindows]::WindowClass($hwnd)) $aliases
+            expectedOwner = [GpuiTestWindows]::Owner($hwnd) -eq [IntPtr]::new($Main.Current.NativeWindowHandle)
+            expectedProcess = [GpuiTestWindows]::HasProcess($hwnd, $Process.Id)
+            expectedTitle = [GpuiTestWindows]::Title($hwnd) -ceq $Title
+            editCount = 0
+            comboBoxCount = 0
+            knownFieldMatches = 0
+            knownHostMatches = 0
+            confirmationCount = 0
+            writableCount = 0
+            truncated = 0
+            unavailable = 0
+            controls = @()
+        }
+        if ($report.windowClass -eq '#32770' -and $report.expectedOwner -and $report.expectedProcess -and $report.expectedTitle) {
+            try {
+                $report.native = Get-NativePickerStructure $hwnd $Process $aliases
+                foreach ($row in @($report.native.children)) {
+                    if ($row.class -in $knownHosts) { $report.knownHostMatches++ }
+                }
+            } catch { $report.nativeUnavailable = $true }
+            foreach ($field in $Dialog.FindAll($scope::Descendants, $everything)) {
+                try {
+                    $current = $field.Current
+                    $type = $current.ControlType.ProgrammaticName
+                    if ($type -eq 'ControlType.Edit') { $report.editCount++ }
+                    elseif ($type -eq 'ControlType.ComboBox') { $report.comboBoxCount++ }
+                    elseif ($type -ne 'ControlType.Button') { continue }
+                    $fileNameIdentity = $type -in @('ControlType.Edit', 'ControlType.ComboBox') -and
+                        ($current.AutomationId -in @('1148', 'FileNameControlHost') -or $current.Name -match '^(File name)\s*:?$')
+                    if ($fileNameIdentity) { $report.knownFieldMatches++ }
+                    $confirmation = $type -eq 'ControlType.Button' -and $current.AutomationId -eq '1' -and
+                        $current.IsEnabled -and !$current.IsOffscreen
+                    if ($confirmation) { $report.confirmationCount++ }
+                    $pattern = $null
+                    $hasValue = $field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)
+                    $writable = $current.IsEnabled -and !$current.IsOffscreen -and $hasValue -and !$pattern.Current.IsReadOnly
+                    if ($writable) { $report.writableCount++ }
+                    if ($report.controls.Count -ge 24) { $report.truncated++; continue }
+                    $path = @()
+                    $node = $field
+                    for ($depth = 0; $node -and $depth -lt 16; $depth++) {
+                        $info = $node.Current
+                        $bounds = $info.BoundingRectangle
+                        $native = [IntPtr]::new($info.NativeWindowHandle)
+                        $path += [ordered]@{
+                            type = $info.ControlType.ProgrammaticName
+                            id = Get-PickerStructureToken $info.AutomationId $aliases
+                            class = Get-PickerStructureToken $info.ClassName $aliases
+                            hwndClass = if ($native -ne [IntPtr]::Zero) {
+                                Get-PickerStructureToken ([GpuiTestWindows]::WindowClass($native)) $aliases
+                            }
+                            label = Get-PickerStaticLabel $node
+                            labelledBy = Get-PickerStaticLabel $info.LabeledBy
+                            relativeXYWH = if (!$bounds.IsEmpty -and !$origin.IsEmpty) {
+                                [int]($bounds.X - $origin.X), [int]($bounds.Y - $origin.Y), [int]$bounds.Width, [int]$bounds.Height
+                            }
+                        }
+                        if ([System.Windows.Automation.Automation]::Compare($node, $Dialog)) { break }
+                        $node = $walker.GetParent($node)
+                    }
+                    $report.controls += [ordered]@{
+                        type = $type
+                        uiaId = Get-PickerStructureToken $current.AutomationId $aliases
+                        class = Get-PickerStructureToken $current.ClassName $aliases
+                        enabled = $current.IsEnabled
+                        offscreen = $current.IsOffscreen
+                        valuePattern = $hasValue
+                        readOnly = if ($hasValue) { $pattern.Current.IsReadOnly }
+                        writable = $writable
+                        fileNameIdentity = $fileNameIdentity
+                        confirmation = $confirmation
+                        label = Get-PickerStaticLabel $field
+                        labelledBy = Get-PickerStaticLabel $current.LabeledBy
+                        rawAncestorsFromSelf = $path
+                    }
+                } catch { $report.unavailable++ }
+            }
+        }
+        $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'pack-picker-structure.json') -Encoding utf8
+        Write-Host "Pack picker structure saved for $($report.controls.Count) controls, $($report.knownFieldMatches) file-name matches, $($report.knownHostMatches) host matches, $($report.writableCount) writable, $($report.unavailable) unavailable."
+    }
+
     # Supply the one folder path a person would choose and confirm it with the
     # picker's own button. The dialog may either return the typed folder or
     # navigate into it first, so the confirm is retried while the dialog lives.
@@ -2724,6 +2820,9 @@ public static class GpuiTestUia
             if ((Read-Value $packField) -cne $packFixture) { throw 'The selected pack path changed before confirmation.' }
             Invoke-Control $packConfirm
             Wait-Value { -not [GpuiTestWindows]::IsWindow($packDialogHwnd) } 'The native pack picker did not close after confirmation.'
+        } catch {
+            try { Write-PackPickerDiagnostics $packDialog $process $packPickerTitle $main } catch { Write-Host 'Pack picker diagnostics unavailable.' }
+            throw
         } finally {
             if ([GpuiTestWindows]::IsWindow($packDialogHwnd)) { [GpuiTestWindows]::Close($packDialogHwnd) }
         }
