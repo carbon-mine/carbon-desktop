@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
 
       - name: Verify the parent, workflow-only delta and hosted target
@@ -39,7 +39,11 @@ jobs:
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = "$WITNESS_SOURCE"
+          prior=9e441bc7fa23d8d080d75f21ce89328de640a1c1
+          test "$(git show -s --format=%P HEAD)" = "$prior"
+          test "$(git show -s --format=%P "$prior")" = "$WITNESS_SOURCE"
+          test "$(git diff --name-only "$WITNESS_SOURCE" "$prior")" = .github/workflows/readme-screenshots.yml
+          test "$(git diff --name-only "$prior" HEAD)" = .github/workflows/readme-screenshots.yml
           previous=9f15cbd641c2dabd39f4951ada33d41645b03932
           test "$(git show -s --format=%P "$WITNESS_SOURCE")" = "$previous"
           test "$(git diff --name-only "$previous" "$WITNESS_SOURCE")" = scripts/check-gpui-responsiveness.ps1
@@ -250,6 +254,56 @@ jobs:
             $table
           }
 
+          # Attribution-only extension of the redacted receipt. It copies the
+          # diagnostic clock rows that the exact harness already prints inside
+          # the validated summary and derives fixed counts from the validated
+          # CSV scroll rows. It never compares a diagnostic clock with a
+          # budget, never changes the official verdicts or the exit code, and
+          # never prints names, paths or raw rows.
+          function Read-ScrollDiagnostics($Summary, $Rows, $BudgetMs) {
+            $clocks = [ordered]@{}
+            foreach ($clock in @(
+              @('input_to_first_marker', 'Scroll input -> first marker \(upper bound\)'),
+              @('all_emitted_gaps', 'Scroll all emitted gaps \(diagnostic\)')
+            )) {
+              $entry = [regex]::Match($Summary, '(?m)^\| ' + $clock[1] +
+                ' \| (?<n>\d+) \| (?<median>\d+(?:\.\d+)?|n/a) \| (?<p95>\d+(?:\.\d+)?|n/a) \| (?<max>\d+(?:\.\d+)?|n/a) \|')
+              if (!$entry.Success) { Fail-Witness 'missing-scroll-diagnostic-clock-row' }
+              $clocks[$clock[0]] = [ordered]@{
+                n = [int]$entry.Groups['n'].Value
+                median_ms = $entry.Groups['median'].Value
+                p95_ms = $entry.Groups['p95'].Value
+                max_ms = $entry.Groups['max'].Value
+              }
+            }
+            $scroll = @($Rows | Where-Object { $_.phase -ceq 'scroll' })
+            if ($scroll.Count -ne 18) { Fail-Witness 'scroll-diagnostic-sample-count' }
+            $inputKinds = @{}
+            $wheelEvents = @{}
+            foreach ($row in $scroll) {
+              if ($row.input_kind -cne 'wheel' -and $row.input_kind -cne 'scroll-into-view') {
+                Fail-Witness 'scroll-input-kind-outside-allowlist'
+              }
+              if ($inputKinds.Contains($row.input_kind)) { $inputKinds[$row.input_kind]++ } else { $inputKinds[$row.input_kind] = 1 }
+              if ($row.wheel_events -cnotmatch '^\d+$' -or [int]$row.wheel_events -gt 6) { Fail-Witness 'scroll-wheel-events-shape' }
+              $wheelKey = [string]$row.wheel_events
+              if ($wheelEvents.Contains($wheelKey)) { $wheelEvents[$wheelKey]++ } else { $wheelEvents[$wheelKey] = 1 }
+              if ($row.input_to_marker_ms -cnotmatch '^\d+(\.\d+)?$') { Fail-Witness 'scroll-input-to-marker-shape' }
+            }
+            $over = @($scroll | Where-Object { [double]$_.app_marker_ms -gt [double]$BudgetMs })
+            $cadence = @($over | Where-Object { [double]$_.input_to_marker_ms -gt [double]$_.app_marker_ms })
+            [ordered]@{
+              clocks = $clocks
+              attribution = [ordered]@{
+                input_kinds = $inputKinds
+                wheel_events = $wheelEvents
+                app_marker_over_budget = $over.Count
+                input_cadence_or_polling_dominated = $cadence.Count
+                app_side_over_budget = $over.Count - $cadence.Count
+              }
+            }
+          }
+
           $exe = (Resolve-Path -LiteralPath "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe").Path
           $sha = (Get-FileHash -LiteralPath $exe).Hash
           $runnerTemp = Get-Item -LiteralPath $env:RUNNER_TEMP
@@ -339,7 +393,8 @@ jobs:
               Fail-Witness 'harness-executable-digest-mismatch'
             }
             $csv = Read-EvidenceFile $csvPath 8388608
-            $counts = Read-CompletedSamples @($csv | ConvertFrom-Csv)
+            $csvRows = @($csv | ConvertFrom-Csv)
+            $counts = Read-CompletedSamples $csvRows
             $table = Read-BudgetTable $summary $counts
             $budgetPassed = @($table.Values | Where-Object verdict -CNE 'PASS').Count -eq 0
             $overall = [regex]::Matches($summary, '(?m)^\*\*Overall: (?<verdict>PASS|FAIL)\.\*\*[^\r\n]*\r?$')
@@ -357,6 +412,7 @@ jobs:
             $receipt['terminal_uia'] = 'completed-all-cancellations'
             $receipt['app_marker_budget'] = $overall[0].Groups['verdict'].Value
             $receipt['app_marker_metrics'] = $table
+            $receipt['scroll_diagnostics'] = Read-ScrollDiagnostics $summary $csvRows $table['scroll'].budget_ms
           } catch {
             $code = $_.Exception.Data['LivenessReason']
             if (!$code) { $code = 'witness-validation-failed' }
@@ -371,6 +427,6 @@ jobs:
             }
           }
           $receipt | ConvertTo-Json -Depth 5 -Compress | Write-Output
-          Write-Output 'Scope: discrete synthetic activity checks and app-side marker budgets on a hosted runner. Continuous activity between boundaries and compositor paint were unmeasured. No comparison run was made.'
+          Write-Output 'Scope: discrete synthetic activity checks and app-side marker budgets on a hosted runner. Continuous activity between boundaries and compositor paint were unmeasured. No comparison run was made. Diagnostic scroll clocks are attribution-only.'
           if ($null -ne $harnessExit -and $harnessExit -ne 0) { exit $harnessExit }
           if ($receipt.liveness -cne 'complete') { exit 1 }
