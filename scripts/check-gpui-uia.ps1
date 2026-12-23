@@ -9,6 +9,45 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# CDESK-33: opt-in fixed stage receipts for the evidence workflow. The writer
+# emits only a bounded stage id and phase, never messages, output, control
+# names, absolute paths, process ids or artifacts. Without
+# -ExerciseLibraryRoundtrip it is a silent no-op, so the standard and manual
+# baseline invocations keep byte-identical output.
+$cdesk33StageIds = @(
+    'prereq-launcher-ready',
+    'prereq-search-selection',
+    'prereq-create-dialog',
+    'prereq-folder-escape',
+    'prereq-targets-escape',
+    'prereq-app-settings',
+    'prereq-library-nomatch',
+    'prereq-home-fixture-setup',
+    'prereq-home-launcher-ready',
+    'prereq-home-switcher',
+    'prereq-pack-rows',
+    'prereq-grouped-library',
+    'roundtrip-fixture-setup',
+    'roundtrip-launcher-ready',
+    'roundtrip-library-prerequisites',
+    'roundtrip-first-offset',
+    'roundtrip-first-restore',
+    'roundtrip-second-offset',
+    'roundtrip-cancel'
+)
+
+function Write-Cdesk33Stage {
+    param(
+        [Parameter(Mandatory)][string]$Stage,
+        [Parameter(Mandatory)][string]$Phase
+    )
+    if ($cdesk33StageIds -cnotcontains $Stage) { throw "Unknown CDESK-33 stage id '$Stage'." }
+    if ($Phase -cne 'started' -and $Phase -cne 'completed') { throw "Unknown CDESK-33 stage phase '$Phase'." }
+    if (!$ExerciseLibraryRoundtrip) { return }
+    Write-Output ('CDESK-33 stage {0}: {1}' -f $Stage, $Phase)
+}
+
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $uia = [System.Windows.Automation.AutomationElement]
 $scope = [System.Windows.Automation.TreeScope]
@@ -963,6 +1002,7 @@ $ready = Join-Path $evidence ('first-frame-' + [Guid]::NewGuid().ToString('N') +
 # ProcessStartInfo.ArgumentList does not exist under Windows PowerShell 5.1, so
 # build a quoted command line and let the child parse it through the CRT rules.
 $start.Arguments = '--comparison-review --ready-file "{0}"' -f ($ready -replace '"', '\"')
+Write-Cdesk33Stage 'prereq-launcher-ready' 'started'
 $process = [Diagnostics.Process]::Start($start)
 try {
     $main = Wait-Value {
@@ -974,6 +1014,7 @@ try {
     $search = Wait-Value { Named-Control $main 'Find an instance' } 'GPUI app controls are missing from UIA.'
     $mainCount = Save-Tree $main (Join-Path $evidence 'windows-main-tree.txt')
     if ($mainCount -lt 100) { throw "Expected the disposable library semantics in UIA, got $mainCount descendants." }
+    Write-Cdesk33Stage 'prereq-launcher-ready' 'completed'
     if ($ExerciseKeyboardAccelerator) {
         $hwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
         if ([GpuiTestWindows]::GetForegroundWindow() -ne $hwnd) { throw 'Keyboard regression needs the disposable launcher in the foreground.' }
@@ -987,6 +1028,7 @@ try {
         Set-Value $search ''
         'PASS Ctrl+F followed by physical 099 reached the live search input.'
     }
+    Write-Cdesk33Stage 'prereq-search-selection' 'started'
     $search.SetFocus()
     Wait-Value { $search.Current.HasKeyboardFocus } 'UIA focus did not reach the search field.' > $null
     Set-Value $search '099'
@@ -1012,6 +1054,8 @@ try {
     }
     Select-Control (Wait-Value { Named-Control $main 'Overview' } 'Missing Overview tab.')
     'PASS Selected instance exposes installation details and the configured version, memory and window size.'
+    Write-Cdesk33Stage 'prereq-search-selection' 'completed'
+    Write-Cdesk33Stage 'prereq-create-dialog' 'started'
     $new = Wait-Value {
         $action = Named-Control $main 'New instance'
         if (!$action) { $action = Named-Control $main '+  New instance' }
@@ -1232,10 +1276,12 @@ try {
         $createBand,
         $createBandHeight,
         $(if ($createBand -eq 'scrolled') { 'scrolled from End to Home and PageDown with keyboard focus held' } else { 'did not overflow its cap, so no scroll was asserted' })
+    Write-Cdesk33Stage 'prereq-create-dialog' 'completed'
 
     # CDESK-133: this runs in the default flow because the hosted UIA lane does
     # not pass -AssertOwnerModality. After Show task the launcher is out of
     # review mode, so the real folder dialog is reachable here.
+    Write-Cdesk33Stage 'prereq-folder-escape' 'started'
     Select-Surface $main 'Library'
     $folderOpener = Open-Popup { $b = Find-Control $main 'New folder' 'Button'; if ($b -and $b.Current.IsEnabled) { $b } } 'Missing the New folder action.'
     $folderDialog = Get-OwnedPopup $process $main 'Library folders' 'Folders' $folderOpener
@@ -1247,9 +1293,11 @@ try {
         $folderClosed.Band,
         $folderClosed.BandHeight,
         $(if ($folderClosed.Band -eq 'scrolled') { 'scrolled from End to Home and PageDown with keyboard focus held' } elseif ($folderClosed.Band -eq 'uncapped') { 'did not overflow its cap, so no scroll was asserted' } else { 'was not measured' })
+    Write-Cdesk33Stage 'prereq-folder-escape' 'completed'
 
     # CDESK-133: Targets stages its editor the same way. Show task left the
     # created instance open, so its Overview detail tab still reaches Targets….
+    Write-Cdesk33Stage 'prereq-targets-escape' 'started'
     Select-Surface $main 'Library'
     if (!(Find-Tab $main 'Overview')) {
         $instance = Wait-Value {
@@ -1279,6 +1327,8 @@ try {
         $targetsClosed.Band,
         $targetsClosed.BandHeight,
         $(if ($targetsClosed.Band -eq 'scrolled') { 'scrolled from End to Home and PageDown with keyboard focus held' } elseif ($targetsClosed.Band -eq 'uncapped') { 'did not overflow its cap, so no scroll was asserted' } else { 'was not measured' })
+    Write-Cdesk33Stage 'prereq-targets-escape' 'completed'
+    Write-Cdesk33Stage 'prereq-app-settings' 'started'
 
     $appSettings = Wait-Invokable $main 'App settings'
     Invoke-Control $appSettings
@@ -1395,6 +1445,7 @@ public static class GpuiTestUia
     Invoke-Control (Named-Control $settings 'Close')
     Wait-Value { $null -eq (Window-For $process 'App settings') } 'App settings did not close.' > $null
     'PASS Windows App settings exposes its heading, both mode descriptions, scope and changing radio selection.'
+    Write-Cdesk33Stage 'prereq-app-settings' 'completed'
 
     if ($AssertOwnerModality) {
         $mainHwnd = [IntPtr]::new($main.Current.NativeWindowHandle)
@@ -1737,6 +1788,7 @@ public static class GpuiTestUia
     # CDESK-134: the merged #318 no-match status is a live Status node in the
     # personal library. The Review tools surface above renders a plain fixture
     # placeholder instead, so switch to the seeded personal library first.
+    Write-Cdesk33Stage 'prereq-library-nomatch' 'started'
     Invoke-Control (Wait-Value { Find-Control $main 'Library' 'Button' } 'Missing the Library surface action.')
     $search = Wait-Value { Named-Control $main 'Find an instance' } 'The library search field did not return.'
     Set-Value $search 'no-matching-instances-probe'
@@ -1767,6 +1819,8 @@ public static class GpuiTestUia
     Set-Value $search ''
     Wait-Value { $null -eq (Find-Control $main 'No matching instances' 'StatusBar') } 'Clearing the query did not remove the library no-match status.' > $null
     'PASS Windows UIA exposed the merged library no-match status as a Status node and cleared it with the query.'
+    Write-Cdesk33Stage 'prereq-library-nomatch' 'completed'
+    Write-Cdesk33Stage 'prereq-home-fixture-setup' 'started'
     # CDESK-131 / PR #352: saved-server search in the Home quick switcher.
     # The comparison library above has no saved destinations, and --fixture-root
     # cannot be combined with --comparison-review, so this section starts a
@@ -1802,6 +1856,8 @@ public static class GpuiTestUia
 {"version":1,"revision":"$folderRevision","folders":[{"id":"$folderId","label":"Archive","scope":"instances","members":[{"kind":"instance","id":"$($filedProfile[0].id)"}]}]}
 "@
     [IO.File]::WriteAllText((Join-Path $modeDir 'folders.json'), $foldersJson, [Text.UTF8Encoding]::new($false))
+    Write-Cdesk33Stage 'prereq-home-fixture-setup' 'completed'
+    Write-Cdesk33Stage 'prereq-home-launcher-ready' 'started'
     $searchTemp = Join-Path $evidence 'home-search-temp'
     New-Item -ItemType Directory -Path $searchTemp -Force | Out-Null
     $searchStart = [System.Diagnostics.ProcessStartInfo]::new($exe)
@@ -1814,6 +1870,8 @@ public static class GpuiTestUia
         $searchMain = Wait-Value { Window-ForPrefix $searchProcess 'Carbon Desktop' } 'The Home search fixture window did not appear.'
         Select-Surface $searchMain 'Home'
         Save-Tree $searchMain (Join-Path $evidence 'home-search-main.uia.txt') > $null
+        Write-Cdesk33Stage 'prereq-home-launcher-ready' 'completed'
+        Write-Cdesk33Stage 'prereq-home-switcher' 'started'
 
         function Open-HomeSwitcher {
             # The opener is disabled while the switcher is open, so wait for the
@@ -1956,6 +2014,8 @@ public static class GpuiTestUia
         Invoke-PopupClose $opened @('Close') 'escape' > $null
         Test-PopupReleased $searchProcess $searchMain $opened 'HomeTargets' 'escape' > $null
         'PASS Windows UIA restored focus to the Home destination picker after closing the search.'
+        Write-Cdesk33Stage 'prereq-home-switcher' 'completed'
+        Write-Cdesk33Stage 'prereq-pack-rows' 'started'
 
         # CDESK-134: imported pack rows and the pending pack launch requirement.
         # The default fixture documents one fully imported row and one row with
@@ -1984,6 +2044,8 @@ public static class GpuiTestUia
             Wait-Value { Named-Control $searchMain $expected } "Missing pending-pack detail '$expected'." > $null
         }
         'PASS Windows UIA exposed imported pack rows and the pending pack launch requirement.'
+        Write-Cdesk33Stage 'prereq-pack-rows' 'completed'
+        Write-Cdesk33Stage 'prereq-grouped-library' 'started'
 
         # CDESK-134: the grouped library is a separate keyboard path from the
         # Home switcher above. The seeded folder holds an existing instance and
@@ -2049,6 +2111,7 @@ public static class GpuiTestUia
             } "Tab from '$source' did not focus '$target'." > $null
         }
         'PASS Windows UIA grouped a populated folder ahead of its ungrouped sibling, selected the filed row and tabbed through the folder menu to that row.'
+        Write-Cdesk33Stage 'prereq-grouped-library' 'completed'
     } finally {
         if (!$searchProcess.HasExited) {
             $searchProcess.Kill()
@@ -2063,6 +2126,7 @@ public static class GpuiTestUia
     # returns with Escape (Back). Harness-only: no product source changes and
     # every observation below comes from UIA.
     if ($ExerciseLibraryRoundtrip) {
+        Write-Cdesk33Stage 'roundtrip-fixture-setup' 'started'
         $roundTripRoot = [System.IO.Path]::GetFullPath((Join-Path $evidence 'library-roundtrip-fixture'))
         if (Test-Path -LiteralPath $roundTripRoot) {
             Remove-Item -LiteralPath $roundTripRoot -Recurse -Force
@@ -2083,6 +2147,8 @@ public static class GpuiTestUia
         $roundTripStart.EnvironmentVariables['TEMP'] = $roundTripTemp
         $roundTripStart.EnvironmentVariables['TMP'] = $roundTripTemp
         $roundTripProcess = [System.Diagnostics.Process]::Start($roundTripStart)
+        Write-Cdesk33Stage 'roundtrip-fixture-setup' 'completed'
+        Write-Cdesk33Stage 'roundtrip-launcher-ready' 'started'
         $roundTripMain = $null
         $roundTripHwnd = [IntPtr]::Zero
         $roundTripQuery = $null
@@ -2092,6 +2158,8 @@ public static class GpuiTestUia
             Wait-Value { if (Test-Path -LiteralPath $roundTripReady) { Get-Content -LiteralPath $roundTripReady -Raw } } 'The fixture launcher did not write its ready file.' > $null
             $roundTripMain = Wait-Value { Window-ForPrefix $roundTripProcess 'Carbon Desktop' } 'The round-trip fixture window did not appear.'
             $roundTripHwnd = [IntPtr]::new($roundTripMain.Current.NativeWindowHandle)
+            Write-Cdesk33Stage 'roundtrip-launcher-ready' 'completed'
+            Write-Cdesk33Stage 'roundtrip-library-prerequisites' 'started'
             $railSearch = Find-Control $roundTripMain 'Find an instance'
             if (-not $railSearch) {
                 Invoke-Control (Wait-Value { Find-Control $roundTripMain 'Library' 'Button' } 'Missing the Library surface action on the fixture launcher.')
@@ -2375,6 +2443,8 @@ public static class GpuiTestUia
             if ($cold.First -cne $filteredNames[0]) { throw "The cold signature first row is '$($cold.First)', not the first filtered row '$($filteredNames[0])'." }
             if ($cold.Top -ne 0) { throw "The cold baseline first row top is $($cold.Top), expected 0." }
             if ($cold.Height -ne 45) { throw "The cold baseline first row height is $($cold.Height), expected 45." }
+            Write-Cdesk33Stage 'roundtrip-library-prerequisites' 'completed'
+            Write-Cdesk33Stage 'roundtrip-first-offset' 'started'
 
             Confirm-KeyTargetForeground $roundTripHwnd
             $wheelEvents = Invoke-RailWheelBurst $cold.First
@@ -2428,6 +2498,8 @@ public static class GpuiTestUia
             Select-Surface $roundTripMain 'Home'
             Wait-Value { Find-ControlPrefix $roundTripMain 'Choose an instance or destination' 'Button' } 'The Home destination picker did not appear.' > $null
             [void](Assert-ActivityRunning $roundTripMain 'The activity on Home')
+            Write-Cdesk33Stage 'roundtrip-first-offset' 'completed'
+            Write-Cdesk33Stage 'roundtrip-first-restore' 'started'
 
             # Return by Back (Escape). The Home tab holds focus after the click, so
             # Escape is not consumed by a text field.
@@ -2449,6 +2521,8 @@ public static class GpuiTestUia
             if ($restored.First -ceq $cold.First) { throw "Scroll invariant failed: the restored first row '$($restored.First)' equals the cold baseline." }
             [void](Assert-HomeTabFocus 'After Back')
             [void](Assert-ActivityRunning $roundTripMain 'The activity after Back')
+            Write-Cdesk33Stage 'roundtrip-first-restore' 'completed'
+            Write-Cdesk33Stage 'roundtrip-second-offset' 'started'
 
             # Second-offset control (plan F): a second burst S2 must be the value
             # restored by the next round trip, not the stale S1.
@@ -2479,6 +2553,8 @@ public static class GpuiTestUia
             if ($secondRestored.First -ceq $restored.First) { throw "The second round trip restored the stale first offset '$($restored.First)' instead of '$($second.First)'." }
             [void](Assert-HomeTabFocus 'After the second Back')
             [void](Assert-ActivityRunning $roundTripMain 'The activity after the second Back')
+            Write-Cdesk33Stage 'roundtrip-second-offset' 'completed'
+            Write-Cdesk33Stage 'roundtrip-cancel' 'started'
 
             # Cleanup: cancel and assert the terminal state so a silently finished
             # task cannot pass the running assertions above.
@@ -2494,6 +2570,7 @@ public static class GpuiTestUia
                     (Count-Named-Control $roundTripMain 'Cancel') -eq 0 -and
                     (Count-Named-Control $roundTripMain $cancelTerminalMessage) -eq 1) { $true }
             } 'Cancel did not restore Start with zero progress, zero Cancel and exactly one terminal message.' > $null
+            Write-Cdesk33Stage 'roundtrip-cancel' 'completed'
             'PASS Windows UIA kept the populated query, selected instance, clipped rail offset and running task across a Home/Library round trip.'
             'PASS Windows UIA restored the refreshed second rail offset instead of the stale first one.'
         } catch {

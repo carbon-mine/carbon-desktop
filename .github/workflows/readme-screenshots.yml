@@ -41,7 +41,7 @@ jobs:
           base=c7956b3644db2d8a30ef3295bd22fb5848c1dbe4
           git merge-base --is-ancestor "$base" HEAD
           # The pinned harness blob is the only permitted non-workflow delta from the product base.
-          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = 042411e8dd8cb76abe9b4e13b6deadff84fc13d5
+          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = ed3092bafe02e80eed743a48016cca8e52a137f1
           git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml' ':(exclude)scripts/check-gpui-uia.ps1'
 
       - name: Build the locked Windows x64 launcher
@@ -71,6 +71,42 @@ jobs:
           if (Test-Path -LiteralPath $log) {
             $roundTripHits = @(Select-String -LiteralPath $log -Pattern $roundTrip -CaseSensitive -ErrorAction SilentlyContinue)
             $secondOffsetHits = @(Select-String -LiteralPath $log -Pattern $secondOffset -CaseSensitive -ErrorAction SilentlyContinue)
+          }
+
+          # CDESK-33 fixed stage receipts: a closed set of bounded stage ids.
+          # The reader accepts only exact 'CDESK-33 stage <id>: <phase>' lines
+          # whose id is in this list; any other line is ignored, so malformed or
+          # unexpected markers can never be promoted to a category.
+          $stageIds = @(
+            'prereq-launcher-ready',
+            'prereq-search-selection',
+            'prereq-create-dialog',
+            'prereq-folder-escape',
+            'prereq-targets-escape',
+            'prereq-app-settings',
+            'prereq-library-nomatch',
+            'prereq-home-fixture-setup',
+            'prereq-home-launcher-ready',
+            'prereq-home-switcher',
+            'prereq-pack-rows',
+            'prereq-grouped-library',
+            'roundtrip-fixture-setup',
+            'roundtrip-launcher-ready',
+            'roundtrip-library-prerequisites',
+            'roundtrip-first-offset',
+            'roundtrip-first-restore',
+            'roundtrip-second-offset',
+            'roundtrip-cancel'
+          )
+          $stageStarted = $null
+          $stageCompleted = $null
+          if (Test-Path -LiteralPath $log) {
+            foreach ($marker in @(Select-String -LiteralPath $log -Pattern '^CDESK-33 stage ([a-z0-9-]+): (started|completed)$' -CaseSensitive -ErrorAction SilentlyContinue)) {
+              $markerId = $marker.Matches[0].Groups[1].Value
+              $markerPhase = $marker.Matches[0].Groups[2].Value
+              if ($stageIds -cnotcontains $markerId) { continue }
+              if ($markerPhase -ceq 'started') { $stageStarted = $markerId } else { $stageCompleted = $markerId }
+            }
           }
 
           # Fixed safe stage receipts only (no raw log, no artifacts).
@@ -107,8 +143,24 @@ jobs:
               $category = 'prerequisite-before-library-roundtrip'
               # The flag-gated fixture launch is the one prerequisite the exact
               # c7956b3 standard invocation never exercises, so its fixed pinned
-              # harness sentinel is the single allowlisted prerequisite detail.
-              if (@(Select-String -LiteralPath $log -Pattern 'The fixture launcher did not write its ready file.' -SimpleMatch -CaseSensitive -ErrorAction SilentlyContinue).Count -gt 0) { $detail = 'prerequisite-fixture-launcher-not-ready' }
+              # harness sentinel stays the first allowlisted prerequisite detail.
+              if (@(Select-String -LiteralPath $log -Pattern 'The fixture launcher did not write its ready file.' -SimpleMatch -CaseSensitive -ErrorAction SilentlyContinue).Count -gt 0) {
+                $detail = 'prerequisite-fixture-launcher-not-ready'
+              } elseif ($stageCompleted) {
+                if ($stageStarted -ceq $stageCompleted) {
+                  # The harness stopped after finishing a bounded stage.
+                  $detail = 'last-completed-' + $stageCompleted
+                } else {
+                  # The harness stopped inside the bounded stage it last started.
+                  $detail = 'last-started-' + $stageStarted
+                }
+              } elseif ($stageStarted) {
+                $detail = 'last-started-' + $stageStarted
+              } else {
+                # No valid stage marker was found. Record that fact only; no
+                # diagnosis is invented for an absent marker.
+                $detail = 'stage-marker-missing'
+              }
             }
           }
 
