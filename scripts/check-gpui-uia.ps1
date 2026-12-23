@@ -2436,6 +2436,9 @@ public static class GpuiTestUia
             # the same query (first filtered row at top 8 px, full 45 px height).
             $cold = Get-SettledSignature
             $roundTripSignatures['cold'] = $cold
+            # Bounded numeric observation receipt (integers only, fixed format) so a
+            # hosted prerequisite failure reports the measured cold geometry.
+            Write-Output ('CDESK-33 cold-geometry observed-top={0} observed-height={1}' -f [int]$cold.Top, [int]$cold.Height)
             $list = Get-RailList
             $coldRow = Find-FirstVisibleRow $list $list.Current.BoundingRectangle
             if (!$coldRow) { throw 'No fully visible rail row was found at the cold baseline.' }

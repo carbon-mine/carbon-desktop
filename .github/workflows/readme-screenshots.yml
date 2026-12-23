@@ -41,7 +41,7 @@ jobs:
           base=c7956b3644db2d8a30ef3295bd22fb5848c1dbe4
           git merge-base --is-ancestor "$base" HEAD
           # The pinned harness blob is the only permitted non-workflow delta from the product base.
-          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = 87e1c92b748babd90c5d0b67c014254adbf5a21a
+          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = 88d7b276e491abdd93a7452a4441ae3232b3bc0d
           git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml' ':(exclude)scripts/check-gpui-uia.ps1'
 
       - name: Build the locked Windows x64 launcher
@@ -167,6 +167,7 @@ jobs:
           Write-Output "CDESK-33 witness category: $category"
           Write-Output "CDESK-33 witness detail: $detail"
           Write-Output ("CDESK-33 witness receipts: roundTrip={0} secondOffset={1} exit={2}" -f $roundTripHits.Count, $secondOffsetHits.Count, $exitCode)
+          foreach ($geo in @(Select-String -LiteralPath $log -Pattern '^CDESK-33 cold-geometry observed-top=-?[0-9]+ observed-height=-?[0-9]+$' -CaseSensitive)) { Write-Output $geo.Line.Trim() }
 
           if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode ($category)." }
 
