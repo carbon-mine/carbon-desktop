@@ -2638,6 +2638,22 @@ public static class GpuiTestUia
             'PASS Windows UIA restored the refreshed second rail offset instead of the stale first one.'
         } catch {
             Write-Output ('CDESK-33 probe cancel-last-state={0}' -f $script:cancelProbe)
+            if ($null -ne $roundTripMain) {
+                $cancelCandidates = @()
+                try {
+                    $nodes = $roundTripMain.FindAll($scope::Descendants, $everything)
+                    for ($i = 0; $i -lt $nodes.Count; $i++) {
+                        try {
+                            $name = $nodes.Item($i).Current.Name
+                            if ($name -and $name -match 'cancel') {
+                                $cancelCandidates += $name.Substring(0, [Math]::Min(80, $name.Length))
+                            }
+                            if ($cancelCandidates.Count -ge 6) { break }
+                        } catch [System.Windows.Automation.ElementNotAvailableException] { }
+                    }
+                } catch { }
+                Write-Output ('CDESK-33 probe cancel-candidates={0}' -f ($cancelCandidates -join ' | '))
+            }
             # Evidence on failure: the UIA tree and every signature reached so far.
             try {
                 if ($null -ne $roundTripMain) {
