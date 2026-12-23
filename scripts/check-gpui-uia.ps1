@@ -2169,6 +2169,7 @@ public static class GpuiTestUia
             $listItemCondition = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
             $progressCondition = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::ProgressBar)
             $cancelTerminalMessage = 'Synthetic fixture activity cancelled. No game files, packages, runtime or network were used.'
+            $script:cancelProbe = 'not-reached'
 
             function Get-RailList {
                 Wait-Value { Find-Control $roundTripMain 'Local instances' 'List' } 'The Library rail List is missing.'
@@ -2617,13 +2618,18 @@ public static class GpuiTestUia
                 if ($button -and $button.Current.IsEnabled -and !$button.Current.IsOffscreen) { $button }
             } 'Cancel is unavailable while the synthetic activity runs.'
             Invoke-Control $cancelButton
+            $script:cancelProbe = 'not-polled'
             $cancelSettle = [Diagnostics.Stopwatch]::StartNew()
             Wait-Value {
                 $start = Find-Control $roundTripMain 'Start synthetic activity' 'Button'
+                $progressCount = Count-Progress $roundTripMain
+                $cancelCount = Count-Named-Control $roundTripMain 'Cancel'
+                $terminalCount = Count-Named-Control $roundTripMain $cancelTerminalMessage
+                $script:cancelProbe = 'start-enabled={0} progress={1} cancel={2} terminal={3}' -f [bool]($start -and $start.Current.IsEnabled), $progressCount, $cancelCount, $terminalCount
                 if ($start -and $start.Current.IsEnabled -and
-                    (Count-Progress $roundTripMain) -eq 0 -and
-                    (Count-Named-Control $roundTripMain 'Cancel') -eq 0 -and
-                    (Count-Named-Control $roundTripMain $cancelTerminalMessage) -eq 1) { $true }
+                    $progressCount -eq 0 -and
+                    $cancelCount -eq 0 -and
+                    $terminalCount -eq 1) { $true }
             } 'Cancel did not restore Start with zero progress, zero Cancel and exactly one terminal message.' 60000 > $null
             $cancelSettle.Stop()
             Write-Output ('CDESK-33 probe cancel-terminal settled-milliseconds={0}' -f $cancelSettle.ElapsedMilliseconds)
@@ -2631,6 +2637,7 @@ public static class GpuiTestUia
             'PASS Windows UIA kept the populated query, selected instance, clipped rail offset and running task across a Home/Library round trip.'
             'PASS Windows UIA restored the refreshed second rail offset instead of the stale first one.'
         } catch {
+            Write-Output ('CDESK-33 probe cancel-last-state={0}' -f $script:cancelProbe)
             # Evidence on failure: the UIA tree and every signature reached so far.
             try {
                 if ($null -ne $roundTripMain) {
