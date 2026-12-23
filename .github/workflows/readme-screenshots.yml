@@ -103,7 +103,13 @@ jobs:
             foreach ($entry in $failurePatterns) {
               if (@(Select-String -LiteralPath $log -Pattern $entry.pattern -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $category = 'library-roundtrip'; $detail = $entry.code; break }
             }
-            if ($detail -eq 'none') { $category = 'prerequisite-before-library-roundtrip' }
+            if ($detail -eq 'none') {
+              $category = 'prerequisite-before-library-roundtrip'
+              # The flag-gated fixture launch is the one prerequisite the exact
+              # c7956b3 standard invocation never exercises, so its fixed pinned
+              # harness sentinel is the single allowlisted prerequisite detail.
+              if (@(Select-String -LiteralPath $log -Pattern 'The fixture launcher did not write its ready file.' -SimpleMatch -CaseSensitive -ErrorAction SilentlyContinue).Count -gt 0) { $detail = 'prerequisite-fixture-launcher-not-ready' }
+            }
           }
 
           Write-Output "CDESK-33 witness category: $category"
