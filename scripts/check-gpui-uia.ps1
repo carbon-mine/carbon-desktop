@@ -2285,11 +2285,14 @@ public static class GpuiTestUia
     }
 
     # The pack picker reuses the same collector, but its known identity is the
-    # file-name field Find-NativePackField accepts, so the structure report
-    # separates exact file-name host matches at the child-window level, labelled
-    # edit and combo descendants, and how many expose a writable value pattern.
-    # Only allowlisted tokens, booleans and counts are recorded; names, values,
-    # paths and window dumps stay out of the report.
+    # file-name field Find-NativePackField accepts. Within the closed '#32770'
+    # dialog ancestry that passed the same-PID, owner and title validation, the
+    # failure receipt keeps three separate typed counts so it can tell where the
+    # field identity appears: controls inside known file-name host window
+    # classes (self or ancestor), fields matching the accepted UIA identity, and
+    # edit or combo descendants exposing a writable value pattern. Only
+    # allowlisted tokens, booleans and counts are recorded; names, values, paths
+    # and window dumps stay out of the report.
     function Write-PackPickerDiagnostics($Dialog, $Process, [string]$Title, $Main) {
         $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
         $hwnd = [IntPtr]::new($Dialog.Current.NativeWindowHandle)
@@ -2303,21 +2306,17 @@ public static class GpuiTestUia
             expectedTitle = [GpuiTestWindows]::Title($hwnd) -ceq $Title
             editCount = 0
             comboBoxCount = 0
-            knownFieldMatches = 0
-            knownHostMatches = 0
+            fileNameHostAncestry = 0
+            identifiedField = 0
+            writableValueCandidates = 0
             confirmationCount = 0
-            writableCount = 0
             truncated = 0
             unavailable = 0
             controls = @()
         }
         if ($report.windowClass -eq '#32770' -and $report.expectedOwner -and $report.expectedProcess -and $report.expectedTitle) {
-            try {
-                $report.native = Get-NativePickerStructure $hwnd $Process $aliases
-                foreach ($row in @($report.native.children)) {
-                    if ($row.class -in $knownHosts) { $report.knownHostMatches++ }
-                }
-            } catch { $report.nativeUnavailable = $true }
+            try { $report.native = Get-NativePickerStructure $hwnd $Process $aliases }
+            catch { $report.nativeUnavailable = $true }
             foreach ($field in $Dialog.FindAll($scope::Descendants, $everything)) {
                 try {
                     $current = $field.Current
@@ -2327,19 +2326,20 @@ public static class GpuiTestUia
                     elseif ($type -ne 'ControlType.Button') { continue }
                     $fileNameIdentity = $type -in @('ControlType.Edit', 'ControlType.ComboBox') -and
                         ($current.AutomationId -in @('1148', 'FileNameControlHost') -or $current.Name -match '^(File name)\s*:?$')
-                    if ($fileNameIdentity) { $report.knownFieldMatches++ }
+                    if ($fileNameIdentity) { $report.identifiedField++ }
                     $confirmation = $type -eq 'ControlType.Button' -and $current.AutomationId -eq '1' -and
                         $current.IsEnabled -and !$current.IsOffscreen
                     if ($confirmation) { $report.confirmationCount++ }
                     $pattern = $null
                     $hasValue = $field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)
-                    $writable = $current.IsEnabled -and !$current.IsOffscreen -and $hasValue -and !$pattern.Current.IsReadOnly
-                    if ($writable) { $report.writableCount++ }
-                    if ($report.controls.Count -ge 24) { $report.truncated++; continue }
+                    $writable = $type -in @('ControlType.Edit', 'ControlType.ComboBox') -and (Test-WritablePickerValue $field)
+                    if ($writable) { $report.writableValueCandidates++ }
+                    $hostAncestry = $false
                     $path = @()
                     $node = $field
                     for ($depth = 0; $node -and $depth -lt 16; $depth++) {
                         $info = $node.Current
+                        if ($info.ClassName -cin $knownHosts) { $hostAncestry = $true }
                         $bounds = $info.BoundingRectangle
                         $native = [IntPtr]::new($info.NativeWindowHandle)
                         $path += [ordered]@{
@@ -2358,6 +2358,8 @@ public static class GpuiTestUia
                         if ([System.Windows.Automation.Automation]::Compare($node, $Dialog)) { break }
                         $node = $walker.GetParent($node)
                     }
+                    if ($hostAncestry) { $report.fileNameHostAncestry++ }
+                    if ($report.controls.Count -ge 24) { $report.truncated++; continue }
                     $report.controls += [ordered]@{
                         type = $type
                         uiaId = Get-PickerStructureToken $current.AutomationId $aliases
@@ -2368,6 +2370,7 @@ public static class GpuiTestUia
                         readOnly = if ($hasValue) { $pattern.Current.IsReadOnly }
                         writable = $writable
                         fileNameIdentity = $fileNameIdentity
+                        fileNameHostAncestry = $hostAncestry
                         confirmation = $confirmation
                         label = Get-PickerStaticLabel $field
                         labelledBy = Get-PickerStaticLabel $current.LabeledBy
@@ -2377,7 +2380,7 @@ public static class GpuiTestUia
             }
         }
         $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence 'pack-picker-structure.json') -Encoding utf8
-        Write-Host "Pack picker structure saved for $($report.controls.Count) controls, $($report.knownFieldMatches) file-name matches, $($report.knownHostMatches) host matches, $($report.writableCount) writable, $($report.unavailable) unavailable."
+        Write-Host "Pack picker structure saved for $($report.controls.Count) controls, $($report.identifiedField) file-name identity matches, $($report.fileNameHostAncestry) host-ancestry matches, $($report.writableValueCandidates) writable value candidates, $($report.unavailable) unavailable."
     }
 
     # Supply the one folder path a person would choose and confirm it with the

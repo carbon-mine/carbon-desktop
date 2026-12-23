@@ -39,9 +39,12 @@ jobs:
           test "$GITHUB_REF" = 'refs/heads/codex/cdesk69-pack-import-native-witness'
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           base=57c095b8a7420be6338d7b288db5272d704cb323
+          evidence=0d07f47e9dc5a494e0b6690fae29824814cf4697
           git merge-base --is-ancestor "$base" HEAD
-          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = a97a7ad53e2425e0e59e39860d7fcf89ea0448e0
-          git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml'
+          git merge-base --is-ancestor "$evidence" HEAD
+          # The pinned harness blob is the only permitted non-workflow delta from the product base.
+          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = 426e8f638c3ca9310c53e0c3c797007215a7827e
+          git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml' ':(exclude)scripts/check-gpui-uia.ps1'
 
       - name: Build the locked Windows x64 launcher
         shell: bash
@@ -116,7 +119,7 @@ jobs:
             try {
               $structure = Get-Content -LiteralPath (Join-Path $evidence 'pack-picker-structure.json') -Raw | ConvertFrom-Json
               $validated = $structure.windowClass -eq '#32770' -and $structure.expectedOwner -and $structure.expectedProcess -and $structure.expectedTitle
-              Write-Output ("CDESK-69 pack picker structure: controls={0} knownMatches={1} writable={2} unavailable={3} validation={4}" -f @($structure.controls).Count, $structure.knownFieldMatches, $structure.writableCount, $structure.unavailable, $(if ($validated) { 'ok' } else { 'rejected' }))
+              Write-Output ("CDESK-69 pack picker structure: controls={0} fileNameHostAncestry={1} identifiedField={2} writableValueCandidates={3} unavailable={4} validation={5}" -f @($structure.controls).Count, $structure.fileNameHostAncestry, $structure.identifiedField, $structure.writableValueCandidates, $structure.unavailable, $(if ($validated) { 'ok' } else { 'rejected' }))
             } catch { Write-Output 'CDESK-69 pack picker structure: unreadable' }
           }
 
