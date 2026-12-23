@@ -139,6 +139,15 @@ jobs:
               function Test-ReceiptCount($Value) {
                 return (($Value -is [int] -or $Value -is [long]) -and ($Value -ge 0))
               }
+              function Test-ReceiptText([object]$Object, [string]$Name) {
+                $property = $Object.PSObject.Properties[$Name]
+                return (!$property -or ($null -eq $property.Value) -or ($property.Value -is [string]))
+              }
+              # A single picker dialog cannot credibly enumerate more rows than
+              # this fixed constant. The bound is not derived from the report:
+              # a larger count means the collector did not observe a
+              # trustworthy tree, so the whole diagnostic is unusable.
+              $coverageBound = 4096
               $rawReceipt = Get-Content -LiteralPath (Join-Path $evidence 'pack-picker-structure.json') -Raw
               if ($rawReceipt.TrimStart()[0] -cne '{') { throw 'receipt shape' }
               $structure = $rawReceipt | ConvertFrom-Json
@@ -153,10 +162,12 @@ jobs:
               if (!$identityOk) { throw 'picker identity gate rejected' }
               foreach ($countName in @('editCount', 'comboBoxCount', 'fileNameHostAncestry', 'identifiedField', 'writableValueCandidates', 'confirmationCount', 'truncated', 'unavailable')) {
                 if (!(Test-ReceiptCount $structure.$countName)) { throw "count domain: $countName" }
+                if ($structure.$countName -gt $coverageBound) { throw "count outside collector coverage: $countName" }
               }
               $controls = @($structure.controls)
               if ($controls.Count -gt 24) { throw 'controls outside the collector row cap' }
               if (($structure.truncated -ne 0) -and ($controls.Count -ne 24)) { throw 'truncation contradicts the row cap' }
+              if (($controls.Count + $structure.truncated) -gt $coverageBound) { throw 'rows outside collector coverage' }
               if ($structure.identifiedField -gt ($structure.editCount + $structure.comboBoxCount)) { throw 'identifiedField exceeds edit and combo counts' }
               if ($structure.writableValueCandidates -gt ($structure.editCount + $structure.comboBoxCount)) { throw 'writable candidates exceed edit and combo counts' }
               if ($structure.fileNameHostAncestry -gt ($controls.Count + $structure.truncated)) { throw 'host ancestry exceeds recorded rows' }
@@ -169,18 +180,35 @@ jobs:
               $writableRowCount = 0
               foreach ($row in $controls) {
                 if ($row.writable -isnot [bool]) { throw 'row writable type' }
-                if (!$row.writable) { continue }
-                $writableRowCount++
-                if ((Get-ReceiptProp $row 'label') -cin $fileLabels -or (Get-ReceiptProp $row 'labelledBy') -cin $fileLabels) { $writableLabelSeen = $true }
-                foreach ($node in @($row.rawAncestorsFromSelf)) {
-                  if ($node -isnot [System.Management.Automation.PSCustomObject]) { throw 'row path shape' }
-                  if ((Get-ReceiptProp $node 'class') -cin $knownHosts -or (Get-ReceiptProp $node 'hwndClass') -cin $knownHosts) { $writableHostSeen = $true }
+                $rowWritable = [bool]$row.writable
+                if ($rowWritable) { $writableRowCount++ }
+                # Ancestry nodes are validated for every row, but only a
+                # writable row's ancestry can be the named file-name host.
+                if (Test-ReceiptProp $row 'rawAncestorsFromSelf') {
+                  $rowAncestors = $row.rawAncestorsFromSelf
+                  if ($null -eq $rowAncestors) { throw 'row path shape' }
+                  foreach ($node in @($rowAncestors)) {
+                    if ($node -isnot [System.Management.Automation.PSCustomObject]) { throw 'row path shape' }
+                    if (!(Test-ReceiptText $node 'class') -or !(Test-ReceiptText $node 'hwndClass')) { throw 'row path class type' }
+                    $nodeClass = Get-ReceiptProp $node 'class'
+                    $nodeHwndClass = Get-ReceiptProp $node 'hwndClass'
+                    if ($rowWritable -and ($nodeClass -cin $knownHosts -or $nodeHwndClass -cin $knownHosts)) { $writableHostSeen = $true }
+                  }
                 }
+                if (!$rowWritable) { continue }
+                if (!(Test-ReceiptText $row 'label') -or !(Test-ReceiptText $row 'labelledBy')) { throw 'row label type' }
+                $rowLabel = Get-ReceiptProp $row 'label'
+                $rowLabelledBy = Get-ReceiptProp $row 'labelledBy'
+                if ($rowLabel -cin $fileLabels -or $rowLabelledBy -cin $fileLabels) { $writableLabelSeen = $true }
               }
               if ($writableRowCount -gt $structure.writableValueCandidates) { throw 'writable rows contradict the writable count' }
+              # Absence is only claimed from a complete enumeration. With
+              # truncation or unavailable rows a missing match stays unknown,
+              # regardless of the global writable count; an explicit validated
+              # match is still reported as present.
               $rowsComplete = ($structure.truncated -eq 0) -and ($structure.unavailable -eq 0)
-              $writableFileNameLabel = if ($writableLabelSeen) { 'present' } elseif (($structure.writableValueCandidates -eq 0) -or $rowsComplete) { 'none' } else { 'unknown' }
-              $writableHostHwndAncestry = if ($writableHostSeen) { 'present' } elseif (($structure.writableValueCandidates -eq 0) -or $rowsComplete) { 'none' } else { 'unknown' }
+              $writableFileNameLabel = if ($writableLabelSeen) { 'present' } elseif ($rowsComplete) { 'none' } else { 'unknown' }
+              $writableHostHwndAncestry = if ($writableHostSeen) { 'present' } elseif ($rowsComplete) { 'none' } else { 'unknown' }
               $nativeIdOk = 'unknown'
               $nativeEditOrCombo = 'unknown'
               $hasNative = Test-ReceiptProp $structure 'native'
@@ -194,10 +222,15 @@ jobs:
                 if ($native.idOkFound -isnot [bool]) { throw 'native idOk type' }
                 $nativeIdOk = if ($native.idOkFound) { 'present' } else { 'absent' }
                 if (!(Test-ReceiptCount $native.unavailable)) { throw 'native unavailable domain' }
+                if ($native.unavailable -gt $coverageBound) { throw 'native unavailable outside collector coverage' }
+                $nativeChildren = @($native.children)
+                if ($nativeChildren.Count -gt $coverageBound) { throw 'native children outside collector coverage' }
                 $nativeEditOrCombo = 'none'
-                foreach ($child in @($native.children)) {
+                foreach ($child in $nativeChildren) {
                   if ($child -isnot [System.Management.Automation.PSCustomObject]) { throw 'native child shape' }
-                  if ((Get-ReceiptProp $child 'class') -cin $pickerChildClasses) { $nativeEditOrCombo = 'present'; break }
+                  if (!(Test-ReceiptText $child 'class')) { throw 'native child class type' }
+                  $childClass = Get-ReceiptProp $child 'class'
+                  if ($childClass -cin $pickerChildClasses) { $nativeEditOrCombo = 'present'; break }
                 }
                 if (($nativeEditOrCombo -eq 'none') -and ($native.unavailable -gt 0)) { $nativeEditOrCombo = 'unknown' }
               }
