@@ -2433,7 +2433,7 @@ public static class GpuiTestUia
             $filteredNames = @($filteredRows | ForEach-Object { $_.Current.Name })
 
             # Cold baseline: the shape a reset or recreated rail would produce for
-            # the same query (first filtered row at top 0, full 45 px height).
+            # the same query (first filtered row at top 8 px, full 45 px height).
             $cold = Get-SettledSignature
             $roundTripSignatures['cold'] = $cold
             $list = Get-RailList
@@ -2441,7 +2441,8 @@ public static class GpuiTestUia
             if (!$coldRow) { throw 'No fully visible rail row was found at the cold baseline.' }
             if ($coldRow.Current.Name -cne $filteredNames[0]) { throw "The cold baseline first visible row is '$($coldRow.Current.Name)', not the first filtered row '$($filteredNames[0])'." }
             if ($cold.First -cne $filteredNames[0]) { throw "The cold signature first row is '$($cold.First)', not the first filtered row '$($filteredNames[0])'." }
-            if ($cold.Top -ne 0) { throw "The cold baseline first row top is $($cold.Top), expected 0." }
+            # py_2 = 8 px at the pinned 96 DPI default rem (container top padding).
+            if ($cold.Top -ne 8) { throw "The cold baseline first row top is $($cold.Top), expected 8." }
             if ($cold.Height -ne 45) { throw "The cold baseline first row height is $($cold.Height), expected 45." }
             Write-Cdesk33Stage 'roundtrip-library-prerequisites' 'completed'
             Write-Cdesk33Stage 'roundtrip-first-offset' 'started'
