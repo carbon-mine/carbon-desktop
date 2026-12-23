@@ -1,146 +1,121 @@
-name: README screenshots
+# Manual evidence branch only. Never merge this workflow.
+name: CDESK-33 Windows Library rail round-trip witness
 
-# Capture only. The `Documentation site` workflow assembles this artifact with
-# `/docs/` and owns the single GitHub Pages deployment.
+on:
+  workflow_dispatch:
 
-on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/readme-screenshots.yml
-      - scripts/capture-readme-screenshots.ps1
-      - scripts/contrast-evidence-first-slice.ps1
-      - docs/readme-screenshots/**
-  workflow_run:
-    workflows: [Desktop CI]
-    types: [completed]
-    branches: [main]
-
-permissions:
-  contents: read
-
-concurrency:
-  group: readme-screenshots-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'main' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-jobs:
-  capture:
-    name: Capture README screenshots
-    if: >-
-      github.event_name == 'pull_request' ||
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.event == 'push')
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'carbon-mine/carbon-desktop' &&
+      github.ref == 'refs/heads/codex/cdesk33-library-roundtrip-witness'
     runs-on: windows-2025
-    timeout-minutes: 60
-    env:
-      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
-      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
-      CARGO_BUILD_JOBS: '2'
-      CARGO_TERM_COLOR: always
-      CAPTURE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || (github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha) }}
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '2'
+      GPUI_DISABLE_DIRECT_COMPOSITION: '1'
     steps:
-      - name: Check out source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Check out exact dispatched source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-          ref: ${{ env.CAPTURE_SHA }}
 
-      - name: Install the Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustc --version --verbose
-          cargo --version
-
-      - name: Build the native GPUI launcher
-        shell: bash
-        run: cargo build --locked -p carbon-desktop-gpui
-
-      - name: Capture README screenshots
-        shell: pwsh
+      - name: Verify the hosted witness scope
+        shell: bash
         env:
-          SOURCE_REF: ${{ github.ref }}
+          HOST_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/capture-readme-screenshots.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF
-
-      - name: Verify manifest and image files
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'readme-screenshots'
-          $manifest = Get-Content -LiteralPath (Join-Path $out 'manifest.json') -Raw | ConvertFrom-Json
-          $ids = @($manifest.screenshots | ForEach-Object { $_.id })
-          $required = @('library-wide','library-compact','instance-compact')
-          foreach ($id in $required) {
-            if ($ids -notcontains $id) { throw "Missing screenshot id $id" }
-            $shot = $manifest.screenshots | Where-Object { $_.id -eq $id } | Select-Object -First 1
-            $file = Join-Path $out $shot.file
-            if (-not (Test-Path -LiteralPath $file)) { throw "Missing screenshot file $file" }
-            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne [string]$shot.sha256) { throw "Hash mismatch for $id" }
-            if ([int]$shot.width -lt 100 -or [int]$shot.height -lt 100) { throw "Unexpected size for $id" }
-          }
-          Write-Host "Verified $($ids.Count) screenshots"
-
-      - name: Upload screenshot artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: readme-screenshots-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/readme-screenshots
-          if-no-files-found: error
-          retention-days: 14
-
-      # CDESK-135 contrast evidence (paired dark/light). These steps run after the
-      # README upload so the README artifact is never affected; both use
-      # if: always() so a barrier manifest is still uploaded. Non-required.
-      # The dark run keeps the artifact root layout and the light pairing is
-      # written to the light/ subdirectory of the same stable artifact name.
-      - name: Capture contrast evidence (dark, paired)
-        if: always()
-        # Non-required evidence: a contrast failure must never fail this run or
-        # block the Documentation site deployment that consumes this artifact.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
-        run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path $env:RUNNER_TEMP 'contrast-evidence'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance dark
+          set -euo pipefail
+          test "$HOST_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
+          test "$GITHUB_REF" = 'refs/heads/codex/cdesk33-library-roundtrip-witness'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=c7956b3644db2d8a30ef3295bd22fb5848c1dbe4
+          git merge-base --is-ancestor "$base" HEAD
+          # The pinned harness blob is the only permitted non-workflow delta from the product base.
+          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = 042411e8dd8cb76abe9b4e13b6deadff84fc13d5
+          git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml' ':(exclude)scripts/check-gpui-uia.ps1'
 
-      - name: Capture contrast evidence (light, paired)
-        if: always()
-        # Same non-required contract as the dark run: record evidence, never gate.
-        continue-on-error: true
-        shell: pwsh
-        env:
-          SOURCE_REF: ${{ github.ref }}
+      - name: Build the locked Windows x64 launcher
+        shell: bash
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE 'target\x86_64-pc-windows-msvc\debug\carbon-desktop-gpui.exe'
-          $out = Join-Path (Join-Path $env:RUNNER_TEMP 'contrast-evidence') 'light'
-          $manifest = Join-Path $out 'manifest.json'
-          & ./scripts/contrast-evidence-first-slice.ps1 -Executable $exe -OutputDir $out -ManifestPath $manifest -CommitSha $env:CAPTURE_SHA -SourceRef $env:SOURCE_REF -Appearance light
-
-      - name: Upload contrast evidence artifact
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: contrast-evidence-${{ env.CAPTURE_SHA }}
-          path: ${{ runner.temp }}/contrast-evidence
-          if-no-files-found: warn
-          retention-days: 14
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --locked -p carbon-desktop-gpui
+
+      - name: Witness the Library rail round trip
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $exe = (Resolve-Path -LiteralPath "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe").Path
+          $evidence = Join-Path $env:RUNNER_TEMP ('cdesk33-uia-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $evidence > $null
+          $log = Join-Path $evidence 'witness.log'
+          & pwsh -NoProfile -NonInteractive -File scripts/check-gpui-uia.ps1 -Executable $exe -EvidenceDirectory $evidence -ExerciseLibraryRoundtrip *> $log
+          $exitCode = $LASTEXITCODE
+
+          $roundTrip = '^PASS Windows UIA kept the populated query, selected instance, clipped rail offset and running task across a Home/Library round trip\.$'
+          $secondOffset = '^PASS Windows UIA restored the refreshed second rail offset instead of the stale first one\.$'
+          $roundTripHits = @()
+          $secondOffsetHits = @()
+          if (Test-Path -LiteralPath $log) {
+            $roundTripHits = @(Select-String -LiteralPath $log -Pattern $roundTrip -CaseSensitive -ErrorAction SilentlyContinue)
+            $secondOffsetHits = @(Select-String -LiteralPath $log -Pattern $secondOffset -CaseSensitive -ErrorAction SilentlyContinue)
+          }
+
+          # Fixed safe stage receipts only (no raw log, no artifacts).
+          if ($roundTripHits.Count -eq 1) { Write-Output $roundTripHits[0].Line }
+          if ($secondOffsetHits.Count -eq 1) { Write-Output $secondOffsetHits[0].Line }
+
+          $category = 'prerequisite-before-library-roundtrip'
+          $detail = 'none'
+          if ($roundTripHits.Count -ge 1 -and $secondOffsetHits.Count -lt 1) {
+            $category = 'library-roundtrip-incomplete'
+            $detail = 'first-offset-no-second-receipt'
+          } elseif ($roundTripHits.Count -lt 1 -and (Test-Path -LiteralPath $log)) {
+            $failurePatterns = @(
+              @{ code = 'library-roundtrip-seed-failed'; pattern = 'Seeding the large round-trip fixture failed with exit code' },
+              @{ code = 'library-roundtrip-fixture-overflow-missing'; pattern = 'The large fixture rail does not overflow two viewports' },
+              @{ code = 'library-roundtrip-fixture-no-rows'; pattern = 'The large fixture rail exposed no rows.' },
+              @{ code = 'library-roundtrip-wheel-burst-no-scroll'; pattern = 'The wheel burst produced no scroll after six WM_MOUSEWHEEL events' },
+              @{ code = 'library-roundtrip-second-wheel-burst-no-scroll'; pattern = 'The second wheel burst produced no scroll after six WM_MOUSEWHEEL events' },
+              @{ code = 'library-roundtrip-rail-did-not-scroll'; pattern = 'The rail did not scroll: the first visible row is still' },
+              @{ code = 'library-roundtrip-second-rail-did-not-move'; pattern = 'The second wheel burst did not move the rail past' },
+              @{ code = 'library-roundtrip-clipped-row-missing'; pattern = 'The scrolled first row height is' },
+              @{ code = 'library-roundtrip-stale-first-offset'; pattern = 'The second round trip restored the stale first offset' },
+              @{ code = 'library-roundtrip-invariant-failed'; pattern = 'invariant failed:' },
+              @{ code = 'library-roundtrip-activity-finished-early'; pattern = 'The synthetic activity finished before the second-offset control' },
+              @{ code = 'library-roundtrip-cancel-unavailable'; pattern = 'Cancel is unavailable while the synthetic activity runs.' },
+              @{ code = 'library-roundtrip-cancel-terminal-missing'; pattern = 'Cancel did not restore Start with zero progress, zero Cancel and exactly one terminal message.' },
+              @{ code = 'library-roundtrip-rail-signature-unsettled'; pattern = 'The rail signature did not settle after the 1.1 s quiet interval.' },
+              @{ code = 'library-roundtrip-rail-signature-empty'; pattern = 'No rail row intersects the List viewport' }
+            )
+            foreach ($entry in $failurePatterns) {
+              if (@(Select-String -LiteralPath $log -Pattern $entry.pattern -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $category = 'library-roundtrip'; $detail = $entry.code; break }
+            }
+            if ($detail -eq 'none') { $category = 'prerequisite-before-library-roundtrip' }
+          }
+
+          Write-Output "CDESK-33 witness category: $category"
+          Write-Output "CDESK-33 witness detail: $detail"
+          Write-Output ("CDESK-33 witness receipts: roundTrip={0} secondOffset={1} exit={2}" -f $roundTripHits.Count, $secondOffsetHits.Count, $exitCode)
+
+          if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode ($category)." }
+
+          foreach ($pattern in @($roundTrip, $secondOffset)) {
+            $hits = @(Select-String -LiteralPath $log -Pattern $pattern -CaseSensitive)
+            if ($hits.Count -ne 1) { throw "Missing or duplicate required receipt: $pattern" }
+          }
+
+          Write-Output 'PASS Library rail round-trip receipt: populated query, selected instance, clipped rail offset and running task retained across a Home/Library round trip.'
+          Write-Output 'PASS Library rail round-trip receipt: the refreshed second rail offset was restored instead of the stale first one.'
