@@ -100,6 +100,23 @@ public static class GpuiTestWindows {
         PostMessageW(window, 0x0100, new IntPtr(key), new IntPtr(1));
         PostMessageW(window, 0x0101, new IntPtr(key), new IntPtr(unchecked((int)0xC0000001)));
     }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WheelPoint { public int X; public int Y; }
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref WheelPoint point);
+    // Posts the same WM_MOUSEMOVE + WM_MOUSEWHEEL pair the responsiveness
+    // benchmark uses, converting the reported screen point to client space.
+    public static void Wheel(IntPtr window, int screenX, int screenY, int delta) {
+        WheelPoint client;
+        client.X = screenX;
+        client.Y = screenY;
+        ScreenToClient(window, ref client);
+        PostMessageW(window, 0x0200, IntPtr.Zero, MakeWheel(client.Y, client.X));
+        long wheel = ((long)(delta & 0xFFFF)) << 16;
+        PostMessageW(window, 0x020A, new IntPtr(wheel), MakeWheel(screenY, screenX));
+    }
+    private static IntPtr MakeWheel(int high, int low) {
+        return new IntPtr((high << 16) | (low & 0xFFFF));
+    }
     public static void Close(IntPtr window) {
         PostMessageW(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
     }
@@ -2035,6 +2052,448 @@ public static class GpuiTestUia
         if (!$searchProcess.HasExited) {
             $searchProcess.Kill()
             $searchProcess.WaitForExit()
+        }
+    }
+    # CDESK-33: populated Library search, selected instance and rail scroll
+    # restoration across a Home/Library round trip while the synthetic fixture
+    # activity runs. The large fixture is the only supported activity set and
+    # its instance rail overflows, so the witness scrolls to a mid-list offset,
+    # selects a middle visible row, leaves through the Home surface tab and
+    # returns with Escape (Back). Harness-only: no product source changes and
+    # every observation below comes from UIA.
+    $roundTripRoot = [System.IO.Path]::GetFullPath((Join-Path $evidence 'library-roundtrip-fixture'))
+    if (Test-Path -LiteralPath $roundTripRoot) {
+        Remove-Item -LiteralPath $roundTripRoot -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $roundTripRoot -Force | Out-Null
+    $roundTripSeed = Start-Process -FilePath $exe -ArgumentList @('--seed-fixtures', 'large', '--seed-only', '--fixture-root', "`"$roundTripRoot`"") -Wait -PassThru
+    if ($roundTripSeed.ExitCode -ne 0) { throw "Seeding the large round-trip fixture failed with exit code $($roundTripSeed.ExitCode)." }
+    # The large fixture defaults to Worlds; the instance rail is the witness.
+    $roundTripModeDir = Join-Path $roundTripRoot 'personal'
+    New-Item -ItemType Directory -Path $roundTripModeDir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $roundTripModeDir 'library-mode.json'), '{"version":1,"mode":"instances"}', [Text.UTF8Encoding]::new($false))
+    $roundTripTemp = Join-Path $evidence 'library-roundtrip-temp'
+    New-Item -ItemType Directory -Path $roundTripTemp -Force | Out-Null
+    $roundTripReady = Join-Path $evidence ('library-roundtrip-ready-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    $roundTripStart = [System.Diagnostics.ProcessStartInfo]::new($exe)
+    $roundTripStart.Arguments = '--fixture-root "{0}" --fixture-activity --ready-file "{1}"' -f ($roundTripRoot -replace '"', '\"'), ($roundTripReady -replace '"', '\"')
+    $roundTripStart.UseShellExecute = $false
+    $roundTripStart.EnvironmentVariables['TEMP'] = $roundTripTemp
+    $roundTripStart.EnvironmentVariables['TMP'] = $roundTripTemp
+    $roundTripProcess = [System.Diagnostics.Process]::Start($roundTripStart)
+    $roundTripMain = $null
+    $roundTripHwnd = [IntPtr]::Zero
+    $roundTripQuery = $null
+    $roundTripSelected = $null
+    $roundTripSignatures = [ordered]@{ cold = $null; scrolled = $null; restored = $null; second = $null; secondRestored = $null }
+    try {
+        Wait-Value { if (Test-Path -LiteralPath $roundTripReady) { Get-Content -LiteralPath $roundTripReady -Raw } } 'The fixture launcher did not write its ready file.' > $null
+        $roundTripMain = Wait-Value { Window-ForPrefix $roundTripProcess 'Carbon Desktop' } 'The round-trip fixture window did not appear.'
+        $roundTripHwnd = [IntPtr]::new($roundTripMain.Current.NativeWindowHandle)
+        $railSearch = Find-Control $roundTripMain 'Find an instance'
+        if (-not $railSearch) {
+            Invoke-Control (Wait-Value { Find-Control $roundTripMain 'Library' 'Button' } 'Missing the Library surface action on the fixture launcher.')
+            $railSearch = Wait-Value { Find-Control $roundTripMain 'Find an instance' } 'The library search field did not appear.'
+        }
+
+        $listItemCondition = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
+        $progressCondition = [System.Windows.Automation.PropertyCondition]::new($uia::ControlTypeProperty, [System.Windows.Automation.ControlType]::ProgressBar)
+        $cancelTerminalMessage = 'Synthetic fixture activity cancelled. No game files, packages, runtime or network were used.'
+
+        function Get-RailList {
+            Wait-Value { Find-Control $roundTripMain 'Local instances' 'List' } 'The Library rail List is missing.'
+        }
+
+        # Every ListItem descendant of the rail List is a rail row, so the
+        # helper stays independent of fixture row names (the responsiveness
+        # Get-LibraryRows generalized to the rail List).
+        function Get-LibraryRows($Root) {
+            $nodes = $Root.FindAll($scope::Descendants, $listItemCondition)
+            $rows = @()
+            for ($i = 0; $i -lt $nodes.Count; $i++) { $rows += $nodes.Item($i) }
+            if ($rows.Count -eq 0) { return }
+            return $rows
+        }
+
+        # Ported from scripts/check-gpui-responsiveness.ps1:139-155: the rail
+        # List is the row viewport; the window rectangle is only a fallback.
+        function Get-RowViewport($Row, $WindowRectangle) {
+            $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+            $node = $Row
+            try {
+                while ($node) {
+                    $kind = $node.Current.ControlType.ProgrammaticName
+                    if ($kind -eq 'ControlType.List' -or $kind -eq 'ControlType.Table' -or $kind -eq 'ControlType.DataGrid') {
+                        $rectangle = $node.Current.BoundingRectangle
+                        if (!$rectangle.IsEmpty -and $rectangle.Height -gt 0) { return $rectangle }
+                    }
+                    if ($node.Current.NativeWindowHandle -ne 0) { break }
+                    $node = $walker.GetParent($node)
+                }
+            } catch {
+            }
+            return $WindowRectangle
+        }
+
+        function Test-RowVisible($Row, $ViewportRectangle) {
+            $rectangle = $Row.Current.BoundingRectangle
+            if ($rectangle.IsEmpty -or $rectangle.Width -le 0 -or $rectangle.Height -le 0) { return $false }
+            return ($rectangle.Top -ge $ViewportRectangle.Top -and $rectangle.Bottom -le $ViewportRectangle.Bottom)
+        }
+
+        # Ported from scripts/check-gpui-responsiveness.ps1:174-182.
+        function Find-FirstVisibleRow($Root, $WindowRectangle) {
+            $rows = @(Get-LibraryRows $Root)
+            $viewport = $WindowRectangle
+            if ($rows.Count -gt 0) { $viewport = Get-RowViewport $rows[0] $WindowRectangle }
+            foreach ($row in $rows) {
+                if (Test-RowVisible $row $viewport) { return $row }
+            }
+            return $null
+        }
+
+        # The observable equivalent of a scroll offset: the first row that
+        # intersects the List viewport, its viewport-relative top and height,
+        # and the visible name sequence in top order.
+        function Get-RailSignature($List) {
+            $rows = @(Get-LibraryRows $List)
+            $viewport = $List.Current.BoundingRectangle
+            $visible = @($rows | Where-Object {
+                $rectangle = $_.Current.BoundingRectangle
+                (!$rectangle.IsEmpty) -and $rectangle.Bottom -gt $viewport.Top -and $rectangle.Top -lt $viewport.Bottom
+            } | Sort-Object { $_.Current.BoundingRectangle.Top })
+            if ($visible.Count -eq 0) { throw 'No rail row intersects the List viewport; the rail signature is empty.' }
+            [pscustomobject]@{
+                First  = $visible[0].Current.Name
+                Top    = [int]($visible[0].Current.BoundingRectangle.Top - $viewport.Top)
+                Height = [int]$visible[0].Current.BoundingRectangle.Height
+                Names  = @($visible | ForEach-Object { $_.Current.Name })
+            }
+        }
+
+        # The 1.1 s settle from scripts/check-gpui-responsiveness.ps1:400-409,
+        # extended with two equal reads so an animating offset is never
+        # recorded as the settled signature. The rail is re-found for every read
+        # because a UIA rebuild can invalidate the previous element.
+        function Get-SettledSignature {
+            Start-Sleep -Milliseconds 1100
+            $previous = Get-RailSignature (Get-RailList)
+            for ($attempt = 0; $attempt -lt 10; $attempt++) {
+                Start-Sleep -Milliseconds 150
+                $current = Get-RailSignature (Get-RailList)
+                if ($current.First -ceq $previous.First -and
+                    [Math]::Abs($current.Top - $previous.Top) -le 1 -and
+                    [Math]::Abs($current.Height - $previous.Height) -le 1 -and
+                    ($current.Names -join "`n") -ceq ($previous.Names -join "`n")) { return $current }
+                $previous = $current
+            }
+            throw 'The rail signature did not settle after the 1.1 s quiet interval.'
+        }
+
+        # 1 px tolerances, matching the responsiveness script's row movement
+        # checks (scripts/check-gpui-responsiveness.ps1:404, 436, 464).
+        function Assert-SignatureRestored($Expected, $Actual, [string]$Context) {
+            if ($Actual.First -cne $Expected.First) { throw "$Context first row is '$($Actual.First)'; expected '$($Expected.First)'." }
+            if ([Math]::Abs($Actual.Top - $Expected.Top) -gt 1) { throw "$Context top is $($Actual.Top); expected $($Expected.Top) within 1 px." }
+            if ([Math]::Abs($Actual.Height - $Expected.Height) -gt 1) { throw "$Context height is $($Actual.Height); expected $($Expected.Height) within 1 px." }
+            if (($Actual.Names -join "`n") -cne ($Expected.Names -join "`n")) {
+                throw "$Context visible rows changed: expected [$($Expected.Names -join ' | ')] got [$($Actual.Names -join ' | ')]."
+            }
+        }
+
+        # Ported from scripts/check-gpui-responsiveness.ps1:184-220.
+        function Find-Progress($Root) {
+            $bars = $Root.FindAll($scope::Descendants, $progressCondition)
+            for ($i = 0; $i -lt $bars.Count; $i++) {
+                $bar = $bars.Item($i)
+                if (!$bar.Current.IsOffscreen) { return $bar }
+            }
+            return $null
+        }
+
+        function Count-Progress($Root) {
+            $bars = $Root.FindAll($scope::Descendants, $progressCondition)
+            $count = 0
+            for ($i = 0; $i -lt $bars.Count; $i++) {
+                if (!$bars.Item($i).Current.IsOffscreen) { $count++ }
+            }
+            return $count
+        }
+
+        function Count-Named-Control($Root, [string]$Name) {
+            $condition = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $Name)
+            return @($Root.FindAll($scope::Descendants, $condition)).Count
+        }
+
+        function Get-ProgressValue($Root) {
+            $progress = Find-Progress $Root
+            if (!$progress) { return $null }
+            $range = $null
+            if ($progress.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$range)) {
+                return [pscustomobject]@{ Value = [double]$range.Current.Value }
+            }
+            $value = $null
+            if ($progress.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
+                return [pscustomobject]@{ Value = [string]$value.Current.Value }
+            }
+            return $null
+        }
+
+        function Get-ActivityState($Root) {
+            [pscustomobject]@{
+                Progress = Count-Progress $Root
+                Cancel   = Count-Named-Control $Root 'Cancel'
+                Start    = ($null -ne (Find-Control $Root 'Start synthetic activity' 'Button'))
+                Terminal = Count-Named-Control $Root $cancelTerminalMessage
+            }
+        }
+
+        # Running shape: one visible progress bar, one Cancel, no Start and no
+        # terminal message. The terminal predicates being false here is the
+        # pre-ack guard that keeps the post-cancel zeros from passing vacuously.
+        function Assert-ActivityRunning($Root, [string]$Context) {
+            return Wait-Value {
+                $current = Get-ActivityState $Root
+                if ($current.Progress -eq 1 -and $current.Cancel -eq 1 -and !$current.Start -and $current.Terminal -eq 0) { $current }
+            } "$Context did not expose exactly one visible progress bar and one Cancel with Start and the terminal message absent."
+        }
+
+        # Derive a populated query from live names: the substring of length
+        # >= 2 shared by the most rows (at least 8), else the single character
+        # with the most matches.
+        function Get-PopulatedQuery([string[]]$Names) {
+            if ($Names.Count -eq 0) { throw 'No rail row names were available to derive a populated query.' }
+            $sample = $Names | Sort-Object Length | Select-Object -First 1
+            $best = $null
+            $bestCount = 0
+            for ($length = $sample.Length; $length -ge 2; $length--) {
+                for ($offset = 0; $offset -le $sample.Length - $length; $offset++) {
+                    $candidate = $sample.Substring($offset, $length)
+                    $count = @($Names | Where-Object { $_.IndexOf($candidate, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count
+                    if ($count -gt $bestCount) { $best = $candidate; $bestCount = $count }
+                }
+            }
+            if ($bestCount -ge 8) { return $best }
+            foreach ($character in @($sample.ToCharArray() | Sort-Object -Unique)) {
+                $text = [string]$character
+                $count = @($Names | Where-Object { $_.IndexOf($text) -ge 0 }).Count
+                if ($count -gt $bestCount) { $best = $text; $bestCount = $count }
+            }
+            if ($bestCount -lt 2) { throw "No populated query could be derived; the best candidate '$best' matched $bestCount rows." }
+            return $best
+        }
+
+        function Get-SelectedRows($Root) {
+            return @(Get-LibraryRows $Root | Where-Object {
+                $pattern = $null
+                if ($_.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) { $pattern.Current.IsSelected } else { $false }
+            })
+        }
+
+        # Two equal FocusedElement reads before any assertion: the Home tab
+        # origin is queued for the next paint after Back, so a single read can
+        # still see the transient detail fallback.
+        function Get-SettledFocusedElement {
+            $previous = $null
+            for ($attempt = 0; $attempt -lt 40; $attempt++) {
+                $current = $uia::FocusedElement
+                $descriptor = $null
+                if ($current) {
+                    $descriptor = '{0}|{1}' -f $current.Current.ControlType.ProgrammaticName, $current.Current.Name
+                }
+                if ($null -ne $previous -and $descriptor -eq $previous) { return $current }
+                $previous = $descriptor
+                Start-Sleep -Milliseconds 150
+            }
+            throw "The focused element did not settle; last observed '$previous'."
+        }
+
+        function Assert-HomeTabFocus([string]$Context) {
+            $focused = Get-SettledFocusedElement
+            if (!$focused) { throw "$Context has no focused UIA element." }
+            $type = $focused.Current.ControlType.ProgrammaticName
+            if ($type -eq 'ControlType.ListItem') { throw "$Context settled focus on a rail ListItem; a focused row auto-reveals and corrupts the scroll measurement." }
+            if ($focused.Current.Name -cne 'Home') { throw "$Context settled focus on '$($focused.Current.Name)' ($type), expected the Home surface tab." }
+            if ($type -ne 'ControlType.TabItem' -and $type -ne 'ControlType.Tab') { throw "$Context settled focus on Home but its type is $type, not a surface tab." }
+            return $focused
+        }
+
+        # Wheel input and the ScrollItemPattern fallback from
+        # scripts/check-gpui-responsiveness.ps1:411-428 and 449-458.
+        function Invoke-RailWheelBurst([string]$FromFirst) {
+            for ($event = 1; $event -le 6; $event++) {
+                $list = Get-RailList
+                $viewport = $list.Current.BoundingRectangle
+                $x = [int]($viewport.Left + ($viewport.Width / 2))
+                $y = [int]($viewport.Top + ($viewport.Height / 2))
+                [GpuiTestWindows]::Wheel($roundTripHwnd, $x, $y, -120)
+                Start-Sleep -Milliseconds 80
+                if ((Get-RailSignature (Get-RailList)).First -cne $FromFirst) { return $event }
+            }
+            return 0
+        }
+
+        function Invoke-RailIntoViewFallback([string]$FromFirst) {
+            $rows = @(Get-LibraryRows (Get-RailList) | Sort-Object { $_.Current.BoundingRectangle.Top })
+            $candidates = @($rows | Select-Object -Last 2)
+            if ($candidates.Count -eq 0) { throw 'Scroll failed: no row was available for the ScrollIntoView fallback.' }
+            foreach ($candidate in $candidates) {
+                $candidate.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
+                Start-Sleep -Milliseconds 120
+            }
+            Wait-Value { if ((Get-RailSignature (Get-RailList)).First -cne $FromFirst) { $true } } 'ScrollIntoView did not change the first visible rail row.' > $null
+        }
+
+        $list = Get-RailList
+        $rows = @(Get-LibraryRows $list)
+        if ($rows.Count -eq 0) { throw 'The large fixture rail exposed no rows.' }
+        # Two viewport-heights of 45 px rows with the 2 px gap prove the rail
+        # can both overflow and be scrolled to a second offset.
+        if ($rows.Count * 47 -le 2 * $list.Current.BoundingRectangle.Height) {
+            throw "The large fixture rail does not overflow two viewports: $($rows.Count) rows x 47 px in a $([int]$list.Current.BoundingRectangle.Height) px viewport."
+        }
+        $roundTripQuery = Get-PopulatedQuery @($rows | ForEach-Object { $_.Current.Name })
+        Set-Value $railSearch $roundTripQuery
+        Wait-Value { (Read-Value $railSearch) -ceq $roundTripQuery } "The library search did not accept '$roundTripQuery'." > $null
+        Wait-Value { $null -eq (Find-Control $roundTripMain 'No matching instances' 'StatusBar') } 'The populated query left the no-match status visible.' > $null
+        $filteredRows = Wait-Value {
+            $current = @(Get-LibraryRows (Get-RailList))
+            if ($current.Count -ge 8) { $current }
+        } "The populated query '$roundTripQuery' kept fewer than 8 rows."
+        $filteredNames = @($filteredRows | ForEach-Object { $_.Current.Name })
+
+        # Cold baseline: the shape a reset or recreated rail would produce for
+        # the same query (first filtered row at top 0, full 45 px height).
+        $cold = Get-SettledSignature
+        $roundTripSignatures['cold'] = $cold
+        $list = Get-RailList
+        $coldRow = Find-FirstVisibleRow $list $list.Current.BoundingRectangle
+        if (!$coldRow) { throw 'No fully visible rail row was found at the cold baseline.' }
+        if ($coldRow.Current.Name -cne $filteredNames[0]) { throw "The cold baseline first visible row is '$($coldRow.Current.Name)', not the first filtered row '$($filteredNames[0])'." }
+        if ($cold.First -cne $filteredNames[0]) { throw "The cold signature first row is '$($cold.First)', not the first filtered row '$($filteredNames[0])'." }
+        if ($cold.Top -ne 0) { throw "The cold baseline first row top is $($cold.Top), expected 0." }
+        if ($cold.Height -ne 45) { throw "The cold baseline first row height is $($cold.Height), expected 45." }
+
+        Confirm-KeyTargetForeground $roundTripHwnd
+        $wheelEvents = Invoke-RailWheelBurst $cold.First
+        if ($wheelEvents -eq 0) { Invoke-RailIntoViewFallback $cold.First }
+        $scrolled = Get-SettledSignature
+        $roundTripSignatures['scrolled'] = $scrolled
+        if ($scrolled.First -ceq $cold.First) { throw "The rail did not scroll: the first visible row is still '$($cold.First)'." }
+        if ($scrolled.Height -ge 45) { throw "The scrolled first row height is $($scrolled.Height); a partially clipped row was expected." }
+
+        # Select a middle visible row, not the first, so a reset that clears the
+        # selection or re-selects the top row fails the single-selection check.
+        if ($scrolled.Names.Count -lt 2) { throw 'Fewer than two rail rows were visible for the mid-list selection.' }
+        $middleIndex = [int][Math]::Floor($scrolled.Names.Count / 2)
+        $roundTripSelected = $scrolled.Names[$middleIndex]
+        if ($roundTripSelected -ceq $scrolled.First) { throw "The middle visible row '$roundTripSelected' is the first visible row." }
+        $selectedRow = @(Get-LibraryRows (Get-RailList) | Where-Object { $_.Current.Name -ceq $roundTripSelected }) | Select-Object -First 1
+        if (!$selectedRow) { throw "The middle visible row '$roundTripSelected' is not in the rail tree." }
+        Select-Control $selectedRow
+        Wait-Value {
+            $row = @(Get-LibraryRows (Get-RailList) | Where-Object { $_.Current.Name -ceq $roundTripSelected }) | Select-Object -First 1
+            $pattern = $null
+            if ($row -and $row.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern) -and $pattern.Current.IsSelected) { $true }
+        } "The row '$roundTripSelected' did not report selection." > $null
+        Wait-Value {
+            $found = @(Get-SelectedRows (Get-RailList))
+            if ($found.Count -eq 1 -and $found[0].Current.Name -ceq $roundTripSelected) { $found }
+        } "The rail did not settle on exactly one selected row named '$roundTripSelected'." > $null
+        Wait-Value {
+            $focused = $uia::FocusedElement
+            if ($focused -and $focused.Current.Name -ceq 'Instance workspace') { $focused }
+        } 'Selecting the rail row did not focus the Instance workspace detail group.' > $null
+
+        $startButton = Wait-Value {
+            $button = Find-Control $roundTripMain 'Start synthetic activity' 'Button'
+            if ($button -and $button.Current.IsEnabled) { $button }
+        } 'The synthetic activity command is unavailable.'
+        Invoke-Control $startButton
+        [void](Assert-ActivityRunning $roundTripMain 'The started activity')
+        $progress0 = Get-ProgressValue $roundTripMain
+        if (!$progress0) { throw 'The running activity exposed no progress value.' }
+
+        # Leave through the Home surface tab, keeping the task alive.
+        Select-Surface $roundTripMain 'Home'
+        Wait-Value { Find-ControlPrefix $roundTripMain 'Choose an instance or destination' 'Button' } 'The Home destination picker did not appear.' > $null
+        [void](Assert-ActivityRunning $roundTripMain 'The activity on Home')
+
+        # Return by Back (Escape). The Home tab holds focus after the click, so
+        # Escape is not consumed by a text field.
+        [GpuiTestWindows]::PressInWindow($roundTripHwnd, 0x1B)
+        $list = Wait-Value { Find-Control $roundTripMain 'Local instances' 'List' } 'Back did not return the Library rail List.'
+        $railSearch = Wait-Value { Find-Control $roundTripMain 'Find an instance' } 'Back did not return the library search field.'
+        Wait-Value { (Read-Value $railSearch) -ceq $roundTripQuery } "Back did not restore the query '$roundTripQuery'." > $null
+        $restored = Get-SettledSignature
+        $roundTripSignatures['restored'] = $restored
+
+        # The five invariants.
+        if ((Read-Value $railSearch) -cne $roundTripQuery) { throw "Query invariant failed: expected '$roundTripQuery', read '$(Read-Value $railSearch)'." }
+        $restoredSelected = @(Get-SelectedRows (Get-RailList))
+        $restoredNames = @($restoredSelected | ForEach-Object { $_.Current.Name })
+        if ($restoredSelected.Count -ne 1 -or $restoredSelected[0].Current.Name -cne $roundTripSelected) {
+            throw "Selection invariant failed: expected only '$roundTripSelected' selected; found [$($restoredNames -join ' | ')]."
+        }
+        Assert-SignatureRestored $scrolled $restored 'The restored rail signature'
+        if ($restored.First -ceq $cold.First) { throw "Scroll invariant failed: the restored first row '$($restored.First)' equals the cold baseline." }
+        [void](Assert-HomeTabFocus 'After Back')
+        [void](Assert-ActivityRunning $roundTripMain 'The activity after Back')
+
+        # Second-offset control (plan F): a second burst S2 must be the value
+        # restored by the next round trip, not the stale S1.
+        if ((Get-ActivityState $roundTripMain).Start) { throw 'The synthetic activity finished before the second-offset control; a restored constant could pass.' }
+        Confirm-KeyTargetForeground $roundTripHwnd
+        $secondBurst = Invoke-RailWheelBurst $restored.First
+        if ($secondBurst -eq 0) { Invoke-RailIntoViewFallback $restored.First }
+        $second = Get-SettledSignature
+        $roundTripSignatures['second'] = $second
+        if ($second.First -ceq $restored.First) { throw "The second wheel burst did not move the rail past '$($restored.First)'." }
+        Select-Surface $roundTripMain 'Home'
+        Wait-Value { Find-ControlPrefix $roundTripMain 'Choose an instance or destination' 'Button' } 'The Home destination picker did not appear for the second round trip.' > $null
+        [GpuiTestWindows]::PressInWindow($roundTripHwnd, 0x1B)
+        $list = Wait-Value { Find-Control $roundTripMain 'Local instances' 'List' } 'Back did not return the Library rail List on the second round trip.'
+        $railSearch = Wait-Value { Find-Control $roundTripMain 'Find an instance' } 'Back did not return the library search field on the second round trip.'
+        Wait-Value { (Read-Value $railSearch) -ceq $roundTripQuery } 'Back did not restore the query on the second round trip.' > $null
+        $secondRestored = Get-SettledSignature
+        $roundTripSignatures['secondRestored'] = $secondRestored
+        Assert-SignatureRestored $second $secondRestored 'The second restored rail signature'
+        if ($secondRestored.First -ceq $restored.First) { throw "The second round trip restored the stale first offset '$($restored.First)' instead of '$($second.First)'." }
+        [void](Assert-HomeTabFocus 'After the second Back')
+        [void](Assert-ActivityRunning $roundTripMain 'The activity after the second Back')
+
+        # Cleanup: cancel and assert the terminal state so a silently finished
+        # task cannot pass the running assertions above.
+        $cancelButton = Wait-Value {
+            $button = Find-Control $roundTripMain 'Cancel' 'Button'
+            if ($button -and $button.Current.IsEnabled -and !$button.Current.IsOffscreen) { $button }
+        } 'Cancel is unavailable while the synthetic activity runs.'
+        Invoke-Control $cancelButton
+        Wait-Value {
+            $start = Find-Control $roundTripMain 'Start synthetic activity' 'Button'
+            if ($start -and $start.Current.IsEnabled -and
+                (Count-Progress $roundTripMain) -eq 0 -and
+                (Count-Named-Control $roundTripMain 'Cancel') -eq 0 -and
+                (Count-Named-Control $roundTripMain $cancelTerminalMessage) -eq 1) { $true }
+        } 'Cancel did not restore Start with zero progress, zero Cancel and exactly one terminal message.' > $null
+        'PASS Windows UIA kept the populated query, selected instance, clipped rail offset and running task across a Home/Library round trip.'
+        'PASS Windows UIA restored the refreshed second rail offset instead of the stale first one.'
+    } catch {
+        # Evidence on failure: the UIA tree and every signature reached so far.
+        try {
+            if ($null -ne $roundTripMain) {
+                Save-Tree $roundTripMain (Join-Path $evidence 'library-roundtrip-failure.uia.txt') > $null
+            }
+            $roundTripSignatures['query'] = $roundTripQuery
+            $roundTripSignatures['selected'] = $roundTripSelected
+            $roundTripSignatures | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8 (Join-Path $evidence 'library-roundtrip-signatures.json')
+        } catch {
+        }
+        throw
+    } finally {
+        if (!$roundTripProcess.HasExited) {
+            $roundTripProcess.Kill()
+            $roundTripProcess.WaitForExit()
         }
     }
     # CDESK-136 / slice-2 migration preview. Home's Import instance entry is the
