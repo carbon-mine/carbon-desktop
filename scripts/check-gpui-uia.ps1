@@ -2440,8 +2440,16 @@ public static class GpuiTestUia
             } "The populated query '$roundTripQuery' kept fewer than 8 rows."
             $filteredNames = @($filteredRows | ForEach-Object { $_.Current.Name })
 
-            # Cold baseline: the shape a reset or recreated rail would produce for
-            # the same query (first filtered row at top 8 px, full 45 px height).
+            # Cold baseline: the settled rail shape at scroll offset 0 for the
+            # same query. Offset 0 is established structurally below: the first
+            # visible row is fully visible and is the first filtered row. The
+            # first hosted measurement (run 51405681993) observed top 16 and
+            # height 30 — the List element includes non-row chrome above the
+            # first row and the ListItem box is not the 45 px rail Button
+            # border box (crates/gpui-launcher/src/view.rs:657) — so absolute
+            # pixel expectations (0/8/45) are not asserted; the receipt below
+            # records the measured geometry and the roundtrip invariants stay
+            # relative to the measured baseline.
             $cold = Get-SettledSignature
             $roundTripSignatures['cold'] = $cold
             # Bounded numeric observation receipt (integers only, fixed format) so a
@@ -2452,9 +2460,6 @@ public static class GpuiTestUia
             if (!$coldRow) { throw 'No fully visible rail row was found at the cold baseline.' }
             if ($coldRow.Current.Name -cne $filteredNames[0]) { throw "The cold baseline first visible row is '$($coldRow.Current.Name)', not the first filtered row '$($filteredNames[0])'." }
             if ($cold.First -cne $filteredNames[0]) { throw "The cold signature first row is '$($cold.First)', not the first filtered row '$($filteredNames[0])'." }
-            # py_2 = 8 px at the pinned 96 DPI default rem (container top padding).
-            if ($cold.Top -ne 8) { throw "The cold baseline first row top is $($cold.Top), expected 8." }
-            if ($cold.Height -ne 45) { throw "The cold baseline first row height is $($cold.Height), expected 45." }
             Write-Cdesk33Stage 'roundtrip-library-prerequisites' 'completed'
             Write-Cdesk33Stage 'roundtrip-first-offset' 'started'
 
@@ -2472,7 +2477,13 @@ public static class GpuiTestUia
             $scrolled = Get-SettledSignature
             $roundTripSignatures['scrolled'] = $scrolled
             if ($scrolled.First -ceq $cold.First) { throw "The rail did not scroll: the first visible row is still '$($cold.First)'." }
-            if ($scrolled.Height -ge 45) { throw "The scrolled first row height is $($scrolled.Height); a partially clipped row was expected." }
+            # A clipped-row height assertion would be a tautology: GPUI reports
+            # the unclipped full-box rectangle for a row scrolled partly out of
+            # view, and the measured ListItem height (30) is below the stale 45
+            # px constant. Scroll evidence is the first-row change above plus
+            # the restored-signature equality later; this receipt records the
+            # scrolled geometry for attribution.
+            Write-Output ('CDESK-33 scrolled-geometry observed-top={0} observed-height={1}' -f [int]$scrolled.Top, [int]$scrolled.Height)
 
             # Select a middle visible row, not the first, so a reset that clears the
             # selection or re-selects the top row fails the single-selection check.
