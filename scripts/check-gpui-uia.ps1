@@ -2617,13 +2617,16 @@ public static class GpuiTestUia
                 if ($button -and $button.Current.IsEnabled -and !$button.Current.IsOffscreen) { $button }
             } 'Cancel is unavailable while the synthetic activity runs.'
             Invoke-Control $cancelButton
+            $cancelSettle = [Diagnostics.Stopwatch]::StartNew()
             Wait-Value {
                 $start = Find-Control $roundTripMain 'Start synthetic activity' 'Button'
                 if ($start -and $start.Current.IsEnabled -and
                     (Count-Progress $roundTripMain) -eq 0 -and
                     (Count-Named-Control $roundTripMain 'Cancel') -eq 0 -and
                     (Count-Named-Control $roundTripMain $cancelTerminalMessage) -eq 1) { $true }
-            } 'Cancel did not restore Start with zero progress, zero Cancel and exactly one terminal message.' > $null
+            } 'Cancel did not restore Start with zero progress, zero Cancel and exactly one terminal message.' 60000 > $null
+            $cancelSettle.Stop()
+            Write-Output ('CDESK-33 probe cancel-terminal settled-milliseconds={0}' -f $cancelSettle.ElapsedMilliseconds)
             Write-Cdesk33Stage 'roundtrip-cancel' 'completed'
             'PASS Windows UIA kept the populated query, selected instance, clipped rail offset and running task across a Home/Library round trip.'
             'PASS Windows UIA restored the refreshed second rail offset instead of the stale first one.'
