@@ -25,10 +25,10 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 4
+          fetch-depth: 6
           persist-credentials: false
 
-      - name: Verify the parent, workflow-only delta and hosted target
+      - name: Verify the harness chain, workflow-only delta and hosted target
         shell: bash
         run: |
           set -euo pipefail
@@ -40,15 +40,29 @@ jobs:
           test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           prior=9e441bc7fa23d8d080d75f21ce89328de640a1c1
-          test "$(git show -s --format=%P HEAD)" = "$prior"
+          base=b81d43269021939d9bb6e572f75af794f75fdc37
+          # CDESK-63 chain: HEAD is the workflow-only commit W whose direct parent is
+          # H (scripts/check-gpui-responsiveness.ps1 + scripts/witness-gpui-scroll-tail-gap.ps1),
+          # and H's direct parent is base. H is committed after this file, so its SHA
+          # is unknowable pre-commit: the placeholder below is deliberately
+          # non-runnable and MUST be replaced with the real H SHA in commit H itself.
+          # No relaxed pin: until it is replaced, every ancestry check fails closed.
+          harness=268ed61c100c50fd651e3d418a03023877fddebc
+          test "$(git show -s --format=%P HEAD)" = "$harness"
+          test "$(git show -s --format=%P "$harness")" = "$base"
+          test "$(git show -s --format=%P "$base")" = "$prior"
           test "$(git show -s --format=%P "$prior")" = "$WITNESS_SOURCE"
           test "$(git diff --name-only "$WITNESS_SOURCE" "$prior")" = .github/workflows/readme-screenshots.yml
-          test "$(git diff --name-only "$prior" HEAD)" = .github/workflows/readme-screenshots.yml
           previous=9f15cbd641c2dabd39f4951ada33d41645b03932
           test "$(git show -s --format=%P "$WITNESS_SOURCE")" = "$previous"
           test "$(git diff --name-only "$previous" "$WITNESS_SOURCE")" = scripts/check-gpui-responsiveness.ps1
-          test "$(git diff --name-only "$WITNESS_SOURCE" HEAD)" = .github/workflows/readme-screenshots.yml
-          git diff --exit-code "$WITNESS_SOURCE" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml'
+          test "$(git diff --name-only "$base" "$harness")" = "$(printf 'scripts/check-gpui-responsiveness.ps1\nscripts/witness-gpui-scroll-tail-gap.ps1')"
+          test "$(git diff --name-only "$harness" HEAD)" = .github/workflows/readme-screenshots.yml
+          test "$(git diff --name-only "$base" HEAD)" = "$(printf '.github/workflows/readme-screenshots.yml\nscripts/check-gpui-responsiveness.ps1\nscripts/witness-gpui-scroll-tail-gap.ps1')"
+          test "$(git diff --name-only "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml')" = "$(printf 'scripts/check-gpui-responsiveness.ps1\nscripts/witness-gpui-scroll-tail-gap.ps1')"
+          git diff --exit-code "$base" "$harness" -- . ':(exclude)scripts/check-gpui-responsiveness.ps1' ':(exclude)scripts/witness-gpui-scroll-tail-gap.ps1'
+          test "$(git diff --name-only "$WITNESS_SOURCE" HEAD)" = "$(printf '.github/workflows/readme-screenshots.yml\nscripts/check-gpui-responsiveness.ps1\nscripts/witness-gpui-scroll-tail-gap.ps1')"
+          git diff --exit-code "$WITNESS_SOURCE" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml' ':(exclude)scripts/check-gpui-responsiveness.ps1' ':(exclude)scripts/witness-gpui-scroll-tail-gap.ps1'
           test -z "$(git status --porcelain)"
 
       - name: Build the locked native GPUI launcher
@@ -254,13 +268,716 @@ jobs:
             $table
           }
 
+          # CDESK-63 cadence-comparison wrapper (design v4 sections 6-8). The
+          # replay is diagnostic only: its rows are partitioned out of the
+          # official sample path by the caller and its receipt is one bounded
+          # machine line in the summary. These parsers validate the exact
+          # published schema, value domains, count identities, status
+          # consistency and every line value derivable from the replay rows.
+          # They never compare a replay clock with a budget, never change the
+          # official verdicts or the exit code, and never print names, paths,
+          # rows or free text.
+          function Format-CadenceReplayStatistic($Values, [string]$Statistic, $Invariant) {
+            $sorted = @([double[]]$Values | Sort-Object)
+            if ($sorted.Count -eq 0) { return 'n/a' }
+            $value = $null
+            if ($Statistic -ceq 'min') {
+              $value = [double]$sorted[0]
+            } elseif ($Statistic -ceq 'max') {
+              $value = [double]$sorted[$sorted.Count - 1]
+            } elseif ($Statistic -ceq 'iqr') {
+              $upperRank = [Math]::Ceiling(0.75 * $sorted.Count)
+              $lowerRank = [Math]::Ceiling(0.25 * $sorted.Count)
+              $value = [double]$sorted[[Math]::Max(0, [int]$upperRank - 1)] - [double]$sorted[[Math]::Max(0, [int]$lowerRank - 1)]
+            } else {
+              $rank = [Math]::Ceiling(0.5 * $sorted.Count)
+              $value = [double]$sorted[[Math]::Max(0, [int]$rank - 1)]
+            }
+            return [Convert]::ToString([Math]::Round($value, 1), $Invariant)
+          }
+
+          function Read-CadenceReplayRows($Rows) {
+            if ($Rows.Count -gt 36) { Fail-Witness 'cadence-replay-row-count' }
+            $slots = [ordered]@{}
+            foreach ($row in $Rows) {
+              if ($row.phase -cne 'scroll-cadence') { Fail-Witness 'unexpected-sample-catalogue' }
+              if ($row.round -cnotmatch '^[1-3]$' -or $row.sample -cnotmatch '^[1-6]$') {
+                Fail-Witness 'invalid-or-duplicate-sample-coordinate'
+              }
+              if ($row.condition -cnotmatch '^[AB]$' -or $row.order -cnotmatch '^(AB|BA)$') {
+                Fail-Witness 'cadence-replay-row-schema'
+              }
+              $ordinal = ([int]$row.round - 1) * 6 + [int]$row.sample
+              $expectedOrder = 'BA'
+              if ($ordinal % 2 -eq 1) { $expectedOrder = 'AB' }
+              if ($row.order -cne $expectedOrder) { Fail-Witness 'cadence-replay-row-schema' }
+              if ($row.input_kind -cne 'wheel' -and $row.input_kind -cne 'scroll-into-view') {
+                Fail-Witness 'scroll-input-kind-outside-allowlist'
+              }
+              if ($row.wheel_events -cnotmatch '^\d+$' -or [int]$row.wheel_events -ne 4) {
+                Fail-Witness 'cadence-replay-row-schema'
+              }
+              if (($row.app_marker_ms -ne '' -and $row.app_marker_ms -cnotmatch '^\d+(\.\d+)?$') -or
+                  ($row.input_to_marker_ms -ne '' -and $row.input_to_marker_ms -cnotmatch '^\d+(\.\d+)?$')) {
+                Fail-Witness 'cadence-replay-row-schema'
+              }
+              $key = "$($row.round)/$($row.sample)"
+              if (!$slots.Contains($key)) { $slots[$key] = @{} }
+              if ($slots[$key].Contains($row.condition)) { Fail-Witness 'invalid-or-duplicate-sample-coordinate' }
+              $slots[$key][$row.condition] = $row
+            }
+            foreach ($slot in $slots.Values) {
+              if (@($slot.Values | ForEach-Object { $_.order } | Select-Object -Unique).Count -ne 1) {
+                Fail-Witness 'cadence-replay-row-schema'
+              }
+            }
+            # Row-derived receipt values, classified exactly like the harness
+            # ledger: reset-failed, fallback, dose, missing-marker, eligible.
+            $rowStats = [ordered]@{
+              replay_pairs = 0
+              fallback_pairs = 0
+              dose_mismatch_pairs = 0
+              reset_failed_pairs = 0
+              missing_marker_pairs = 0
+              missing_marker_a = 0
+              missing_marker_b = 0
+              eligible_pairs = 0
+              b_gt_a = 0
+              a_gt_b = 0
+              equal = 0
+              order_ab_pairs = 0
+              order_ab_b_gt_a = 0
+              order_ab_a_gt_b = 0
+              order_ab_equal = 0
+              order_ba_pairs = 0
+              order_ba_b_gt_a = 0
+              order_ba_a_gt_b = 0
+              order_ba_equal = 0
+              deltas = @()
+              order_ab_deltas = @()
+              order_ba_deltas = @()
+            }
+            foreach ($slot in $slots.Values) {
+              $rowStats.replay_pairs += 1
+              $aRow = $null
+              $bRow = $null
+              if ($slot.Contains('A')) { $aRow = $slot['A'] }
+              if ($slot.Contains('B')) { $bRow = $slot['B'] }
+              if ($null -eq $aRow -or $null -eq $bRow) { $rowStats.reset_failed_pairs += 1; continue }
+              if ($aRow.input_kind -cne 'wheel' -or $bRow.input_kind -cne 'wheel') { $rowStats.fallback_pairs += 1; continue }
+              if ([int]$aRow.wheel_events -ne 4 -or [int]$bRow.wheel_events -ne 4) { $rowStats.dose_mismatch_pairs += 1; continue }
+              $aHasMarker = $aRow.app_marker_ms -ne ''
+              $bHasMarker = $bRow.app_marker_ms -ne ''
+              if (!$aHasMarker -or !$bHasMarker) {
+                $rowStats.missing_marker_pairs += 1
+                if (!$aHasMarker) { $rowStats.missing_marker_a += 1 }
+                if (!$bHasMarker) { $rowStats.missing_marker_b += 1 }
+                continue
+              }
+              $rowStats.eligible_pairs += 1
+              $delta = [double]::Parse($bRow.app_marker_ms, [Globalization.CultureInfo]::InvariantCulture) -
+                [double]::Parse($aRow.app_marker_ms, [Globalization.CultureInfo]::InvariantCulture)
+              $rowStats.deltas = @($rowStats.deltas) + $delta
+              if ($delta -gt 0) { $rowStats.b_gt_a += 1 } elseif ($delta -lt 0) { $rowStats.a_gt_b += 1 } else { $rowStats.equal += 1 }
+              if ($aRow.order -ceq 'AB') {
+                $rowStats.order_ab_pairs += 1
+                $rowStats.order_ab_deltas = @($rowStats.order_ab_deltas) + $delta
+                if ($delta -gt 0) { $rowStats.order_ab_b_gt_a += 1 } elseif ($delta -lt 0) { $rowStats.order_ab_a_gt_b += 1 } else { $rowStats.order_ab_equal += 1 }
+              } else {
+                $rowStats.order_ba_pairs += 1
+                $rowStats.order_ba_deltas = @($rowStats.order_ba_deltas) + $delta
+                if ($delta -gt 0) { $rowStats.order_ba_b_gt_a += 1 } elseif ($delta -lt 0) { $rowStats.order_ba_a_gt_b += 1 } else { $rowStats.order_ba_equal += 1 }
+              }
+            }
+            $rowStats
+          }
+
+          function Read-CadenceReplayReceipt($Summary, $ReplayRows) {
+            $rowStats = Read-CadenceReplayRows $ReplayRows
+            $invariant = [Globalization.CultureInfo]::InvariantCulture
+            $keys = @(
+              'replay_pairs', 'eligible_pairs', 'fallback_pairs', 'dose_mismatch_pairs',
+              'reset_failed_pairs', 'reset_failed_no_row', 'missing_marker_pairs',
+              'missing_marker_a', 'missing_marker_b', 'b_gt_a', 'a_gt_b', 'equal',
+              'median_delta_ms', 'iqr_delta_ms', 'min_delta_ms', 'max_delta_ms',
+              'order_ab_pairs', 'order_ab_b_gt_a', 'order_ab_a_gt_b', 'order_ab_equal',
+              'order_ab_median_delta_ms', 'order_ba_pairs', 'order_ba_b_gt_a',
+              'order_ba_a_gt_b', 'order_ba_equal', 'order_ba_median_delta_ms',
+              'input_kind_a_wheel', 'input_kind_a_fallback', 'input_kind_b_wheel',
+              'input_kind_b_fallback', 'all_gaps_pairs', 'all_gaps_a_n',
+              'all_gaps_a_median_ms', 'all_gaps_a_p95_ms', 'all_gaps_b_n',
+              'all_gaps_b_median_ms', 'all_gaps_b_p95_ms', 'all_gaps_b_gt_a',
+              'all_gaps_a_gt_b', 'all_gaps_equal', 'replay_status'
+            )
+            $lines = [regex]::Matches($Summary, '(?m)^cadence_replay (?<payload>[^\r\n]+)\r?$')
+            if ($lines.Count -ne 1) { Fail-Witness 'missing-cadence-replay-summary' }
+            $seen = [ordered]@{}
+            $observedKeys = @()
+            foreach ($token in $lines[0].Groups['payload'].Value -split ' ') {
+              $tokenMatch = [regex]::Match(
+                $token,
+                '^(?<key>[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)?)=(?<value>-?\d+(?:\.\d)?|n/a|ok|inconclusive-[a-z-]+)$')
+              if (!$tokenMatch.Success) { Fail-Witness 'malformed-cadence-replay-summary' }
+              $key = $tokenMatch.Groups['key'].Value
+              if ($key -cnotin $keys -or $seen.Contains($key)) { Fail-Witness 'unexpected-cadence-replay-field' }
+              $seen[$key] = $tokenMatch.Groups['value'].Value
+              $observedKeys = @($observedKeys) + $key
+            }
+            if (($observedKeys -join ' ') -cne ($keys -join ' ')) { Fail-Witness 'malformed-cadence-replay-summary' }
+            foreach ($key in @(
+              'replay_pairs', 'eligible_pairs', 'fallback_pairs', 'dose_mismatch_pairs',
+              'reset_failed_pairs', 'reset_failed_no_row', 'missing_marker_pairs',
+              'missing_marker_a', 'missing_marker_b', 'b_gt_a', 'a_gt_b', 'equal',
+              'order_ab_b_gt_a', 'order_ab_a_gt_b', 'order_ab_equal', 'order_ba_b_gt_a',
+              'order_ba_a_gt_b', 'order_ba_equal', 'input_kind_a_wheel',
+              'input_kind_a_fallback', 'input_kind_b_wheel', 'input_kind_b_fallback',
+              'all_gaps_pairs', 'all_gaps_b_gt_a', 'all_gaps_a_gt_b', 'all_gaps_equal'
+            )) {
+              if ($seen[$key] -cnotmatch '^(?:[0-9]|1[0-8])$') { Fail-Witness 'cadence-replay-value-out-of-domain' }
+            }
+            foreach ($key in @('order_ab_pairs', 'order_ba_pairs')) {
+              if ($seen[$key] -cnotmatch '^[0-9]$') { Fail-Witness 'cadence-replay-value-out-of-domain' }
+            }
+            foreach ($key in @('all_gaps_a_n', 'all_gaps_b_n')) {
+              if ($seen[$key] -cnotmatch '^\d{1,4}$' -or [int]$seen[$key] -gt 4096) {
+                Fail-Witness 'cadence-replay-value-out-of-domain'
+              }
+            }
+            foreach ($key in @(
+              'median_delta_ms', 'iqr_delta_ms', 'min_delta_ms', 'max_delta_ms',
+              'order_ab_median_delta_ms', 'order_ba_median_delta_ms',
+              'all_gaps_a_median_ms', 'all_gaps_a_p95_ms', 'all_gaps_b_median_ms',
+              'all_gaps_b_p95_ms'
+            )) {
+              if ($seen[$key] -cnotmatch '^(?:-?\d+(?:\.\d)?|n/a)$') { Fail-Witness 'cadence-replay-value-out-of-domain' }
+            }
+            if ($seen['replay_status'] -cnotmatch '^(?:ok|inconclusive-(?:harness-error|timeout|fallback|dose|missing-marker|too-few-pairs|order-sign|all-gaps-censored))$') {
+              Fail-Witness 'cadence-replay-value-out-of-domain'
+            }
+            $eligible = [int]$seen['eligible_pairs']
+            $fallback = [int]$seen['fallback_pairs']
+            $dose = [int]$seen['dose_mismatch_pairs']
+            $missingPairs = [int]$seen['missing_marker_pairs']
+            $missingA = [int]$seen['missing_marker_a']
+            $missingB = [int]$seen['missing_marker_b']
+            $abPairs = [int]$seen['order_ab_pairs']
+            $baPairs = [int]$seen['order_ba_pairs']
+            $allGapsPairs = [int]$seen['all_gaps_pairs']
+            if (($eligible + $fallback + $dose + [int]$seen['reset_failed_pairs'] + $missingPairs) -ne [int]$seen['replay_pairs'] -or
+                [int]$seen['replay_pairs'] -gt 18 -or
+                $missingA -gt $missingPairs -or $missingB -gt $missingPairs -or $missingPairs -gt ($missingA + $missingB)) {
+              Fail-Witness 'cadence-replay-identity-mismatch'
+            }
+            if (([int]$seen['b_gt_a'] + [int]$seen['a_gt_b'] + [int]$seen['equal']) -ne $eligible -or
+                ($abPairs + $baPairs) -ne $eligible -or
+                ([int]$seen['order_ab_b_gt_a'] + [int]$seen['order_ab_a_gt_b'] + [int]$seen['order_ab_equal']) -ne $abPairs -or
+                ([int]$seen['order_ba_b_gt_a'] + [int]$seen['order_ba_a_gt_b'] + [int]$seen['order_ba_equal']) -ne $baPairs -or
+                $allGapsPairs -gt $eligible -or
+                ([int]$seen['all_gaps_b_gt_a'] + [int]$seen['all_gaps_a_gt_b'] + [int]$seen['all_gaps_equal']) -ne $allGapsPairs) {
+              Fail-Witness 'cadence-replay-identity-mismatch'
+            }
+            foreach ($pair in @(
+              @('order_ab_pairs', 'order_ab_median_delta_ms'),
+              @('order_ba_pairs', 'order_ba_median_delta_ms')
+            )) {
+              if (([int]$seen[$pair[0]] -eq 0) -ne ($seen[$pair[1]] -ceq 'n/a')) {
+                Fail-Witness 'cadence-replay-identity-mismatch'
+              }
+            }
+            if ($eligible -eq 0) {
+              foreach ($key in @('median_delta_ms', 'iqr_delta_ms', 'min_delta_ms', 'max_delta_ms')) {
+                if ($seen[$key] -cne 'n/a') { Fail-Witness 'cadence-replay-identity-mismatch' }
+              }
+            } else {
+              foreach ($key in @('median_delta_ms', 'iqr_delta_ms', 'min_delta_ms', 'max_delta_ms')) {
+                if ($seen[$key] -ceq 'n/a') { Fail-Witness 'cadence-replay-identity-mismatch' }
+              }
+              $median = [double]::Parse($seen['median_delta_ms'], $invariant)
+              $minimum = [double]::Parse($seen['min_delta_ms'], $invariant)
+              $maximum = [double]::Parse($seen['max_delta_ms'], $invariant)
+              if ([double]::Parse($seen['iqr_delta_ms'], $invariant) -lt 0 -or $minimum -gt $median -or $median -gt $maximum) {
+                Fail-Witness 'cadence-replay-identity-mismatch'
+              }
+            }
+            foreach ($side in @('a', 'b')) {
+              $gapN = [int]$seen["all_gaps_${side}_n"]
+              $gapMedian = $seen["all_gaps_${side}_median_ms"]
+              $gapP95 = $seen["all_gaps_${side}_p95_ms"]
+              if (($gapN -eq 0) -ne ($gapMedian -ceq 'n/a') -or ($gapN -eq 0) -ne ($gapP95 -ceq 'n/a')) {
+                Fail-Witness 'cadence-replay-identity-mismatch'
+              }
+              if ($gapN -gt 0 -and ([double]::Parse($gapMedian, $invariant) -lt 0 -or [double]::Parse($gapP95, $invariant) -lt 0)) {
+                Fail-Witness 'cadence-replay-identity-mismatch'
+              }
+            }
+            # Status consistency: the ok token forbids every receipt-derivable
+            # trigger; each inconclusive token must match its own trigger with
+            # every higher-priority derivable trigger absent. The harness-error
+            # and timeout statuses are not receipt-derivable and always stand.
+            $missingTrigger = ($missingPairs -ge 4) -or ($missingB -gt ($missingA + 2))
+            $strataEmpty = ($abPairs -eq 0) -or ($baPairs -eq 0)
+            $orderSign = $false
+            if (!$strataEmpty) {
+              $abMedian = [double]::Parse($seen['order_ab_median_delta_ms'], $invariant)
+              $baMedian = [double]::Parse($seen['order_ba_median_delta_ms'], $invariant)
+              $orderSign = (($abMedian -gt 0) -and ($baMedian -lt 0)) -or (($abMedian -lt 0) -and ($baMedian -gt 0))
+            }
+            $tooFew = ($eligible -lt 6) -or $strataEmpty
+            $allGapsCensored = ($allGapsPairs -eq 0)
+            $noTrigger = ($fallback -eq 0) -and ($dose -eq 0) -and (!$missingTrigger) -and (!$tooFew) -and (!$orderSign) -and (!$allGapsCensored)
+            $status = $seen['replay_status']
+            $statusConsistent = switch ($status) {
+              'ok' { $noTrigger }
+              'inconclusive-harness-error' { $true }
+              'inconclusive-timeout' { $true }
+              'inconclusive-fallback' { ($fallback -gt 0) }
+              'inconclusive-dose' { ($dose -gt 0) -and ($fallback -eq 0) }
+              'inconclusive-missing-marker' { $missingTrigger -and ($fallback -eq 0) -and ($dose -eq 0) }
+              'inconclusive-too-few-pairs' { $tooFew -and ($fallback -eq 0) -and ($dose -eq 0) -and (!$missingTrigger) }
+              'inconclusive-order-sign' { $orderSign -and ($fallback -eq 0) -and ($dose -eq 0) -and (!$missingTrigger) -and (!$tooFew) }
+              'inconclusive-all-gaps-censored' { $allGapsCensored -and ($fallback -eq 0) -and ($dose -eq 0) -and (!$missingTrigger) -and (!$tooFew) -and (!$orderSign) }
+              default { $false }
+            }
+            if (!$statusConsistent) { Fail-Witness 'cadence-replay-status-inconsistent' }
+            # Cross-check every line value derivable from the replay rows.
+            $rowMismatch = ([int]$seen['replay_pairs'] -ne $rowStats.replay_pairs) -or
+              ($fallback -ne $rowStats.fallback_pairs) -or
+              ($dose -ne $rowStats.dose_mismatch_pairs) -or
+              ([int]$seen['reset_failed_pairs'] -ne $rowStats.reset_failed_pairs) -or
+              ($missingPairs -ne $rowStats.missing_marker_pairs) -or
+              ($missingA -ne $rowStats.missing_marker_a) -or
+              ($missingB -ne $rowStats.missing_marker_b) -or
+              ($eligible -ne $rowStats.eligible_pairs) -or
+              ([int]$seen['b_gt_a'] -ne $rowStats.b_gt_a) -or
+              ([int]$seen['a_gt_b'] -ne $rowStats.a_gt_b) -or
+              ([int]$seen['equal'] -ne $rowStats.equal) -or
+              ($abPairs -ne $rowStats.order_ab_pairs) -or
+              ([int]$seen['order_ab_b_gt_a'] -ne $rowStats.order_ab_b_gt_a) -or
+              ([int]$seen['order_ab_a_gt_b'] -ne $rowStats.order_ab_a_gt_b) -or
+              ([int]$seen['order_ab_equal'] -ne $rowStats.order_ab_equal) -or
+              ($baPairs -ne $rowStats.order_ba_pairs) -or
+              ([int]$seen['order_ba_b_gt_a'] -ne $rowStats.order_ba_b_gt_a) -or
+              ([int]$seen['order_ba_a_gt_b'] -ne $rowStats.order_ba_a_gt_b) -or
+              ([int]$seen['order_ba_equal'] -ne $rowStats.order_ba_equal)
+            foreach ($statistic in @(
+              @('median_delta_ms', $rowStats.deltas, 'median'),
+              @('iqr_delta_ms', $rowStats.deltas, 'iqr'),
+              @('min_delta_ms', $rowStats.deltas, 'min'),
+              @('max_delta_ms', $rowStats.deltas, 'max'),
+              @('order_ab_median_delta_ms', $rowStats.order_ab_deltas, 'median'),
+              @('order_ba_median_delta_ms', $rowStats.order_ba_deltas, 'median')
+            )) {
+              if ($seen[$statistic[0]] -cne (Format-CadenceReplayStatistic $statistic[1] $statistic[2] $invariant)) {
+                $rowMismatch = $true
+              }
+            }
+            if ($rowMismatch) { Fail-Witness 'cadence-replay-row-mismatch' }
+            [ordered]@{
+              replay_pairs = [int]$seen['replay_pairs']
+              eligible_pairs = $eligible
+              fallback_pairs = $fallback
+              dose_mismatch_pairs = $dose
+              reset_failed_pairs = [int]$seen['reset_failed_pairs']
+              reset_failed_no_row = [int]$seen['reset_failed_no_row']
+              missing_marker_pairs = $missingPairs
+              missing_marker_a = $missingA
+              missing_marker_b = $missingB
+              b_gt_a = [int]$seen['b_gt_a']
+              a_gt_b = [int]$seen['a_gt_b']
+              equal = [int]$seen['equal']
+              median_delta_ms = $seen['median_delta_ms']
+              iqr_delta_ms = $seen['iqr_delta_ms']
+              min_delta_ms = $seen['min_delta_ms']
+              max_delta_ms = $seen['max_delta_ms']
+              order_ab = [ordered]@{
+                pairs = $abPairs
+                b_gt_a = [int]$seen['order_ab_b_gt_a']
+                a_gt_b = [int]$seen['order_ab_a_gt_b']
+                equal = [int]$seen['order_ab_equal']
+                median_delta_ms = $seen['order_ab_median_delta_ms']
+              }
+              order_ba = [ordered]@{
+                pairs = $baPairs
+                b_gt_a = [int]$seen['order_ba_b_gt_a']
+                a_gt_b = [int]$seen['order_ba_a_gt_b']
+                equal = [int]$seen['order_ba_equal']
+                median_delta_ms = $seen['order_ba_median_delta_ms']
+              }
+              input_kinds = [ordered]@{
+                a_wheel = [int]$seen['input_kind_a_wheel']
+                a_fallback = [int]$seen['input_kind_a_fallback']
+                b_wheel = [int]$seen['input_kind_b_wheel']
+                b_fallback = [int]$seen['input_kind_b_fallback']
+              }
+              all_gaps = [ordered]@{
+                pairs = $allGapsPairs
+                a_n = [int]$seen['all_gaps_a_n']
+                a_median_ms = $seen['all_gaps_a_median_ms']
+                a_p95_ms = $seen['all_gaps_a_p95_ms']
+                b_n = [int]$seen['all_gaps_b_n']
+                b_median_ms = $seen['all_gaps_b_median_ms']
+                b_p95_ms = $seen['all_gaps_b_p95_ms']
+                b_gt_a = [int]$seen['all_gaps_b_gt_a']
+                a_gt_b = [int]$seen['all_gaps_a_gt_b']
+                equal = [int]$seen['all_gaps_equal']
+              }
+              replay_status = $status
+            }
+          }
+
+          # CDESK-63 load replay wrapper. It validates only the new
+          # `load_replay` machine line and its scroll-load rows: exact schema,
+          # value domains, count identities, status consistency and every line
+          # value derivable from the rows. It never touches the cadence A/B
+          # contract, never compares a replay clock with a budget, never changes
+          # the official verdicts or the exit code, and never prints names,
+          # paths, rows or free text.
+          function Read-LoadReplayRows($Rows) {
+            if ($Rows.Count -gt 36) { Fail-Witness 'load-replay-row-count' }
+            $slots = [ordered]@{}
+            foreach ($row in $Rows) {
+              if ($row.phase -cne 'scroll-load') { Fail-Witness 'unexpected-sample-catalogue' }
+              if ($row.round -cnotmatch '^[1-3]$' -or $row.sample -cnotmatch '^[1-6]$') {
+                Fail-Witness 'invalid-or-duplicate-sample-coordinate'
+              }
+              if ($row.condition -cnotmatch '^[IL]$' -or $row.order -cnotmatch '^(IL|LI)$') {
+                Fail-Witness 'load-replay-row-schema'
+              }
+              $ordinal = ([int]$row.round - 1) * 6 + [int]$row.sample
+              $expectedOrder = 'LI'
+              if ($ordinal % 2 -eq 1) { $expectedOrder = 'IL' }
+              if ($row.order -cne $expectedOrder) { Fail-Witness 'load-replay-row-schema' }
+              if ($row.input_kind -cne 'wheel' -and $row.input_kind -cne 'scroll-into-view') {
+                Fail-Witness 'scroll-input-kind-outside-allowlist'
+              }
+              if ($row.wheel_events -cnotmatch '^\d+$' -or [int]$row.wheel_events -ne 4) {
+                Fail-Witness 'load-replay-row-schema'
+              }
+              if (($row.app_marker_ms -ne '' -and $row.app_marker_ms -cnotmatch '^\d+(\.\d+)?$') -or
+                  ($row.input_to_marker_ms -ne '' -and $row.input_to_marker_ms -cnotmatch '^\d+(\.\d+)?$')) {
+                Fail-Witness 'load-replay-row-schema'
+              }
+              $key = "$($row.round)/$($row.sample)"
+              if (!$slots.Contains($key)) { $slots[$key] = @{} }
+              if ($slots[$key].Contains($row.condition)) { Fail-Witness 'invalid-or-duplicate-sample-coordinate' }
+              $slots[$key][$row.condition] = $row
+            }
+            foreach ($slot in $slots.Values) {
+              if (@($slot.Values | ForEach-Object { $_.order } | Select-Object -Unique).Count -ne 1) {
+                Fail-Witness 'load-replay-row-schema'
+              }
+            }
+            # Row-derived receipt values for complete pairs, classified like
+            # the harness ledger. Single-row slots (reset or state setup) are
+            # counted separately in the receipt and stay outside this set.
+            $rowStats = [ordered]@{
+              complete_pairs = 0
+              fallback_pairs = 0
+              dose_mismatch_pairs = 0
+              missing_marker_pairs = 0
+              missing_marker_i = 0
+              missing_marker_l = 0
+              eligible_pairs = 0
+              l_gt_i = 0
+              i_gt_l = 0
+              equal = 0
+              order_il_pairs = 0
+              order_il_l_gt_i = 0
+              order_il_i_gt_l = 0
+              order_il_equal = 0
+              order_li_pairs = 0
+              order_li_l_gt_i = 0
+              order_li_i_gt_l = 0
+              order_li_equal = 0
+              deltas = @()
+              order_il_deltas = @()
+              order_li_deltas = @()
+            }
+            foreach ($slot in $slots.Values) {
+              if (!$slot.Contains('I') -or !$slot.Contains('L')) { continue }
+              $iRow = $slot['I']
+              $lRow = $slot['L']
+              $rowStats.complete_pairs += 1
+              if ($iRow.input_kind -cne 'wheel' -or $lRow.input_kind -cne 'wheel') { $rowStats.fallback_pairs += 1; continue }
+              if ([int]$iRow.wheel_events -ne 4 -or [int]$lRow.wheel_events -ne 4) { $rowStats.dose_mismatch_pairs += 1; continue }
+              $iHasMarker = $iRow.app_marker_ms -ne ''
+              $lHasMarker = $lRow.app_marker_ms -ne ''
+              if (!$iHasMarker -or !$lHasMarker) {
+                $rowStats.missing_marker_pairs += 1
+                if (!$iHasMarker) { $rowStats.missing_marker_i += 1 }
+                if (!$lHasMarker) { $rowStats.missing_marker_l += 1 }
+                continue
+              }
+              $rowStats.eligible_pairs += 1
+              $delta = [double]::Parse($lRow.app_marker_ms, [Globalization.CultureInfo]::InvariantCulture) -
+                [double]::Parse($iRow.app_marker_ms, [Globalization.CultureInfo]::InvariantCulture)
+              $rowStats.deltas = @($rowStats.deltas) + $delta
+              if ($delta -gt 0) { $rowStats.l_gt_i += 1 } elseif ($delta -lt 0) { $rowStats.i_gt_l += 1 } else { $rowStats.equal += 1 }
+              if ($iRow.order -ceq 'IL') {
+                $rowStats.order_il_pairs += 1
+                $rowStats.order_il_deltas = @($rowStats.order_il_deltas) + $delta
+                if ($delta -gt 0) { $rowStats.order_il_l_gt_i += 1 } elseif ($delta -lt 0) { $rowStats.order_il_i_gt_l += 1 } else { $rowStats.order_il_equal += 1 }
+              } else {
+                $rowStats.order_li_pairs += 1
+                $rowStats.order_li_deltas = @($rowStats.order_li_deltas) + $delta
+                if ($delta -gt 0) { $rowStats.order_li_l_gt_i += 1 } elseif ($delta -lt 0) { $rowStats.order_li_i_gt_l += 1 } else { $rowStats.order_li_equal += 1 }
+              }
+            }
+            if (($rowStats.eligible_pairs + $rowStats.fallback_pairs + $rowStats.dose_mismatch_pairs + $rowStats.missing_marker_pairs) -ne $rowStats.complete_pairs) {
+              Fail-Witness 'load-replay-identity-mismatch'
+            }
+            $rowStats
+          }
+
+          function Read-LoadReplayReceipt($Summary, $ReplayRows) {
+            $rowStats = Read-LoadReplayRows $ReplayRows
+            $invariant = [Globalization.CultureInfo]::InvariantCulture
+            $keys = @(
+              'pairs', 'eligible_pairs', 'fallback_pairs', 'dose_mismatch_pairs',
+              'reset_failed_pairs', 'reset_failed_no_row', 'state_setup_failed_pairs',
+              'missing_marker_pairs', 'missing_marker_i', 'missing_marker_l',
+              'l_gt_i', 'i_gt_l', 'equal', 'median_delta_ms', 'iqr_delta_ms',
+              'min_delta_ms', 'max_delta_ms', 'order_il_pairs', 'order_il_l_gt_i',
+              'order_il_i_gt_l', 'order_il_equal', 'order_il_median_delta_ms',
+              'order_li_pairs', 'order_li_l_gt_i', 'order_li_i_gt_l',
+              'order_li_equal', 'order_li_median_delta_ms', 'input_kind_i_wheel',
+              'input_kind_i_fallback', 'input_kind_l_wheel', 'input_kind_l_fallback',
+              'wheel_events_i_ok', 'wheel_events_l_ok', 'all_gaps_pairs',
+              'all_gaps_i_n', 'all_gaps_i_median_ms', 'all_gaps_i_p95_ms',
+              'all_gaps_l_n', 'all_gaps_l_median_ms', 'all_gaps_l_p95_ms',
+              'all_gaps_l_gt_i', 'all_gaps_i_gt_l', 'all_gaps_equal',
+              'load_replay_status'
+            )
+            $lines = [regex]::Matches($Summary, '(?m)^load_replay (?<payload>[^\r\n]+)\r?$')
+            if ($lines.Count -ne 1) { Fail-Witness 'missing-load-replay-summary' }
+            $seen = [ordered]@{}
+            $observedKeys = @()
+            foreach ($token in $lines[0].Groups['payload'].Value -split ' ') {
+              $tokenMatch = [regex]::Match(
+                $token,
+                '^(?<key>[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)?)=(?<value>-?\d+(?:\.\d)?|n/a|ok|inconclusive-[a-z-]+)$')
+              if (!$tokenMatch.Success) { Fail-Witness 'malformed-load-replay-summary' }
+              $key = $tokenMatch.Groups['key'].Value
+              if ($key -cnotin $keys -or $seen.Contains($key)) { Fail-Witness 'unexpected-load-replay-field' }
+              $seen[$key] = $tokenMatch.Groups['value'].Value
+              $observedKeys = @($observedKeys) + $key
+            }
+            if (($observedKeys -join ' ') -cne ($keys -join ' ')) { Fail-Witness 'malformed-load-replay-summary' }
+            foreach ($key in @(
+              'pairs', 'eligible_pairs', 'fallback_pairs', 'dose_mismatch_pairs',
+              'reset_failed_pairs', 'reset_failed_no_row', 'state_setup_failed_pairs',
+              'missing_marker_pairs', 'missing_marker_i', 'missing_marker_l',
+              'l_gt_i', 'i_gt_l', 'equal', 'order_il_l_gt_i', 'order_il_i_gt_l',
+              'order_il_equal', 'order_li_l_gt_i', 'order_li_i_gt_l',
+              'order_li_equal', 'input_kind_i_wheel', 'input_kind_i_fallback',
+              'input_kind_l_wheel', 'input_kind_l_fallback', 'wheel_events_i_ok',
+              'wheel_events_l_ok', 'all_gaps_pairs', 'all_gaps_l_gt_i',
+              'all_gaps_i_gt_l', 'all_gaps_equal'
+            )) {
+              if ($seen[$key] -cnotmatch '^(?:[0-9]|1[0-8])$') { Fail-Witness 'load-replay-value-out-of-domain' }
+            }
+            foreach ($key in @('order_il_pairs', 'order_li_pairs')) {
+              if ($seen[$key] -cnotmatch '^[0-9]$') { Fail-Witness 'load-replay-value-out-of-domain' }
+            }
+            foreach ($key in @('all_gaps_i_n', 'all_gaps_l_n')) {
+              if ($seen[$key] -cnotmatch '^\d{1,4}$' -or [int]$seen[$key] -gt 4096) {
+                Fail-Witness 'load-replay-value-out-of-domain'
+              }
+            }
+            foreach ($key in @(
+              'median_delta_ms', 'iqr_delta_ms', 'min_delta_ms', 'max_delta_ms',
+              'order_il_median_delta_ms', 'order_li_median_delta_ms',
+              'all_gaps_i_median_ms', 'all_gaps_i_p95_ms', 'all_gaps_l_median_ms',
+              'all_gaps_l_p95_ms'
+            )) {
+              if ($seen[$key] -cnotmatch '^(?:-?\d+(?:\.\d)?|n/a)$') { Fail-Witness 'load-replay-value-out-of-domain' }
+            }
+            if ($seen['load_replay_status'] -cnotmatch '^(?:ok|inconclusive-(?:harness-error|timeout|state-setup|fallback|dose|missing-marker|too-few-pairs|order-sign|all-gaps-censored))$') {
+              Fail-Witness 'load-replay-value-out-of-domain'
+            }
+            $eligible = [int]$seen['eligible_pairs']
+            $fallback = [int]$seen['fallback_pairs']
+            $dose = [int]$seen['dose_mismatch_pairs']
+            $stateSetup = [int]$seen['state_setup_failed_pairs']
+            $missingPairs = [int]$seen['missing_marker_pairs']
+            $missingI = [int]$seen['missing_marker_i']
+            $missingL = [int]$seen['missing_marker_l']
+            $ilPairs = [int]$seen['order_il_pairs']
+            $liPairs = [int]$seen['order_li_pairs']
+            $allGapsPairs = [int]$seen['all_gaps_pairs']
+            if (($eligible + $fallback + $dose + [int]$seen['reset_failed_pairs'] + $stateSetup + $missingPairs) -ne [int]$seen['pairs'] -or
+                [int]$seen['pairs'] -gt 18 -or
+                $missingI -gt $missingPairs -or $missingL -gt $missingPairs -or $missingPairs -gt ($missingI + $missingL)) {
+              Fail-Witness 'load-replay-identity-mismatch'
+            }
+            if (([int]$seen['l_gt_i'] + [int]$seen['i_gt_l'] + [int]$seen['equal']) -ne $eligible -or
+                ($ilPairs + $liPairs) -ne $eligible -or
+                ([int]$seen['order_il_l_gt_i'] + [int]$seen['order_il_i_gt_l'] + [int]$seen['order_il_equal']) -ne $ilPairs -or
+                ([int]$seen['order_li_l_gt_i'] + [int]$seen['order_li_i_gt_l'] + [int]$seen['order_li_equal']) -ne $liPairs -or
+                $allGapsPairs -gt $eligible -or
+                ([int]$seen['all_gaps_l_gt_i'] + [int]$seen['all_gaps_i_gt_l'] + [int]$seen['all_gaps_equal']) -ne $allGapsPairs) {
+              Fail-Witness 'load-replay-identity-mismatch'
+            }
+            foreach ($pair in @(
+              @('order_il_pairs', 'order_il_median_delta_ms'),
+              @('order_li_pairs', 'order_li_median_delta_ms')
+            )) {
+              if (([int]$seen[$pair[0]] -eq 0) -ne ($seen[$pair[1]] -ceq 'n/a')) {
+                Fail-Witness 'load-replay-identity-mismatch'
+              }
+            }
+            if ($eligible -eq 0) {
+              foreach ($key in @('median_delta_ms', 'iqr_delta_ms', 'min_delta_ms', 'max_delta_ms')) {
+                if ($seen[$key] -cne 'n/a') { Fail-Witness 'load-replay-identity-mismatch' }
+              }
+            } else {
+              foreach ($key in @('median_delta_ms', 'iqr_delta_ms', 'min_delta_ms', 'max_delta_ms')) {
+                if ($seen[$key] -ceq 'n/a') { Fail-Witness 'load-replay-identity-mismatch' }
+              }
+              $median = [double]::Parse($seen['median_delta_ms'], $invariant)
+              $minimum = [double]::Parse($seen['min_delta_ms'], $invariant)
+              $maximum = [double]::Parse($seen['max_delta_ms'], $invariant)
+              if ([double]::Parse($seen['iqr_delta_ms'], $invariant) -lt 0 -or $minimum -gt $median -or $median -gt $maximum) {
+                Fail-Witness 'load-replay-identity-mismatch'
+              }
+            }
+            foreach ($side in @('i', 'l')) {
+              $gapN = [int]$seen["all_gaps_${side}_n"]
+              $gapMedian = $seen["all_gaps_${side}_median_ms"]
+              $gapP95 = $seen["all_gaps_${side}_p95_ms"]
+              if (($gapN -eq 0) -ne ($gapMedian -ceq 'n/a') -or ($gapN -eq 0) -ne ($gapP95 -ceq 'n/a')) {
+                Fail-Witness 'load-replay-identity-mismatch'
+              }
+              if ($gapN -gt 0 -and ([double]::Parse($gapMedian, $invariant) -lt 0 -or [double]::Parse($gapP95, $invariant) -lt 0)) {
+                Fail-Witness 'load-replay-identity-mismatch'
+              }
+            }
+            # Status consistency mirrors the harness precedence: state setup,
+            # then fallback, dose, missing markers, pair count/strata, order
+            # sign and all-gaps censoring. Harness error and timeout are not
+            # receipt-derivable and always stand.
+            $missingTrigger = ($missingPairs -ge 4) -or ($missingL -gt ($missingI + 2))
+            $strataEmpty = ($ilPairs -eq 0) -or ($liPairs -eq 0)
+            $orderSign = $false
+            if (!$strataEmpty) {
+              $ilMedian = [double]::Parse($seen['order_il_median_delta_ms'], $invariant)
+              $liMedian = [double]::Parse($seen['order_li_median_delta_ms'], $invariant)
+              $orderSign = (($ilMedian -gt 0) -and ($liMedian -lt 0)) -or (($ilMedian -lt 0) -and ($liMedian -gt 0))
+            }
+            $tooFew = ($eligible -lt 6) -or $strataEmpty
+            $allGapsCensored = ($allGapsPairs -eq 0)
+            $stateSetupTrigger = ($stateSetup -gt 0)
+            $noTrigger = ($fallback -eq 0) -and ($dose -eq 0) -and (!$missingTrigger) -and (!$tooFew) -and
+              (!$orderSign) -and (!$allGapsCensored) -and (!$stateSetupTrigger)
+            $status = $seen['load_replay_status']
+            $statusConsistent = switch ($status) {
+              'ok' { $noTrigger }
+              'inconclusive-harness-error' { $true }
+              'inconclusive-timeout' { $true }
+              'inconclusive-state-setup' { $stateSetupTrigger }
+              'inconclusive-fallback' { ($fallback -gt 0) -and (!$stateSetupTrigger) }
+              'inconclusive-dose' { ($dose -gt 0) -and ($fallback -eq 0) -and (!$stateSetupTrigger) }
+              'inconclusive-missing-marker' { $missingTrigger -and ($fallback -eq 0) -and ($dose -eq 0) -and (!$stateSetupTrigger) }
+              'inconclusive-too-few-pairs' { $tooFew -and ($fallback -eq 0) -and ($dose -eq 0) -and (!$missingTrigger) -and (!$stateSetupTrigger) }
+              'inconclusive-order-sign' { $orderSign -and ($fallback -eq 0) -and ($dose -eq 0) -and (!$missingTrigger) -and (!$tooFew) -and (!$stateSetupTrigger) }
+              'inconclusive-all-gaps-censored' { $allGapsCensored -and ($fallback -eq 0) -and ($dose -eq 0) -and (!$missingTrigger) -and (!$tooFew) -and (!$orderSign) -and (!$stateSetupTrigger) }
+              default { $false }
+            }
+            if (!$statusConsistent) { Fail-Witness 'load-replay-status-inconsistent' }
+            # Cross-check the line values derivable from the complete pairs.
+            $rowMismatch = ($fallback -ne $rowStats.fallback_pairs) -or
+              ($dose -ne $rowStats.dose_mismatch_pairs) -or
+              ($missingPairs -ne $rowStats.missing_marker_pairs) -or
+              ($missingI -ne $rowStats.missing_marker_i) -or
+              ($missingL -ne $rowStats.missing_marker_l) -or
+              ($eligible -ne $rowStats.eligible_pairs) -or
+              ([int]$seen['l_gt_i'] -ne $rowStats.l_gt_i) -or
+              ([int]$seen['i_gt_l'] -ne $rowStats.i_gt_l) -or
+              ([int]$seen['equal'] -ne $rowStats.equal) -or
+              ($ilPairs -ne $rowStats.order_il_pairs) -or
+              ([int]$seen['order_il_l_gt_i'] -ne $rowStats.order_il_l_gt_i) -or
+              ([int]$seen['order_il_i_gt_l'] -ne $rowStats.order_il_i_gt_l) -or
+              ([int]$seen['order_il_equal'] -ne $rowStats.order_il_equal) -or
+              ($liPairs -ne $rowStats.order_li_pairs) -or
+              ([int]$seen['order_li_l_gt_i'] -ne $rowStats.order_li_l_gt_i) -or
+              ([int]$seen['order_li_i_gt_l'] -ne $rowStats.order_li_i_gt_l) -or
+              ([int]$seen['order_li_equal'] -ne $rowStats.order_li_equal)
+            foreach ($statistic in @(
+              @('median_delta_ms', $rowStats.deltas, 'median'),
+              @('iqr_delta_ms', $rowStats.deltas, 'iqr'),
+              @('min_delta_ms', $rowStats.deltas, 'min'),
+              @('max_delta_ms', $rowStats.deltas, 'max'),
+              @('order_il_median_delta_ms', $rowStats.order_il_deltas, 'median'),
+              @('order_li_median_delta_ms', $rowStats.order_li_deltas, 'median')
+            )) {
+              if ($seen[$statistic[0]] -cne (Format-CadenceReplayStatistic $statistic[1] $statistic[2] $invariant)) {
+                $rowMismatch = $true
+              }
+            }
+            if ($rowMismatch) { Fail-Witness 'load-replay-row-mismatch' }
+            [ordered]@{
+              pairs = [int]$seen['pairs']
+              eligible_pairs = $eligible
+              fallback_pairs = $fallback
+              dose_mismatch_pairs = $dose
+              reset_failed_pairs = [int]$seen['reset_failed_pairs']
+              reset_failed_no_row = [int]$seen['reset_failed_no_row']
+              state_setup_failed_pairs = $stateSetup
+              missing_marker_pairs = $missingPairs
+              missing_marker_i = $missingI
+              missing_marker_l = $missingL
+              l_gt_i = [int]$seen['l_gt_i']
+              i_gt_l = [int]$seen['i_gt_l']
+              equal = [int]$seen['equal']
+              median_delta_ms = $seen['median_delta_ms']
+              iqr_delta_ms = $seen['iqr_delta_ms']
+              min_delta_ms = $seen['min_delta_ms']
+              max_delta_ms = $seen['max_delta_ms']
+              order_il = [ordered]@{
+                pairs = $ilPairs
+                l_gt_i = [int]$seen['order_il_l_gt_i']
+                i_gt_l = [int]$seen['order_il_i_gt_l']
+                equal = [int]$seen['order_il_equal']
+                median_delta_ms = $seen['order_il_median_delta_ms']
+              }
+              order_li = [ordered]@{
+                pairs = $liPairs
+                l_gt_i = [int]$seen['order_li_l_gt_i']
+                i_gt_l = [int]$seen['order_li_i_gt_l']
+                equal = [int]$seen['order_li_equal']
+                median_delta_ms = $seen['order_li_median_delta_ms']
+              }
+              input_kinds = [ordered]@{
+                i_wheel = [int]$seen['input_kind_i_wheel']
+                i_fallback = [int]$seen['input_kind_i_fallback']
+                l_wheel = [int]$seen['input_kind_l_wheel']
+                l_fallback = [int]$seen['input_kind_l_fallback']
+                i_wheel_events_ok = [int]$seen['wheel_events_i_ok']
+                l_wheel_events_ok = [int]$seen['wheel_events_l_ok']
+              }
+              all_gaps = [ordered]@{
+                pairs = $allGapsPairs
+                i_n = [int]$seen['all_gaps_i_n']
+                i_median_ms = $seen['all_gaps_i_median_ms']
+                i_p95_ms = $seen['all_gaps_i_p95_ms']
+                l_n = [int]$seen['all_gaps_l_n']
+                l_median_ms = $seen['all_gaps_l_median_ms']
+                l_p95_ms = $seen['all_gaps_l_p95_ms']
+                l_gt_i = [int]$seen['all_gaps_l_gt_i']
+                i_gt_l = [int]$seen['all_gaps_i_gt_l']
+                equal = [int]$seen['all_gaps_equal']
+              }
+              load_replay_status = $status
+            }
+          }
+
           # Attribution-only extension of the redacted receipt. It copies the
           # diagnostic clock rows that the exact harness already prints inside
           # the validated summary and derives fixed counts from the validated
           # CSV scroll rows. It never compares a diagnostic clock with a
           # budget, never changes the official verdicts or the exit code, and
           # never prints names, paths or raw rows.
-          function Read-ScrollDiagnostics($Summary, $Rows, $BudgetMs) {
+          function Read-ScrollDiagnostics($Summary, $Rows, $BudgetMs, $ReplayRows) {
             $clocks = [ordered]@{}
             foreach ($clock in @(
               @('input_to_first_marker', 'Scroll input -> first marker \(upper bound\)'),
@@ -301,6 +1018,7 @@ jobs:
                 input_cadence_or_polling_dominated = $cadence.Count
                 app_side_over_budget = $over.Count - $cadence.Count
               }
+              cadence_replay = Read-CadenceReplayReceipt $Summary $ReplayRows
             }
           }
 
@@ -394,7 +1112,11 @@ jobs:
             }
             $csv = Read-EvidenceFile $csvPath 8388608
             $csvRows = @($csv | ConvertFrom-Csv)
-            $counts = Read-CompletedSamples $csvRows
+            $replayRows = @($csvRows | Where-Object { $_.phase -ceq 'scroll-cadence' })
+            $officialRows = @($csvRows | Where-Object { $_.phase -cne 'scroll-cadence' })
+            $loadReplayRows = @($csvRows | Where-Object { $_.phase -ceq 'scroll-load' })
+            $officialRows = @($officialRows | Where-Object { $_.phase -cne 'scroll-load' })
+            $counts = Read-CompletedSamples $officialRows
             $table = Read-BudgetTable $summary $counts
             $budgetPassed = @($table.Values | Where-Object verdict -CNE 'PASS').Count -eq 0
             $overall = [regex]::Matches($summary, '(?m)^\*\*Overall: (?<verdict>PASS|FAIL)\.\*\*[^\r\n]*\r?$')
@@ -412,7 +1134,8 @@ jobs:
             $receipt['terminal_uia'] = 'completed-all-cancellations'
             $receipt['app_marker_budget'] = $overall[0].Groups['verdict'].Value
             $receipt['app_marker_metrics'] = $table
-            $receipt['scroll_diagnostics'] = Read-ScrollDiagnostics $summary $csvRows $table['scroll'].budget_ms
+            $receipt['scroll_diagnostics'] = Read-ScrollDiagnostics $summary $csvRows $table['scroll'].budget_ms $replayRows
+            $receipt['load_replay'] = Read-LoadReplayReceipt $summary $loadReplayRows
           } catch {
             $code = $_.Exception.Data['LivenessReason']
             if (!$code) { $code = 'witness-validation-failed' }
@@ -427,6 +1150,6 @@ jobs:
             }
           }
           $receipt | ConvertTo-Json -Depth 5 -Compress | Write-Output
-          Write-Output 'Scope: discrete synthetic activity checks and app-side marker budgets on a hosted runner. Continuous activity between boundaries and compositor paint were unmeasured. No comparison run was made. Diagnostic scroll clocks are attribution-only.'
+          Write-Output 'Scope: discrete synthetic activity checks and app-side marker budgets on a hosted runner. Continuous activity between boundaries and compositor paint were unmeasured. No comparison run was made. Diagnostic scroll clocks are attribution-only. The cadence replay is a separate diagnostic comparison with fixed 4-event wheel bursts paced 80 ms vs 160 ms in balanced AB/BA slots; its receipt is descriptive only and never budgeted.'
           if ($null -ne $harnessExit -and $harnessExit -ne 0) { exit $harnessExit }
           if ($receipt.liveness -cne 'complete') { exit 1 }
