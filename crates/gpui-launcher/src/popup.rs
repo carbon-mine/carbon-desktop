@@ -1524,7 +1524,81 @@ impl Render for Popup {
                     cx,
                     migration::confirm,
                 ))
-            });
+            })
+            .when(
+                self.support_preview
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.awaiting_replace()),
+                |bar| {
+                    bar.child(self.control(
+                        label(
+                            compact_action("cancel-replace", p, Partition::Neutral, false, cx),
+                            "Cancel",
+                            p,
+                            Partition::Neutral,
+                            false,
+                        ),
+                        "cancel-replace",
+                        "Cancel",
+                        Role::Button,
+                        false,
+                        None,
+                        cx,
+                        |this, _, cx| {
+                            if let Some(dialog) = &mut this.support_preview {
+                                dialog.cancel_replace(cx);
+                            }
+                        },
+                    ))
+                    .child(self.control(
+                        label(
+                            compact_action("replace-bundle", p, Partition::Primary, false, cx),
+                            "Replace",
+                            p,
+                            Partition::Primary,
+                            false,
+                        ),
+                        "replace-bundle",
+                        "Replace",
+                        Role::Button,
+                        false,
+                        None,
+                        cx,
+                        |this, window, cx| {
+                            if let Some(dialog) = &mut this.support_preview {
+                                dialog.confirm_replace(window, cx);
+                            }
+                        },
+                    ))
+                },
+            )
+            .when(
+                self.support_preview
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.offers_export()),
+                |bar| {
+                    bar.child(self.control(
+                        label(
+                            compact_action("export-bundle", p, Partition::Primary, false, cx),
+                            "Export support bundle…",
+                            p,
+                            Partition::Primary,
+                            false,
+                        ),
+                        "export-bundle",
+                        "Export support bundle…",
+                        Role::Button,
+                        false,
+                        None,
+                        cx,
+                        |this, window, cx| {
+                            if let Some(dialog) = &mut this.support_preview {
+                                dialog.start_export(window, cx);
+                            }
+                        },
+                    ))
+                },
+            );
         let bar = if let Some(draft) = &self.icon {
             let disabled = !draft.draft.changed();
             bar.child(self.control(
