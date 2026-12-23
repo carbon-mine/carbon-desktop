@@ -43,7 +43,7 @@ jobs:
           git merge-base --is-ancestor "$base" HEAD
           git merge-base --is-ancestor "$evidence" HEAD
           # The pinned harness blob is the only permitted non-workflow delta from the product base.
-          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = 426e8f638c3ca9310c53e0c3c797007215a7827e
+          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = 62a673a7b3320f43ce1f75c2724f0f1c56fab189
           git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml' ':(exclude)scripts/check-gpui-uia.ps1'
 
       - name: Build the locked Windows x64 launcher
@@ -233,6 +233,18 @@ jobs:
                   if ($childClass -cin $pickerChildClasses) { $nativeEditOrCombo = 'present'; break }
                 }
                 if (($nativeEditOrCombo -eq 'none') -and ($native.unavailable -gt 0)) { $nativeEditOrCombo = 'unknown' }
+                # Bounded native child digest: allowlisted class tokens plus
+                # raw integer control ids only, so a missing file name combo
+                # can be attributed without recording any private text.
+                $nativePairs = @()
+                $nativeValueCount = 0
+                foreach ($child in $nativeChildren) {
+                  $childClass = Get-ReceiptProp $child 'class'
+                  $childId = Get-ReceiptProp $child 'controlId'
+                  if ($childClass -cin $pickerChildClasses -and (Get-ReceiptProp $child 'valuePattern') -eq $true) { $nativeValueCount++ }
+                  if ($nativePairs.Count -lt 12 -and $null -ne $childId) { $nativePairs += ('{0}#{1}' -f $childClass, $childId) }
+                }
+                Write-Output ('CDESK-69 probe native-children={0} idOkIndex={1} unavailable={2} valuePatternChildren={3} pairs={4}' -f $nativeChildren.Count, (Get-ReceiptProp $native 'idOkIndex'), $native.unavailable, $nativeValueCount, ($nativePairs -join ','))
               }
               $identity = if ($structure.identifiedField -gt 0) { 'present' } else { 'none' }
               $hostAncestry = if ($structure.fileNameHostAncestry -gt 0) { 'present' } else { 'none' }

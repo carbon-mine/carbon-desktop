@@ -2784,6 +2784,22 @@ public static class GpuiTestUia
             }
             if ($candidates.Count -gt 1) { throw 'The native pack picker exposed ambiguous file inputs.' }
             if ($candidates.Count -eq 1) { return @($candidates.Values)[0] }
+            # The common item dialog keeps the legacy Dlgs.h file name combo
+            # id (cmb13, 1148) on its HWND even where the hosted content does
+            # not surface it as the UIA automation id. Resolve it from the
+            # validated dialog handle and still require one writable element.
+            $legacyHandle = [GpuiTestWindows]::GetDlgItem([IntPtr]::new($Dialog.Current.NativeWindowHandle), 1148)
+            if ($legacyHandle -ne [IntPtr]::Zero) {
+                $legacy = $uia::FromHandle($legacyHandle)
+                $target = $legacy
+                if ($legacy.Current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) {
+                    # A labelled combo and its edit represent a single input.
+                    $children = @($legacy.FindAll($scope::Descendants, $editType) | Where-Object { Test-WritablePickerValue $_ })
+                    if ($children.Count -gt 1) { throw 'The native pack combo has multiple writable edits.' }
+                    if ($children.Count -eq 1) { $target = $children[0] }
+                }
+                if (Test-WritablePickerValue $target) { return $target }
+            }
         }
 
         # 1. The disposable comparison library selects the same untouched row
