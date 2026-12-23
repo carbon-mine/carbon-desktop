@@ -2317,6 +2317,21 @@ public static class GpuiTestUia
                 return @($Root.FindAll($scope::Descendants, $condition)).Count
             }
 
+            # The app renders the terminal status as one composite name,
+            # '<selected profile> · <terminal message>', so the sentence is
+            # matched by containment instead of an exact NameProperty.
+            function Count-Named-ControlContaining($Root, [string]$Text) {
+                $nodes = $Root.FindAll($scope::Descendants, $everything)
+                $count = 0
+                for ($i = 0; $i -lt $nodes.Count; $i++) {
+                    try {
+                        $name = $nodes.Item($i).Current.Name
+                        if ($null -ne $name -and $name.Contains($Text)) { $count++ }
+                    } catch [System.Windows.Automation.ElementNotAvailableException] { }
+                }
+                return $count
+            }
+
             function Get-ProgressValue($Root) {
                 $progress = Find-Progress $Root
                 if (!$progress) { return $null }
@@ -2336,7 +2351,7 @@ public static class GpuiTestUia
                     Progress = Count-Progress $Root
                     Cancel   = Count-Named-Control $Root 'Cancel'
                     Start    = ($null -ne (Find-Control $Root 'Start synthetic activity' 'Button'))
-                    Terminal = Count-Named-Control $Root $cancelTerminalMessage
+                    Terminal = Count-Named-ControlContaining $Root $cancelTerminalMessage
                 }
             }
 
@@ -2624,7 +2639,7 @@ public static class GpuiTestUia
                 $start = Find-Control $roundTripMain 'Start synthetic activity' 'Button'
                 $progressCount = Count-Progress $roundTripMain
                 $cancelCount = Count-Named-Control $roundTripMain 'Cancel'
-                $terminalCount = Count-Named-Control $roundTripMain $cancelTerminalMessage
+                $terminalCount = Count-Named-ControlContaining $roundTripMain $cancelTerminalMessage
                 $script:cancelProbe = 'start-enabled={0} progress={1} cancel={2} terminal={3}' -f [bool]($start -and $start.Current.IsEnabled), $progressCount, $cancelCount, $terminalCount
                 if ($start -and $start.Current.IsEnabled -and
                     $progressCount -eq 0 -and
