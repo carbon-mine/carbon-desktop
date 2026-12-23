@@ -2333,12 +2333,19 @@ public static class GpuiTestUia
             # with the most matches.
             function Get-PopulatedQuery([string[]]$Names) {
                 if ($Names.Count -eq 0) { throw 'No rail row names were available to derive a populated query.' }
-                $sample = $Names | Sort-Object Length | Select-Object -First 1
+                # A punctuation-only or blank row name (the large fixture renders
+                # one as ', ') must never seed or become the query: a case-
+                # insensitive substring count spans every composite row name, yet
+                # the in-app search cannot match punctuation-only text and the
+                # no-match status stays visible.
+                $sample = $Names | Sort-Object Length | Where-Object { $_ -cmatch '[A-Za-z0-9]' } | Select-Object -First 1
+                if (!$sample) { throw 'No rail row name contained alphanumeric characters to derive a populated query.' }
                 $best = $null
                 $bestCount = 0
                 for ($length = $sample.Length; $length -ge 2; $length--) {
                     for ($offset = 0; $offset -le $sample.Length - $length; $offset++) {
-                        $candidate = $sample.Substring($offset, $length)
+                        $candidate = $sample.Substring($offset, $length).Trim()
+                        if (!$candidate -or $candidate -cnotmatch '[A-Za-z0-9]') { continue }
                         $count = @($Names | Where-Object { $_.IndexOf($candidate, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count
                         if ($count -gt $bestCount) { $best = $candidate; $bestCount = $count }
                     }
@@ -2346,6 +2353,7 @@ public static class GpuiTestUia
                 if ($bestCount -ge 8) { return $best }
                 foreach ($character in @($sample.ToCharArray() | Sort-Object -Unique)) {
                     $text = [string]$character
+                    if ($text -cnotmatch '[A-Za-z0-9]') { continue }
                     $count = @($Names | Where-Object { $_.IndexOf($text) -ge 0 }).Count
                     if ($count -gt $bestCount) { $best = $text; $bestCount = $count }
                 }
@@ -2423,24 +2431,14 @@ public static class GpuiTestUia
                 throw "The large fixture rail does not overflow two viewports: $($rows.Count) rows x 47 px in a $([int]$list.Current.BoundingRectangle.Height) px viewport."
             }
             $roundTripQuery = Get-PopulatedQuery @($rows | ForEach-Object { $_.Current.Name })
-            # Bounded probe receipt: lengths plus a 60-character prefix of the
-            # derived query (synthetic fixture text) so a hosted failure of the
-            # no-match wait can be attributed to the query text itself.
-            Write-Output ('CDESK-33 probe derived-query rows={0} query-length={1} query-prefix={2}' -f @($rows).Count, $roundTripQuery.Length, $roundTripQuery.Substring(0, [Math]::Min(60, $roundTripQuery.Length)))
             Set-Value $railSearch $roundTripQuery
             Wait-Value { (Read-Value $railSearch) -ceq $roundTripQuery } "The library search did not accept '$roundTripQuery'." > $null
-            $script:nomatchPolls = 0
-            Wait-Value {
-                $script:nomatchPolls++
-                $null -eq (Find-Control $roundTripMain 'No matching instances' 'StatusBar')
-            } 'The populated query left the no-match status visible.' 60000 > $null
-            Write-Output ('CDESK-33 probe no-match-cleared polls={0}' -f $script:nomatchPolls)
+            Wait-Value { $null -eq (Find-Control $roundTripMain 'No matching instances' 'StatusBar') } 'The populated query left the no-match status visible.' 60000 > $null
             $filteredRows = Wait-Value {
                 $current = @(Get-LibraryRows (Get-RailList))
                 if ($current.Count -ge 8) { $current }
             } "The populated query '$roundTripQuery' kept fewer than 8 rows."
             $filteredNames = @($filteredRows | ForEach-Object { $_.Current.Name })
-            Write-Output ('CDESK-33 probe filtered rows={0}' -f @($filteredRows).Count)
 
             # Cold baseline: the shape a reset or recreated rail would produce for
             # the same query (first filtered row at top 8 px, full 45 px height).
