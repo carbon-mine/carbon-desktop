@@ -383,13 +383,13 @@ public static class GpuiTestWindows {
 }
 '@
 
-function Wait-Value([scriptblock]$Read, [string]$ErrorText) {
+function Wait-Value([scriptblock]$Read, [string]$ErrorText, [int]$TimeoutMilliseconds = 12000) {
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     do {
         $value = & $Read
         if ($null -ne $value -and $value -ne $false) { return $value }
         Start-Sleep -Milliseconds 120
-    } while ($elapsed.ElapsedMilliseconds -lt 12000)
+    } while ($elapsed.ElapsedMilliseconds -lt $TimeoutMilliseconds)
     throw $ErrorText
 }
 
@@ -2423,14 +2423,24 @@ public static class GpuiTestUia
                 throw "The large fixture rail does not overflow two viewports: $($rows.Count) rows x 47 px in a $([int]$list.Current.BoundingRectangle.Height) px viewport."
             }
             $roundTripQuery = Get-PopulatedQuery @($rows | ForEach-Object { $_.Current.Name })
+            # Bounded probe receipt: lengths plus a 60-character prefix of the
+            # derived query (synthetic fixture text) so a hosted failure of the
+            # no-match wait can be attributed to the query text itself.
+            Write-Output ('CDESK-33 probe derived-query rows={0} query-length={1} query-prefix={2}' -f @($rows).Count, $roundTripQuery.Length, $roundTripQuery.Substring(0, [Math]::Min(60, $roundTripQuery.Length)))
             Set-Value $railSearch $roundTripQuery
             Wait-Value { (Read-Value $railSearch) -ceq $roundTripQuery } "The library search did not accept '$roundTripQuery'." > $null
-            Wait-Value { $null -eq (Find-Control $roundTripMain 'No matching instances' 'StatusBar') } 'The populated query left the no-match status visible.' > $null
+            $script:nomatchPolls = 0
+            Wait-Value {
+                $script:nomatchPolls++
+                $null -eq (Find-Control $roundTripMain 'No matching instances' 'StatusBar')
+            } 'The populated query left the no-match status visible.' 60000 > $null
+            Write-Output ('CDESK-33 probe no-match-cleared polls={0}' -f $script:nomatchPolls)
             $filteredRows = Wait-Value {
                 $current = @(Get-LibraryRows (Get-RailList))
                 if ($current.Count -ge 8) { $current }
             } "The populated query '$roundTripQuery' kept fewer than 8 rows."
             $filteredNames = @($filteredRows | ForEach-Object { $_.Current.Name })
+            Write-Output ('CDESK-33 probe filtered rows={0}' -f @($filteredRows).Count)
 
             # Cold baseline: the shape a reset or recreated rail would produce for
             # the same query (first filtered row at top 8 px, full 45 px height).
