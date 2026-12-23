@@ -41,7 +41,7 @@ jobs:
           base=c7956b3644db2d8a30ef3295bd22fb5848c1dbe4
           git merge-base --is-ancestor "$base" HEAD
           # The pinned harness blob is the only permitted non-workflow delta from the product base.
-          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = d3d42dcb88da5b7af67464e674b591c22d086194
+          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = b81249fe5a067914f5e06b6d2179dc775381c303
           git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/readme-screenshots.yml' ':(exclude)scripts/check-gpui-uia.ps1'
 
       - name: Build the locked Windows x64 launcher
