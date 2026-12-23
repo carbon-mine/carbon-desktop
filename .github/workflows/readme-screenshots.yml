@@ -115,12 +115,100 @@ jobs:
           Write-Output "CDESK-69 witness detail: $detail"
           Write-Output ("CDESK-69 witness receipts: opened={0} cancelled={1} exit={2}" -f $openedHits.Count, $cancelledHits.Count, $exitCode)
 
+          # Fixed-category pack picker receipt. The already normalized private
+          # report is only inspected strictly and internally here: malformed
+          # types, out-of-domain data, cross-count contradictions, identity
+          # gate failures and unreadable content all collapse to the same
+          # rejected line without detail. Only whitelisted fixed categories
+          # are emitted (no counts, coordinates, ids, per-row tokens, raw
+          # text or paths). Counts accrue before the collector's row cap, so
+          # count-derived categories stay exact; truncated rows or unavailable
+          # native structure surface as explicit unknown, never inferred
+          # absence, and no outcome here may widen the picker locator.
           if (Test-Path -LiteralPath (Join-Path $evidence 'pack-picker-structure.json')) {
+            $receipt = 'CDESK-69 pack picker receipt: gate=rejected diagnostic=unusable'
             try {
-              $structure = Get-Content -LiteralPath (Join-Path $evidence 'pack-picker-structure.json') -Raw | ConvertFrom-Json
-              $validated = $structure.windowClass -eq '#32770' -and $structure.expectedOwner -and $structure.expectedProcess -and $structure.expectedTitle
-              Write-Output ("CDESK-69 pack picker structure: controls={0} fileNameHostAncestry={1} identifiedField={2} writableValueCandidates={3} unavailable={4} validation={5}" -f @($structure.controls).Count, $structure.fileNameHostAncestry, $structure.identifiedField, $structure.writableValueCandidates, $structure.unavailable, $(if ($validated) { 'ok' } else { 'rejected' }))
-            } catch { Write-Output 'CDESK-69 pack picker structure: unreadable' }
+              function Test-ReceiptProp([object]$Object, [string]$Name) {
+                return [bool]($Object.PSObject.Properties[$Name])
+              }
+              function Get-ReceiptProp([object]$Object, [string]$Name) {
+                $property = $Object.PSObject.Properties[$Name]
+                if ($property) { return $property.Value }
+                return $null
+              }
+              function Test-ReceiptCount($Value) {
+                return (($Value -is [int] -or $Value -is [long]) -and ($Value -ge 0))
+              }
+              $rawReceipt = Get-Content -LiteralPath (Join-Path $evidence 'pack-picker-structure.json') -Raw
+              if ($rawReceipt.TrimStart()[0] -cne '{') { throw 'receipt shape' }
+              $structure = $rawReceipt | ConvertFrom-Json
+              if ($structure -isnot [System.Management.Automation.PSCustomObject]) { throw 'receipt shape' }
+              # The windowclass, owner, process and title identity the
+              # collector gated on, rechecked with strict types (no truthiness
+              # coercion).
+              $identityOk = (($structure.windowClass -is [string]) -and ($structure.windowClass -ceq '#32770')) -and
+                (($structure.expectedOwner -is [bool]) -and $structure.expectedOwner) -and
+                (($structure.expectedProcess -is [bool]) -and $structure.expectedProcess) -and
+                (($structure.expectedTitle -is [bool]) -and $structure.expectedTitle)
+              if (!$identityOk) { throw 'picker identity gate rejected' }
+              foreach ($countName in @('editCount', 'comboBoxCount', 'fileNameHostAncestry', 'identifiedField', 'writableValueCandidates', 'confirmationCount', 'truncated', 'unavailable')) {
+                if (!(Test-ReceiptCount $structure.$countName)) { throw "count domain: $countName" }
+              }
+              $controls = @($structure.controls)
+              if ($controls.Count -gt 24) { throw 'controls outside the collector row cap' }
+              if (($structure.truncated -ne 0) -and ($controls.Count -ne 24)) { throw 'truncation contradicts the row cap' }
+              if ($structure.identifiedField -gt ($structure.editCount + $structure.comboBoxCount)) { throw 'identifiedField exceeds edit and combo counts' }
+              if ($structure.writableValueCandidates -gt ($structure.editCount + $structure.comboBoxCount)) { throw 'writable candidates exceed edit and combo counts' }
+              if ($structure.fileNameHostAncestry -gt ($controls.Count + $structure.truncated)) { throw 'host ancestry exceeds recorded rows' }
+              if ($structure.confirmationCount -gt ($controls.Count + $structure.truncated)) { throw 'confirmations exceed recorded rows' }
+              $fileLabels = @('File name:', 'File name')
+              $knownHosts = @('FileNameControlHost', 'FileNameControl', 'FileNameEdit', 'FileNameCombo')
+              $pickerChildClasses = @('Edit', 'ComboBox', 'ComboBoxEx32')
+              $writableLabelSeen = $false
+              $writableHostSeen = $false
+              $writableRowCount = 0
+              foreach ($row in $controls) {
+                if ($row.writable -isnot [bool]) { throw 'row writable type' }
+                if (!$row.writable) { continue }
+                $writableRowCount++
+                if ((Get-ReceiptProp $row 'label') -cin $fileLabels -or (Get-ReceiptProp $row 'labelledBy') -cin $fileLabels) { $writableLabelSeen = $true }
+                foreach ($node in @($row.rawAncestorsFromSelf)) {
+                  if ($node -isnot [System.Management.Automation.PSCustomObject]) { throw 'row path shape' }
+                  if ((Get-ReceiptProp $node 'class') -cin $knownHosts -or (Get-ReceiptProp $node 'hwndClass') -cin $knownHosts) { $writableHostSeen = $true }
+                }
+              }
+              if ($writableRowCount -gt $structure.writableValueCandidates) { throw 'writable rows contradict the writable count' }
+              $rowsComplete = ($structure.truncated -eq 0) -and ($structure.unavailable -eq 0)
+              $writableFileNameLabel = if ($writableLabelSeen) { 'present' } elseif (($structure.writableValueCandidates -eq 0) -or $rowsComplete) { 'none' } else { 'unknown' }
+              $writableHostHwndAncestry = if ($writableHostSeen) { 'present' } elseif (($structure.writableValueCandidates -eq 0) -or $rowsComplete) { 'none' } else { 'unknown' }
+              $nativeIdOk = 'unknown'
+              $nativeEditOrCombo = 'unknown'
+              $hasNative = Test-ReceiptProp $structure 'native'
+              $hasNativeUnavailable = Test-ReceiptProp $structure 'nativeUnavailable'
+              if ($hasNative -and $hasNativeUnavailable) { throw 'native structure shape' }
+              if ($hasNativeUnavailable) {
+                if (($structure.nativeUnavailable -isnot [bool]) -or (!$structure.nativeUnavailable)) { throw 'native unavailable type' }
+              } elseif ($hasNative) {
+                $native = $structure.native
+                if ($native -isnot [System.Management.Automation.PSCustomObject]) { throw 'native structure shape' }
+                if ($native.idOkFound -isnot [bool]) { throw 'native idOk type' }
+                $nativeIdOk = if ($native.idOkFound) { 'present' } else { 'absent' }
+                if (!(Test-ReceiptCount $native.unavailable)) { throw 'native unavailable domain' }
+                $nativeEditOrCombo = 'none'
+                foreach ($child in @($native.children)) {
+                  if ($child -isnot [System.Management.Automation.PSCustomObject]) { throw 'native child shape' }
+                  if ((Get-ReceiptProp $child 'class') -cin $pickerChildClasses) { $nativeEditOrCombo = 'present'; break }
+                }
+                if (($nativeEditOrCombo -eq 'none') -and ($native.unavailable -gt 0)) { $nativeEditOrCombo = 'unknown' }
+              }
+              $identity = if ($structure.identifiedField -gt 0) { 'present' } else { 'none' }
+              $hostAncestry = if ($structure.fileNameHostAncestry -gt 0) { 'present' } else { 'none' }
+              $writableCandidates = if ($structure.writableValueCandidates -eq 0) { 'none' } elseif ($structure.writableValueCandidates -eq 1) { 'one' } else { 'many' }
+              $receipt = "CDESK-69 pack picker receipt: gate=ok identity=$identity hostAncestry=$hostAncestry writableCandidates=$writableCandidates writableFileNameLabel=$writableFileNameLabel writableHostHwndAncestry=$writableHostHwndAncestry nativeEditOrCombo=$nativeEditOrCombo nativeIdOk=$nativeIdOk countsConsistent=yes"
+            } catch {
+              $receipt = 'CDESK-69 pack picker receipt: gate=rejected diagnostic=unusable'
+            }
+            Write-Output $receipt
           }
 
           if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode ($category)." }
