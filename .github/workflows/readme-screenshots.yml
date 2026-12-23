@@ -168,6 +168,21 @@ jobs:
           Write-Output "CDESK-33 witness detail: $detail"
           Write-Output ("CDESK-33 witness receipts: roundTrip={0} secondOffset={1} exit={2}" -f $roundTripHits.Count, $secondOffsetHits.Count, $exitCode)
           foreach ($geo in @(Select-String -LiteralPath $log -Pattern '^CDESK-33 cold-geometry observed-top=-?[0-9]+ observed-height=-?[0-9]+$' -CaseSensitive)) { Write-Output $geo.Line.Trim() }
+          # Bounded failure diagnostics: on a failed run, echo the log's last 12
+          # lines, each truncated to 160 characters. The log holds only the
+          # synthetic-fixture app output and harness diagnostics (streams are
+          # merged by *> above); the fixed bound keeps the step output finite
+          # while exposing the actual failing assertion or exception.
+          if ($exitCode -ne 0 -and (Test-Path -LiteralPath $log)) {
+            $tail = @(Get-Content -LiteralPath $log -Tail 12 -ErrorAction SilentlyContinue)
+            $tailIndex = 0
+            foreach ($tailLine in $tail) {
+              $tailIndex++
+              $bounded = $tailLine
+              if ($bounded.Length -gt 160) { $bounded = $bounded.Substring(0, 160) }
+              Write-Output ('CDESK-33 log-tail[{0}]: {1}' -f $tailIndex, $bounded)
+            }
+          }
 
           if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode ($category)." }
 
