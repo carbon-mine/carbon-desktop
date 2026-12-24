@@ -118,6 +118,12 @@ jobs:
           if ($roundTripHits.Count -ge 1 -and $secondOffsetHits.Count -lt 1) {
             $category = 'library-roundtrip-incomplete'
             $detail = 'first-offset-no-second-receipt'
+          } elseif ($roundTripHits.Count -ge 1 -and $secondOffsetHits.Count -ge 1) {
+            if ($exitCode -eq 0) {
+              $category = 'library-roundtrip-passed'
+            } else {
+              $category = 'after-library-roundtrip'
+            }
           } elseif ($roundTripHits.Count -lt 1 -and (Test-Path -LiteralPath $log)) {
             $failurePatterns = @(
               @{ code = 'library-roundtrip-seed-failed'; pattern = 'Seeding the large round-trip fixture failed with exit code' },
