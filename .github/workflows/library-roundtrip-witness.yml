@@ -1,0 +1,183 @@
+# Manual Library round-trip witness. Manual evidence branch only; never merge this workflow.
+name: CDESK-33 manual Library rail round-trip witness
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'carbon-mine/carbon-desktop' &&
+      github.ref == 'refs/heads/codex/cdesk33-library-roundtrip-witness'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      CARGO_BUILD_JOBS: '2'
+      GPUI_DISABLE_DIRECT_COMPOSITION: '1'
+    steps:
+      - name: Check out exact dispatched source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the hosted witness scope
+        shell: bash
+        env:
+          HOST_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$HOST_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Windows/X64
+          test "$GITHUB_REF" = 'refs/heads/codex/cdesk33-library-roundtrip-witness'
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=c7956b3644db2d8a30ef3295bd22fb5848c1dbe4
+          git merge-base --is-ancestor "$base" HEAD
+          # The pinned harness blob is the only permitted non-workflow delta from the product base.
+          test "$(git rev-parse HEAD:scripts/check-gpui-uia.ps1)" = f7ac1fa5756e63de00c91d062699ac9352d17349
+          git diff --exit-code "$base" HEAD -- . ':(exclude).github/workflows/library-roundtrip-witness.yml' ':(exclude)scripts/check-gpui-uia.ps1'
+
+      - name: Build the locked Windows x64 launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo build --locked -p carbon-desktop-gpui
+
+      - name: Witness the Library rail round trip
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $exe = (Resolve-Path -LiteralPath "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop-gpui.exe").Path
+          $evidence = Join-Path $env:RUNNER_TEMP ('cdesk33-uia-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $evidence > $null
+          $log = Join-Path $evidence 'witness.log'
+          & pwsh -NoProfile -NonInteractive -File scripts/check-gpui-uia.ps1 -Executable $exe -EvidenceDirectory $evidence -ExerciseLibraryRoundtrip *> $log
+          $exitCode = $LASTEXITCODE
+
+          $roundTrip = '^PASS Windows UIA kept the populated query, selected instance, clipped rail offset and running task across a Home/Library round trip\.$'
+          $secondOffset = '^PASS Windows UIA restored the refreshed second rail offset instead of the stale first one\.$'
+          $roundTripHits = @()
+          $secondOffsetHits = @()
+          if (Test-Path -LiteralPath $log) {
+            $roundTripHits = @(Select-String -LiteralPath $log -Pattern $roundTrip -CaseSensitive -ErrorAction SilentlyContinue)
+            $secondOffsetHits = @(Select-String -LiteralPath $log -Pattern $secondOffset -CaseSensitive -ErrorAction SilentlyContinue)
+          }
+
+          # CDESK-33 fixed stage receipts: a closed set of bounded stage ids.
+          # The reader accepts only exact 'CDESK-33 stage <id>: <phase>' lines
+          # whose id is in this list; any other line is ignored, so malformed or
+          # unexpected markers can never be promoted to a category.
+          $stageIds = @(
+            'prereq-launcher-ready',
+            'prereq-search-selection',
+            'prereq-create-dialog',
+            'prereq-folder-escape',
+            'prereq-targets-escape',
+            'prereq-app-settings',
+            'prereq-library-nomatch',
+            'prereq-home-fixture-setup',
+            'prereq-home-launcher-ready',
+            'prereq-home-switcher',
+            'prereq-pack-rows',
+            'prereq-grouped-library',
+            'roundtrip-fixture-setup',
+            'roundtrip-launcher-ready',
+            'roundtrip-library-prerequisites',
+            'roundtrip-first-offset',
+            'roundtrip-first-restore',
+            'roundtrip-second-offset',
+            'roundtrip-cancel'
+          )
+          $stageStarted = $null
+          $stageCompleted = $null
+          if (Test-Path -LiteralPath $log) {
+            foreach ($marker in @(Select-String -LiteralPath $log -Pattern '^CDESK-33 stage ([a-z0-9-]+): (started|completed)$' -CaseSensitive -ErrorAction SilentlyContinue)) {
+              $markerId = $marker.Matches[0].Groups[1].Value
+              $markerPhase = $marker.Matches[0].Groups[2].Value
+              if ($stageIds -cnotcontains $markerId) { continue }
+              if ($markerPhase -ceq 'started') { $stageStarted = $markerId } else { $stageCompleted = $markerId }
+            }
+          }
+
+          # Fixed safe stage receipts only (no raw log, no artifacts).
+          if ($roundTripHits.Count -eq 1) { Write-Output $roundTripHits[0].Line }
+          if ($secondOffsetHits.Count -eq 1) { Write-Output $secondOffsetHits[0].Line }
+
+          $category = 'prerequisite-before-library-roundtrip'
+          $detail = 'none'
+          if ($roundTripHits.Count -ge 1 -and $secondOffsetHits.Count -lt 1) {
+            $category = 'library-roundtrip-incomplete'
+            $detail = 'first-offset-no-second-receipt'
+          } elseif ($roundTripHits.Count -ge 1 -and $secondOffsetHits.Count -ge 1) {
+            if ($exitCode -eq 0) {
+              $category = 'library-roundtrip-passed'
+            } else {
+              $category = 'after-library-roundtrip'
+            }
+          } elseif ($roundTripHits.Count -lt 1 -and (Test-Path -LiteralPath $log)) {
+            $failurePatterns = @(
+              @{ code = 'library-roundtrip-seed-failed'; pattern = 'Seeding the large round-trip fixture failed with exit code' },
+              @{ code = 'library-roundtrip-fixture-overflow-missing'; pattern = 'The large fixture rail does not overflow two viewports' },
+              @{ code = 'library-roundtrip-fixture-no-rows'; pattern = 'The large fixture rail exposed no rows.' },
+              @{ code = 'library-roundtrip-wheel-burst-no-scroll'; pattern = 'The wheel burst produced no scroll after six WM_MOUSEWHEEL events' },
+              @{ code = 'library-roundtrip-second-wheel-burst-no-scroll'; pattern = 'The second wheel burst produced no scroll after six WM_MOUSEWHEEL events' },
+              @{ code = 'library-roundtrip-rail-did-not-scroll'; pattern = 'The rail did not scroll: the first visible row is still' },
+              @{ code = 'library-roundtrip-second-rail-did-not-move'; pattern = 'The second wheel burst did not move the rail past' },
+              @{ code = 'library-roundtrip-stale-first-offset'; pattern = 'The second round trip restored the stale first offset' },
+              @{ code = 'library-roundtrip-invariant-failed'; pattern = 'invariant failed:' },
+              @{ code = 'library-roundtrip-activity-finished-early'; pattern = 'The synthetic activity finished before the second-offset control' },
+              @{ code = 'library-roundtrip-cancel-unavailable'; pattern = 'Cancel is unavailable while the synthetic activity runs.' },
+              @{ code = 'library-roundtrip-cancel-terminal-missing'; pattern = 'Cancel did not restore Start' },
+              @{ code = 'library-roundtrip-rail-signature-unsettled'; pattern = 'The rail signature did not settle after the 1.1 s quiet interval.' },
+              @{ code = 'library-roundtrip-rail-signature-empty'; pattern = 'No rail row intersects the List viewport' }
+            )
+            foreach ($entry in $failurePatterns) {
+              if (@(Select-String -LiteralPath $log -Pattern $entry.pattern -SimpleMatch -ErrorAction SilentlyContinue).Count -gt 0) { $category = 'library-roundtrip'; $detail = $entry.code; break }
+            }
+            if ($detail -eq 'none') {
+              $category = 'prerequisite-before-library-roundtrip'
+              # The flag-gated fixture launch is the one prerequisite the exact
+              # c7956b3 standard invocation never exercises, so its fixed pinned
+              # harness sentinel stays the first allowlisted prerequisite detail.
+              if (@(Select-String -LiteralPath $log -Pattern 'The fixture launcher did not write its ready file.' -SimpleMatch -CaseSensitive -ErrorAction SilentlyContinue).Count -gt 0) {
+                $detail = 'prerequisite-fixture-launcher-not-ready'
+              } elseif ($stageCompleted) {
+                if ($stageStarted -ceq $stageCompleted) {
+                  # The harness stopped after finishing a bounded stage.
+                  $detail = 'last-completed-' + $stageCompleted
+                } else {
+                  # The harness stopped inside the bounded stage it last started.
+                  $detail = 'last-started-' + $stageStarted
+                }
+              } elseif ($stageStarted) {
+                $detail = 'last-started-' + $stageStarted
+              } else {
+                # No valid stage marker was found. Record that fact only; no
+                # diagnosis is invented for an absent marker.
+                $detail = 'stage-marker-missing'
+              }
+            }
+          }
+
+          Write-Output "CDESK-33 witness category: $category"
+          Write-Output "CDESK-33 witness detail: $detail"
+          Write-Output ("CDESK-33 witness receipts: roundTrip={0} secondOffset={1} exit={2}" -f $roundTripHits.Count, $secondOffsetHits.Count, $exitCode)
+          if ($exitCode -ne 0) { throw "The reviewed UIA script failed with exit $exitCode ($category)." }
+
+          foreach ($pattern in @($roundTrip, $secondOffset)) {
+            $hits = @(Select-String -LiteralPath $log -Pattern $pattern -CaseSensitive)
+            if ($hits.Count -ne 1) { throw "Missing or duplicate required receipt: $pattern" }
+          }
+
+          Write-Output 'PASS Library rail round-trip receipt: populated query, selected instance, clipped rail offset and running task retained across a Home/Library round trip.'
+          Write-Output 'PASS Library rail round-trip receipt: the refreshed second rail offset was restored instead of the stale first one.'
