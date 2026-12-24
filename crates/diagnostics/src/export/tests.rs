@@ -11,6 +11,7 @@ use crate::{
     DiagnosticsLimits, DiagnosticsSnapshot, Percent,
 };
 use serde_json::Value;
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -843,6 +844,8 @@ fn existing_destination_requires_confirmation() {
     );
     assert_no_scratch(directory.path());
 
+    // A confirmed replace publishes the bundle over different existing bytes.
+    fs::write(&destination, b"stale destination bytes").expect("stale destination writes");
     write(
         &preview,
         &snapshot,
@@ -852,7 +855,7 @@ fn existing_destination_requires_confirmation() {
     .expect("confirmed replace publishes");
     assert_eq!(
         fs::read(&destination).expect("bundle is readable"),
-        original
+        preview.archive
     );
 
     // A target that became a link is refused even with confirmation.
@@ -873,6 +876,49 @@ fn existing_destination_requires_confirmation() {
         Err(ExportError::UnsafeDestination)
     );
     assert_eq!(fs::read(&target).expect("target is readable"), b"keep me");
+}
+
+thread_local! {
+    /// Destination a hook creates while the scratch file is in flight, to
+    /// simulate a file appearing between the checks and the publication.
+    static WINDOW_DESTINATION: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+const WINDOW_BYTES: &[u8] = b"written while the export was in flight";
+
+fn create_destination_during_window() -> Result<(), ExportError> {
+    WINDOW_DESTINATION.with(|slot| {
+        if let Some(destination) = slot.borrow().as_deref() {
+            fs::write(destination, WINDOW_BYTES).expect("window destination writes");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn destination_created_during_publish_is_not_replaced() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let destination = directory.path().join("bundle.zip");
+    let snapshot = full_snapshot();
+    let preview = preview(&snapshot, context()).expect("preview");
+
+    WINDOW_DESTINATION.with(|slot| *slot.borrow_mut() = Some(destination.clone()));
+    let result = super::write::publish_with(
+        &preview,
+        &snapshot,
+        &destination,
+        Overwrite::Refuse,
+        create_destination_during_window,
+        no_fault,
+    );
+    WINDOW_DESTINATION.with(|slot| *slot.borrow_mut() = None);
+
+    assert_eq!(result, Err(ExportError::DestinationExists));
+    assert_eq!(
+        fs::read(&destination).expect("existing destination is readable"),
+        WINDOW_BYTES
+    );
+    assert_no_scratch(directory.path());
 }
 
 #[test]

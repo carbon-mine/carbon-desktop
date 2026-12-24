@@ -10,9 +10,10 @@
 //!
 //! [`preview`] builds the complete archive in memory before any UI confirmation.
 //! [`write`] never re-zips, validates the destination shape, and publishes with
-//! same-directory scratch plus `create_new`, `sync_all` and `rename`. A stale
-//! preview is refused rather than writing a bundle that no longer matches the
-//! ring the UI showed.
+//! same-directory scratch plus `create_new`, `sync_all` and an atomic
+//! publication that never replaces a destination unless replacement was
+//! confirmed. A stale preview is refused rather than writing a bundle that no
+//! longer matches the ring the UI showed.
 //!
 //! Nothing in this module uploads, logs or retains bundle content. Errors carry
 //! fixed labels only, never a path, OS error string or matched bytes.
@@ -356,8 +357,10 @@ fn check_files(files: &[BundleFile]) -> Result<(), ExportError> {
 ///
 /// Order: stale fingerprint, destination shape, immediate parent is an ordinary
 /// directory, an existing destination is an ordinary file, overwrite posture,
-/// then scratch write plus rename. Every check runs before any filesystem
-/// mutation.
+/// then a scratch write plus an atomic publication that refuses an existing
+/// destination unless replacement was confirmed. The publication itself is the
+/// overwrite guard, so a destination created during the write is never
+/// replaced.
 pub fn write(
     preview: &SupportBundlePreview,
     current: &DiagnosticsSnapshot,

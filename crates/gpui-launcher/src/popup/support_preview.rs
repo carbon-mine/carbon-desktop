@@ -22,6 +22,9 @@ pub(super) struct Dialog {
     /// The captured window the preview was built from. `write` re-checks it.
     snapshot: DiagnosticsSnapshot,
     export: ExportState,
+    /// True once any attempt published a bundle, even if a later attempt then
+    /// failed or was cancelled. Keeps the note from denying an earlier save.
+    published: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -111,6 +114,28 @@ fn export_outcome(result: Result<(), ExportError>, destination: PathBuf) -> Expo
     }
 }
 
+/// True when the outcome means a bundle reached the destination, even though a
+/// later durability step failed. Such an attempt still published.
+fn outcome_published(outcome: &ExportState) -> bool {
+    matches!(
+        outcome,
+        ExportState::Saved | ExportState::Failed(ExportError::SyncFailed)
+    )
+}
+
+/// The permanent note under the preview. Fixed, destination-free wording that
+/// never denies a bundle an earlier attempt already saved.
+fn note_for(export: &ExportState, published: bool) -> &'static str {
+    match export {
+        ExportState::Saved => "The support bundle was saved. Nothing has been sent.",
+        ExportState::Failed(ExportError::SyncFailed) => {
+            "The support bundle was written. Nothing has been sent."
+        }
+        _ if published => "An earlier support bundle was saved. Nothing has been sent.",
+        _ => "Nothing has been saved or sent.",
+    }
+}
+
 /// Compact UTC stamp for the suggested file name.
 fn default_file_name(now_ms: u64) -> String {
     let seconds = now_ms / 1_000;
@@ -176,6 +201,7 @@ impl Dialog {
             state: State::Loading,
             snapshot,
             export: ExportState::Idle,
+            published: false,
             focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
         }
@@ -266,12 +292,21 @@ impl Dialog {
             let outcome = work.await;
             let _ = popup.update_in(cx, |popup, _, cx| {
                 if let Some(dialog) = &mut popup.support_preview {
-                    dialog.export = outcome;
+                    dialog.record_export(outcome);
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Applies a finished attempt. A published bundle is remembered even when
+    /// a later attempt fails, so the note never denies an earlier save.
+    fn record_export(&mut self, outcome: ExportState) {
+        if outcome_published(&outcome) {
+            self.published = true;
+        }
+        self.export = outcome;
     }
 
     /// Re-run the refused write only after the explicit replace confirmation.
@@ -300,10 +335,10 @@ impl Dialog {
             let result = work.await;
             let _ = popup.update_in(cx, |popup, _, cx| {
                 if let Some(dialog) = &mut popup.support_preview {
-                    dialog.export = match result {
+                    dialog.record_export(match result {
                         Ok(()) => ExportState::Saved,
                         Err(error) => ExportState::Failed(error),
-                    };
+                    });
                     cx.notify();
                 }
             });
@@ -348,13 +383,7 @@ impl Dialog {
     }
 
     fn note(&self) -> &'static str {
-        match &self.export {
-            ExportState::Saved => "The support bundle was saved. Nothing has been sent.",
-            ExportState::Failed(ExportError::SyncFailed) => {
-                "The support bundle was written. Nothing has been sent."
-            }
-            _ => "Nothing has been saved or sent.",
-        }
+        note_for(&self.export, self.published)
     }
 
     pub(super) fn scroll_by_key(
@@ -523,5 +552,53 @@ mod tests {
             export_outcome(Ok(()), destination),
             ExportState::Saved
         ));
+    }
+
+    #[test]
+    fn publication_is_tracked_independently_of_the_current_attempt() {
+        assert!(outcome_published(&ExportState::Saved));
+        assert!(outcome_published(&ExportState::Failed(
+            ExportError::SyncFailed
+        )));
+        let not_published = [
+            ExportState::Idle,
+            ExportState::Busy,
+            ExportState::ReplacePending(PathBuf::from(r"C:\Users\someone\secret\bundle.zip")),
+            ExportState::Failed(ExportError::WriteFailed),
+            ExportState::PickerFailed,
+        ];
+        for state in &not_published {
+            assert!(!outcome_published(state));
+        }
+    }
+
+    #[test]
+    fn note_stays_truthful_after_an_earlier_save() {
+        let later_attempts = [
+            ExportState::Idle,
+            ExportState::Busy,
+            ExportState::ReplacePending(PathBuf::from(r"C:\Users\someone\secret\bundle.zip")),
+            ExportState::Failed(ExportError::WriteFailed),
+            ExportState::Failed(ExportError::PreviewStale),
+            ExportState::PickerFailed,
+        ];
+        for state in &later_attempts {
+            assert_eq!(note_for(state, false), "Nothing has been saved or sent.");
+            let note = note_for(state, true);
+            assert_eq!(
+                note,
+                "An earlier support bundle was saved. Nothing has been sent."
+            );
+            assert!(!note.contains("bundle.zip"));
+            assert!(!note.contains("secret"));
+        }
+        assert_eq!(
+            note_for(&ExportState::Saved, true),
+            "The support bundle was saved. Nothing has been sent."
+        );
+        assert_eq!(
+            note_for(&ExportState::Failed(ExportError::SyncFailed), true),
+            "The support bundle was written. Nothing has been sent."
+        );
     }
 }
