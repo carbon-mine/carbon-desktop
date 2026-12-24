@@ -2621,6 +2621,11 @@ public static class GpuiTestUia
             $roundTripSignatures['secondRestored'] = $secondRestored
             Assert-SignatureRestored $second $secondRestored 'The second restored rail signature'
             if ($secondRestored.First -ceq $restored.First) { throw "The second round trip restored the stale first offset '$($restored.First)' instead of '$($second.First)'." }
+            $secondRestoredSelected = @(Get-SelectedRows (Get-RailList))
+            $secondRestoredNames = @($secondRestoredSelected | ForEach-Object { $_.Current.Name })
+            if ($secondRestoredSelected.Count -ne 1 -or $secondRestoredSelected[0].Current.Name -cne $roundTripSelected) {
+                throw "Selection invariant failed: expected only '$roundTripSelected' selected; found [$($secondRestoredNames -join ' | ')]."
+            }
             [void](Assert-HomeTabFocus 'After the second Back')
             [void](Assert-ActivityRunning $roundTripMain 'The activity after the second Back')
             Write-Cdesk33Stage 'roundtrip-second-offset' 'completed'
