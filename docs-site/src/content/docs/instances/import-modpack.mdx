@@ -10,7 +10,7 @@ import StatusNotice from '../../../components/StatusNotice.astro';
 
 <StatusNotice detail="The review records required loaders and remote dependencies as pending. It does not fetch descriptors, install a loader, or resolve dependencies, so an imported pack is not ready to play." />
 
-**Import pack** reviews a local `.mrpack` in an owned native window. On explicit confirmation, Carbon creates a separate instance and materializes the pack's reviewed overrides. Ctrl+O opens the same native picker.
+**Import pack…** reviews a local `.mrpack` in an owned native window. On explicit confirmation, Carbon creates a separate instance and materializes the pack's reviewed overrides. Ctrl+O (⌘O on macOS) opens the same native picker.
 
 Repeating the same confirmation retains the same import identity. Choosing the archive again deliberately creates an independent copy.
 
@@ -39,4 +39,4 @@ The chosen path must be an ordinary `.mrpack` file; links and reparse points are
 
 The imported instance records its loader and the number of files still pending. It is not a playable installation: see <DocLink to="play/launch-status/">Play and Join status</DocLink>.
 
-<SourceNote paths={['docs/gpui.md', 'crates/pack/src/lib.rs', 'README.md']} />
+<SourceNote paths={['crates/pack/src/lib.rs', 'README.md']} />

@@ -11,7 +11,7 @@ A useful report lets someone else reproduce the problem without exposing credent
 
 ## What to collect
 
-- The build commit, and which edition and library root you used. GPUI, the historical Svelte/Tauri shell, and disposable review runs use separate roots.
+- The build commit, and which library root you used. The normal Tauri library (`dev.carbonmine.desktop`), any retained GPUI library from before retirement, and disposable review runs use separate roots.
 - Your operating system, architecture, and display scaling.
 - Exact steps from a known state, including whether the library was normal or disposable.
 - The redacted status text or dialog title you saw, quoted exactly.
@@ -20,7 +20,7 @@ A useful report lets someone else reproduce the problem without exposing credent
 
 Useful shipped status text includes:
 
-- "Sign-in unavailable"
+- "Microsoft sign-in unavailable"
 - "Set a server address to keep it with this instance."
 - "Join server is unavailable while protected Minecraft launch is unavailable."
 - "Launch targets changed in another window. Refresh the list and try again."
@@ -43,9 +43,12 @@ If a dialog shows a code, copy the surrounding state rather than the code itself
 If you build from source, these local checks are the ones the repository documents:
 
 ```sh
+bun install --frozen-lockfile --ignore-scripts
 python design-system/verify_seed.py
+bun run check
+bun run build
 cargo fmt --all -- --check
-cargo build --locked -p carbon-desktop-gpui
+cargo build --locked
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
@@ -58,4 +61,4 @@ Report which command failed and its first useful error line. A green command is 
 - <DocLink to="troubleshooting/setup-and-downloads/">Setup and download problems</DocLink>
 - <DocLink to="troubleshooting/accounts-and-play/">Account and Play problems</DocLink>
 
-<SourceNote paths={['docs/ci.md', 'docs/gpui.md']} />
+<SourceNote paths={['docs/ci.md', 'docs/implementation.md']} />

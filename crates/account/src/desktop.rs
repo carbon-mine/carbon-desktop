@@ -393,7 +393,7 @@ impl Accounts {
 
     /// Start the real lifecycle with the deterministic in-process provider.
     /// Compiled only with the non-default `dev-simulation` feature and called
-    /// only after the GPUI developer startup gates accept a fixture root.
+    /// only after the test harness accepts a marked fixture root.
     #[cfg(feature = "dev-simulation")]
     pub fn simulated(root: &Path, simulation: crate::simulation::Simulation) -> Self {
         if !crate::simulation::root_is_marked(root) {
@@ -406,7 +406,7 @@ impl Accounts {
             );
             accounts.owner.0.state().finish(
                 AccountState::Unavailable,
-                "The developer simulation root is not marked. Start it through the guarded GPUI developer flag.",
+                "The developer simulation root is not marked.",
             );
             return accounts;
         }

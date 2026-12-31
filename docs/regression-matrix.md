@@ -43,7 +43,7 @@ or crate. Pass `--self-test` to exercise the checker itself.
 | repair | `crates/vanilla/src/tests.rs::missing_content_is_repaired_and_unexpected_files_are_preserved` | carbon-vanilla | All six | 812abca9c8040132fb442e12cdea69edd5a65ff9 | No |
 | repair | `crates/runtime/src/tests.rs::presence_check_reports_repair_for_partial_generations_offline` | carbon-runtime | All six | 812abca9c8040132fb442e12cdea69edd5a65ff9 | No |
 | repair | `crates/store/src/tests.rs::missing_and_same_length_corruption_are_detected_and_repaired` | carbon-store | All six | 812abca9c8040132fb442e12cdea69edd5a65ff9 | No |
-| repair | `crates/gpui-launcher/src/home_playback.rs::corrupt_preferences_are_repaired_without_panicking` | carbon-desktop-gpui | All six | 812abca9c8040132fb442e12cdea69edd5a65ff9 | No |
+| repair | `src-tauri/src/home_order.rs::malformed_wrong_version_over_cap_and_oversized_files_are_preserved` | carbon-desktop | All six | 585d54aec305c4884335397a062d98531d87892c | No |
 | contention | `crates/session/src/reservation.rs::two_hosts_contend_only_for_the_same_instance` | carbon-session | All six | 812abca9c8040132fb442e12cdea69edd5a65ff9 | No |
 | contention | `crates/store/src/invariants.rs::content_leases_are_shared_but_block_exclusive_activation` | carbon-store | All six | 812abca9c8040132fb442e12cdea69edd5a65ff9 | No |
 | contention | `crates/content/src/tests.rs::mutations_are_busy_while_the_lease_is_held` | carbon-content | All six | 812abca9c8040132fb442e12cdea69edd5a65ff9 | No |

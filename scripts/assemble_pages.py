@@ -535,7 +535,7 @@ class Fixture:
             "sourceRef": "refs/heads/main",
             "repository": "carbon-mine/carbon-desktop",
             "appearance": "dark",
-            "executable": "C:\\Users\\runner\\carbon-desktop-gpui.exe",
+            "executable": "C:\\Users\\runner\\carbon-desktop.exe",
             "seed": {"fixture_root": "C:\\Users\\runner\\fixtures"},
             "screenshots": self.shots,
         }

@@ -9,14 +9,14 @@ import SourceNote from '../../components/SourceNote.astro';
 
 Carbon Desktop is a native Minecraft Java launcher in development for Windows, Linux, and macOS. It organizes local instances, reviews what each version needs, and prepares its game files and a Java runtime from one desktop workspace.
 
-The application is built with GPUI and shared Rust services. The former Svelte/Tauri shell is kept as a historical design reference and is not a current frontend.
+The application is built with Tauri 2, Svelte 5, and shared Rust services. The former GPUI shell has been retired; existing GPUI library data can be imported through a user-confirmed one-time copy on first run.
 
 ## What this build can do
 
 - **Organize instances.** Create, edit, and clone vanilla profiles, search the local library, and group instances and worlds in app-owned folders.
 - **Review and prepare an installation.** Inspect the download plan first, then fetch the version's game files from Mojang and install a matching Eclipse Temurin JDK in Carbon's application storage. Follow progress, cancel, or verify prepared files offline.
 - **Import a local modpack.** Review a Modrinth `.mrpack` before Carbon creates a separate instance and copies its reviewed overrides.
-- **Use a desktop workspace.** The library and the selected instance sit side by side in wide windows; narrow windows switch to a single pane with Back to library and Escape.
+- **Use a desktop workspace.** The library and the selected instance sit side by side in wide windows; narrow windows (760 px or less) switch to a single pane with **Library** and Escape returning to the list.
 
 ## What is not available yet
 
@@ -30,7 +30,7 @@ Carbon Desktop is a development preview. These limitations are current, not temp
 
 ## Platforms
 
-The project targets x64 and ARM64 on Windows, Linux, and macOS. The current managed JDKs and private game installations support Windows x64 and Linux x64. macOS and ARM64 are build targets while their runtime setup and gameplay remain in development. On macOS, GPUI's File and View menus and the native accessibility adapter are still pending.
+The project targets x64 and ARM64 on Windows, Linux, and macOS. The current managed JDKs and private game installations support Windows x64 and Linux x64. macOS and ARM64 are build targets while their runtime setup and gameplay remain in development. Interactive macOS qualification and native play remain open.
 
 ## Where to start
 

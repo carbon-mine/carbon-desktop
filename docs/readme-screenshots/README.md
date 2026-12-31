@@ -4,8 +4,7 @@
 
 The README images come from the real native Tauri launcher (`carbon-desktop`),
 captured on the hosted Windows runner and published to the same GitHub Pages
-site as the user documentation. GPUI remains available for comparison and the
-optional contrast evidence steps.
+site as the user documentation.
 
 ## Pipeline
 
@@ -22,10 +21,7 @@ optional contrast evidence steps.
    list and `Vanilla survival` entry, forces dark appearance via the app's
    `Menu` → `Appearance` → `Dark` controls, drives the window through UI
    Automation, captures with `PrintWindow` only (no desktop `BitBlt` fallback),
-   and hard-fails on blank, uniform, duplicate or unstable captures. After the
-   README artifact upload, non-required `if: always()` / `continue-on-error: true`
-   steps still build `carbon-desktop-gpui` and collect paired contrast
-   evidence without affecting the README artifact or publication gate.
+   and hard-fails on blank, uniform, duplicate or unstable captures.
 3. Published screens:
 
    | ID | File | View |
@@ -83,14 +79,7 @@ curl -sS https://carbon-mine.github.io/carbon-desktop/library-wide.png | sha256s
 ```
 
 Rendered README images are served through GitHub's image proxy, which caches per
-URL. If a screenshot ever lags behind the manifest, revert that image reference to
-its previously bundled screenshot until the next deploy: `library-wide` to
-`docs/images/gpui-library.png`, `library-compact` to
-`docs/images/gpui-narrow-library.png`, and `instance-compact` to
-`docs/images/gpui-narrow-instance.png`. Those older files differ from the
-published captures (they predate the Home card change), so they are a
-readability fallback rather than a like-for-like replacement. No cache-purge step
-is part of the pipeline.
+URL. Compare stale images with the manifest and the capture artifact for the same commit.
 
 ## Adding a screen
 

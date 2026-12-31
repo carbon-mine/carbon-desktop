@@ -1,5 +1,8 @@
 # GPUI primary launcher parity matrix
 
+> Historical record. The GPUI launcher, playback assets and associated review tools were retired after [585d54ae](https://github.com/carbon-mine/carbon-desktop/tree/585d54aec305c4884335397a062d98531d87892c). Paths and commands below refer to that revision. Use the [current runbook](https://github.com/carbon-mine/carbon-desktop/blob/main/docs/implementation.md) for Tauri.
+
+
 This document records the Slice 1 docs-only parity matrix for the GPUI primary
 launcher. The original Slice 1 baseline was inspected on `origin/main` at
 `e7a03d51` (`CDESK-60: add the pure staged-split layout contract (#76)`);

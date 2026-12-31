@@ -36,17 +36,12 @@ Sign-out is scoped to the selected profile. It removes that profile's vault entr
 
 A failed vault deletion can be retried explicitly for that account. Revocation removes that profile's matching credential.
 
-## Per-install registration
+## Existing registration setting
 
-A build can carry a compile-time public client ID. Without one, an operator can enter a public client ID for this install in the account window. Saving one requires a valid UUID, a non-zero value, and explicit confirmation that the operator controls the ID and that Minecraft approved it for sign-in from this deployment. Carbon cannot verify that attestation, and Mojang controls actual access.
+A build can carry a compile-time public client ID, which always takes precedence. Without one, Carbon Desktop still reads a public client ID saved by an earlier build in `account-client.json` under the account root so that registration and its vault namespace remain readable. The native account window no longer offers an entry, change, or clear action for this setting; the stored ID is applied at process start. Only the public application ID is stored, never a secret or token.
 
-The running worker keeps its original registration until restart. While a stored change waits, account actions pause with a restart message:
-
-- "Account actions wait for a restart. Restart Carbon Desktop to apply the saved public client ID."
-- "Account actions wait for a restart. Restart Carbon Desktop to finish removing the per-install public client ID."
-
-Accounts saved under the previous registration stay on disk and in the OS credential store but are not listed until Carbon Desktop runs with that registration again. A different registration has a different vault namespace and cannot read credentials saved under the previous one. Clearing the setting deletes no profiles, saves, account metadata, or OS credential entries.
+Accounts saved under a previous registration stay on disk and in the OS credential store but are not listed until Carbon Desktop runs with that registration again. A different registration has a different vault namespace and cannot read credentials saved under the previous one. Removing or replacing the stored setting deletes no profiles, saves, account metadata, or OS credential entries.
 
 Read <DocLink to="accounts/microsoft-sign-in/">Sign in with Microsoft</DocLink> for the sign-in flow itself.
 
-<SourceNote paths={['docs/account.md', 'crates/account/src/vault.rs', 'crates/gpui-launcher/src/account_panel.rs']} />
+<SourceNote paths={['docs/account.md', 'crates/account/src/vault.rs', 'src-tauri/src/account/native.rs']} />

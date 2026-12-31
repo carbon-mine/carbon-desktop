@@ -1,5 +1,8 @@
 # Carbon Desktop GPUI edition
 
+> Historical record. The GPUI launcher, playback assets and associated review tools were retired after [585d54ae](https://github.com/carbon-mine/carbon-desktop/tree/585d54aec305c4884335397a062d98531d87892c). Paths and commands below refer to that revision. Use the [current runbook](https://github.com/carbon-mine/carbon-desktop/blob/main/docs/implementation.md) for Tauri.
+
+
 This branch is the native Rust-rendered alternative for the frontend comparison. It uses the same Carbon profile, runtime, vanilla game file, fixture store and protected Windows sample-session crates as the standalone candidate. Both editions keep their live data in separate roots.
 
 For flow-by-flow backend parity status and evidence expectations, see [GPUI primary launcher parity matrix](gpui-parity.md).

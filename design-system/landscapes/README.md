@@ -1,5 +1,8 @@
 # Native Home landscapes
 
+> Historical record. The GPUI launcher, playback assets and associated review tools were retired after [585d54ae](https://github.com/carbon-mine/carbon-desktop/tree/585d54aec305c4884335397a062d98531d87892c). Paths and commands below refer to that revision. Use the [current runbook](https://github.com/carbon-mine/carbon-desktop/blob/main/docs/implementation.md) for Tauri.
+
+
 Carbon Home ships ten finished views of six community Minecraft worlds: Tuscany
 Hills, Cherry City, Kingdom, Mistral Bay, Nordic Village and Hobbit Hill. Each
 view has a bundled 960 × 540 JPEG poster and a 240-frame, 10 fps (24 s) JPEG

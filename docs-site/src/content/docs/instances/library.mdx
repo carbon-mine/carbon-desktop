@@ -7,21 +7,25 @@ lifecycle: shipped
 import DocLink from '../../../components/DocLink.astro';
 import SourceNote from '../../../components/SourceNote.astro';
 
-The library is a searchable list of your local instances and their worlds. It opens a selected instance in a split workspace with **Overview** and **Settings** on wide windows; narrow windows show one pane with **Back to library** and Escape.
+The library is a searchable list of your local instances and their worlds. It opens a selected instance in a split workspace with **Overview**, **Content**, and **Settings** on wide windows; narrow windows (760 px or less) show one pane with **Library** and Escape returning to the list.
 
-**App settings** switches between the default **Worlds** presentation and the **Instances** presentation. Switching changes only the list presentation: it does not change a profile, world, target, setting, or save.
+The mode switcher at the top of the library rail toggles between **Worlds** and **Instances**. Switching changes only the list presentation: it does not change a profile, world, target, setting, or save.
 
 ## Keyboard
 
 | Key | Effect |
 | --- | --- |
-| Ctrl+F | Focus search |
-| Enter | Select the first filtered instance |
-| Ctrl+N | Open a new instance |
-| Ctrl+O | Open native **Import pack** |
-| Ctrl+W | Close the launcher |
-| F6 | Focus Activity |
-| Left, Right, Home, End | Move through the selected workspace tab |
+| Ctrl+F (⌘F on macOS) | Focus search (**Find instance**) |
+| Enter (in search) | Select the first matching world or instance |
+| Ctrl+N (⌘N on macOS) | Open a new instance (**New vanilla instance…**) |
+| Ctrl+O (⌘O on macOS) | Open native **Import pack…** |
+| Ctrl+W (⌘W on macOS) | Close the launcher (**Close window**) |
+| F6 | Focus **Activity** (**View activity**) |
+| Left, Right, Home, End | Move through the **Overview**, **Content**, and **Settings** tabs |
+| Alt+Left | Go back in the single navigation history |
+| Escape | Clear search, exit compact detail, or close an owned dialog |
+
+On the rail width splitter, Left and Right resize by 8 px (20 px with Shift), Home jumps to 190 px, End jumps to 290 px, and Enter or Space resets to 254 px.
 
 Search is global: a match appears even when it sits inside a collapsed folder. Clearing the query restores the collapsed state.
 
@@ -29,7 +33,7 @@ Search is global: a match appears even when it sits inside a collapsed folder. C
 
 The Library rail groups Instances and Worlds separately, using app-owned folder metadata. A library with no folders stays a flat list and no folder is created automatically. Filing, renaming, moving, or removing a folder never renames a world directory, moves a save, copies world data, or changes a launch preference.
 
-Each folder heading is a disclosure control with the accessible name *label* folder, *mode*. Headings support Enter or Space to toggle, Left to collapse, Right to expand, Home and End to move between headings, F2 to rename, and Ctrl+Up or Ctrl+Down to reorder within the same scope. **New folder** and the folder manager sit above the list. **Ungrouped** is always last and remains available even when every item is filed.
+Each folder heading is a disclosure control with the accessible name *label* folder, *mode*. Headings support Enter or Space to toggle, Left to collapse, Right to expand, Up and Down to move between headings, and Home and End to jump to the first or last heading. **New folder** and folder management (rename, file, and reorder within the same scope) sit in the folder manager beside search. **Ungrouped** is always last and remains available even when every item is filed.
 
 A missing or unknown stored reference keeps a recovery row with **Remove from folder**. Removing a folder never deletes the referenced instance, save directory, or world.
 
@@ -37,6 +41,6 @@ Folder metadata is limited to 4 MiB, 128 folders per scope, and 4,096 members pe
 
 ## Selected instance
 
-Overview shows one task region for the next action, progress, or ready state. Settings exposes the private game folder and the instance's saved targets and server binding. Setup diagnostics discloses metadata and client integrity checks, custom Java selection, and managed JDK preparation. Activity returns to the owning task.
+**Overview** shows the instance task region for the next action, progress, or ready state, plus saved destinations and **Advanced setup and diagnostics** (metadata and client integrity checks, custom Java selection, managed JDK preparation, optional sandbox test, support preview, and storage scan). **Content** shows instance content. **Settings** exposes the private game folder, profile editing and cloning, and saved targets and server binding. **Activity** shows active tasks and status messages.
 
-<SourceNote paths={['docs/gpui.md', 'docs/library-folders.md', 'docs/profiles.md']} />
+<SourceNote paths={['docs/library-folders.md', 'docs/profiles.md', 'src/ui/library/README.md']} />

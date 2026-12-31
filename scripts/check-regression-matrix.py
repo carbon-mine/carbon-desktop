@@ -45,7 +45,7 @@ CRITERIA = {
     "supervisor-descendants": "supervisor descendants",
 }
 
-TEST_RE = re.compile(r"^(crates/[A-Za-z0-9_./-]+\.rs)::([A-Za-z0-9_]+)$")
+TEST_RE = re.compile(r"^((?:crates/|src-tauri/src/)[A-Za-z0-9_./-]+\.rs)::([A-Za-z0-9_]+)$")
 NATIVE_RE = re.compile(r"^native:(scripts/[A-Za-z0-9_./-]+\.(?:py|sh|ps1))$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HARDWARE_RE = re.compile(r"^Native .+\(.+\)$")
@@ -97,7 +97,8 @@ def parse_rows(text: str) -> list[dict[str, str]]:
 
 def crate_packages(root: Path, errors: list[str]) -> dict[str, str]:
     packages: dict[str, str] = {}
-    for cargo in sorted((root / "crates").glob("*/Cargo.toml")):
+    manifests = sorted((root / "crates").glob("*/Cargo.toml"))
+    for cargo in [*manifests, root / "src-tauri" / "Cargo.toml"]:
         match = re.search(r'^name\s*=\s*"([^"]+)"', cargo.read_text(encoding="utf-8"), re.M)
         if not match:
             errors.append(f"could not read a package name from {cargo}")
@@ -185,12 +186,12 @@ def validate(root: Path, text: str) -> list[str]:
                 elif not has_named_test(path, name):
                     errors.append(f"{criterion}: mapped test was not found: {entry}")
                 parts = Path(mapping.group(1)).parts
-                if len(parts) < 3 or parts[0] != "crates":
-                    errors.append(f"{criterion}: mapped test is not under crates/: {entry}")
+                if len(parts) < 3 or ".." in parts:
+                    errors.append(f"{criterion}: invalid workspace test path: {entry}")
                 else:
-                    expected = packages.get(parts[1])
+                    expected = packages.get(parts[1] if parts[0] == "crates" else parts[0])
                     if expected is None:
-                        errors.append(f"{criterion}: unknown crate directory: {parts[1]}")
+                        errors.append(f"{criterion}: unknown package for {entry}")
                     elif row["Crate"] != expected:
                         errors.append(
                             f"{criterion}: crate {row['Crate']!r} does not own {entry}; "

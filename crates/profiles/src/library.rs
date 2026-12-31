@@ -54,7 +54,7 @@ impl WorldId {
         }
     }
 
-    /// A stable, non-filesystem key suitable for GPUI element IDs and logs.
+    /// A stable, non-filesystem key suitable for UI element IDs and logs.
     pub fn key(&self) -> String {
         format!("{}:{}", self.instance, self.directory)
     }

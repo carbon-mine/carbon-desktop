@@ -13,17 +13,12 @@
   </p>
 </div>
 
-<p align="center">
-  <img src="docs/images/gpui-home.png" width="880" alt="Carbon Desktop Home showing recent instances and the selected instance in a wide window">
-</p>
-<p align="center"><em>Home in the GPUI fallback, captured from the seeded native GPUI build.</em></p>
-
 ## What you can do
 
 - **Organize your instances.** Create, edit, and clone vanilla profiles. Search the local library, set memory and starting window size, and open an instance’s private game folder.
 - **Review and prepare an installation.** Review the download size first, then fetch the version’s game files directly from Mojang and install a matching Eclipse Temurin JDK in Carbon’s application storage. Follow progress, cancel, or verify prepared files offline.
 - **Import a local modpack.** Review a Modrinth `.mrpack` before creating its own instance. Carbon copies the reviewed overrides and records any loader or dependencies still required.
-- **Use a desktop workspace.** The library and selected instance sit side by side in wide windows. At narrow widths, select an instance to open its details. The GPUI edition has native file pickers, keyboard navigation, and System, Light, and Dark appearance settings.
+- **Use a desktop workspace.** The library and selected instance sit side by side in wide windows. At narrow widths, select an instance to open its details.
 
 ### Library workspace
 
@@ -42,8 +37,6 @@
 </p>
 <p align="center"><em>Review setup for the selected instance in a narrow window.</em></p>
 
-*Compact screenshots are captured from the same protected `main` build, with the previously bundled `docs/images/gpui-*.png` screenshots kept in the repository if the published images are unavailable.*
-
 ## Quick start
 
 ### Tauri and Svelte
@@ -55,23 +48,7 @@ bun install --frozen-lockfile --ignore-scripts
 bun run desktop:review
 ```
 
-Use `bun run desktop` for your own library. Both commands build the frontend before running the default Cargo package. On first use you can start fresh or confirm a one-time copy from GPUI. Sign in again after copying. The libraries remain separate. Read the [rollback instructions](docs/implementation.md#default-launcher-and-rollback) before switching back.
-
-### GPUI fallback
-
-Use a stable Rust toolchain. On Windows, install the MSVC C++ build tools and Windows SDK. On Windows x64, a JDK with `javac` enables the optional protected Java sample. On Linux, use a graphical session with Vulkan support and install the C toolchain, `pkg-config`, and OpenSSL, fontconfig, FreeType, XCB, and XKB development libraries.
-
-On macOS, install Xcode with its Metal compiler and CMake. The [CI guide](docs/ci.md) lists the native prerequisites and toolchain versions for each target.
-
-From this repository, run:
-
-```sh
-cargo run --locked -p carbon-desktop-gpui -- --comparison-review
-```
-
-The comparison flag opens a temporary library with sample profiles. Run without the flag to keep changes in your normal Carbon Desktop library.
-
-Select an instance, then choose **Review install** to inspect its download plan. **Install instance** prepares the reviewed files and the required JDK. **Verify game files** checks the result offline.
+Use `bun run desktop` for your own library. Both commands build the frontend before running the default Cargo package. On first use you can start fresh or confirm a one-time copy from GPUI. Sign in again after copying. The libraries remain separate. Keep the original library intact until you have verified the copy.
 
 ## Project status
 
@@ -80,8 +57,6 @@ Carbon Desktop is a development preview. Vanilla setup and offline verification 
 The [standalone acceptance matrix](docs/acceptance-matrix.md) defines the operating-system journeys, evidence rules and gate blockers. It records fixture and negative coverage where it exists and marks unimplemented or host-dependent rows as blocked rather than inferred as passing.
 
 The project targets x64 and ARM64 on all three operating systems. The current managed JDKs and private game installations support Windows x64 and Linux x64. macOS and ARM64 are build targets while their runtime setup and gameplay are in development. See the [CI matrix](docs/ci.md) and [runtime qualification](docs/runtime.md).
-
-On macOS, GPUI's File and View menus and native accessibility adapter are still pending. Interactive macOS qualification remains open.
 
 Shared Rust code owns [profiles](crates/profiles), [Java runtime preparation](crates/runtime), [vanilla installation](crates/vanilla), and [pack import](crates/pack).
 

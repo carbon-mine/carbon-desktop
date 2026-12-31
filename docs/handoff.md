@@ -1,6 +1,6 @@
 # Tauri development default
 
-GPUI remains available as the reference. Build the frontend before compiling the native launcher. See [the runbook](implementation.md) for the disposable Windows test. The CI matrix checks both architectures on Windows, Linux and macOS. A successful comparison run covers seeded Library rendering only. It does not qualify live gameplay, upgrades or distribution.
+Tauri is the sole launcher. The last dual-launcher revision is `585d54aec305c4884335397a062d98531d87892c`. It remains the historical source for GPUI paths and captures cited below. Preserve legacy import and the original data directory. Build the frontend before compiling the native launcher. See [the runbook](implementation.md) for the disposable Windows test. The CI matrix checks both architectures on Windows, Linux and macOS. A successful comparison run covers seeded Library rendering only. It does not qualify live gameplay, upgrades or distribution.
 
 On Windows x64 the disposable first-run review exercised preview, back, confirmed copy and fresh start. In five alternating warm-cache debug launches per shell, the median time to an enabled row was 1,064 ms for GPUI and 1,068 ms for Tauri. Median process-tree private memory was 141.6 MiB for GPUI and 226.5 MiB for Tauri. The owner accepted the development exceptions in the runbook after green CI. Release qualification remains open. The notes below preserve the earlier GPUI history.
 

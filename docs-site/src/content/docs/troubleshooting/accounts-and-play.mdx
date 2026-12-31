@@ -33,7 +33,7 @@ A prepared runtime or verified client file does not replace the remaining gates.
 
 ## Unconfigured builds
 
-A build without an approved Microsoft registration shows the account feature as unavailable under the dialog title **Sign-in unavailable**. The explanation is neutral, and the dialog offers an **Open Minecraft Launcher** action for the installed Microsoft Store launcher on Windows when available, or the official download page otherwise.
+A build without an approved Microsoft registration shows the account feature as unavailable under the dialog title **Microsoft sign-in unavailable**. The explanation is neutral, with no sign-in or launcher action.
 
 The unavailable state is not an error you can dismiss into a working sign-in. It means the build has no approved registration.
 
@@ -43,9 +43,9 @@ A Linux session without Secret Service, a denied or locked vault, or a credentia
 
 A failed vault deletion can be retried explicitly for that account. Sign-out preserves instance data. A transient or entitlement error leaves other accounts and the targeted saved credential available for recovery.
 
-## Registration changes
+## Existing registration setting
 
-If a per-install public client ID is saved or cleared, account actions pause until restart and the window shows a restart message. The running worker keeps its original registration, so a live vault namespace never changes under it. Accounts saved under the previous registration are not listed until the app runs with that registration again; clearing the setting deletes nothing.
+A valid compile-time public client ID always takes precedence. If an earlier build saved a public client ID in `account-client.json` under the account root, Carbon Desktop reads it at process start so its vault namespace remains readable. The native account window no longer offers editing or clearing that setting. Accounts saved under a previous registration stay on disk and in the OS credential store and are not listed until the app runs with that registration again.
 
 See <DocLink to="accounts/manage-accounts/">Manage Microsoft accounts</DocLink> for storage and switching details.
 

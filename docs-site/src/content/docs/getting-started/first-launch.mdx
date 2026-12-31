@@ -7,26 +7,24 @@ lifecycle: shipped
 import DocLink from '../../../components/DocLink.astro';
 import SourceNote from '../../../components/SourceNote.astro';
 
-The first launcher window opens at a preferred layout of 1368 × 808 logical pixels. On Windows the native menu occupies 20 pixels of that layout at 96 DPI, leaving a 1368 × 788 client area. The window shrinks to fit a smaller display and keeps this size as the main launcher.
+The first launcher window opens at a default size of 1040 × 760 logical pixels with a minimum size of 380 × 420. The window shrinks to fit a smaller display.
 
-You can move, minimize, and restore the window. A valid saved position survives a restart. Saved dimensions and maximized state written by older builds are ignored, so an old window record cannot force a stale size. The Minecraft game window has its own resolution setting; it is not a launcher setting.
-
-On X11 the launcher writes fixed minimum and maximum window hints. Wayland compositors are not covered and keep their own policy.
+You can move, minimize, maximize, and restore the window. Valid window placement is saved in `window-placement.json` under the library root. On Wayland sessions, global window positions remain owned by the compositor. The Minecraft game window has its own resolution setting; it is not a launcher setting.
 
 ## Normal library and review library
 
-Launching with no flags opens your normal, persistent Carbon Desktop library. Changes stay there.
+Launching with no flags opens your persistent Carbon Desktop library (`dev.carbonmine.desktop`, app-local `library-v1`). On first run, if an existing GPUI library is detected, **Bring your library to Carbon Desktop** offers **Review copy** (a user-confirmed one-time copy after closing the previous launcher and Minecraft; credentials stay behind and require signing in again) or **Start fresh…** (**Create empty library**). The original library remains untouched.
 
-Launching with `--comparison-review` opens a disposable review library with sample profiles. That library is separate from your normal library and is intended for comparison and review work, not for your saves. The same flag is described in <DocLink to="getting-started/install/">Build and run the launcher</DocLink>.
+Launching with `--comparison-review` (or `bun run desktop:review`) opens a disposable review library with sample profiles. That library is separate from your normal library and is intended for comparison and review work, not for your saves. `--migration-review` opens an app-owned disposable copy-review fixture with session-only accounts. Neither flag accepts a path argument. The same review command is described in <DocLink to="getting-started/install/">Build and run the launcher</DocLink>.
 
 ## Appearance
 
-View offers System, Light, and Dark, with a selection mark on the active preference. System follows the platform appearance and follows changes while it stays selected. Each launched library keeps its own appearance and normal window bounds.
+**Appearance** offers **Use system setting**, **Light**, and **Dark**, with a selection mark on the active preference. **Use system setting** follows the platform appearance and reacts to operating-system changes while it stays selected.
 
-On Windows, File and View are native menu-bar menus. On Linux they open from the toolbar as separate themed floating windows. Both use the same launcher commands. See <DocLink to="instances/appearance/">Appearance and accessibility</DocLink> for the wider accessibility picture.
+In custom window chrome on Windows, the titlebar provides **Menu**, **New instance**, the account button, and system window controls. In native chrome mode, **File** and **View** are provided by the OS menu bar. Both expose the same launcher commands. See <DocLink to="instances/appearance/">Appearance and accessibility</DocLink> for the wider accessibility picture.
 
 ## Narrow windows
 
-Narrow windows switch to a single pane. The instance list and the selected instance are shown one at a time, with **Back to library** and Escape returning to the list. The same layout rule applies to <DocLink to="instances/library/">the instance library</DocLink>.
+Narrow windows (760 px or less) switch to a single pane. The instance list and the selected instance are shown one at a time, with **Library** and Escape returning to the list. The same layout rule applies to <DocLink to="instances/library/">the instance library</DocLink>.
 
-<SourceNote paths={['docs/gpui.md', 'docs/gpui-shell.md', 'README.md']} />
+<SourceNote paths={['docs/implementation.md', 'README.md']} />

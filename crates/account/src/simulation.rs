@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 /// A fixed public client identifier used only by the developer simulation.
 pub const CLIENT_ID: Uuid = Uuid::from_u128(0x5eed_1120_0000_4000_8000_0000_0000_0001);
 
-/// Provenance marker written by the guarded GPUI startup.
+/// Provenance marker for disposable account simulation fixtures.
 pub const ROOT_MARKER_FILE: &str = "dev-account-simulation.json";
 pub const ROOT_MARKER_KIND: &str = "carbon-desktop-dev-account-simulation";
 pub const ROOT_MARKER_VERSION: u32 = 1;

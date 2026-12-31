@@ -7,40 +7,43 @@ lifecycle: shipped
 import DocLink from '../../../components/DocLink.astro';
 import SourceNote from '../../../components/SourceNote.astro';
 
-No signed installer is published. The supported way to run Carbon Desktop today is to build it from source with a stable Rust toolchain.
+No signed installer is published. The supported way to run Carbon Desktop today is to build it from source with Bun and a stable Rust toolchain.
 
 Distributing a build is a separate, owner-approved promotion decision. A green continuous-integration run is build, test, and lint evidence; it is not a release.
 
 ## Prerequisites
 
-**Windows.** Install the MSVC C++ build tools and the Windows SDK. On Windows x64, a JDK that supplies `javac` also enables the optional protected Java sample.
+**Windows.** Install Bun, stable Rust with the MSVC toolchain, the MSVC C++ build tools, the Windows SDK, and the WebView2 Runtime. On Windows x64, a JDK that supplies `javac` also enables the optional protected Java sample.
 
-**Linux.** Use a graphical session with Vulkan support. Install the C toolchain, `pkg-config`, and the OpenSSL, fontconfig, FreeType, XCB, and XKB development libraries.
+**Linux.** Install Bun, stable Rust, the C toolchain, `pkg-config`, and the GTK 3, WebKitGTK 4.1 (`libwebkit2gtk-4.1-dev`), OpenSSL, rsvg2, xdo, D-Bus, and Wayland development libraries.
 
-**macOS.** Install Xcode with its Metal compiler and CMake.
+**macOS.** Install Bun, stable Rust, and Xcode and its command line tools.
 
 The CI guide lists the native prerequisites and toolchain versions for each target.
 
 ## Run it
 
-From the repository root:
+From the repository root, install the locked frontend dependencies and open the temporary sample library:
 
 ```sh
-cargo run --locked -p carbon-desktop-gpui -- --comparison-review
+bun install --frozen-lockfile --ignore-scripts
+bun run desktop:review
 ```
 
-The comparison flag opens a temporary review library with sample profiles. Run without the flag to use your normal Carbon Desktop library:
+Run your normal Carbon Desktop library with:
 
 ```sh
-cargo run --locked -p carbon-desktop-gpui
+bun run desktop
 ```
+
+Both commands build the frontend before running the default Tauri Cargo package. For live frontend changes, use `bun run tauri dev`. On first run, if an existing GPUI library is detected, you can start fresh or confirm a one-time copy after closing the previous launcher; credentials are not copied and require signing in again. The libraries remain separate.
 
 The executable is unsigned, and clean-machine Windows launch remains open. See <DocLink to="troubleshooting/install-and-startup/">Install and startup problems</DocLink> if the build or first window fails.
 
 ## What CI covers
 
-Six native targets are built and tested: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Intel, and macOS Apple Silicon. Each job verifies the runner and Rust host architecture, the design seed, and the lockfile, then builds GPUI, runs the workspace tests, and checks formatting and strict Clippy.
+Six native targets are built and tested: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Intel, and macOS Apple Silicon. A frontend job checks the Svelte build and exercises disposable renderer tests; each native job verifies the runner and Rust host architecture, the design seed, and the lockfile, builds the default Tauri launcher, runs disposable smoke checks (Library, Copy, and Fresh journeys on Windows; embedded Library webview check on Linux and macOS), runs the workspace tests, and checks formatting and strict Clippy.
 
 Passing CI does not by itself qualify gameplay, OS credential stores, or interactive accessibility. Those require their own verification.
 
-<SourceNote paths={['README.md', 'docs/ci.md', 'docs/gpui.md']} />
+<SourceNote paths={['README.md', 'docs/ci.md', 'docs/implementation.md']} />

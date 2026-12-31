@@ -16,7 +16,7 @@ Carbon Desktop signs in to personal Microsoft accounts with the Microsoft device
 
 1. Carbon requests a device authorization with the `XboxLive.signin offline_access` scopes.
 2. The account window shows the short user code and status.
-3. When you choose to proceed, Carbon opens the validated Microsoft device-login page. **Copy code** copies the short code, and the password and consent interaction happen in your system browser.
+3. When you choose **Open Microsoft browser**, Carbon opens the validated Microsoft device-login page. **Copy code** copies the short code, and the password and consent interaction happen in your system browser.
 4. After authorization, Carbon exchanges the Microsoft access token for an Xbox User token, then an XSTS token for the Minecraft relying party. The Minecraft exchange uses the single-user hash from the XSTS reply.
 5. Carbon requests the Java entitlement list and profile from Minecraft Services.
 
@@ -32,8 +32,8 @@ Provider URLs are fixed, HTTPS uses platform certificate verification, redirects
 
 ## Unconfigured builds
 
-A build without an approved registration shows the account feature as unavailable under the dialog title **Sign-in unavailable**. The explanation is neutral, and the dialog offers an **Open Minecraft Launcher** action that opens the installed Microsoft Store launcher on Windows when available, or the official download page otherwise.
+A build without an approved registration shows the account feature as unavailable under the dialog title **Microsoft sign-in unavailable**. The explanation is neutral, with no sign-in or launcher action.
 
-The repository contains no client ID value. An operator can opt in per install by entering a public client ID they control, with explicit confirmation that Minecraft approved it for sign-in from that deployment. That value is a public application ID, never a secret. See <DocLink to="accounts/manage-accounts/">Manage Microsoft accounts</DocLink> for what happens after a registration is saved.
+The repository contains no client ID value. A valid compile-time ID always wins; if an earlier build saved a public client ID in `account-client.json` under the account root, Carbon Desktop still reads it at process start so the existing vault namespace stays readable. The native account window no longer offers entering, changing, or clearing that setting. See <DocLink to="accounts/manage-accounts/">Manage Microsoft accounts</DocLink> for storage and switching details.
 
 <SourceNote paths={['docs/account.md', 'crates/account/src/desktop.rs']} />

@@ -38,12 +38,12 @@ Record every target. The artifact name must match the target executable name. `S
 
 | Target | Artifact | SHA-256 | Provenance |
 | --- | --- | --- | --- |
-| `x86_64-pc-windows-msvc` | `carbon-desktop-gpui.exe` | <64-character lowercase SHA-256> | <build record or run reference> |
-| `aarch64-pc-windows-msvc` | `carbon-desktop-gpui.exe` | <64-character lowercase SHA-256> | <build record or run reference> |
-| `x86_64-unknown-linux-gnu` | `carbon-desktop-gpui` | <64-character lowercase SHA-256> | <build record or run reference> |
-| `aarch64-unknown-linux-gnu` | `carbon-desktop-gpui` | <64-character lowercase SHA-256> | <build record or run reference> |
-| `x86_64-apple-darwin` | `carbon-desktop-gpui` | <64-character lowercase SHA-256> | <build record or run reference> |
-| `aarch64-apple-darwin` | `carbon-desktop-gpui` | <64-character lowercase SHA-256> | <build record or run reference> |
+| `x86_64-pc-windows-msvc` | `carbon-desktop.exe` | <64-character lowercase SHA-256> | <build record or run reference> |
+| `aarch64-pc-windows-msvc` | `carbon-desktop.exe` | <64-character lowercase SHA-256> | <build record or run reference> |
+| `x86_64-unknown-linux-gnu` | `carbon-desktop` | <64-character lowercase SHA-256> | <build record or run reference> |
+| `aarch64-unknown-linux-gnu` | `carbon-desktop` | <64-character lowercase SHA-256> | <build record or run reference> |
+| `x86_64-apple-darwin` | `carbon-desktop` | <64-character lowercase SHA-256> | <build record or run reference> |
+| `aarch64-apple-darwin` | `carbon-desktop` | <64-character lowercase SHA-256> | <build record or run reference> |
 
 ## Asset and license review
 
