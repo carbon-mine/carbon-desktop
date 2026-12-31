@@ -37,7 +37,7 @@ These rows cannot be advanced by repository text, CI, WSL or Xvfb. They require 
 
 ## Top gap: no qualified GPUI distribution package
 
-GPUI was the only active frontend (`AGENTS.md:3`, `docs/implementation.md:3`), and CI builds, tests and lints that artifact on six platform legs (`.github/workflows/desktop-ci.yml:25-40`). The Tauri bundles and `scripts/linux-package.sh` target the retired shell. The [disposable GPUI amd64 assembler](distribution-qualification.md#disposable-linux-amd64-assembler) covers unsigned archive inspection only. Installation, upgrade, removal and notice qualification remain open for the shipping package.
+GPUI was the only active frontend (`AGENTS.md:3`, `docs/implementation.md:3`), and CI builds, tests and lints that artifact on six platform legs (`.github/workflows/desktop-ci.yml:25-40`). The Tauri bundles and `scripts/linux-package.sh` now build the current development launcher. The historical GPUI inventory below predates that switch. The [disposable GPUI amd64 assembler](distribution-qualification.md#disposable-linux-amd64-assembler) covers unsigned archive inspection only. Installation, upgrade, removal and notice qualification remain open for the shipping package.
 
 ## Must not be claimed
 

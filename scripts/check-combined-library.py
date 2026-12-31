@@ -67,10 +67,27 @@ def verify_instance_form(page, origin):
             numbers:['2048','1280','720'],lockedVersion:false
           }};
           if (args.submission.name === 'Rejected name') return {validation:'Choose another name'};
+          if (args.submission.name === 'Slow save') {
+            return new Promise(resolve => {
+              window.finishSlowSave = () => resolve({validation:'Try again'});
+            });
+          }
           window.submitted = args.submission;
           return { profiles:[profile], selectedId:id };
     """))
     page.goto(origin)
+    # Compact Escape regression: open detail view with history and an active search query.
+    page.get_by_role('button', name='Instances', exact=True).click()
+    search = page.get_by_role('searchbox', name='Search instances')
+    search.fill('Test')
+    page.get_by_role('list', name='Results').get_by_role('button', name=re.compile('^Test instance')).click()
+    library = page.locator('.carbon-library')
+    heading = page.get_by_role('heading', name='Test instance', exact=True)
+    go_back = page.get_by_role('button', name='Go back')
+    expect(library).to_have_class(re.compile(r'\bdetail-open\b'))
+    expect(heading).to_be_visible()
+    expect(go_back).to_be_visible()
+
     opener = page.locator('.carbon-shell-titlebar .new-btn')
     opener.click()
     dialog = page.get_by_role('dialog', name='New vanilla instance')
@@ -79,20 +96,93 @@ def verify_instance_form(page, origin):
     expect(dialog).to_have_count(0)
     expect(opener).to_be_focused()
     assert not page.evaluate('window.submitted')
+    expect(library).to_have_class(re.compile(r'\bdetail-open\b'))
+    expect(heading).to_be_visible()
+    expect(go_back).to_be_visible()
+
+    # Escape while saving neither closes the dialog nor navigates compact Library.
     opener.click()
-    dialog.get_by_label('Instance name').fill('Test instance')
+    expect(dialog).to_be_visible()
+    dialog.get_by_label('Instance name').fill('Slow save')
+    dialog.get_by_role('button', name='Create instance').click()
+    page.wait_for_function('typeof window.finishSlowSave === "function"')
+    page.keyboard.press('Escape')
+    expect(dialog).to_be_visible()
+    expect(library).to_have_class(re.compile(r'\bdetail-open\b'))
+    page.evaluate('window.finishSlowSave()')
+    expect(dialog.get_by_role('alert')).to_have_text('Try again')
+    page.keyboard.press('Escape')
+    expect(dialog).to_have_count(0)
+    expect(library).to_have_class(re.compile(r'\bdetail-open\b'))
+    expect(go_back).to_be_visible()
+
+    # Compact Escape outside the modal still navigates back to the list and preserves search.
+    page.keyboard.press('Escape')
+    expect(library).not_to_have_class(re.compile(r'\bdetail-open\b'))
+    expect(search).to_have_value('Test')
+
+    # Re-open on compact for constraint, draft-preservation, and Unicode scalar tests.
+    opener.click()
+    name_field = dialog.get_by_label('Instance name')
+    expect(name_field).not_to_have_attribute('maxlength', re.compile('.*'))
+    name_field.fill('Test instance')
     dialog.get_by_label('Minecraft version').select_option(label='1.21.1')
     dialog.get_by_label('Maximum memory').fill('128')
     dialog.get_by_role('button', name='Create instance').click()
     expect(dialog).to_be_visible()
     assert not page.evaluate('window.submitted')
     dialog.get_by_label('Maximum memory').fill('4096')
-    dialog.get_by_label('Instance name').fill('Rejected name')
+    name_field.fill('Rejected name')
     dialog.get_by_role('button', name='Create instance').click()
     expect(dialog.get_by_role('alert')).to_have_text('Choose another name')
     expect(dialog.get_by_label('Maximum memory')).to_have_value('4096')
-    expect(dialog.get_by_label('Instance name')).to_have_value('Rejected name')
+    expect(name_field).to_have_value('Rejected name')
+
+    # Unicode scalar limit: 81 BMP or astral characters fail; 80 astral (160 UTF-16 units) succeed.
+    eighty_astral = '😀' * 80
+    eighty_one_astral = '😀' * 81
+    name_field.fill('日' * 81)
+    assert name_field.evaluate('el => el.validity.valid') is False
+    assert name_field.evaluate('el => el.validationMessage') == 'Use a profile name of 1 to 80 characters.'
+    dialog.get_by_role('button', name='Create instance').click()
+    expect(dialog).to_be_visible()
+    assert not page.evaluate('window.submitted')
+
+    name_field.fill(eighty_one_astral)
+    expect(name_field).to_have_value(eighty_one_astral)
+    assert name_field.evaluate('el => el.validity.valid') is False
+    assert name_field.evaluate('el => el.validationMessage') == 'Use a profile name of 1 to 80 characters.'
+    dialog.get_by_role('button', name='Create instance').click()
+    expect(dialog).to_be_visible()
+    assert not page.evaluate('window.submitted')
+
+    name_field.fill(f'  {eighty_astral}  ')
+    assert name_field.evaluate('el => el.validity.valid') is True
+    dialog.get_by_role('button', name='Create instance').click()
+    expect(dialog).to_have_count(0)
+    assert page.evaluate('window.submitted') == dict(
+        name=eighty_astral, version='1.21.1', numbers=['4096', '1280', '720'], revision='fixture')
+
+    # Wide viewport Escape regression: modal Escape does not clear search or pop history.
+    page.evaluate('window.submitted = null')
+    page.set_viewport_size(dict(width=1040, height=760))
+    search.fill('Test')
+    expect(search).to_have_value('Test')
+    expect(go_back).to_be_visible()
+    opener.click()
+    expect(dialog).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(dialog).to_have_count(0)
+    expect(opener).to_be_focused()
+    expect(search).to_have_value('Test')
+    expect(go_back).to_be_visible()
+    assert not page.evaluate('window.submitted')
+
+    # Standard submit path still succeeds.
+    opener.click()
     dialog.get_by_label('Instance name').fill('Test instance')
+    dialog.get_by_label('Minecraft version').select_option(label='1.21.1')
+    dialog.get_by_label('Maximum memory').fill('4096')
     dialog.get_by_role('button', name='Create instance').click()
     expect(dialog).to_have_count(0)
     assert page.evaluate('window.submitted') == dict(

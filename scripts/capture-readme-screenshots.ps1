@@ -307,8 +307,13 @@ function Invoke-StableCapture([IntPtr]$Hwnd, [string]$Path, [string]$Label) {
         Save-Capture $Hwnd $second
         $hash1 = Get-FileSha256 $first
         $hash2 = Get-FileSha256 $second
-        $stats1 = Assert-CaptureValid $first $Label
-        $stats2 = Assert-CaptureValid $second "$Label (second grab)"
+        try {
+            $stats1 = Assert-CaptureValid $first $Label
+            $stats2 = Assert-CaptureValid $second "$Label (second grab)"
+        } catch {
+            if ($attempt -eq 6 -or $_.Exception.Message -notlike '*capture appears blank/uniform*') { throw }
+            continue
+        }
         if ($hash1 -eq $hash2) { break }
     }
     if ($hash1 -ne $hash2) {
@@ -478,7 +483,6 @@ try {
     $psi.Arguments = '--comparison-review'
     $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
     $psi.Environment['WEBVIEW2_USER_DATA_FOLDER'] = $webviewData
-    $psi.Environment['CARBON_README_SCREENSHOT'] = '1'
     $process = [Diagnostics.Process]::Start($psi)
 
     $hwnd = Wait-Until {

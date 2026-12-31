@@ -7,6 +7,7 @@
   let { prompt, mode, finish, validation, saving }: { validation: string; saving: boolean; prompt: Prompt; mode: ProfileMode; finish: (value: Draft | null) => void } = $props()
   let dialog: HTMLDialogElement
   let nameField: HTMLInputElement
+  const MAX_NAME_SCALARS = 80
   const fields = [
     ['Maximum memory (MiB)', 512, 16384],
     ['Window width (px)', 320, 7680],
@@ -15,11 +16,34 @@
   onMount(() => {
     dialog.showModal()
     nameField.select()
-    return () => dialog.close()
+    validateName()
+    window.addEventListener('keydown', keydown, true)
+    return () => {
+      window.removeEventListener('keydown', keydown, true)
+      dialog.close()
+    }
   })
+  function validateName() {
+    const count = Array.from(nameField.value.trim()).length
+    nameField.setCustomValidity(
+      count > MAX_NAME_SCALARS ? 'Use a profile name of 1 to 80 characters.' : ''
+    )
+  }
+  function cancel(event: Event) {
+    event.preventDefault()
+    if (!saving) finish(null)
+  }
+  function keydown(event: KeyboardEvent) {
+    if (!dialog?.open || event.key !== 'Escape' || event.isComposing) return
+    event.stopPropagation()
+    if (event.defaultPrevented) return
+    cancel(event)
+  }
   function submit(event: SubmitEvent) {
     event.preventDefault()
     if (saving) return
+    validateName()
+    if (!nameField.reportValidity()) return
     const data = new FormData(event.currentTarget as HTMLFormElement)
     finish({
       revision: prompt.revision,
@@ -30,11 +54,11 @@
   }
 </script>
 
-<dialog bind:this={dialog} aria-labelledby="instance-form-title" oncancel={event => { event.preventDefault(); if (!saving) finish(null) }}>
+<dialog bind:this={dialog} aria-labelledby="instance-form-title" oncancel={cancel}>
   <form onsubmit={submit}>
     <h2 id="instance-form-title">{prompt.title}</h2>
     <label>Instance name
-      <input bind:this={nameField} required pattern=".*\S.*" maxlength="80" value={prompt.name} />
+      <input bind:this={nameField} required pattern=".*\S.*" value={prompt.name} oninput={validateName} />
     </label>
     {#if mode !== 'clone'}
       <label>Minecraft version

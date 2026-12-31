@@ -536,6 +536,14 @@ pub fn execute_library_migration(
 
 /// Verify a migrated destination against its embedded receipt without modifying it.
 pub fn verify_migrated_destination(destination: &Path) -> Result<MigrationReceipt, MigrationError> {
+    verify_migrated_destination_with_cancel(destination, None)
+}
+
+fn verify_migrated_destination_with_cancel(
+    destination: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<MigrationReceipt, MigrationError> {
+    check_cancelled(cancel)?;
     let root = validate_root_syntax(destination, "destination")?;
     ensure_existing_ancestors_ordinary(&root, "destination")?;
     let meta = match fs::symlink_metadata(&root) {
@@ -572,6 +580,7 @@ pub fn verify_migrated_destination(destination: &Path) -> Result<MigrationReceip
         #[cfg(unix)]
         dir: &pinned,
     };
+    check_cancelled(cancel)?;
     let receipt_bytes =
         read_regular_bounded_at(&access, MIGRATION_RECEIPT_FILE, MAX_RECEIPT_BYTES)?;
     let receipt: MigrationReceipt =
@@ -580,12 +589,13 @@ pub fn verify_migrated_destination(destination: &Path) -> Result<MigrationReceip
             reason: "Migration receipt is unreadable.".into(),
         })?;
     validate_receipt_schema(&receipt)?;
+    check_cancelled(cancel)?;
 
     verify_tree_against_entries(
         &root,
         &receipt.files,
         VerifyMode::PublishedDestination,
-        None,
+        cancel,
     )?;
     Ok(receipt)
 }
@@ -807,8 +817,7 @@ fn execute_with_hooks(
     let stage_name = format!("{STAGE_PREFIX}{}", migration_id.simple());
     let stage_path = inventory.destination_parent_canonical.join(&stage_name);
 
-    create_private_dir(&stage_path)?;
-    let stage_lock = create_stage_lock(&stage_path)?;
+    let stage_lock = create_locked_stage_with(&stage_path, &stage_name, create_stage_lock)?;
     let mut stage_cleanup = StageCleanup::new(stage_path.clone(), stage_name.clone(), stage_lock);
 
     let excluded_optional_prefs = inventory.excluded_optional_pref_paths();
@@ -3518,6 +3527,45 @@ impl Drop for StageCleanup {
     }
 }
 
+fn create_locked_stage_with(
+    stage_path: &Path,
+    stage_name: &str,
+    lock_fn: impl FnOnce(&Path) -> Result<File, MigrationError>,
+) -> Result<File, MigrationError> {
+    create_private_dir(stage_path)?;
+    match lock_fn(stage_path) {
+        Ok(lock) => Ok(lock),
+        Err(err) => {
+            if let Err(cleanup_err) = remove_empty_stage_dir(stage_path) {
+                eprintln!(
+                    "Library migration stage cleanup failed for {stage_name} ({:?}).",
+                    cleanup_err.kind()
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
+fn remove_empty_stage_dir(stage_path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(stage_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Refusing to remove non-ordinary staging directory.",
+        ));
+    }
+    match fs::remove_dir(stage_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn create_stage_lock(stage_path: &Path) -> Result<File, MigrationError> {
     let lock_path = stage_path.join(STAGE_LOCK_FILE);
     let mut options = OpenOptions::new();
@@ -3737,6 +3785,7 @@ fn verify_tree_against_entries(
     collect_actual_files(&access, "", mode, &mut found_files, cancel)?;
 
     for rel in &found_files {
+        check_cancelled(cancel)?;
         if !expected.contains_key(rel.as_str()) {
             return Err(MigrationError::IntegrityMismatch {
                 path: rel.clone(),
@@ -4796,6 +4845,14 @@ fn read_regular_bounded_at(
     Ok(bytes)
 }
 
+#[cfg(test)]
+type HashReadHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_AFTER_HASH_READ: std::cell::RefCell<Option<HashReadHook>> = const { std::cell::RefCell::new(None) };
+}
+
 fn hash_regular_file_under(
     root: &RootAccess<'_>,
     rel: &str,
@@ -4814,6 +4871,12 @@ fn hash_regular_file_under(
             break;
         }
         hasher.update(&buf[..n]);
+        #[cfg(test)]
+        TEST_AFTER_HASH_READ.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(rel);
+            }
+        });
         len = len
             .checked_add(n as u64)
             .ok_or_else(|| MigrationError::LimitExceeded {
@@ -5215,7 +5278,7 @@ fn atomic_publish_directory_windows_with(
             ensure_destination_absent(destination)?;
             pause();
             check_cancelled(cancel)?;
-            if verify_migrated_destination(stage)? != *expected {
+            if verify_migrated_destination_with_cancel(stage, cancel)? != *expected {
                 return Err(MigrationError::SourceModified {
                     path: "staging receipt".into(),
                 });
@@ -7203,6 +7266,168 @@ mod tests {
         assert!(matches!(err, MigrationError::DestinationConflict { .. }));
         assert!(is_dir_empty(&dst_conflict, "dst_conflict").unwrap());
         assert!(stage_conflict.join("marker.txt").is_file());
+    }
+
+    #[test]
+    fn create_locked_stage_cleans_up_empty_stage_and_preserves_existing_protections() {
+        let base = temp_root();
+
+        // Pre-existing empty stage directory must be untouched and lock_fn not invoked.
+        let existing_empty_name = format!("{STAGE_PREFIX}existing-empty");
+        let existing_empty = base.path().join(&existing_empty_name);
+        fs::create_dir(&existing_empty).unwrap();
+        let mut called = false;
+        let err = create_locked_stage_with(&existing_empty, &existing_empty_name, |_| {
+            called = true;
+            unreachable!("lock_fn must not run when create_private_dir fails");
+        })
+        .unwrap_err();
+        assert!(!called);
+        assert!(matches!(err, MigrationError::Io { .. }));
+        assert!(existing_empty.is_dir());
+
+        // Pre-existing non-empty stage directory must be untouched.
+        let existing_nonempty_name = format!("{STAGE_PREFIX}existing-nonempty");
+        let existing_nonempty = base.path().join(&existing_nonempty_name);
+        write_file(&existing_nonempty.join("keep.txt"), b"keep");
+        let err = create_locked_stage_with(&existing_nonempty, &existing_nonempty_name, |_| {
+            unreachable!("lock_fn must not run when create_private_dir fails");
+        })
+        .unwrap_err();
+        assert!(matches!(err, MigrationError::Io { .. }));
+        assert_eq!(
+            fs::read(existing_nonempty.join("keep.txt")).unwrap(),
+            b"keep"
+        );
+
+        // Newly created empty stage must be removed when lock creation fails.
+        let empty_fail_name = format!("{STAGE_PREFIX}lock-fail-empty");
+        let empty_fail = base.path().join(&empty_fail_name);
+        let err = create_locked_stage_with(&empty_fail, &empty_fail_name, |stage| {
+            assert!(stage.is_dir());
+            Err(MigrationError::ConcurrentAccess {
+                path: STAGE_LOCK_FILE.to_owned(),
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            MigrationError::ConcurrentAccess { ref path } if path == STAGE_LOCK_FILE
+        ));
+        assert!(!empty_fail.exists());
+
+        // Non-empty newly created stage (e.g., planted or created lock file) must be preserved.
+        let nonempty_fail_name = format!("{STAGE_PREFIX}lock-fail-nonempty");
+        let nonempty_fail = base.path().join(&nonempty_fail_name);
+        let err = create_locked_stage_with(&nonempty_fail, &nonempty_fail_name, |stage| {
+            write_file(&stage.join(STAGE_LOCK_FILE), b"lock");
+            Err(MigrationError::ConcurrentAccess {
+                path: STAGE_LOCK_FILE.to_owned(),
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            MigrationError::ConcurrentAccess { ref path } if path == STAGE_LOCK_FILE
+        ));
+        assert_eq!(
+            fs::read(nonempty_fail.join(STAGE_LOCK_FILE)).unwrap(),
+            b"lock"
+        );
+
+        // Stage replaced with a symlink/junction before cleanup must not be removed.
+        let outside = base.path().join("outside-target");
+        write_file(&outside.join("sentinel.txt"), b"keep");
+        let link_fail_name = format!("{STAGE_PREFIX}lock-fail-link");
+        let link_fail = base.path().join(&link_fail_name);
+        let mut linked = false;
+        let err = create_locked_stage_with(&link_fail, &link_fail_name, |stage| {
+            fs::remove_dir(stage).unwrap();
+            linked = create_directory_link(&outside, stage);
+            if !linked {
+                fs::create_dir(stage).unwrap();
+            }
+            Err(MigrationError::ConcurrentAccess {
+                path: STAGE_LOCK_FILE.to_owned(),
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            MigrationError::ConcurrentAccess { ref path } if path == STAGE_LOCK_FILE
+        ));
+        if linked {
+            assert!(is_reparse_or_symlink(
+                &fs::symlink_metadata(&link_fail).unwrap()
+            ));
+            assert_eq!(fs::read(outside.join("sentinel.txt")).unwrap(), b"keep");
+            let _ = remove_tree_no_follow(&link_fail);
+        } else {
+            assert!(!link_fail.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_retry_honors_cancellation_during_verification_hashing() {
+        struct HashHookGuard;
+        impl Drop for HashHookGuard {
+            fn drop(&mut self) {
+                TEST_AFTER_HASH_READ.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            }
+        }
+
+        let base = temp_root();
+        let stage = base.path().join(format!("{STAGE_PREFIX}retry-cancel-hash"));
+        let dst = base.path().join("destination-retry-cancel-hash");
+        let payload = vec![b'x'; COPY_BUFFER_BYTES + 1024];
+        let receipt = seed_verified_stage(&stage, &payload);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_in_hook = Arc::clone(&cancel);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads_in_hook = Arc::clone(&reads);
+
+        TEST_AFTER_HASH_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |rel| {
+                if rel == "marker.txt" {
+                    let count = reads_in_hook.fetch_add(1, Ordering::AcqRel) + 1;
+                    if count == 1 {
+                        cancel_in_hook.store(true, Ordering::Release);
+                    }
+                }
+            }));
+        });
+        let _guard = HashHookGuard;
+
+        let mut attempts = 0;
+        let mut pauses = 0;
+        let err = atomic_publish_directory_windows_with(
+            &stage,
+            &dst,
+            Some((&receipt, Some(cancel.as_ref()))),
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+            },
+            || pauses += 1,
+        )
+        .unwrap_err();
+        drop(_guard);
+
+        assert_eq!((attempts, pauses), (1, 1));
+        assert_eq!(reads.load(Ordering::Acquire), 1);
+        assert!(matches!(err, MigrationError::Cancelled));
+        assert!(!dst.exists());
+        assert!(stage.join("marker.txt").is_file());
+
+        // Pre-cancelled verification must short-circuit even on tampered contents.
+        write_file(&stage.join("marker.txt"), b"tampered");
+        assert!(matches!(
+            verify_migrated_destination_with_cancel(&stage, Some(cancel.as_ref())),
+            Err(MigrationError::Cancelled)
+        ));
     }
 
     #[test]

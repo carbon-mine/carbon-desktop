@@ -199,7 +199,10 @@ impl PlacementTracker {
                 let Some(outer) = Rect::from_origin_size(px, py, outer_w, outer_h) else {
                     return;
                 };
-                if find_visible_monitor(outer, size, monitors).is_none() {
+                if !monitors
+                    .iter()
+                    .any(|monitor| visibility_rank(outer, size, monitor).is_some())
+                {
                     return;
                 }
             }
@@ -306,27 +309,18 @@ fn is_visible_on_rect(outer: Rect, client: (u32, u32), area: Rect, monitor: &Mon
         && outer.top + min_visible_top <= area.bottom
 }
 
-fn find_visible_monitor(
-    outer: Rect,
-    client: (u32, u32),
-    monitors: &[MonitorArea],
-) -> Option<usize> {
-    monitors
-        .iter()
-        .enumerate()
-        .filter(|(_, monitor)| {
-            is_visible_on_rect(outer, client, monitor.bounds, monitor)
-                || is_visible_on_rect(outer, client, monitor.work_area, monitor)
-        })
-        .max_by_key(|(_, monitor)| {
-            let contains_origin = monitor.bounds.contains_point(outer.left, outer.top);
-            let overlap = outer
-                .intersect(monitor.work_area)
-                .or_else(|| outer.intersect(monitor.bounds))
-                .map_or(0_i64, |r| r.width().saturating_mul(r.height()));
-            (contains_origin, overlap)
-        })
-        .map(|(index, _)| index)
+fn visibility_rank(outer: Rect, client: (u32, u32), monitor: &MonitorArea) -> Option<(bool, i64)> {
+    if !is_visible_on_rect(outer, client, monitor.bounds, monitor)
+        && !is_visible_on_rect(outer, client, monitor.work_area, monitor)
+    {
+        return None;
+    }
+    let contains_origin = monitor.bounds.contains_point(outer.left, outer.top);
+    let overlap = outer
+        .intersect(monitor.work_area)
+        .or_else(|| outer.intersect(monitor.bounds))
+        .map_or(0_i64, |r| r.width().saturating_mul(r.height()));
+    Some((contains_origin, overlap))
 }
 
 fn rescale_dimension(value: u32, saved_scale: f64, target_scale: f64) -> i64 {
@@ -379,15 +373,26 @@ fn plan_restore(
     }
 
     let matched = if let (Some(px), Some(py)) = (saved.x, saved.y) {
-        let (fallback_fw, fallback_fh) = sanitized_frame_inset(raw_frame_inset, saved_scale);
-        let probe_w = saved
-            .width
-            .saturating_add(u32::try_from(fallback_fw).unwrap_or(0));
-        let probe_h = saved
-            .height
-            .saturating_add(u32::try_from(fallback_fh).unwrap_or(0));
-        Rect::from_origin_size(px, py, probe_w, probe_h)
-            .and_then(|outer| find_visible_monitor(outer, (saved.width, saved.height), monitors))
+        // Compare each monitor's minimum against client pixels at its current scale.
+        monitors
+            .iter()
+            .enumerate()
+            .filter_map(|(index, monitor)| {
+                let scale = normalize_scale(monitor.scale_factor);
+                let from = normalize_scale(saved.scale.unwrap_or(scale));
+                let width = u32::try_from(rescale_dimension(saved.width, from, scale)).ok()?;
+                let height = u32::try_from(rescale_dimension(saved.height, from, scale)).ok()?;
+                let (fw, fh) = sanitized_frame_inset(raw_frame_inset, scale);
+                let outer = Rect::from_origin_size(
+                    px,
+                    py,
+                    width.checked_add(u32::try_from(fw).ok()?)?,
+                    height.checked_add(u32::try_from(fh).ok()?)?,
+                )?;
+                visibility_rank(outer, (width, height), monitor).map(|rank| (index, rank))
+            })
+            .max_by_key(|(_, rank)| *rank)
+            .map(|(index, _)| index)
     } else {
         None
     };
@@ -848,6 +853,25 @@ mod tests {
         assert_eq!(plan.position, None);
         assert_eq!(plan.size, Some((380, 420)));
         assert!(plan.maximize);
+    }
+
+    #[test]
+    fn restore_keeps_secondary_monitor_after_scale_increase() {
+        let monitors = [
+            monitor(0, 0, 3840, 2160, 28, 1.0),
+            monitor(3840, 0, 3840, 2160, 28, 2.0),
+        ];
+        let saved = Placement {
+            x: Some(4000),
+            y: Some(100),
+            width: 1040,
+            height: 760,
+            maximized: false,
+            scale: Some(1.0),
+        };
+        let plan = plan_restore(&saved, &monitors, false, 1.0, Some((16, 40)));
+        assert_eq!(plan.position, Some((4000, 100)));
+        assert_eq!(plan.size, Some((2080, 1520)));
     }
 
     #[test]
