@@ -72,7 +72,7 @@ The project targets x64 and ARM64 on all three operating systems. The current ma
 
 On macOS, GPUI's File and View menus and native accessibility adapter are still pending. Interactive macOS qualification remains open.
 
-The [GPUI application](crates/gpui-launcher) is the sole active frontend. The former Svelte/Tauri shell is preserved as a historical design reference. Shared Rust code owns [profiles](crates/profiles), [Java runtime preparation](crates/runtime), [vanilla installation](crates/vanilla), and [pack import](crates/pack).
+The [GPUI application](crates/gpui-launcher) remains the runnable baseline during the [Tauri and Svelte migration](docs/implementation.md). The new shell requires parity and rollback checks before it becomes the default. Shared Rust code owns [profiles](crates/profiles), [Java runtime preparation](crates/runtime), [vanilla installation](crates/vanilla), and [pack import](crates/pack).
 
 See the [Carbon Desktop Privacy Policy](PRIVACY.md) and [Terms of Service](TERMS.md).
 

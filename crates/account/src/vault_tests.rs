@@ -266,3 +266,53 @@ fn native_vault_compare_replace_and_remove() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn moved_library_does_not_reuse_previous_vault_namespace() {
+    let temp = tempfile::tempdir().unwrap();
+    let credentials = MemoryCredentials::default();
+    let previous = credentials.vault(&temp.path().join("previous"), CLIENT);
+    let current = credentials.vault(&temp.path().join("current"), CLIENT);
+    previous.add(forest(), "fixture-only").unwrap();
+    let original_slot = previous.lock().unwrap().slot(FOREST);
+    let fresh_slot = current.lock().unwrap().slot(FOREST);
+    assert_ne!(original_slot, fresh_slot);
+    assert!(current.load().unwrap().accounts.is_empty());
+    assert_eq!(previous.load().unwrap().accounts, [forest()]);
+}
+
+#[test]
+fn vault_refuses_non_regular_registry_and_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = MemoryCredentials::default().vault(temp.path(), CLIENT);
+    let registry = vault.lock().unwrap().registry.clone();
+    fs::create_dir(&registry).unwrap();
+    assert!(vault.load().is_err());
+    let other = temp.path().join("other");
+    fs::create_dir_all(other.join("account-vault.lock")).unwrap();
+    assert!(MemoryCredentials::default()
+        .vault(&other, CLIENT)
+        .load()
+        .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_refuses_symlinked_lock_and_registry() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("untouched");
+    fs::write(&target, b"{}").unwrap();
+    for name in [
+        "account-vault.lock".to_owned(),
+        format!("accounts-{}.json", CLIENT.simple()),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        symlink(&target, root.path().join(name)).unwrap();
+        assert!(MemoryCredentials::default()
+            .vault(root.path(), CLIENT)
+            .load()
+            .is_err());
+    }
+    assert_eq!(fs::read(target).unwrap(), b"{}");
+}

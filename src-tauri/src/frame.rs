@@ -1,6 +1,245 @@
-//! Keep caption controls, system menu, resize handles and activation styling under OS ownership.
-use serde::Deserialize;
-use tauri::{AppHandle, Manager, Theme};
+//! Keep OS fallback, resize handles, activation styling and window placement under Tauri/OS ownership.
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::Mutex;
+#[cfg(windows)]
+use tauri::Emitter;
+use tauri::{AppHandle, Manager, Theme, WebviewWindow};
+
+static CUSTOM_CHROME: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static LAST_EMITTED_STATE: Mutex<Option<WindowFrameState>> = Mutex::new(None);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowFrameState {
+    pub platform: &'static str,
+    pub chrome_mode: &'static str,
+    pub focused: bool,
+    pub maximized: bool,
+    pub can_minimize: bool,
+    pub can_maximize: bool,
+    pub can_close: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowFrameAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    StartDrag,
+    ShowSystemMenu,
+}
+
+fn platform_name() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unknown"
+    }
+}
+
+fn ensure_main(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Window frame operations are only available to the main window.".to_owned());
+    }
+    Ok(())
+}
+
+fn read_frame_state(window: &WebviewWindow) -> WindowFrameState {
+    let custom = cfg!(windows) && CUSTOM_CHROME.load(Ordering::Acquire);
+    WindowFrameState {
+        platform: platform_name(),
+        chrome_mode: if custom { "custom" } else { "native" },
+        focused: window.is_focused().unwrap_or(true),
+        maximized: window.is_maximized().unwrap_or(false),
+        can_minimize: window.is_minimizable().unwrap_or(true),
+        can_maximize: window.is_maximizable().unwrap_or(true),
+        can_close: window.is_closable().unwrap_or(true),
+    }
+}
+
+#[cfg(windows)]
+fn emit_state_if_changed(window: &WebviewWindow, state: &WindowFrameState) {
+    let should_emit = match LAST_EMITTED_STATE.lock() {
+        Ok(mut last) => {
+            if last.as_ref() == Some(state) {
+                false
+            } else {
+                *last = Some(state.clone());
+                true
+            }
+        }
+        Err(_) => true,
+    };
+    if should_emit {
+        let _ = window.emit("window-frame-state", state);
+    }
+}
+
+#[cfg(windows)]
+fn show_system_menu(window: &WebviewWindow) -> Result<(), String> {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{
+            EnableMenuItem, GetCursorPos, GetSystemMenu, PostMessageW, SetMenuDefaultItem,
+            TrackPopupMenu, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, SC_CLOSE, SC_MAXIMIZE,
+            SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+            WM_SYSCOMMAND,
+        },
+    };
+    let owner = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let Ok(hwnd) = owner.hwnd() else { return };
+            let hwnd = hwnd.0;
+            let maximized = owner.is_maximized().unwrap_or(false);
+            let can_minimize = owner.is_minimizable().unwrap_or(true);
+            let can_maximize = owner.is_maximizable().unwrap_or(true);
+            let can_close = owner.is_closable().unwrap_or(true);
+            let mut cursor = POINT { x: 0, y: 0 };
+            // SAFETY: hwnd identifies the live Tauri-owned top-level window on the UI thread.
+            unsafe {
+                if GetCursorPos(&mut cursor) == 0 {
+                    return;
+                }
+                let menu = GetSystemMenu(hwnd, 0);
+                if menu.is_null() {
+                    return;
+                }
+                let flag = |enabled: bool| if enabled { MF_ENABLED } else { MF_GRAYED };
+                EnableMenuItem(menu, SC_RESTORE, MF_BYCOMMAND | flag(maximized));
+                EnableMenuItem(menu, SC_MOVE, MF_BYCOMMAND | flag(!maximized));
+                EnableMenuItem(menu, SC_SIZE, MF_BYCOMMAND | flag(!maximized));
+                EnableMenuItem(menu, SC_MINIMIZE, MF_BYCOMMAND | flag(can_minimize));
+                EnableMenuItem(
+                    menu,
+                    SC_MAXIMIZE,
+                    MF_BYCOMMAND | flag(!maximized && can_maximize),
+                );
+                EnableMenuItem(menu, SC_CLOSE, MF_BYCOMMAND | flag(can_close));
+                SetMenuDefaultItem(menu, if maximized { SC_RESTORE } else { SC_MAXIMIZE }, 0);
+                let command = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    cursor.x,
+                    cursor.y,
+                    0,
+                    hwnd,
+                    std::ptr::null(),
+                );
+                if command != 0 {
+                    PostMessageW(hwnd, WM_SYSCOMMAND, command as usize, 0);
+                }
+            }
+        })
+        .map_err(|_| "Could not open the window system menu.".to_owned())
+}
+
+#[tauri::command]
+pub fn window_frame_state(window: WebviewWindow) -> Result<WindowFrameState, String> {
+    ensure_main(&window)?;
+    Ok(read_frame_state(&window))
+}
+
+#[tauri::command]
+pub async fn set_window_chrome(
+    window: WebviewWindow,
+    custom: bool,
+) -> Result<WindowFrameState, String> {
+    ensure_main(&window)?;
+    #[cfg(windows)]
+    {
+        if custom {
+            if let Err(reason) = window.hide_menu() {
+                let _ = window.show_menu();
+                let _ = window.set_decorations(true);
+                CUSTOM_CHROME.store(false, Ordering::Release);
+                let state = read_frame_state(&window);
+                emit_state_if_changed(&window, &state);
+                return Err(format!("Could not hide the native menu bar: {reason}"));
+            }
+            if let Err(reason) = window.set_decorations(false) {
+                let _ = window.show_menu();
+                let _ = window.set_decorations(true);
+                CUSTOM_CHROME.store(false, Ordering::Release);
+                let state = read_frame_state(&window);
+                emit_state_if_changed(&window, &state);
+                return Err(format!(
+                    "Could not disable native window decorations: {reason}"
+                ));
+            }
+            let _ = window.set_shadow(true);
+            CUSTOM_CHROME.store(true, Ordering::Release);
+        } else {
+            let _ = window.set_decorations(true);
+            let _ = window.show_menu();
+            CUSTOM_CHROME.store(false, Ordering::Release);
+        }
+        let state = read_frame_state(&window);
+        emit_state_if_changed(&window, &state);
+        Ok(state)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = custom;
+        Ok(read_frame_state(&window))
+    }
+}
+
+#[tauri::command]
+pub fn window_frame_action(window: WebviewWindow, action: WindowFrameAction) -> Result<(), String> {
+    ensure_main(&window)?;
+    match action {
+        WindowFrameAction::Minimize => window
+            .minimize()
+            .map_err(|_| "Could not minimize the window.".to_owned()),
+        WindowFrameAction::ToggleMaximize => {
+            let maximized = window
+                .is_maximized()
+                .map_err(|_| "Could not inspect the window state.".to_owned())?;
+            if maximized {
+                window
+                    .unmaximize()
+                    .map_err(|_| "Could not restore the window.".to_owned())
+            } else {
+                window
+                    .maximize()
+                    .map_err(|_| "Could not maximize the window.".to_owned())
+            }
+        }
+        WindowFrameAction::Close => window
+            .close()
+            .map_err(|_| "Could not close the window.".to_owned()),
+        WindowFrameAction::StartDrag => {
+            if !cfg!(windows) || !CUSTOM_CHROME.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            window
+                .start_dragging()
+                .map_err(|_| "Could not drag the window.".to_owned())
+        }
+        WindowFrameAction::ShowSystemMenu => {
+            #[cfg(windows)]
+            {
+                if !CUSTOM_CHROME.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                show_system_menu(&window)
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(())
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,13 +390,18 @@ mod placement {
             restore(hwnd.0, saved);
         }
         let frame = window.clone();
-        window.on_window_event(move |event| {
-            if matches!(event, WindowEvent::CloseRequested { .. }) {
+        window.on_window_event(move |event| match event {
+            WindowEvent::CloseRequested { .. } => {
                 if let Some(value) = frame.hwnd().ok().and_then(|h| capture(h.0)) {
                     // A damaged or unwritable optional window preference never prevents closing the app.
                     let _ = save(&path, &value);
                 }
             }
+            WindowEvent::Focused(_) | WindowEvent::Resized(_) => {
+                let state = super::read_frame_state(&frame);
+                super::emit_state_if_changed(&frame, &state);
+            }
+            _ => {}
         });
     }
 
@@ -193,3 +437,30 @@ mod placement {
 
 #[cfg(windows)]
 pub use placement::remember;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_state_serializes_with_camel_case_contract_and_native_default() {
+        assert!(!CUSTOM_CHROME.load(Ordering::Acquire));
+        let state = WindowFrameState {
+            platform: "windows",
+            chrome_mode: "native",
+            focused: true,
+            maximized: false,
+            can_minimize: true,
+            can_maximize: true,
+            can_close: true,
+        };
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value["platform"], "windows");
+        assert_eq!(value["chromeMode"], "native");
+        assert_eq!(value["focused"], true);
+        assert_eq!(value["maximized"], false);
+        assert_eq!(value["canMinimize"], true);
+        assert_eq!(value["canMaximize"], true);
+        assert_eq!(value["canClose"], true);
+    }
+}

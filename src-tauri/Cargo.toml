@@ -5,9 +5,14 @@ edition = "2021"
 publish = false
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "=2.7.4", features = [] }
 
 [dependencies]
+base64 = "0.22.1"
+carbon-migrate = { path = "../crates/migrate" }
+carbon-content = { path = "../crates/content" }
+carbon-diagnostics = { path = "../crates/diagnostics" }
+sha2 = "0.10.9"
 carbon-setup = { path = "../crates/setup" }
 carbon-profiles = { path = "../crates/profiles" }
 carbon-runtime = { path = "../crates/runtime" }
@@ -17,7 +22,7 @@ uuid = { version = "1", features = ["serde", "v4"] }
 tempfile = "3"
 carbon-account = { path = "../crates/account" }
 carbon-store = { path = "../crates/store" }
-tauri = { version = "2", features = [] }
+tauri = { version = "=2.12.5", features = [] }
 serde = { version = "1", features = ["derive"] }
 rfd = "0.17"
 serde_json = "1"

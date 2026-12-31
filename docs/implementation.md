@@ -1,5 +1,28 @@
 # Build, run and review
 
+## Local migration baseline
+
+The migration freezes public main at c7956b3644db2d8a30ef3295bd22fb5848c1dbe4. Keep the local migration/gpui-reference branch intact. Use separate output directories from the checkout root.
+
+```powershell
+bun install --frozen-lockfile --ignore-scripts
+bun run build --outDir target/migration/dist-base
+cargo build --locked -p carbon-desktop-gpui --target-dir target/migration/gpui-base
+git diff --exit-code -- Cargo.lock bun.lock design-system
+```
+
+For the Windows Tauri smoke test, run these commands from a clean checkout after installing the frozen frontend dependencies.
+
+```powershell
+bun run build
+cargo build --locked -p carbon-desktop
+./scripts/windows-tauri-review.ps1 target/debug/carbon-desktop.exe
+```
+
+The test uses --comparison-review and disposable seeded profiles. It verifies selection, native dialog cancellation and clean exit. It does not qualify login, installation, play or a packaged installer. Use the committed lock with Tauri 2.12.5 and tauri-build 2.7.4. These match the JavaScript API minor version and the build dependency in the runtime release lock. The earlier 2.11.6 source check missed an API mismatch that the packaging CLI rejected.
+
+Record native evidence separately from web builds. Keep development fixtures offline and temporary. A working Vite bundle establishes no bridge or gameplay coverage.
+
 For current GPUI development, use the [native runbook](gpui.md) and [CI commands](ci.md). The following shell-specific instructions document the retired Svelte/Tauri implementation. The historical Tauri/NSIS build notes below produce development artifacts only and do not define a current release promotion path; see [Release promotion gates](release-gates.md).
 
 ## Historical Windows Tauri development host

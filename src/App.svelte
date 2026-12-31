@@ -1,26 +1,83 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte'
+  import ExternalImport from "./ui/ExternalImport.svelte"
+  import Screenshots from "./ui/Screenshots.svelte"
+  import TargetEditor from "./ui/TargetEditor.svelte"
+  import ProfileIcon from "./ui/ProfileIcon.svelte"
+  import StorageScan from "./ui/StorageScan.svelte"
+  import SupportPreview from "./ui/SupportPreview.svelte"
+  import SampleActivity from './ui/SampleActivity.svelte'
+  import Credits from './scenery/Credits.svelte'
+  import { sceneryOptions, readScenery, chooseScenery } from './scenery'
+  let selectedSceneryId = $state(readScenery())
+  let creditsOpen = $state(false)
+  let sceneryName = $derived(sceneryOptions.find(view => view.id === selectedSceneryId)?.name ?? null)
+
+  import { onMount, tick, untrack } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
   import { listen } from '@tauri-apps/api/event'
   import type { Id, Action, Snapshot } from './library'
   import { phaseLabel, activityLabel, kib } from './library'
   import type { PersonalProfile, ProfileMode, SetupReport, GameFilesPlan, GameFilesReceipt, GameFilesProgress } from './personal'
-  import markLight from '../design-system/inherited/brand/mark-light.svg'
-  import markDark from '../design-system/inherited/brand/mark-dark.svg'
   import DesktopIcon from '../design-system/DesktopIcon.svelte'
+  import {
+    formatConfirmedVisitSummary,
+    formatLibraryModeIssue,
+    formatWorldLibraryIssues,
+    isComparisonReview,
+    readInstanceTargets,
+    readLibraryMode,
+    readWorldLibrary,
+    readWorldPreview,
+    resolveSelectedWorldId,
+    setLibraryMode,
+    toBackendLibraryMode,
+    toCombinedServerItems,
+    toCombinedTargetWorlds,
+    toCombinedWorldItems,
+    toLibraryMode,
+    type InstanceTargetsDto,
+    type WorldLibraryDto,
+    type WorldPreviewDto
+  } from './ui/destinations'
+  import {
+    CombinedLibrary,
+    COMPACT_BREAKPOINT_PX,
+    packAwaitingSupport,
+    setupKey,
+    type LibraryMode,
+    type LibraryTab
+  } from './ui/library'
+  import {
+    Titlebar,
+    createShortcutGuard,
+    resolveShortcutAction,
+    type ShellCommandAvailability,
+    type ShellMenuAction
+  } from './ui/shell'
+  import {
+    detectShellPlatform,
+    enableCustomWindowChrome,
+    installCustomDragInterceptor,
+    listenWindowFrameState,
+    nativeFallbackState,
+    restoreNativeWindowChrome,
+    runWindowFrameAction,
+    toShellWindowState,
+    type WindowFrameAction,
+    type WindowFrameState
+  } from './ui/windowFrame'
   import '../design-system/inherited/tokens.css'
   import '../design-system/workspace.css'
   import './review.css'
 
   const narrowViewport = '(max-width: 46rem)'
-  const profileTabs = ['Overview', 'Settings'] as const
+  const libraryCompactViewport = `(max-width: ${COMPACT_BREAKPOINT_PX}px)`
   const reviewTabs = ['Updates', 'Storage', 'Diagnostics'] as const
-  type Tab = typeof profileTabs[number] | typeof reviewTabs[number]
+  type Tab = LibraryTab | typeof reviewTabs[number]
   type SetupAction = 'check' | 'choose' | 'install' | 'client'
   type GameAction = 'plan' | 'games' | 'verify'
   type WorkAction = SetupAction | GameAction | 'sandbox' | 'launchReview'
   type ThemePreference = 'system' | 'light' | 'dark'
-  type MenuAction = 'new-profile' | 'import-pack' | 'focus-search' | 'show-activity' | `theme-${ThemePreference}`
   type ShortcutSource = 'native-menu' | 'keyboard'
   type AccountStatus = 'unsupported' | 'unavailable' | 'signIn' | 'available' | 'verified'
   type JavaProgress = {profileId: string; receivedBytes: number; totalBytes: number}
@@ -41,18 +98,95 @@
   const installJdkLabels = {unsupported: 'Unavailable on this system', available: 'Download required', repairNeeded: 'Repair required', ready: 'Prepared in app storage'}
   const managedActions = {unsupported: '', available: 'Prepare managed JDK', repairNeeded: 'Repair managed JDK', ready: 'Verify managed JDK'}
   const clientLabels = {missing: 'Not imported', verified: 'Verified', repairNeeded: 'Needs repair'}
-  const shortcutActions: Record<string, MenuAction> = {n: 'new-profile', o: 'import-pack', f: 'focus-search'}
-  const recentShortcuts = new Map<MenuAction, {source: ShortcutSource; time: number}>()
+  const shellPlatform = detectShellPlatform()
+  const shortcutGuard = createShortcutGuard(200)
+  let frameState = $state<WindowFrameState>(nativeFallbackState(shellPlatform))
+  let shellMenuOpen = $state(false)
+  let shellWindowState = $derived(toShellWindowState(frameState))
   let view = $state<'library' | 'review'>('library')
-  let profileTab = $state<typeof profileTabs[number]>('Overview')
+  let libraryMode = $state<LibraryMode>('Worlds')
+  let modeInitialized = $state(false)
+  let libraryModeIssue = $state('')
+  let modeRequestSeq = 0
+  let libraryRef = $state<ReturnType<typeof CombinedLibrary>>()
+  let profileTab = $state<LibraryTab>('Overview')
   let reviewTab = $state<typeof reviewTabs[number]>('Updates')
   let fixtureStarted = $state(false)
   let library = $state<Snapshot | null>(null)
   let selected = $state<Id>('sample')
   let detailOpen = $state(false)
   let profiles = $state<PersonalProfile[]>([])
+  const iconAssets = import.meta.glob<string>('../design-system/instance-icons/*.png', { eager: true, query: '?url', import: 'default' })
+  let iconOverrides = $state<Record<string, string>>({})
+  type HomeOrder = { pinned: string[]; recent: string[] }
+  let home = $state<HomeOrder>({ pinned: [], recent: [] })
+  let orderError = $state('')
+  let orderQueue = Promise.resolve()
+  function updateOrder(command: 'read_home_order' | 'set_instance_pin' | 'touch_recent_instance', id?: string) {
+    orderQueue = orderQueue.then(async () => {
+      const args = id ? { profileId: id, ...(command === 'set_instance_pin' ? { pinned: !home.pinned.includes(id) } : {}) } : {}
+      const next = await invoke<HomeOrder>(command, args)
+      home = next
+      orderError = ''
+    }).catch(() => { orderError = 'Could not update Library order. Reload to try again.' })
+  }
+  let orderedProfiles = $derived.by(() => {
+    const byId = new Map(profiles.map(profile => [profile.id, profile]))
+    const ids = new Set([...home.pinned, ...home.recent, ...byId.keys()])
+    return [...ids].flatMap(id => byId.get(id) ?? [])
+  })
+  let instanceMetrics = $derived(Object.fromEntries(profiles.map(profile => [
+    profile.id, {
+      pinned: home.pinned.includes(profile.id), recent: home.recent.includes(profile.id),
+      iconSrc: iconOverrides[profile.id] ?? iconAssets['../design-system/instance-icons/' + profile.displayIcon + '.png']
+    }
+  ])))
   let personalId = $state<string | null>(null)
-  let personal = $derived(profiles.find(item => item.id === personalId))
+  let worldLibrary = $state<WorldLibraryDto | null>(null)
+  let selectedWorldId = $state<string | null>(null)
+  let worldsLoading = $state(true)
+  let worldsFailure = $state('')
+  let worldsRequestSeq = 0
+  let targetsByProfile = $state<Record<string, InstanceTargetsDto>>({})
+  let targetsErrorByProfile = $state<Record<string, string>>({})
+  let targetsLoadingProfileId = $state<string | null>(null)
+  let targetsRequestSeq = 0
+  let previewsByProfile = $state<Record<string, WorldPreviewDto>>({})
+  let previewErrorByProfile = $state<Record<string, string>>({})
+  let previewLoadingProfileId = $state<string | null>(null)
+  let previewRequestSeq = 0
+  let activeWorldRecord = $derived(
+    libraryMode === 'Worlds' && worldLibrary && selectedWorldId
+      ? (worldLibrary.worlds.find(item => item.key === selectedWorldId) ?? null)
+      : null
+  )
+  let activeProfileId = $derived(
+    libraryMode === 'Worlds'
+      ? (activeWorldRecord?.id.instance ?? null)
+      : personalId
+  )
+  let personal = $derived(profiles.find(item => item.id === (activeProfileId ?? personalId)))
+  let libraryWorlds = $derived(
+    worldLibrary ? toCombinedWorldItems(worldLibrary, previewsByProfile) : undefined
+  )
+  let worldsScanNotice = $derived(
+    worldLibrary ? (formatWorldLibraryIssues(worldLibrary) ?? '') : ''
+  )
+  let activeTargets = $derived(activeProfileId ? targetsByProfile[activeProfileId] : undefined)
+  let activeTargetsError = $derived(activeProfileId ? (targetsErrorByProfile[activeProfileId] ?? '') : '')
+  let activeTargetsLoading = $derived(!!activeProfileId && targetsLoadingProfileId === activeProfileId)
+  let activePreview = $derived(activeProfileId ? previewsByProfile[activeProfileId] : undefined)
+  let activePreviewError = $derived(activeProfileId ? (previewErrorByProfile[activeProfileId] ?? '') : '')
+  let activePreviewLoading = $derived(!!activeProfileId && previewLoadingProfileId === activeProfileId)
+  let activeInstanceWorlds = $derived(
+    activeTargets ? toCombinedTargetWorlds(activeTargets, activePreview) : undefined
+  )
+  let activeInstanceServers = $derived(
+    activeTargets ? toCombinedServerItems(activeTargets, activePreview) : undefined
+  )
+  let activeVisitStatus = $derived(
+    activePreview ? formatConfirmedVisitSummary(activePreview) : null
+  )
   let setupReports = $state<Record<string, SetupReport>>({})
   let setupErrors = $state<Record<string, string>>({})
   let setupWork = $state<{ key: string; profileId: string; action: WorkAction; name: string } | null>(null)
@@ -79,7 +213,6 @@
   let nativePickerActive = $derived(setupWork?.action === 'choose' || setupWork?.action === 'client')
   let instance = $derived(library?.instances.find(item => item.id === selected))
   let query = $state('')
-  let personalMatches = $derived(profiles.filter(p => (p.name + ' ' + p.version).toLowerCase().includes(query.trim().toLowerCase())))
   let matches = $derived(library?.instances.filter(item =>
     [item.name, phaseLabel(item)].some(text => text.toLowerCase().includes(query.trim().toLowerCase()))) ?? [])
   let tasks = $derived(library?.instances.filter(item => !item.healthy || item.phase !== 'idle') ?? [])
@@ -127,8 +260,21 @@
   })
   let accountDialogOpen = $state(false)
   let accountDialogError = $state('')
+  let menuBlocked = $derived(busy || nativePickerActive || accountDialogOpen)
+  let shellAvailability = $derived<ShellCommandAvailability>({
+    allDisabled: false,
+    newProfileDisabled: personalDisabled || menuBlocked,
+    importPackDisabled: menuBlocked || setupWork?.action === 'launchReview',
+    focusSearchDisabled: menuBlocked,
+    showActivityDisabled: menuBlocked,
+    themeDisabled: menuBlocked,
+    closeDisabled: false,
+    accountDisabled: false,
+    accountBusy: menuBlocked
+  })
 
   onMount(() => {
+    let disposed = false
     const media = matchMedia('(prefers-color-scheme: dark)')
     const saved = localStorage.getItem('review-theme')
     if (saved === 'light' || saved === 'dark') theme = saved
@@ -140,6 +286,18 @@
         if (fonts.length) document.documentElement.dataset.nativeIcons = 'true'
       }).catch(() => {})
     }
+    const removeDragInterceptor = installCustomDragInterceptor(
+      () => frameState.chromeMode === 'custom' && !shellMenuOpen,
+      action => { void handleWindowAction(action) }
+    )
+    const frameStateListener = listenWindowFrameState(next => {
+      if (!disposed) frameState = next
+    })
+    if (shellPlatform === 'windows') {
+      void enableCustomWindowChrome().then(next => {
+        if (!disposed) frameState = next
+      })
+    }
     media.addEventListener('change', update)
     window.addEventListener('keydown', keyboardShortcut, true)
     window.addEventListener('focus', refreshAccountStatus)
@@ -147,9 +305,11 @@
     const accountTimer = window.setInterval(() => {
       if (!document.hidden && !accountDialogOpen) void refreshAccountStatus()
     }, 5000)
+    void initializeLibraryMode()
     void refreshPersonal()
+    void refreshWorlds()
     const listeners = [
-      listen<MenuAction>('desktop-menu', ({payload}) => menuAction(payload, 'native-menu')),
+      listen<ShellMenuAction>('desktop-menu', ({payload}) => menuAction(payload, 'native-menu')),
       listen<JavaProgress>('java-progress', ({payload}) => {
         if (setupWork?.action === 'install' && payload.profileId === setupWork.profileId &&
             payload.totalBytes > 0 && payload.receivedBytes >= 0 && payload.receivedBytes <= payload.totalBytes) javaProgress = payload
@@ -159,12 +319,31 @@
       })
     ].map(listener => listener.catch(() => undefined))
     return () => {
+      disposed = true
+      modeRequestSeq += 1
+      worldsRequestSeq += 1
+      cancelProfileDestinationLoads()
+      removeDragInterceptor()
+      void frameStateListener.then(remove => remove())
       media.removeEventListener('change', update)
       window.removeEventListener('keydown', keyboardShortcut, true)
       window.removeEventListener('focus', refreshAccountStatus)
       window.clearInterval(accountTimer)
       for (const listener of listeners) void listener.then(remove => remove?.())
     }
+  })
+
+  $effect(() => {
+    const targetId = view === 'library' && personalReady && modeInitialized ? activeProfileId : null
+    untrack(() => {
+      if (!targetId) {
+        cancelProfileDestinationLoads()
+        return
+      }
+      const targetProfile = profiles.find(item => item.id === targetId)
+      if (targetProfile) void readCachedSetup(targetProfile)
+      loadProfileDestinations(targetId)
+    })
   })
 
   function applyTheme(systemDark = matchMedia('(prefers-color-scheme: dark)').matches) {
@@ -204,29 +383,63 @@
     }
   }
 
-  async function focusSearch() {
+  function newInstanceButton() {
+    return document.getElementById('new-profile') ?? document.querySelector<HTMLElement>('.carbon-shell-titlebar .new-btn')
+  }
+
+  async function handleWindowAction(action: WindowFrameAction) {
+    const ok = await runWindowFrameAction(action)
+    if (!ok && action !== 'showSystemMenu' && frameState.chromeMode === 'custom') {
+      frameState = await restoreNativeWindowChrome()
+    }
+  }
+
+  async function focusSearch(defer = false) {
+    if (view === 'library') {
+      if (defer) requestAnimationFrame(() => { void libraryRef?.focusSearch() })
+      else await libraryRef?.focusSearch()
+      return
+    }
     if (matchMedia(narrowViewport).matches) detailOpen = false
     await tick()
     const target = search ?? libraryHeading
-    target?.focus()
+    if (defer) requestAnimationFrame(() => target?.focus())
+    else target?.focus()
+  }
+
+  async function showActivity(defer = false) {
+    await tick()
+    if (defer) requestAnimationFrame(() => activityHeading?.focus())
+    else activityHeading?.focus()
   }
 
   function keyboardShortcut(event: KeyboardEvent) {
-    if (event.isComposing || event.altKey || event.shiftKey) return
-    const modified = event.ctrlKey || event.metaKey
-    const action = modified ? shortcutActions[event.key.toLowerCase()] : event.key === 'F6' ? 'show-activity' : undefined
-    if (!action) return
+    const action = resolveShortcutAction(event)
+    if (!action) {
+      if (event.repeat && !event.isComposing && !event.altKey && !event.shiftKey) {
+        const key = event.key.toLowerCase()
+        const repeated = (event.ctrlKey || event.metaKey)
+          ? key === 'n' || key === 'o' || key === 'f' || (key === 'w' && frameState.chromeMode === 'custom')
+          : event.key === 'F6'
+        if (repeated) event.preventDefault()
+      }
+      return
+    }
+    // In native chrome mode the OS menu accelerator owns Ctrl+W.
+    if (action === 'close-window' && frameState.chromeMode !== 'custom') return
     event.preventDefault()
-    if (!event.repeat) menuAction(action, 'keyboard')
+    menuAction(action, 'keyboard')
   }
 
-  function menuAction(action: MenuAction, source: ShortcutSource) {
-    if (busy || nativePickerActive || accountDialogOpen) return
-    const previous = recentShortcuts.get(action)
-    const time = performance.now()
+  function menuAction(action: ShellMenuAction, source: ShortcutSource) {
+    if (action === 'close-window') {
+      if (!shortcutGuard.accept(action, source)) return
+      void handleWindowAction('close')
+      return
+    }
+    if (menuBlocked) return
     // A native accelerator can reach the renderer both as a key and as a menu event.
-    if (previous && previous.source !== source && time - previous.time < 200) return
-    recentShortcuts.set(action, { source, time })
+    if (!shortcutGuard.accept(action, source)) return
     if (action === 'new-profile') createProfile()
     if (action === 'import-pack') void importPack(document.activeElement instanceof HTMLElement ? document.activeElement : null)
     if (action === 'focus-search') void focusSearch()
@@ -237,7 +450,7 @@
   }
 
   function changeTab(tab: Tab) {
-    if (tab === 'Overview' || tab === 'Settings') profileTab = tab
+    if (tab === 'Overview' || tab === 'Content' || tab === 'Settings') profileTab = tab
     else reviewTab = tab
     workspace?.scrollTo({ top: 0 })
   }
@@ -257,7 +470,7 @@
   }
 
   async function showReadiness() {
-    const profileId = personalId
+    const profileId = activeProfileId ?? personalId
     if (!profileId) return
     requirementsFor = profileId
     changeTab('Overview')
@@ -278,14 +491,176 @@
     } finally {
       finishWork()
     }
-    const detailVisible = detailOpen || !matchMedia(narrowViewport).matches
+    const detailVisible = detailOpen || !matchMedia(libraryCompactViewport).matches
     if (view === 'library' && detailVisible && profileTab === 'Overview' && personal && setupKey(personal) === key) {
       launchReview = { key, message: result.message }
     }
   }
 
   function errorText(reason: unknown) {
-    return typeof reason === 'string' ? reason : 'The native command was unavailable. Reopen Carbon Desktop and retry.'
+    return typeof reason === 'string' ? reason : 'Carbon Desktop could not complete that action. Reopen the app and try again.'
+  }
+
+  function cancelProfileDestinationLoads() {
+    targetsRequestSeq += 1
+    previewRequestSeq += 1
+    targetsLoadingProfileId = null
+    previewLoadingProfileId = null
+  }
+
+  function clearProfileDestinationCaches() {
+    targetsByProfile = {}
+    targetsErrorByProfile = {}
+    previewsByProfile = {}
+    previewErrorByProfile = {}
+  }
+
+  async function initializeLibraryMode() {
+    const request = ++modeRequestSeq
+    try {
+      let comparison = false
+      try {
+        comparison = await isComparisonReview()
+      } catch {
+        comparison = false
+      }
+      if (request !== modeRequestSeq) return
+      if (comparison) {
+        libraryMode = 'Instances'
+        libraryModeIssue = ''
+        return
+      }
+      try {
+        const modeRead = await readLibraryMode()
+        if (request !== modeRequestSeq) return
+        libraryMode = toLibraryMode(modeRead.mode)
+        libraryModeIssue = modeRead.issue
+          ? formatLibraryModeIssue(libraryMode, modeRead.issue)
+          : ''
+      } catch (reason) {
+        if (request !== modeRequestSeq) return
+        libraryMode = 'Worlds'
+        libraryModeIssue = formatLibraryModeIssue('Worlds', errorText(reason))
+      }
+    } finally {
+      if (request === modeRequestSeq) {
+        modeInitialized = true
+        if (libraryMode === 'Worlds') ensureWorldSelection()
+      }
+    }
+  }
+
+  async function persistLibraryMode(nextMode: LibraryMode, announce = false) {
+    const request = ++modeRequestSeq
+    libraryMode = nextMode
+    if (nextMode === 'Worlds') ensureWorldSelection()
+    else chooseAvailableProfile()
+    try {
+      const saved = await setLibraryMode(toBackendLibraryMode(nextMode))
+      if (request !== modeRequestSeq) return
+      libraryMode = toLibraryMode(saved)
+      libraryModeIssue = ''
+      if (announce) {
+        message = `Library view set to ${libraryMode}. Your instances and saves are unchanged.`
+      }
+    } catch (reason) {
+      if (request !== modeRequestSeq) return
+      libraryModeIssue = formatLibraryModeIssue(nextMode, errorText(reason))
+    }
+  }
+
+  function ensureWorldSelection() {
+    if (view !== 'library' || libraryMode !== 'Worlds' || !worldLibrary) return
+    if (selectedWorldId === null) {
+      selectedWorldId = resolveSelectedWorldId(worldLibrary, null)
+    }
+    const active = selectedWorldId
+      ? worldLibrary.worlds.find(world => world.key === selectedWorldId)
+      : undefined
+    if (!active) return
+    const backing = profiles.find(profile => profile.id === active.id.instance)
+    if (backing && personalId !== backing.id) {
+      personalId = backing.id
+    }
+  }
+
+  async function refreshWorlds() {
+    const request = ++worldsRequestSeq
+    worldsLoading = true
+    worldsFailure = ''
+    try {
+      const dto = await readWorldLibrary()
+      if (request !== worldsRequestSeq) return
+      const previousSelection = selectedWorldId
+      worldLibrary = dto
+      worldsFailure = ''
+      if (previousSelection !== null && !dto.worlds.some(world => world.key === previousSelection)) {
+        message = 'The selected world is no longer available. Choose another world or reload the library.'
+      } else {
+        selectedWorldId = resolveSelectedWorldId(dto, previousSelection)
+      }
+      if (libraryMode === 'Worlds') ensureWorldSelection()
+    } catch (reason) {
+      if (request !== worldsRequestSeq) return
+      worldsFailure = errorText(reason)
+    } finally {
+      if (request === worldsRequestSeq) worldsLoading = false
+    }
+  }
+
+  async function loadInstanceTargetsFor(profileId: string) {
+    const request = ++targetsRequestSeq
+    targetsLoadingProfileId = profileId
+    try {
+      const dto = await readInstanceTargets(profileId)
+      if (request !== targetsRequestSeq || activeProfileId !== profileId) return
+      targetsByProfile = { ...targetsByProfile, [profileId]: dto }
+      if (targetsErrorByProfile[profileId]) {
+        const nextErrors = { ...targetsErrorByProfile }
+        delete nextErrors[profileId]
+        targetsErrorByProfile = nextErrors
+      }
+    } catch (reason) {
+      if (request !== targetsRequestSeq || activeProfileId !== profileId) return
+      const nextTargets = { ...targetsByProfile }
+      delete nextTargets[profileId]
+      targetsByProfile = nextTargets
+      targetsErrorByProfile = { ...targetsErrorByProfile, [profileId]: errorText(reason) }
+    } finally {
+      if (request === targetsRequestSeq) targetsLoadingProfileId = null
+    }
+  }
+
+  async function loadWorldPreviewFor(profileId: string) {
+    const request = ++previewRequestSeq
+    previewLoadingProfileId = profileId
+    try {
+      const dto = await readWorldPreview(profileId)
+      if (request !== previewRequestSeq || activeProfileId !== profileId) return
+      previewsByProfile = { ...previewsByProfile, [profileId]: dto }
+      if (previewErrorByProfile[profileId]) {
+        const nextErrors = { ...previewErrorByProfile }
+        delete nextErrors[profileId]
+        previewErrorByProfile = nextErrors
+      }
+    } catch (reason) {
+      if (request !== previewRequestSeq || activeProfileId !== profileId) return
+      const nextPreviews = { ...previewsByProfile }
+      delete nextPreviews[profileId]
+      previewsByProfile = nextPreviews
+      previewErrorByProfile = { ...previewErrorByProfile, [profileId]: errorText(reason) }
+    } finally {
+      if (request === previewRequestSeq) previewLoadingProfileId = null
+    }
+  }
+
+  function loadProfileDestinations(profileId: string | null) {
+    if (!profileId || view !== 'library') {
+      cancelProfileDestinationLoads()
+      return
+    }
+    void loadInstanceTargetsFor(profileId)
+    void loadWorldPreviewFor(profileId)
   }
 
   function describeFixtureFailure(reason: unknown, id?: Id, duringMutation = false) {
@@ -340,9 +715,12 @@
     personalFailure = ''
     try {
       profiles = await invoke<PersonalProfile[]>('personal_library')
+      iconOverrides = {}
+      updateOrder('read_home_order')
       personalReady = true
       personalNeedsReload = false
       if (!profiles.some(item => item.id === personalId)) personalId = null
+      clearProfileDestinationCaches()
     } catch (reason) {
       personalNeedsReload = true
       personalFailure = errorText(reason)
@@ -350,16 +728,26 @@
       personalLoading = false
     }
     chooseAvailableProfile()
+    if (reloading && personalReady) void refreshWorlds()
+    if (libraryMode === 'Worlds') ensureWorldSelection()
     if (personal) void readCachedSetup(personal)
+    if (reloading && personalReady && modeInitialized && activeProfileId) {
+      loadProfileDestinations(activeProfileId)
+    }
     if (reloading) {
       await tick()
       if (personalFailure) personalAlertHeading?.focus()
-      else if (detailOpen && view === 'library' && personal) heading?.focus()
+      else if (detailOpen && view === 'library' && personal) await focusDetail()
+      else if (view === 'library') await libraryRef?.focusSearch()
       else (search ?? libraryHeading)?.focus()
     }
   }
 
   async function focusDetail() {
+    if (view === 'library') {
+      await libraryRef?.focusDetailHeading()
+      return
+    }
     await tick()
     workspace?.scrollTo({ top: 0 })
     heading?.focus()
@@ -388,7 +776,11 @@
     detailOpen = false
     if (view === 'review' && !fixtureStarted) void refreshFixture()
     await tick()
-    libraryHeading?.focus()
+    if (view === 'library') {
+      await libraryRef?.navigateToIntent('library')
+    } else {
+      libraryHeading?.focus()
+    }
   }
 
   async function apply(action: Action) {
@@ -457,6 +849,7 @@
       const imported = await invoke<{id: string} | null>('import_pack')
       if (imported) {
         await refreshPersonal()
+        void refreshWorlds()
         if (personalNeedsReload) return
         query = ''
         message = 'Imported the pack into your local library.'
@@ -470,28 +863,37 @@
     }
     await tick()
     if (packFailure) packAlertHeading?.focus()
-    else (opener?.isConnected ? opener : document.getElementById('new-profile'))?.focus()
+    else (opener?.isConnected ? opener : newInstanceButton())?.focus()
   }
 
   async function selectPersonal(id: string) {
     view = 'library'
+    if (libraryMode !== 'Instances') {
+      void persistLibraryMode('Instances')
+    }
+    updateOrder('touch_recent_instance', id)
     if (personalId !== id) profileTab = 'Overview'
     personalId = id
     detailOpen = true
-    if (personal) void readCachedSetup(personal)
+    const chosen = profiles.find(item => item.id === id)
+    if (chosen) void readCachedSetup(chosen)
     await focusDetail()
   }
 
-  function packAwaitingSupport(profile: PersonalProfile) {
-    return !!(profile.importedPack?.loader || profile.importedPack?.pendingFiles)
+  function handleLibraryProfileSelect(id: string) {
+    updateOrder('touch_recent_instance', id)
+    personalId = id
+    const chosen = profiles.find(item => item.id === id)
+    if (chosen) void readCachedSetup(chosen)
   }
 
-  function profileSource(profile: PersonalProfile) {
-    return profile.importedPack ? (profile.importedPack.loader || 'Imported pack') : 'Vanilla'
-  }
-
-  function setupKey(profile: PersonalProfile) {
-    return profile.id + '/' + profile.version
+  function handleLibraryWorldSelect(worldId: string) {
+    selectedWorldId = worldId
+    const chosen = worldLibrary?.worlds.find(world => world.key === worldId)
+    if (!chosen) return
+    personalId = chosen.id.instance
+    const backing = profiles.find(profile => profile.id === chosen.id.instance)
+    if (backing) void readCachedSetup(backing)
   }
 
   const sizeFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1})
@@ -712,28 +1114,39 @@
   }
 
   async function showSetupActivity(profileId: string) {
+    if (view === 'library' && libraryMode === 'Worlds' && activeWorldRecord?.id.instance === profileId) {
+      changeTab('Overview')
+      await focusDetail()
+      return
+    }
     await selectPersonal(profileId)
     changeTab('Overview')
   }
 
   function createProfile() {
-    void editProfile('create', document.getElementById('new-profile'))
+    void editProfile('create', newInstanceButton())
   }
 
-  async function editProfile(mode: ProfileMode, opener: HTMLElement | null) {
+  async function editProfile(mode: ProfileMode, opener: HTMLElement | null, targetProfileId: string | null = personalId) {
     if (personalDisabled) return
     busy = true
     personalFailure = ''
     try {
       const result = await invoke<{profiles: PersonalProfile[]; selectedId: string} | null>('edit_profile_dialog', {
-        mode, profileId: mode === 'create' ? null : personalId
+        mode, profileId: mode === 'create' ? null : targetProfileId
       })
       if (!result) return
       launchReview = null
+      const previousActiveId = activeProfileId
       profiles = result.profiles
+      clearProfileDestinationCaches()
+      void refreshWorlds()
       query = ''
       message = mode === 'clone' ? 'Created an independent copy of the profile settings.' : 'Saved the personal profile on this device.'
       await selectPersonal(result.selectedId)
+      if (activeProfileId && activeProfileId === previousActiveId) {
+        loadProfileDestinations(activeProfileId)
+      }
     } catch (e) {
       personalNeedsReload = true
       personalFailure = errorText(e) + ' Reload personal profiles to confirm their state before retrying.'
@@ -742,28 +1155,48 @@
     } finally {
       busy = false
       await tick()
-      if (!personalFailure && document.activeElement !== heading) opener?.focus()
+      const detailHeading = view === 'library' ? libraryRef?.getDetailHeading() : heading
+      if (!personalFailure && document.activeElement !== detailHeading) {
+        const fallback = targetProfileId ? document.getElementById('instance-' + targetProfileId) : newInstanceButton()
+        ;(opener?.isConnected ? opener : fallback)?.focus()
+      }
     }
   }
 </script>
 
 <div class="desktop">
-  <header class="app-header">
-    <div class="command-bar" aria-label="Launcher commands">
-      <button class="toolbar-button" id="new-profile" disabled={personalDisabled} onclick={createProfile}><DesktopIcon name="add" /> New instance</button>
-    </div>
-    <div class="app-options">
-      <button class="account quiet-button" type="button" aria-haspopup="dialog"
-        disabled={accountStatus === 'unsupported'}
-        aria-disabled={accountStatus === 'unsupported' || accountDialogOpen || busy || nativePickerActive}
-        onclick={e => openMinecraftAccounts(e.currentTarget)}>
-        <DesktopIcon name="account" />
-        {accountLabel}
-      </button>
-    </div>
-  </header>
+  <Titlebar
+    title="Carbon Desktop"
+    platform={frameState.platform}
+    chromeMode={frameState.chromeMode}
+    menuVariant="menu"
+    menuLabel="Menu"
+    {theme}
+    resolvedTheme={dark ? 'dark' : 'light'}
+    newActionLabel="New instance"
+    {accountStatus}
+    {accountLabel}
+    availability={shellAvailability}
+    windowState={shellWindowState}
+    bind:menuOpen={shellMenuOpen}
+    onNewProfile={opener => { if (!personalDisabled && !menuBlocked) void editProfile('create', opener) }}
+    onImportPack={opener => { if (!menuBlocked && setupWork?.action !== 'launchReview') void importPack(opener) }}
+    onFocusSearch={() => { if (!menuBlocked) void focusSearch(true) }}
+    onShowActivity={() => { if (!menuBlocked) void showActivity(true) }}
+    onThemeChange={preference => { if (!menuBlocked) chooseTheme(preference) }}
+    onAccountOpen={opener => { if (opener instanceof HTMLButtonElement) void openMinecraftAccounts(opener) }}
+    onCloseWindow={() => void handleWindowAction('close')}
+    onMinimize={() => void handleWindowAction('minimize')}
+    onToggleMaximize={() => void handleWindowAction('toggleMaximize')}
+    onClose={() => void handleWindowAction('close')}
+    onDragDoubleClick={event => event.preventDefault()}
+    onSystemMenu={event => { event.preventDefault(); void handleWindowAction('showSystemMenu') }}
+  />
 
   <div class="notices">
+    {#if orderError && view === 'library'}
+      <div class="error" role="alert">{orderError} <button onclick={() => updateOrder('read_home_order')}>Reload order</button></div>
+    {/if}
       {#if accountDialogError}
         <div class="error" role="alert">
           <h2>Could not open Minecraft accounts</h2>
@@ -796,207 +1229,244 @@
       {/if}
   </div>
 
-  <div class="split" class:has-instances={view === 'library' ? !!personal : !!instance} class:detail-open={detailOpen}>
+  {#if view === 'library'}
+    <Credits bind:open={creditsOpen} />
+    <CombinedLibrary
+      {sceneryOptions}
+      {selectedSceneryId}
+      {sceneryName}
+      onSelectScenery={id => { selectedSceneryId = chooseScenery(id) }}
+      onOpenCredits={() => { creditsOpen = true }}
+      bind:this={libraryRef}
+      profiles={orderedProfiles}
+      onTogglePin={libraryMode === 'Instances' ? (_, id) => updateOrder('set_instance_pin', id) : undefined}
+      overflowActions={[
+        ...(activeWorldRecord ? [{ id:'world-open-instance', label:'Open backing instance', icon:'box' as const,
+          onSelect:() => { if (activeWorldRecord) void selectPersonal(activeWorldRecord.id.instance) } }] : []),
+        ...(personal?.importedPack ? [{ id:'reimport-pack', label:'Import pack again?', icon:'import' as const,
+          onSelect:() => void importPack(null) }] : [])
+      ]}
+      {instanceMetrics}
+      bind:selectedProfileId={personalId}
+      bind:mode={libraryMode}
+      worlds={libraryWorlds}
+      bind:selectedWorldId
+      recommendedWorldId={worldLibrary?.recommendedKey ?? null}
+      instanceWorlds={activeInstanceWorlds}
+      servers={activeInstanceServers}
+      {worldsLoading}
+      {worldsFailure}
+      {worldsScanNotice}
+      modeIssueNotice={libraryModeIssue}
+      destinationsLoading={activeTargetsLoading}
+      destinationsError={activeTargetsError}
+      destinationsWorldIssue={activeTargets?.worldIssue ?? ''}
+      visitStatus={activeVisitStatus}
+      visitLoading={activePreviewLoading}
+      visitError={activePreviewError}
+      bind:activeTab={profileTab}
+      bind:detailOpen
+      bind:query
+      resolvedTheme={dark ? 'dark' : 'light'}
+      {setupReports}
+      {setupErrors}
+      {filePlans}
+      {fileReceipts}
+      {fileNeedsReview}
+      {setupWork}
+      {javaProgress}
+      {fileProgress}
+      loading={personalLoading || !modeInitialized}
+      ready={personalReady && modeInitialized}
+      disabled={personalDisabled}
+      primaryActionDisabled={busy}
+      {accountStatus}
+      {accountRequirement}
+      onModeChange={nextMode => void persistLibraryMode(nextMode)}
+      onRepairLibraryMode={nextMode => void persistLibraryMode(nextMode, true)}
+      onReloadWorlds={() => void refreshWorlds()}
+      onReloadDestinations={() => { if (activeProfileId) loadProfileDestinations(activeProfileId) }}
+      onSelectProfile={handleLibraryProfileSelect}
+      onSelectWorld={handleLibraryWorldSelect}
+      onPrimaryAction={() => void showReadiness()}
+      onCreateProfile={opener => void editProfile('create', opener)}
+      onEditProfile={(mode, profile, opener) => void editProfile(mode, opener, profile.id)}
+      onImportPack={opener => void importPack(opener)}
+      onOpenGameFolder={profile => void openGameFolder(profile)}
+      onReload={() => { void refreshPersonal(); void refreshWorlds() }}
+    >
+      {#snippet detailActions(ctx)}
+        {@const active = ctx.profile}
+        <section class="instance-task" aria-label="Current instance task" tabindex="-1">
+          {#if packAwaitingSupport(active)}
+            <div class="task-copy"><h3>Pack preparation pending</h3>
+              <p>{active.importedPack?.name} requires additional pack content before it can play.</p></div>
+          {:else if setupWork?.key === setupKey(active) && setupWork.action !== 'launchReview'}
+            <div class="task-copy">
+              <h3>{cancelRequested ? 'Cancellation requested…' : javaProgress && javaProgress.receivedBytes === javaProgress.totalBytes ? 'Verifying and preparing Java…' : fileProgress ? (filePhases[fileProgress.phase] ?? workingLabels[setupWork.action]) : workingLabels[setupWork.action]}</h3>
+              {#if javaProgress && javaProgress.receivedBytes < javaProgress.totalBytes}
+                <progress value={javaProgress.receivedBytes} max={javaProgress.totalBytes} aria-label="Managed Java download"></progress>
+                <p class="technical">{kib(javaProgress.receivedBytes)} / {kib(javaProgress.totalBytes)}</p>
+              {:else if fileProgress && fileProgress.totalFiles > 0}
+                <progress value={fileProgress.completedFiles} max={fileProgress.totalFiles} aria-label="Minecraft game files"></progress>
+                <p class="technical">{fileProgress.completedFiles} / {fileProgress.totalFiles} files · {kib(fileProgress.verifiedBytes)} / {kib(fileProgress.totalBytes)}</p>
+              {/if}
+              {#if cancelError}<p role="alert">{cancelError}</p>{/if}
+            </div>
+            {#if setupWork.action === 'install' || setupWork.action === 'games' || setupWork.action === 'verify'}
+              <button disabled={cancelRequested} onclick={() => cancelInstall(active.id)}>{setupWork.action === 'install' ? 'Cancel Java preparation' : 'Cancel file preparation'}</button>
+            {/if}
+          {:else if gamePlan}
+            <div class="task-copy"><h3 tabindex="-1" bind:this={installReviewHeading}>Install review</h3>
+              <p>Includes {gamePlan.libraryFiles} libraries and {gamePlan.assetObjects} assets. Carbon reuses verified files.</p></div>
+            <button class="primary" disabled={personalDisabled} onclick={() => runGameSetup(active, 'games')}>{setupReport?.managedJava.status === 'unsupported' ? 'Download game files' : 'Install instance'}</button>
+            <dl class="review-sizes">
+              <div><dt>Minecraft {gamePlan.version} · Mojang</dt><dd>{gamePlan.uniqueFiles} files · up to {downloadSize(gamePlan.totalBytes)}</dd></div>
+              <div><dt>Java {setupReport?.javaMajor} · Eclipse Temurin JDK</dt><dd>{setupReport?.managedJava.status === 'ready' ? 'Prepared in app storage' : setupReport?.managedJava.downloadBytes ? 'Up to ' + downloadSize(setupReport.managedJava.downloadBytes) : 'Managed JDK unavailable on this system'}</dd></div>
+            </dl>
+          {:else if gamePrepared || gameReceipt}
+            <div class="task-copy"><h3>Game files ready</h3>
+              <p>{gameReceipt ? gameReceipt.uniqueFiles + ' files verified · ' + downloadSize(gameReceipt.totalBytes) : 'Previously prepared on this device.'}</p></div>
+            <button disabled={personalDisabled} onclick={() => runGameSetup(active, 'verify')}>Verify game files</button>
+          {:else if prepareFromCache}
+            <div class="task-copy"><h3>Finish preparing this instance</h3>
+              <p>Verify the cached Minecraft files and prepare this instance offline.</p></div>
+            <button class="primary" disabled={personalDisabled} onclick={() => runGameSetup(active, 'verify')}>Prepare from cache</button>
+          {:else}
+            <div class="task-copy"><h3>{fileNeedsReview[setupKey(active)] ? 'Repair game files' : 'Install Minecraft ' + active.version}</h3>
+              <p>Review the required Java runtime and Minecraft files before downloading.</p></div>
+            <button class="primary" disabled={personalDisabled} onclick={() => runGameSetup(active, 'plan')}>Review install</button>
+          {/if}
+          {#if setupError}<p class="task-error" role="alert">{setupError}</p>{/if}
+          {#if gamePrepared || gameReceipt || requirementsFor === active.id || packAwaitingSupport(active)}
+            <div class="readiness"><h4 id="launch-readiness" tabindex="-1">Play requirements</h4>
+              {#if setupWork?.action === 'launchReview'}
+                <p role="status">{setupWork.profileId === active.id ? workingLabels.launchReview : 'A launch input review is in progress.'}</p>
+              {:else if launchReview?.key === setupKey(active)}
+                <p role="status">{launchReview.message}</p>
+              {/if}
+              {#if canReviewInstalledInputs}
+                <button disabled={personalDisabled} onclick={reviewInstalledLaunchInputs}>
+                  Review installed launch inputs
+                </button>
+              {:else if !active.importedPack}
+                <p>Prepare this instance to review its installed launch inputs.</p>
+              {/if}
+              <p>{accountRequirement}</p>
+              <p>Protected Minecraft launch is still in development.</p>
+              {#if (gamePrepared || gameReceipt) && setupReport && !managedJdkReady}
+                <p>Java {setupReport.javaMajor} · {installJdkLabels[setupReport.managedJava.status]}</p>
+              {/if}
+            </div>
+          {/if}
+        </section>
+        {#if active.importedPack}
+          <dl class="property-list">
+            <div><dt>Pack</dt><dd>{active.importedPack.name}</dd></div>
+            <div><dt>Loader</dt><dd>{active.importedPack.loader ?? 'Vanilla'}</dd></div>
+            <div><dt>Files awaiting download</dt><dd>{active.importedPack.pendingFiles}</dd></div>
+          </dl>
+        {/if}
+        <div class="diagnostic-actions">
+          <ProfileIcon profileId={active.id} disabled={personalDisabled}
+            onIcon={(id,url) => { if (url) iconOverrides[id] = url; else delete iconOverrides[id] }} />
+          {#if !active.serverAddress}
+          <TargetEditor profileId={active.id} disabled={personalDisabled}
+            onChanged={() => { void refreshWorlds(); void loadInstanceTargetsFor(active.id) }} />
+          {/if}
+        </div>
+        {#if !packAwaitingSupport(active)}
+          <details class="advanced-setup"><summary>Advanced setup and diagnostics</summary>
+            <SupportPreview />
+            <StorageScan />
+            {#if setupReport}
+            <dl class="property-list">
+              <div><dt>Minecraft version</dt><dd>Verified · {setupReport.releaseType}{setupReport.origin === 'cache' ? ' · local cache' : ''}</dd></div>
+              {#if gameReceipt}<div><dt>Verified game files reused</dt><dd>{downloadSize(gameReceipt.reusedBytes)}</dd></div>{/if}
+              <div><dt>Metadata SHA-1</dt><dd class="technical">{setupReport.metadataSha1}</dd></div>
+              <div><dt>Client size listed</dt><dd>{kib(setupReport.clientBytes)}</dd></div>
+              <div><dt>Asset index size listed</dt><dd>{kib(setupReport.assetIndexBytes)}</dd></div>
+              <div><dt>Library entries listed</dt><dd>{setupReport.libraryCount}</dd></div>
+              <div><dt>Managed JDK</dt><dd>Java {setupReport.javaMajor} · {installJdkLabels[setupReport.managedJava.status]}{setupReport.managedJava.release ? ' · ' + setupReport.managedJava.release : ''}</dd></div>
+              {#if setupReport.managedJava.downloadBytes}<div><dt>Managed JDK download size</dt><dd>{downloadSize(setupReport.managedJava.downloadBytes)}</dd></div>{/if}
+              <div><dt>Runtime detection</dt><dd>{runtimeLabels[setupReport.runtime.state]}{setupReport.runtime.version ? ' · ' + setupReport.runtime.version : ''}{setupReport.runtime.source ? ' · ' + setupReport.runtime.source : ''}</dd></div>
+              <div><dt>Local client JAR</dt><dd>{clientLabels[setupReport.clientFile.status]}</dd></div>
+            </dl>
+            {/if}
+            <div class="diagnostic-actions">
+              <button disabled={personalDisabled} onclick={() => runSetup(active, 'check')}>{setupReport ? 'Recheck setup' : 'Check setup'}</button>
+              {#if setupReport}
+              {#if setupReport.managedJava.status !== 'unsupported'}
+                <button disabled={personalDisabled} onclick={() => runSetup(active, 'install')}>{managedActions[setupReport.managedJava.status]}</button>
+              {/if}
+              <button disabled={personalDisabled} onclick={() => runSetup(active, 'choose')}>Choose Java folder</button>
+              <button disabled={personalDisabled} onclick={() => runSetup(active, 'client')}>{setupReport.clientFile.status === 'verified' ? 'Verify client JAR' : 'Import client JAR'}</button>
+              {#if setupReport.sessionSupported && setupReport.managedJava.status === 'ready'}
+                <button disabled={personalDisabled} onclick={() => runSandboxTest(active)}>Open sandbox test</button>
+              {/if}
+              {/if}
+            </div>
+            {#if setupReport}<p>A local client JAR is optional. The sandbox test opens a separate window and writes only sample saves.</p>{/if}
+          </details>
+        {/if}
+        <Screenshots profileId={active.id} />
+      {/snippet}
+
+      {#snippet railFooter()}
+        <ExternalImport disabled={personalDisabled || personalNeedsReload || nativePickerActive}
+          onChanged={async (refreshOk) => {
+            if (!refreshOk) {
+              personalNeedsReload = true
+              personalFailure = 'Reload personal profiles to check the import before making more changes.'
+              await tick()
+              personalAlertHeading?.focus()
+              return false
+            }
+            await refreshPersonal()
+            if (personalNeedsReload || personalFailure) return false
+            await refreshWorlds()
+            return true
+          }} />
+        <nav class="view-switcher lib-view-switcher" aria-label="Launcher sections">
+          <button type="button" aria-current="page" onclick={() => openView('library')}><DesktopIcon name="library" /> Library</button>
+          <button type="button" onclick={() => openView('review')}><DesktopIcon name="review" /> Review tools</button>
+        </nav>
+      {/snippet}
+    </CombinedLibrary>
+  {:else}
+  <div class="split" class:has-instances={!!instance} class:detail-open={detailOpen}>
     <section class="library-pane" aria-labelledby="library-heading">
       <div class="library-header">
-        <h1 id="library-heading" tabindex="-1" bind:this={libraryHeading}>{view === 'library' ? 'Local instances' : 'Review fixtures'}</h1>
-        <span class="counter">{view === 'library' ? profiles.length : library?.instances.length ?? 0}</span>
+        <h1 id="library-heading" tabindex="-1" bind:this={libraryHeading}>Review fixtures</h1>
+        <span class="counter">{library?.instances.length ?? 0}</span>
       </div>
       <div class="search-wrap">
         <DesktopIcon name="search" />
         <input aria-label="Find an instance" id="search" type="search" bind:this={search} bind:value={query} placeholder="Find an instance" autocomplete="off" />
       </div>
-      <ul class="instances" aria-label={view === 'library' ? 'Local instances' : 'Review instances'}>
-        {#if view === 'library'}
-          {#each personalMatches as item (item.id)}
-            <li><button id={'instance-' + item.id} class="instance-entry" aria-current={item.id === personalId ? 'true' : undefined} onclick={() => selectPersonal(item.id)}>
-              <span class="instance-mark personal-mark" aria-hidden="true"><i></i></span>
-              <span class="entry-label"><strong>{item.name}</strong><small>{profileSource(item)} {item.version}</small></span>
-            </button></li>
-          {:else}
-            {#if personalLoading}<li class="empty-results">Opening library…</li>
-            {:else if profiles.length}<li class="empty-results">No matching instances</li>
-            {:else if personalReady}<li class="empty-results">No local instances</li>{/if}
-          {/each}
+      <ul class="instances" aria-label="Review instances">
+        {#each matches as item (item.id)}
+          <li><button id={'instance-' + item.id} class="instance-entry" aria-current={item.id === selected ? 'true' : undefined} disabled={busy} onclick={() => select(item.id)}>
+            <span class="instance-mark fixture-mark" class:coast={item.id === 'overlap'} class:repeat={item.id === 'repeat'} aria-hidden="true"><i></i></span>
+            <span class="entry-label"><strong>{item.name}</strong><small>Generation {item.generation} · {phaseLabel(item)}</small></span>
+          </button></li>
         {:else}
-          {#each matches as item (item.id)}
-            <li><button id={'instance-' + item.id} class="instance-entry" aria-current={item.id === selected ? 'true' : undefined} disabled={busy} onclick={() => select(item.id)}>
-              <span class="instance-mark fixture-mark" class:coast={item.id === 'overlap'} class:repeat={item.id === 'repeat'} aria-hidden="true"><i></i></span>
-              <span class="entry-label"><strong>{item.name}</strong><small>Generation {item.generation} · {phaseLabel(item)}</small></span>
-            </button></li>
-          {:else}
-            {#if fixtureLoading}<li class="empty-results">Opening fixtures…</li>
-            {:else if library?.instances.length}<li class="empty-results">No matching fixtures</li>
-            {:else if library}<li class="empty-results">No review fixtures</li>{/if}
-          {/each}
-        {/if}
+          {#if fixtureLoading}<li class="empty-results">Opening fixtures…</li>
+          {:else if library?.instances.length}<li class="empty-results">No matching fixtures</li>
+          {:else if library}<li class="empty-results">No review fixtures</li>{/if}
+        {/each}
       </ul>
       <nav class="view-switcher" aria-label="Launcher sections">
-        <button aria-current={view === 'library' ? 'page' : undefined} onclick={() => openView('library')}><DesktopIcon name="library" /> Library</button>
-        <button aria-current={view === 'review' ? 'page' : undefined} onclick={() => openView('review')}><DesktopIcon name="review" /> Review tools</button>
+        <button aria-current={undefined} onclick={() => openView('library')}><DesktopIcon name="library" /> Library</button>
+        <button aria-current="page" onclick={() => openView('review')}><DesktopIcon name="review" /> Review tools</button>
       </nav>
     </section>
 
-    <main class="detail-pane" bind:this={workspace} aria-label={view === 'library' ? 'Instance workspace' : 'Review workspace'}>
-      {#if (view === 'library' && personal) || (view === 'review' && instance)}
-        <button class="narrow-back quiet-button" onclick={backToLibrary}><DesktopIcon name="back" /> {view === 'library' ? 'Back to Library' : 'Back to Review tools'}</button>
+    <main class="detail-pane" bind:this={workspace} aria-label="Review workspace">
+      {#if instance}
+        <button class="narrow-back quiet-button" onclick={backToLibrary}><DesktopIcon name="back" /> Back to Review tools</button>
       {/if}
-      {#if view === 'library'}
-        {#if personal}
-          <div class="instance-header">
-            <span class="instance-mark personal-mark large-mark" aria-hidden="true"><i></i></span>
-            <div class="instance-identity"><h2 bind:this={heading} tabindex="-1">{personal.name}</h2><p>Minecraft Java Edition · <span class="version-label">{profileSource(personal)} {personal.version}</span></p></div>
-            <div class="launch-control">
-              <button class="play-action" aria-describedby="play-hint" onclick={showReadiness}><DesktopIcon name="play" /> Play</button>
-              <p id="play-hint">{packAwaitingSupport(personal) ? 'Pack preparation pending' : prepareFromCache ? 'Instance files required' : gamePrepared || gameReceipt ? (managedJdkReady ? 'Launch unavailable' : 'Java required') : 'Installation required'}</p>
-            </div>
-          </div>
-          <div class="instance-tabs" role="tablist" aria-label="Instance">
-            {#each profileTabs as tab}
-              <button type="button" id={'tab-' + tab} role="tab" aria-selected={profileTab === tab} aria-controls={'panel-' + tab} tabindex={profileTab === tab ? 0 : -1} onclick={() => changeTab(tab)} onkeydown={e => tabKeys(e, profileTabs, tab)}>{tab}</button>
-            {/each}
-          </div>
-          {#each profileTabs as panel}
-          <div class="tab-content" id={'panel-' + panel} role="tabpanel" aria-labelledby={'tab-' + panel} tabindex="0" hidden={profileTab !== panel}>
-            {#if profileTab === panel}
-            {#if profileTab === 'Overview'}
-              <section class="instance-task" aria-label="Current instance task" tabindex="-1">
-                {#if packAwaitingSupport(personal)}
-                  <div class="task-copy"><h3>Pack preparation pending</h3>
-                    <p>{personal.importedPack?.name} requires additional pack content before it can play.</p></div>
-                {:else if setupWork?.key === setupKey(personal) && setupWork.action !== 'launchReview'}
-                  <div class="task-copy">
-                    <h3>{cancelRequested ? 'Cancellation requested…' : javaProgress && javaProgress.receivedBytes === javaProgress.totalBytes ? 'Verifying and preparing Java…' : fileProgress ? (filePhases[fileProgress.phase] ?? workingLabels[setupWork.action]) : workingLabels[setupWork.action]}</h3>
-                    {#if javaProgress && javaProgress.receivedBytes < javaProgress.totalBytes}
-                      <progress value={javaProgress.receivedBytes} max={javaProgress.totalBytes} aria-label="Managed Java download"></progress>
-                      <p class="technical">{kib(javaProgress.receivedBytes)} / {kib(javaProgress.totalBytes)}</p>
-                    {:else if fileProgress && fileProgress.totalFiles > 0}
-                      <progress value={fileProgress.completedFiles} max={fileProgress.totalFiles} aria-label="Minecraft game files"></progress>
-                      <p class="technical">{fileProgress.completedFiles} / {fileProgress.totalFiles} files · {kib(fileProgress.verifiedBytes)} / {kib(fileProgress.totalBytes)}</p>
-                    {/if}
-                    {#if cancelError}<p role="alert">{cancelError}</p>{/if}
-                  </div>
-                  {#if setupWork.action === 'install' || setupWork.action === 'games' || setupWork.action === 'verify'}
-                    <button disabled={cancelRequested} onclick={() => cancelInstall(personal!.id)}>{setupWork.action === 'install' ? 'Cancel Java preparation' : 'Cancel file preparation'}</button>
-                  {/if}
-                {:else if gamePlan}
-                  <div class="task-copy"><h3 tabindex="-1" bind:this={installReviewHeading}>Install review</h3>
-                    <p>Includes {gamePlan.libraryFiles} libraries and {gamePlan.assetObjects} assets. Carbon reuses verified files.</p></div>
-                  <button class="primary" disabled={personalDisabled} onclick={() => runGameSetup(personal!, 'games')}>{setupReport?.managedJava.status === 'unsupported' ? 'Download game files' : 'Install instance'}</button>
-                  <dl class="review-sizes">
-                    <div><dt>Minecraft {gamePlan.version} · Mojang</dt><dd>{gamePlan.uniqueFiles} files · up to {downloadSize(gamePlan.totalBytes)}</dd></div>
-                    <div><dt>Java {setupReport?.javaMajor} · Eclipse Temurin JDK</dt><dd>{setupReport?.managedJava.status === 'ready' ? 'Prepared in app storage' : setupReport?.managedJava.downloadBytes ? 'Up to ' + downloadSize(setupReport.managedJava.downloadBytes) : 'Managed JDK unavailable on this system'}</dd></div>
-                  </dl>
-                {:else if gamePrepared || gameReceipt}
-                  <div class="task-copy"><h3>Game files ready</h3>
-                    <p>{gameReceipt ? gameReceipt.uniqueFiles + ' files verified · ' + downloadSize(gameReceipt.totalBytes) : 'Previously prepared on this device.'}</p></div>
-                  <button disabled={personalDisabled} onclick={() => runGameSetup(personal!, 'verify')}>Verify game files</button>
-                {:else if prepareFromCache}
-                  <div class="task-copy"><h3>Finish preparing this instance</h3>
-                    <p>Verify the cached Minecraft files and prepare this instance offline.</p></div>
-                  <button class="primary" disabled={personalDisabled} onclick={() => runGameSetup(personal!, 'verify')}>Prepare from cache</button>
-                {:else}
-                  <div class="task-copy"><h3>{personal && fileNeedsReview[setupKey(personal)] ? 'Repair game files' : 'Install Minecraft ' + personal.version}</h3>
-                    <p>Review the required Java runtime and Minecraft files before downloading.</p></div>
-                  <button class="primary" disabled={personalDisabled} onclick={() => runGameSetup(personal!, 'plan')}>Review install</button>
-                {/if}
-                {#if setupError}<p class="task-error" role="alert">{setupError}</p>{/if}
-                {#if gamePrepared || gameReceipt || requirementsFor === personal.id || packAwaitingSupport(personal)}
-                  <div class="readiness"><h4 id="launch-readiness" tabindex="-1">Play requirements</h4>
-                    {#if setupWork?.action === 'launchReview'}
-                      <p role="status">{setupWork.profileId === personal.id ? workingLabels.launchReview : 'A launch input review is in progress.'}</p>
-                    {:else if launchReview?.key === setupKey(personal)}
-                      <p role="status">{launchReview.message}</p>
-                    {/if}
-                    {#if canReviewInstalledInputs}
-                      <button disabled={personalDisabled} onclick={reviewInstalledLaunchInputs}>
-                        Review installed launch inputs
-                      </button>
-                    {:else if !personal.importedPack}
-                      <p>Prepare this instance to review its installed launch inputs.</p>
-                    {/if}
-                    <p>{accountRequirement}</p>
-                    <p>Protected Minecraft launch is still in development.</p>
-                    {#if (gamePrepared || gameReceipt) && setupReport && !managedJdkReady}
-                      <p>Java {setupReport.javaMajor} · {installJdkLabels[setupReport.managedJava.status]}</p>
-                    {/if}
-                  </div>
-                {/if}
-              </section>
-              {#if personal.importedPack}
-                <dl class="property-list">
-                  <div><dt>Pack</dt><dd>{personal.importedPack.name}</dd></div>
-                  <div><dt>Loader</dt><dd>{personal.importedPack.loader ?? 'Vanilla'}</dd></div>
-                  <div><dt>Files awaiting download</dt><dd>{personal.importedPack.pendingFiles}</dd></div>
-                </dl>
-              {/if}
-              {#if !packAwaitingSupport(personal)}
-                <details class="advanced-setup"><summary>Advanced setup and diagnostics</summary>
-                  {#if setupReport}
-                  <dl class="property-list">
-                    <div><dt>Minecraft version</dt><dd>Verified · {setupReport.releaseType}{setupReport.origin === 'cache' ? ' · local cache' : ''}</dd></div>
-                    {#if gameReceipt}<div><dt>Verified game files reused</dt><dd>{downloadSize(gameReceipt.reusedBytes)}</dd></div>{/if}
-                    <div><dt>Metadata SHA-1</dt><dd class="technical">{setupReport.metadataSha1}</dd></div>
-                    <div><dt>Client size listed</dt><dd>{kib(setupReport.clientBytes)}</dd></div>
-                    <div><dt>Asset index size listed</dt><dd>{kib(setupReport.assetIndexBytes)}</dd></div>
-                    <div><dt>Library entries listed</dt><dd>{setupReport.libraryCount}</dd></div>
-                    <div><dt>Managed JDK</dt><dd>Java {setupReport.javaMajor} · {installJdkLabels[setupReport.managedJava.status]}{setupReport.managedJava.release ? ' · ' + setupReport.managedJava.release : ''}</dd></div>
-                    {#if setupReport.managedJava.downloadBytes}<div><dt>Managed JDK download size</dt><dd>{downloadSize(setupReport.managedJava.downloadBytes)}</dd></div>{/if}
-                    <div><dt>Runtime detection</dt><dd>{runtimeLabels[setupReport.runtime.state]}{setupReport.runtime.version ? ' · ' + setupReport.runtime.version : ''}{setupReport.runtime.source ? ' · ' + setupReport.runtime.source : ''}</dd></div>
-                    <div><dt>Local client JAR</dt><dd>{clientLabels[setupReport.clientFile.status]}</dd></div>
-                  </dl>
-                  {/if}
-                  <div class="diagnostic-actions">
-                    <button disabled={personalDisabled} onclick={() => runSetup(personal!, 'check')}>{setupReport ? 'Recheck setup' : 'Check setup'}</button>
-                    {#if setupReport}
-                    {#if setupReport.managedJava.status !== 'unsupported'}
-                      <button disabled={personalDisabled} onclick={() => runSetup(personal!, 'install')}>{managedActions[setupReport.managedJava.status]}</button>
-                    {/if}
-                    <button disabled={personalDisabled} onclick={() => runSetup(personal!, 'choose')}>Choose Java folder</button>
-                    <button disabled={personalDisabled} onclick={() => runSetup(personal!, 'client')}>{setupReport.clientFile.status === 'verified' ? 'Verify client JAR' : 'Import client JAR'}</button>
-                    {#if setupReport.sessionSupported && setupReport.managedJava.status === 'ready'}
-                      <button disabled={personalDisabled} onclick={() => runSandboxTest(personal!)}>Open sandbox test</button>
-                    {/if}
-                    {/if}
-                  </div>
-                  {#if setupReport}<p>A local client JAR is optional. The sandbox test opens a separate window and writes only sample saves.</p>{/if}
-                </details>
-              {/if}
-            {:else}
-              <div class="section-heading"><h3>Instance settings</h3><button disabled={personalDisabled} onclick={e => editProfile('edit', e.currentTarget)}>Edit profile</button></div>
-              <dl class="property-list">
-                <div><dt>Minecraft version</dt><dd>{personal.version}</dd></div>
-                <div><dt>Maximum memory</dt><dd>{personal.memoryMiB} MiB</dd></div>
-                <div><dt>Starting window</dt><dd>{personal.windowWidth} × {personal.windowHeight}</dd></div>
-              </dl>
-              <div class="actions"><button disabled={personalDisabled} onclick={() => openGameFolder(personal!)}>Open game folder</button></div>
-              {#if personal.importedPack}
-                <p class="section-help">The pack defines its Minecraft version. Import the pack again to create an independent copy.</p>
-                <div class="actions"><button disabled={personalDisabled} onclick={e => importPack(e.currentTarget)}>Import pack…</button></div>
-              {:else}
-              <div class="section-heading separated"><h3>Copy settings</h3>
-                <button disabled={personalDisabled} onclick={e => editProfile('clone', e.currentTarget)}>Clone profile</button>
-              </div>
-              <p class="section-help">Creates a separate instance with its own version and launch settings.</p>
-              {/if}
-            {/if}
-            {/if}
-          </div>
-          {/each}
-        {:else if personalLoading}
-          <p class="waiting">Opening the library…</p>
-        {:else if personalReady}
-          <section class="empty-workspace">
-            <span class="instance-mark personal-mark welcome-mark" aria-hidden="true"><img alt="" src={dark ? markLight : markDark} /></span>
-            <h2>Set up your first instance</h2>
-            <p>Choose a Minecraft Java version or import a local pack.</p>
-            <div class="actions">
-              <button class="primary" onclick={createProfile} disabled={personalDisabled}>Create vanilla profile</button>
-              <button disabled={personalDisabled} onclick={e => importPack(e.currentTarget)}>Import pack…</button>
-            </div>
-          </section>
-        {/if}
-      {:else if fixtureLoading}
+      {#if fixtureLoading}
         <p class="waiting">Opening the review fixtures…</p>
       {:else if instance && library}
         <div class="instance-header">
@@ -1084,10 +1554,12 @@
       {/if}
     </main>
   </div>
+  {/if}
 
   <aside class="activity" aria-labelledby="activity-heading">
     <div class="activity-top">
       <h2 id="activity-heading" bind:this={activityHeading} tabindex="-1">Activity</h2>
+      <SampleActivity />
       {#if setupWork}
         <button class="task" onclick={() => showSetupActivity(setupWork!.profileId)}>
           <strong>{setupWork.name}</strong><span>{workingLabels[setupWork.action]}</span>

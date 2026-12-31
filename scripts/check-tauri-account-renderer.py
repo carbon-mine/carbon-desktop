@@ -17,8 +17,19 @@ BRIDGE = r"""
   window.accountReads = 0;
   window.__TAURI_INTERNALS__ = {
     transformCallback() { return 1; },
-    async invoke(command) {
+    async invoke(command, args) {
       switch (command) {
+        case 'open_library': return {state:'ready'};
+        case 'is_comparison_review': return true;
+        case 'read_screenshot_summary': return {listed:0,incomplete:false,rows:[]};
+        case 'read_profile_icon': return null;
+        case 'read_server_binding': return {profileId:args.profileId,serverAddress:null,packSummary:null,readiness:'noServer',readinessMessage:'No saved address.'};
+        case 'read_instance_content': return {profileId:args.profileId,mods:{status:'ready',inventory:{instancePresent:true,rows:[{label:'Fixture mod',status:'Enabled'}],totalCount:1,notes:[]}},packs:{status:'ready',inventory:{gameRoot:'present',folders:[]}}};
+        case 'read_home_order': return {pinned:[],recent:[]};
+        case 'set_instance_pin': return {pinned:[],recent:[]};
+        case 'touch_recent_instance': return {pinned:[],recent:[]};
+        case 'read_library_folders': return {revision:null,folders:[]};
+        case 'read_library_mode': return {mode:'instances', issue:null};
         case 'personal_library': return [profile];
         case 'minecraft_account_status':
           window.accountReads += 1;
@@ -60,7 +71,7 @@ def verify(browser, address, status, label, explanation, *, after_dialog=None):
             toolbar.click()
             page.wait_for_function("window.accountDialogCalls === 1")
             if after_dialog:
-                search = page.get_by_role("searchbox", name="Find an instance")
+                search = page.get_by_role("searchbox", name="Search instances")
                 search.focus()
                 expect(search).to_be_focused()
                 reads = page.evaluate("window.accountReads")

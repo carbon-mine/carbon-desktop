@@ -2,6 +2,16 @@
 
 Accepted for the first development build, 26 November 2026. The player must be able to author a personal profile while the registry and identity provider are unavailable. Installers and mod code can run native code. Giving them launcher permissions would grant access to other instances and reusable credentials.
 
+## Migration decision - 31 December 2026
+
+The migration revises the previous frontend choice. Svelte presents actions in the combined Library. Tauri exposes named operations and Rust retains authority over identity, files and execution. Compare against public main c7956b3. Require offline fixture checks, independent data and isolation review, and rollback evidence before switching defaults. Keep the original GPUI implementation available through acceptance.
+
+## Library identity and recovery, 31 December 2026
+
+The owner selected application identifier `dev.carbonmine.desktop` and a fresh `library-v1` below the platform app-local directory. Keep earlier GPUI and review roots separate. Before opening services, offer a one-time, confirmed copy into an absent destination. A cancelled decision leaves both libraries untouched. Retain the original for rollback and compare newer saves and settings before reverting. Exclude all credentials and account registries. The account service derives vault keys from the client ID and canonical root. Require reauthentication for the new root.
+
+The copy engine needs independent safety review and per-platform evidence before activation. Test using synthetic directories only. Separate the Windows custom caption from the Library layout and preserve OS decorations as a fallback. Scenery uses only credited local stills from the approved capture catalogue.
+
 ## Decision
 
 Keep one app-selected local library root. Personal authoring stores only player-selected metadata under `personal/`. The fixture installer keeps manifests, immutable bytes, private data and backups in their own regions. The webview can request named actions and receive display records. Only the trusted native shell selects the data root and opens the system file picker. User-selected pack metadata carries no authority to download or launch anything. An arbitrary display name never becomes a filesystem path. Managed instance content is described by a bounded `content-index.json` beside `instances-v1/<id>/`; it records only exact filenames, sizes and SHA-1/SHA-512 digests, and is written last after atomic renames so bytes are preserved on every refusal.

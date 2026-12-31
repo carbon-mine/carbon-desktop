@@ -1,0 +1,92 @@
+[
+  {
+    "id": "cherry-avenue",
+    "name": "Cherry Blossom Avenue",
+    "credit": "Cherry City by minuyo and Alphaboy98yt (XML by Eliminate), CC BY-SA 4.0",
+    "second": 7,
+    "sourceSha256": "84F7411436B7A819B974BD822251971996EB388E658C9D1EA08045AB9ADCFADD",
+    "decodedRgbSha256": "b5f96aa268d081d1056a3f622be80c446be76426654cc60b94488d0a3f37c120",
+    "webpSha256": "588411F05355B915214100CECDE2907A60B5B892F7B07D66DE7A9E7DFF8FEE46"
+  },
+  {
+    "id": "cherry-plaza",
+    "name": "Cherry Blossom Plaza",
+    "credit": "Cherry City by minuyo and Alphaboy98yt (XML by Eliminate), CC BY-SA 4.0",
+    "second": 15,
+    "sourceSha256": "EEE718BEBB2FD1E6B35EDA6BA8938955CCF790C7832431378A40999FA1418BC7",
+    "decodedRgbSha256": "3e12dd322e5b5cabf5d3220a351f5ff85d0eeaa32728ecef2afb73c4e51b926d",
+    "webpSha256": "73BE676EF8E5760566420B6524D118566C20AD509771F39C7898BFBF17CC143F"
+  },
+  {
+    "id": "hobbit-gorge",
+    "name": "Hobbit Hill Gorge",
+    "credit": "Hobbit Hill by Kurbi_ (with samschaap, Cazadorian, and Technodono), CC BY-SA 4.0",
+    "second": 7,
+    "sourceSha256": "14ABE7889D0437C4829422152818EE460243F4E9A708B1E1FAE3CB19DA162D96",
+    "decodedRgbSha256": "68324fc5a8638efc298617bb903d5c6a030f14b4ca0632baa1f5ae559cabed4c",
+    "webpSha256": "7E2201DCBF898FB4097F766B898ADABFF7D13CA65334CAB641B05578673DD1A1"
+  },
+  {
+    "id": "kingdom-courtyard",
+    "name": "Kingdom Twilight Keep",
+    "credit": "Kingdom by MCFilms and dennisbuilds, CC BY-SA 4.0",
+    "second": 7,
+    "sourceSha256": "67A47EA4F4E0052CA29B24B7742BFBBB33F6455A35032B53661A4710EE2D46B4",
+    "decodedRgbSha256": "2951055a5d17d1eefd5121e6632be67acbfa32f55a4cfb113353628e5d1efa93",
+    "webpSha256": "7458D98219E34048157466D1A590A733D57719098D9B9D7F5B19F887108BDD5B"
+  },
+  {
+    "id": "kingdom-keep",
+    "name": "Kingdom North Keep",
+    "credit": "Kingdom by MCFilms and dennisbuilds, CC BY-SA 4.0",
+    "second": 7,
+    "sourceSha256": "91D4E9434A9DD4D116E643A27989CDC5A656FEEADB8097CEA9D7F43C75A7FC60",
+    "decodedRgbSha256": "3105b44ea9e0020c9aa0c80b509561c8f2a1722d9eba27fd8b9bdb3b2da9549f",
+    "webpSha256": "80494C0ECFBF09BE936CE418D55EAB1C7809DDE5FA19BFBB26AE3CD026E23DF0"
+  },
+  {
+    "id": "mistral-canyon",
+    "name": "Mistral Bay Canyon",
+    "credit": "Mistral Bay by Juiceswl (XML by _Pear), CC BY-SA 4.0",
+    "second": 11,
+    "sourceSha256": "B1051CF1E9C17DB367EEB0B275AA4A4D876DE4CEBF977DCD001B80A42B4F5FA0",
+    "decodedRgbSha256": "c99a7c4c6982337c6f02631418b52e0f63233a7fc6d6eb2f460388c824ec911f",
+    "webpSha256": "04B728E8509F0F8EC598D56670C4A4767371C371BDDBA1F47DF01EAF656CB0EA"
+  },
+  {
+    "id": "mistral-lagoon",
+    "name": "Mistral Lagoon Overlook",
+    "credit": "Mistral Bay by Juiceswl (XML by _Pear), CC BY-SA 4.0",
+    "second": 11,
+    "sourceSha256": "4082B788F35FF7C22C577A7B41E4849B3D3BDB57059FCC1A843215A1DE33F556",
+    "decodedRgbSha256": "0354f87feb26ddf8a7756ca0d3b5f4cb99d85eb85f3075cb9d58a35afc4a44d8",
+    "webpSha256": "02A1DD57C1BFC8A0483C79115D6BBE1544A4964F6CC2B7E0F09381C58AFADB00"
+  },
+  {
+    "id": "nordic-fjord",
+    "name": "Nordic Fjord Harbor",
+    "credit": "Nordic Village by killtrixy, k6ren, and Tundren (XML by Javg_), CC BY-SA 4.0",
+    "second": 7,
+    "sourceSha256": "2082E3664DD47DC5A91FE83B811889BA0C7A018C4993AC68D67B5F58CAF8F93D",
+    "decodedRgbSha256": "12e9e37eabfd079ce49baed2ab91927e13bb9a61ebbcef6bf6628f91bc8d7c41",
+    "webpSha256": "C04A638CB9C3B64A75AFAC33B20D799684E2AF77AB0915B470067B3585B1614C"
+  },
+  {
+    "id": "tuscany-hills",
+    "name": "Tuscany Vineyards",
+    "credit": "Tuscany Hills by Zynnphony (XML by zzuf), CC BY-SA 4.0",
+    "second": 15,
+    "sourceSha256": "121E39BE129E0E6291376307A303CD3727F09A9B9E583446A3AE6228F057D0B4",
+    "decodedRgbSha256": "165d879093dcde411d3854ee90e3a10c101ab5d8baf8b14ce9b11f769e7dbc72",
+    "webpSha256": "3001A2412F4324BAC9CFB2B1162BF358E1710BFE2A78180F7CC9D5F33C365743"
+  },
+  {
+    "id": "tuscany-villas",
+    "name": "Tuscany Villas",
+    "credit": "Tuscany Hills by Zynnphony (XML by zzuf), CC BY-SA 4.0",
+    "second": 7,
+    "sourceSha256": "17A0E7F670163736F8C6EA53820A53DBDFC12DD6A95F46821765FEE9A227CA6E",
+    "decodedRgbSha256": "543e1b07b5b3b6317e1f98fd86ac67d4d9ef21409dc2d84de9aee69830f967da",
+    "webpSha256": "E9F46C23E818AF068C84CD9EB2C08740EFD297AB83742E97BCD430A7627F6D06"
+  }
+]

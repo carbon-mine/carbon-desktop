@@ -1,3 +1,9 @@
+# Tauri migration review
+
+GPUI remains available as the reference. Build the frontend before compiling the native launcher. See [the runbook](implementation.md) for the disposable Windows test. The CI matrix checks both architectures on Windows, Linux and macOS. A successful comparison run covers seeded Library rendering only. It does not qualify live gameplay, upgrades or distribution.
+
+On Windows x64 the disposable first-run review exercised preview, back, confirmed copy and fresh start. In five alternating warm-cache debug launches per shell, the median time to an enabled row was 1,064 ms for GPUI and 1,068 ms for Tauri. Median process-tree private memory was 141.6 MiB for GPUI and 226.5 MiB for Tauri. Release measurements and independent cutover review remain pending.
+
 # Development handoff
 
 The current Windows development candidate opens personal instances in a split desktop workspace. A saved instance can check official Minecraft metadata, prepare a verified Java runtime and import a matching client JAR. See the [setup decision](adr/0002-standalone-setup.md), [vanilla verification](vanilla.md) and [runtime qualification](runtime.md). The original fixture candidate is documented below. See [contributor guidance](../AGENTS.md) and the [kickoff](../../carbonpanel/docs/plans/carbon-desktop-implementation-kickoff.md). Native play requires both a qualified Carbon runner and an approved entitled session.

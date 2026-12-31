@@ -1,0 +1,7 @@
+/* Keep the desktop reset and theme in charge of native controls. */
+@layer theme, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "./";
+@source "../node_modules/flowbite-svelte/dist";
+@source "../node_modules/bits-ui/dist";

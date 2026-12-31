@@ -32,9 +32,13 @@ mod windows;
 #[cfg(any(windows, target_os = "linux"))]
 pub fn show_accounts(owner: &WebviewWindow, dialog: AccountDialog) -> Result<(), String> {
     #[cfg(windows)]
-    return windows::show_accounts(owner, dialog, dark_theme(owner));
+    {
+        windows::show_accounts(owner, dialog, dark_theme(owner))
+    }
     #[cfg(target_os = "linux")]
-    return linux::show_accounts(owner, dialog, dark_theme(owner));
+    {
+        linux::show_accounts(owner, dialog, dark_theme(owner))
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]

@@ -19,6 +19,14 @@ pub struct DesktopAccounts {
 }
 
 impl DesktopAccounts {
+    pub fn session_only() -> Self {
+        Self {
+            service: Accounts::session_only(),
+            #[cfg(any(windows, target_os = "linux"))]
+            dialog_open: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub fn new(root: &Path) -> Self {
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = root;
