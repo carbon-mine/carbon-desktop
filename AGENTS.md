@@ -1,6 +1,6 @@
 # Carbon Desktop contributors
 
-Carbon Desktop targets Windows, Linux, and macOS on x64 and ARM64. Migrate existing behavior to Tauri 2 and Svelte 5. Keep GPUI as the runnable reference until reviewed cutover. Preserve the approved combined Library and consult the owner before extending it. Keep install, account, execution and storage decisions in those services. Expose named operations through Tauri. Keep untrusted content and processes outside the bridge authority.
+Carbon Desktop targets Windows, Linux, and macOS on x64 and ARM64. Tauri 2 and Svelte 5 are the default. Keep GPUI as a runnable fallback. Preserve the approved combined Library and consult the owner before extending it. Keep install, account, execution and storage decisions in those services. Expose named operations through Tauri. Keep untrusted content and processes outside the bridge authority.
 
 Build the frontend before Rust checks and verify both lockfiles and the design seed. For subsequent authorized delivery, open a pull request against main. Track work in the Desktop Jira project. Build the locked GPUI workspace, verify the design seed and fix CI failures on the PR branch. Obtain independent review, address CodeRabbit findings, verify user-visible changes in the native app and update Jira after the protected merge. The required aggregate check is **Desktop CI Gate**. Use a separate approval for release publication.
 

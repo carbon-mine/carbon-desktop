@@ -421,7 +421,7 @@
     }
   }
 
-  @container (max-width: 34.286rem) {
+  @container (max-width: 40rem) {
     .carbon-shell-titlebar {
       padding-inline-start: 10px;
       gap: 6px;

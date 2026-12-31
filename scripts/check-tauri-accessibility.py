@@ -741,6 +741,11 @@ def check_enlarged_text_and_width_thresholds(
             p.set_viewport_size({"width": 780, "height": 640})
             assert p.locator(".action-btn.new-btn .action-label").evaluate("el => getComputedStyle(el).display") == "none", "Titlebar label still visible at 780px"
 
+            # Native Windows frames leave roughly 506 client pixels at 520px.
+            p.set_viewport_size({"width": 506, "height": 640})
+            expect(p.locator(".brand-title")).to_be_hidden()
+            assert p.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Titlebar overflows a narrow window"
+
             # Compact list/detail threshold at 760px: 761 wide vs 760 compact
             p.set_viewport_size({"width": 761, "height": 640})
             expect(p.locator(".lib-rail")).to_be_visible()

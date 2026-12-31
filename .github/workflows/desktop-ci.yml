@@ -319,8 +319,8 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Build the native Tauri launcher
-        run: cargo build --locked -p carbon-desktop
+      - name: Build the default Tauri launcher
+        run: cargo build --locked
 
       - name: Exercise the disposable Tauri library on Windows
         if: runner.os == 'Windows'
@@ -371,7 +371,7 @@ jobs:
           CARBON_CI_RUNNER: ${{ runner.environment }}
         run: ./scripts/windows-tauri-installer.ps1
 
-      - name: Build the native GPUI launcher
+      - name: Build the GPUI fallback
         run: cargo build --locked -p carbon-desktop-gpui
 
       - name: Open a disposable native library

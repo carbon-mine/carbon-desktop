@@ -4,7 +4,7 @@ Accepted for the first development build, 26 November 2026. The player must be a
 
 ## Migration decision - 31 December 2026
 
-The migration revises the previous frontend choice. Svelte presents actions in the combined Library. Tauri exposes named operations and Rust retains authority over identity, files and execution. Compare against public main c7956b3. Require offline fixture checks, independent data and isolation review, and rollback evidence before switching defaults. Keep the original GPUI implementation available through acceptance.
+The migration revises the previous frontend choice. Svelte presents actions in the combined Library. Tauri exposes named operations and Rust retains authority over identity, files and execution. Compare against public main c7956b3. The owner accepted a development switch after green CI with the exceptions in the [runbook](../implementation.md). Keep GPUI runnable until a separate retirement review.
 
 ## Library identity and recovery, 31 December 2026
 

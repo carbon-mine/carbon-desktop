@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: MPL-2.0
 <#
 .SYNOPSIS
-Captures deterministic native README screenshots from carbon-desktop-gpui.
+Captures deterministic native README screenshots from the Tauri carbon-desktop launcher.
 
 .DESCRIPTION
-Launches the GPUI launcher with disposable dev fixtures, waits for the real
-CARBON_LIBRARY_READY marker, forces wide/compact window sizes, captures the
-window pixels, and writes a manifest with hashes and metadata. The script
-hard-fails on blank/uniform captures and on unstable captures (two consecutive
-grabs differ).
+Launches the Tauri launcher with the disposable --comparison-review fixture,
+isolates WebView2 state in a temporary user-data directory, waits for the
+Library list (All instances / Vanilla survival), forces dark appearance via the
+app menu, forces wide/compact window sizes, captures the window pixels with
+PrintWindow only (no desktop BitBlt fallback), and writes a manifest with hashes
+and metadata. The script hard-fails on blank/uniform captures and on unstable
+captures (two consecutive grabs differ).
 #>
 [CmdletBinding()]
 param(
@@ -18,7 +20,7 @@ param(
     [string]$CommitSha = '',
     [string]$SourceRef = '',
     [int]$ReadyTimeoutSeconds = 120,
-    [int]$SettleMilliseconds = 1500
+    [int]$SettleMilliseconds = 3000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,6 +72,7 @@ public static class CarbonCaptureNative {
 
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -152,10 +155,7 @@ public static class CarbonCaptureNative {
             old = SelectObject(memDc, dib);
 
             bool ok = PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT);
-            if (!ok) {
-                ok = BitBlt(memDc, 0, 0, width, height, screenDc, 0, 0, SRCCOPY);
-            }
-            if (!ok) throw new InvalidOperationException("PrintWindow and BitBlt capture failed");
+            if (!ok) throw new InvalidOperationException("PrintWindow capture failed");
 
             var bytes = new byte[width * height * 4];
             Marshal.Copy(bits, bytes, 0, bytes.Length);
@@ -300,13 +300,17 @@ function Invoke-StableCapture([IntPtr]$Hwnd, [string]$Path, [string]$Label) {
     $second = "$Path.second.png"
     if (Test-Path $first) { Remove-Item -LiteralPath $first -Force }
     if (Test-Path $second) { Remove-Item -LiteralPath $second -Force }
-    Save-Capture $Hwnd $first
-    Start-Sleep -Milliseconds 350
-    Save-Capture $Hwnd $second
-    $hash1 = Get-FileSha256 $first
-    $hash2 = Get-FileSha256 $second
-    $stats1 = Assert-CaptureValid $first $Label
-    $stats2 = Assert-CaptureValid $second "$Label (second grab)"
+    # Allow WebView2 to finish painting. Only identical consecutive frames qualify.
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        Save-Capture $Hwnd $first
+        Start-Sleep -Milliseconds 350
+        Save-Capture $Hwnd $second
+        $hash1 = Get-FileSha256 $first
+        $hash2 = Get-FileSha256 $second
+        $stats1 = Assert-CaptureValid $first $Label
+        $stats2 = Assert-CaptureValid $second "$Label (second grab)"
+        if ($hash1 -eq $hash2) { break }
+    }
     if ($hash1 -ne $hash2) {
         throw "${Label}: capture changed between two consecutive grabs (stale/unstable detection). first=$hash1 second=$hash2"
     }
@@ -396,63 +400,92 @@ if (-not $CommitSha) {
 }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ("carbon-readme-screenshots-" + [Guid]::NewGuid().ToString('N'))
-$fixtureRoot = Join-Path $work 'fixture-root'
-$readyFile = Join-Path $work 'ready.txt'
-[IO.Directory]::CreateDirectory($fixtureRoot) | Out-Null
+$webviewData = Join-Path $work 'webview2'
+[IO.Directory]::CreateDirectory($webviewData) | Out-Null
+[void][CarbonCaptureNative]::SetProcessDPIAware()
 
-# Seed fixtures first (seed-only) so we can write deterministic appearance before launch.
-$seedPsi = [Diagnostics.ProcessStartInfo]::new($exe)
-$seedPsi.UseShellExecute = $false
-$seedPsi.WorkingDirectory = Split-Path -Parent $exe
-$seedPsi.ArgumentList.Add('--seed-fixtures')
-$seedPsi.ArgumentList.Add('default')
-$seedPsi.ArgumentList.Add('--fixture-root')
-$seedPsi.ArgumentList.Add($fixtureRoot)
-$seedPsi.ArgumentList.Add('--seed-only')
-$seedPsi.Environment['GPUI_DISABLE_DIRECT_COMPOSITION'] = '1'
-$seedProc = [Diagnostics.Process]::Start($seedPsi)
-$seedProc.WaitForExit()
-if ($seedProc.ExitCode -ne 0) {
-    throw "Fixture seed failed with exit code $($seedProc.ExitCode)"
+function Find-TauriControl([System.Windows.Automation.AutomationElement]$Root, [string]$Name, [string]$ControlTypeName = '') {
+    $cond = [System.Windows.Automation.PropertyCondition]::new($uia::NameProperty, $Name)
+    $matches = $Root.FindAll($scope::Descendants, $cond)
+    for ($i = 0; $i -lt $matches.Count; $i++) {
+        $el = $matches.Item($i)
+        if (-not $ControlTypeName -or $el.Current.ControlType.ProgrammaticName -eq "ControlType.$ControlTypeName") {
+            return $el
+        }
+    }
+    return $null
 }
 
-# Force deterministic dark appearance in the disposable fixture root only.
-Set-Content -LiteralPath (Join-Path $fixtureRoot 'shell-appearance.json') -Value '"dark"' -Encoding utf8
+function Find-TauriControlLike([System.Windows.Automation.AutomationElement]$Root, [string]$Pattern, [string]$ControlTypeName = '') {
+    $all = $Root.FindAll($scope::Descendants, $conditionTrue)
+    for ($i = 0; $i -lt $all.Count; $i++) {
+        $el = $all.Item($i)
+        if ($ControlTypeName -and $el.Current.ControlType.ProgrammaticName -ne "ControlType.$ControlTypeName") {
+            continue
+        }
+        $n = $el.Current.Name
+        if ($n -and $n -like $Pattern) { return $el }
+    }
+    return $null
+}
+
+function Find-TauriCompactBackButton([System.Windows.Automation.AutomationElement]$Root) {
+    foreach ($workspaceName in @('Instance workspace', 'World workspace')) {
+        $workspace = Find-TauriControl $Root $workspaceName ''
+        if ($null -ne $workspace) {
+            $btn = Find-TauriControl $workspace 'Library' 'Button'
+            if ($null -ne $btn) { return $btn }
+        }
+    }
+    return $null
+}
+
+function Open-TauriControl([System.Windows.Automation.AutomationElement]$Element) {
+    if ($null -eq $Element) { throw 'Cannot open null UIA element' }
+    $expandRef = $null
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$expandRef)) {
+        $Element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+        return
+    }
+    Invoke-UiaElement $Element
+}
+
+function Set-TauriDarkAppearance([System.Windows.Automation.AutomationElement]$Root) {
+    $menuBtn = Wait-Until { Find-TauriControl $Root 'Menu' 'Button' } 'Titlebar Menu button not found' 30
+    Open-TauriControl $menuBtn
+    $appearanceItem = Wait-Until { Find-TauriControlLike $Root '*Appearance*' 'MenuItem' } 'Appearance menu item not found' 15
+    Open-TauriControl $appearanceItem
+    $darkItem = Wait-Until { Find-TauriControl $Root 'Dark' 'RadioButton' } 'Dark appearance menu item not found' 15
+    Invoke-UiaElement $darkItem
+    Start-Sleep -Milliseconds 300
+    # Ensure the menu closes without sending keystrokes outside our window.
+    $expandRef = $null
+    if ($null -ne (Find-TauriControlLike $Root '*Appearance*' 'MenuItem') -and
+        $menuBtn.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$expandRef)) {
+        $menuBtn.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
+        Start-Sleep -Milliseconds 200
+    }
+    $null = Wait-Until {
+        if ($null -eq (Find-TauriControlLike $Root '*Appearance*' 'MenuItem')) { $true } else { $null }
+    } 'Titlebar menu did not close after selecting Dark appearance' 10
+}
 
 $process = $null
 try {
     $psi = [Diagnostics.ProcessStartInfo]::new($exe)
     $psi.UseShellExecute = $false
     $psi.WorkingDirectory = Split-Path -Parent $exe
-    $psi.ArgumentList.Add('--fixture-root')
-    $psi.ArgumentList.Add($fixtureRoot)
-    $psi.ArgumentList.Add('--ready-file')
-    $psi.ArgumentList.Add($readyFile)
-    $psi.Environment['GPUI_DISABLE_DIRECT_COMPOSITION'] = '1'
+    $psi.Arguments = '--comparison-review'
+    $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    $psi.Environment['WEBVIEW2_USER_DATA_FOLDER'] = $webviewData
     $psi.Environment['CARBON_README_SCREENSHOT'] = '1'
     $process = [Diagnostics.Process]::Start($psi)
 
-    $deadline = [DateTime]::UtcNow.AddSeconds($ReadyTimeoutSeconds)
-    $ready = $false
-    while ([DateTime]::UtcNow -lt $deadline) {
-        if ($process.HasExited) {
-            throw "Launcher exited before CARBON_LIBRARY_READY (exit code $($process.ExitCode))"
-        }
-        if (Test-Path -LiteralPath $readyFile) {
-            $text = Get-Content -LiteralPath $readyFile -Raw -ErrorAction SilentlyContinue
-            if ($text -match 'CARBON_LIBRARY_READY\s+\d+') { $ready = $true; break }
-        }
-        Start-Sleep -Milliseconds 200
-    }
-    if (-not $ready) {
-        throw "CARBON_LIBRARY_READY marker not observed within $ReadyTimeoutSeconds seconds"
-    }
-
     $hwnd = Wait-Until {
-        if ($process.HasExited) { throw "Launcher exited while waiting for window" }
+        if ($process.HasExited) { throw "Launcher exited before window became ready (exit code $($process.ExitCode))" }
         $h = [CarbonCaptureNative]::FindMainWindow([uint32]$process.Id, 'Carbon Desktop')
         if ($h -ne [IntPtr]::Zero) { $h } else { $null }
-    } 'Main window not found' 60
+    } 'Main window not found' $ReadyTimeoutSeconds
 
     [void][CarbonCaptureNative]::ShowWindow($hwnd, [CarbonCaptureNative]::SW_RESTORE)
     [void][CarbonCaptureNative]::SetForegroundWindow($hwnd)
@@ -461,6 +494,17 @@ try {
     $root = Wait-Until {
         try { $uia::FromHandle($hwnd) } catch { $null }
     } 'UIA root not available for main window' 30
+
+    # Wait for the disposable comparison-review library to render.
+    $null = Wait-Until {
+        if ($process.HasExited) { throw "Launcher exited while waiting for comparison-review library (exit code $($process.ExitCode))" }
+        $list = Find-TauriControl $root 'All instances' 'List'
+        $item = Find-TauriControl $root 'Vanilla survival' 'Text'
+        if ($null -ne $list -and $null -ne $item) { $true } else { $null }
+    } "Comparison-review library ('All instances' / 'Vanilla survival') not ready within $ReadyTimeoutSeconds seconds" $ReadyTimeoutSeconds
+
+    # Force deterministic dark appearance via the app menu inside the disposable WebView2 profile.
+    Set-TauriDarkAppearance $root
 
     $captures = New-Object System.Collections.Generic.List[object]
 
@@ -492,65 +536,56 @@ try {
         Write-Host "Captured $Id $($cap.width)x$($cap.height) sha256=$($cap.sha256)"
     }
 
-    # library-wide: navigate to Library tab/surface in a wide window.
+    # library-wide: library rail and selected instance details in a wide window.
     Capture-State -Id 'library-wide' -Alt 'Carbon Desktop library showing local instances in a wide window' -Width 1280 -Height 860 -Prepare {
-        $library = Find-UiaElement $root 'Library'
-        if ($null -ne $library) {
-            Invoke-UiaElement $library
-            Start-Sleep -Milliseconds 500
-        }
+        $list = Wait-Until { Find-TauriControl $root 'All instances' 'List' } 'library-wide: expected All instances list' 15
+        $null = $list
+        $target = Wait-Until { Find-TauriControl $root 'Vanilla survival' 'Text' } 'library-wide: expected Vanilla survival instance' 15
+        $null = $target
     }
 
     # library-compact: compact library list.
-    Capture-State -Id 'library-compact' -Alt 'Carbon Desktop library list in a compact window' -Width 520 -Height 900 -Prepare {
-        $library = Find-UiaElement $root 'Library'
-        if ($null -eq $library) { $library = Find-UiaElementLike $root '*Library*' }
-        if ($null -ne $library) {
-            Invoke-UiaElement $library
-            Start-Sleep -Milliseconds 500
-        }
-        # If a detail/back button is present, go back to list.
-        $back = Find-UiaElementLike $root '*Back to library*'
+    Capture-State -Id 'library-compact' -Alt 'Carbon Desktop library list in a compact window' -Width 520 -Height 810 -Prepare {
+        Set-WindowSize $hwnd 520 810
+        Start-Sleep -Milliseconds 500
+        # If compact detail view is open, return to the list.
+        $back = Find-TauriCompactBackButton $root
         if ($null -ne $back) {
             Invoke-UiaElement $back
             Start-Sleep -Milliseconds 500
         }
-        $listControl = Find-UiaElement $root 'Find an instance'
-        if ($null -eq $listControl) { throw 'library-compact: expected library list control "Find an instance"' }
-        if (Find-UiaElementLike $root '*Back to library*') { throw 'library-compact: unexpected detail control "Back to library"' }
+        $listControl = Wait-Until { Find-TauriControlLike $root 'Search instances*' 'Edit' } 'library-compact: expected library list control "Search instances"' 15
+        $null = $listControl
+        if ($null -ne (Find-TauriCompactBackButton $root)) {
+            throw 'library-compact: unexpected compact detail back button "Library"'
+        }
     }
 
     # instance-compact: select a known instance in compact view and assert detail pane.
-    Capture-State -Id 'instance-compact' -Alt 'Carbon Desktop selected instance details in a compact window' -Width 520 -Height 900 -Prepare {
-        $library = Find-UiaElement $root 'Library'
-        if ($null -eq $library) { $library = Find-UiaElementLike $root '*Library*' }
-        if ($null -ne $library) { Invoke-UiaElement $library; Start-Sleep -Milliseconds 400 }
-        $back = Find-UiaElementLike $root '*Back to library*'
-        if ($null -ne $back) { Invoke-UiaElement $back; Start-Sleep -Milliseconds 400 }
-
-        $target = $null
-        $all = $root.FindAll($scope::Descendants, $conditionTrue)
-        for ($i = 0; $i -lt $all.Count; $i++) {
-            $n = $all.Item($i).Current.Name
-            if ($n -and $n -like '*Vanilla survival*') { $target = $all.Item($i); break }
+    Capture-State -Id 'instance-compact' -Alt 'Carbon Desktop selected instance details in a compact window' -Width 520 -Height 810 -Prepare {
+        Set-WindowSize $hwnd 520 810
+        Start-Sleep -Milliseconds 500
+        $back = Find-TauriCompactBackButton $root
+        if ($null -ne $back) {
+            Invoke-UiaElement $back
+            Start-Sleep -Milliseconds 400
         }
-        if ($null -eq $target) { throw 'Could not find Vanilla survival instance for instance-compact capture' }
 
+        $target = Wait-Until { Find-TauriControlLike $root '*Vanilla survival*' 'Button' } 'Could not find Vanilla survival instance button for instance-compact capture' 15
         $invoked = $false
         try { Invoke-UiaElement $target; $invoked = $true } catch { }
         Start-Sleep -Milliseconds 500
-        $detail = Find-UiaElementLike $root '*Back to library*'
+        $detail = Find-TauriCompactBackButton $root
         if ($null -eq $detail) {
-            # Fallback: click the element center to drive single-pane navigation.
             Click-UiaCenter $target
             Start-Sleep -Milliseconds 700
-            $detail = Find-UiaElementLike $root '*Back to library*'
+            $detail = Find-TauriCompactBackButton $root
         }
         if ($null -eq $detail) {
-            throw "instance-compact: expected detail view ('Back to library') after selecting instance; invoked=$invoked"
+            throw "instance-compact: expected compact detail back button ('Library') after selecting instance; invoked=$invoked"
         }
-        if (Find-UiaElement $root 'Find an instance') {
-            throw 'instance-compact: still in the library list ("Find an instance" present)'
+        if ($null -ne (Find-TauriControlLike $root 'Search instances*' 'Edit')) {
+            throw 'instance-compact: still in the library list ("Search instances" present)'
         }
     }
 
@@ -570,7 +605,7 @@ try {
     }
     $detailShot = $captures | Where-Object { $_.id -eq 'instance-compact' } | Select-Object -First 1
     if ($null -eq $detailShot) { throw 'Missing instance-compact capture' }
-    $detailShot['detailControlVerified'] = 'Back to library'
+    $detailShot['detailControlVerified'] = 'Library'
 
     $shots = @()
     foreach ($c in $captures) { $shots += $c }
@@ -583,13 +618,14 @@ try {
     $manifest['appearance'] = 'dark'
     $manifest['executable'] = [string]$exe
     $manifest['seed'] = [ordered]@{
-        fixtures = 'default'
-        fixtureRoot = [string]$fixtureRoot
-        readyFile = [string]$readyFile
-        readyMarker = 'CARBON_LIBRARY_READY'
+        fixtures = 'comparison-review'
+        flag = '--comparison-review'
+        readyControl = 'All instances'
+        readyInstance = 'Vanilla survival'
     }
     $manifest['screenshots'] = $shots
-    $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestOut -Encoding utf8
+    $manifestJson = ($manifest | ConvertTo-Json -Depth 8) + "`n"
+    [IO.File]::WriteAllText($manifestOut, $manifestJson, [Text.UTF8Encoding]::new($false))
     Write-Host "Wrote manifest $manifestOut"
 }
 catch {
@@ -605,11 +641,13 @@ finally {
         if (-not $process.HasExited) {
             try { $process.Kill() } catch { }
         }
+        try { $null = $process.WaitForExit(5000) } catch { }
     }
     if ($null -ne $process) {
         try { $process.Dispose() } catch { }
     }
     if (Test-Path -LiteralPath $work) {
+        Start-Sleep -Milliseconds 300
         try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
 }

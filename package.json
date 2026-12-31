@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "desktop": "bun run build && cargo run --locked",
+    "desktop:review": "bun run build && cargo run --locked -- --comparison-review",
+    "desktop:gpui": "cargo run --locked -p carbon-desktop-gpui",
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",

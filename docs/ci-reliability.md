@@ -671,3 +671,9 @@ unexplained cancellations.
 
 Data sources are the Actions runs and jobs API and the run pages linked in the
 ledger. The original run is the evidence; this document is the index to it.
+
+## Tauri development switch, 31 December 2026
+
+PR #436 adds a locked frontend build and native Tauri checks alongside the six GPUI jobs. The default Cargo build must produce the launcher consumed by each smoke check. The GPUI build stays explicit. The aggregate gate still requires all platforms.
+
+The initial run 52889256735 failed at startup. The workflow now uses a checksum-verified Bun archive. Runs 52889512649, 52890430290 and 52893462803 were cancelled and 52893002639 failed. Only [run 52894633246](https://github.com/carbon-mine/carbon-desktop/actions/runs/52894633246) establishes a green comparison on ab04fd49. The default change requires fresh PR and merge queue checks.

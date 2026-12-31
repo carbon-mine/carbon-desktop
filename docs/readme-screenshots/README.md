@@ -2,9 +2,10 @@
 
 # README screenshots
 
-The README images come from the real native GPUI launcher, captured on the hosted
-Windows runner and published to the same GitHub Pages site as the user
-documentation.
+The README images come from the real native Tauri launcher (`carbon-desktop`),
+captured on the hosted Windows runner and published to the same GitHub Pages
+site as the user documentation. GPUI remains available for comparison and the
+optional contrast evidence steps.
 
 ## Pipeline
 
@@ -12,12 +13,19 @@ documentation.
    events that touch the workflow, the capture script, or this directory, and on
    a completed `Desktop CI` run for a `main` push. It captures and uploads the
    `readme-screenshots-<sha>` artifact only; it does not write to Pages.
-2. The job builds the locked `carbon-desktop-gpui` package for
-   `x86_64-pc-windows-msvc` and runs `scripts/capture-readme-screenshots.ps1`.
-   The script seeds the deterministic `default` fixture library into a disposable
-   root, forces dark appearance, waits for the real `CARBON_LIBRARY_READY`
-   marker, drives the window through UI Automation, and hard-fails on blank,
-   uniform, duplicate or unstable captures.
+2. The job installs the pinned Bun CLI via `scripts/ci-bun.py`, builds the
+   frontend (`bun install --frozen-lockfile --ignore-scripts` and
+   `bun run build`), builds the locked `carbon-desktop` package for
+   `x86_64-pc-windows-msvc`, and runs `scripts/capture-readme-screenshots.ps1`.
+   The script launches the disposable `--comparison-review` fixture with an
+   isolated temporary WebView2 user-data directory, waits for the `All instances`
+   list and `Vanilla survival` entry, forces dark appearance via the app's
+   `Menu` → `Appearance` → `Dark` controls, drives the window through UI
+   Automation, captures with `PrintWindow` only (no desktop `BitBlt` fallback),
+   and hard-fails on blank, uniform, duplicate or unstable captures. After the
+   README artifact upload, non-required `if: always()` / `continue-on-error: true`
+   steps still build `carbon-desktop-gpui` and collect paired contrast
+   evidence without affecting the README artifact or publication gate.
 3. Published screens:
 
    | ID | File | View |
