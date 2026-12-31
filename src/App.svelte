@@ -70,7 +70,7 @@
   import '../design-system/workspace.css'
   import './review.css'
 
-  const narrowViewport = '(max-width: 46rem)'
+  const narrowViewport = '(max-width: 47.5rem)'
   const libraryCompactViewport = `(max-width: ${COMPACT_BREAKPOINT_PX}px)`
   const reviewTabs = ['Updates', 'Storage', 'Diagnostics'] as const
   type Tab = LibraryTab | typeof reviewTabs[number]
@@ -242,6 +242,7 @@
   let canReviewInstalledInputs = $derived(!!personal && !personal.importedPack && !!(gamePrepared || gameReceipt))
   let primary = $state<HTMLButtonElement>()
   let workspace = $state<HTMLElement>()
+  let themeError = $state('')
   let theme = $state<ThemePreference>('system')
   let dark = $state(false)
   let accountStatus = $state<AccountStatus | null>(null)
@@ -276,8 +277,12 @@
   onMount(() => {
     let disposed = false
     const media = matchMedia('(prefers-color-scheme: dark)')
-    const saved = localStorage.getItem('review-theme')
-    if (saved === 'light' || saved === 'dark') theme = saved
+    try {
+      const saved = localStorage.getItem('review-theme')
+      if (saved === 'light' || saved === 'dark') theme = saved
+    } catch {
+      themeError = 'Could not read your appearance preference. Using the system theme.'
+    }
     const update = () => applyTheme(media.matches)
     update()
     syncNativeTheme()
@@ -353,7 +358,12 @@
 
   function chooseTheme(preference: ThemePreference) {
     theme = preference
-    localStorage.setItem('review-theme', theme)
+    try {
+      localStorage.setItem('review-theme', theme)
+      themeError = ''
+    } catch {
+      themeError = 'Appearance changed for this session. Carbon could not save the preference.'
+    }
     applyTheme()
     syncNativeTheme()
   }
@@ -1194,6 +1204,7 @@
   />
 
   <div class="notices">
+    {#if themeError}<p class="error" role="status">{themeError}</p>{/if}
     {#if orderError && view === 'library'}
       <div class="error" role="alert">{orderError} <button onclick={() => updateOrder('read_home_order')}>Reload order</button></div>
     {/if}

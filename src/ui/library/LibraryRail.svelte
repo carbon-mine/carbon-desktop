@@ -749,12 +749,12 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    height: 30px;
-    padding: 0 6px;
+    min-height: 2.1429rem;
+    padding: 0.2143rem 0.4286rem;
     border: 0;
     border-radius: 7px;
     background: transparent;
-    font: 550 13px/1 var(--lib-font);
+    font: 550 0.9286rem/1 var(--lib-font);
     color: var(--lib-dim);
     cursor: pointer;
     transition: background-color 120ms, color 120ms, scale 120ms;
@@ -790,7 +790,7 @@
     border: 1px solid var(--lib-line);
     background: var(--lib-bg);
     color: var(--lib-soft);
-    font-size: 12px;
+    font-size: 0.8571rem;
     line-height: 1.35;
   }
 
@@ -811,7 +811,7 @@
     border-radius: 5px;
     background: var(--lib-hover);
     color: var(--lib-green);
-    font: 600 11.5px/1.3 var(--lib-font);
+    font: 600 0.8214rem/1.3 var(--lib-font);
     cursor: pointer;
     transition: background-color 120ms, border-color 120ms;
   }
@@ -836,7 +836,7 @@
   .folder-toggle, .folder-retry { display: flex; align-items: center; gap: 6px; width: 100%; color: inherit; font: inherit; background: transparent; border: 0; padding: 4px 0; cursor: pointer }
   .folder-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; text-align: left }
   .folder-toggle:hover { color: var(--lib-text) }
-  .folder-retry { font-size: 12px }
+  .folder-retry { font-size: 0.8571rem }
   .rail-search {
     position: relative;
     display: flex;
@@ -847,7 +847,7 @@
 
   .search-leading {
     position: absolute;
-    left: 10px;
+    left: 0.7143rem;
     z-index: 1;
     display: inline-flex;
     align-items: center;
@@ -856,12 +856,13 @@
 
   .rail-search :global(.lib-search-input) {
     width: 100%;
-    height: 36px;
-    padding: 0 46px 0 32px;
+    min-height: 2.5714rem;
+    height: auto;
+    padding: 0.4286rem 3.2857rem 0.4286rem 2.2857rem;
     background: var(--lib-bg);
     border: 1px solid var(--lib-line);
     border-radius: 7px;
-    font: 13px/1.4 var(--lib-font);
+    font: 0.9286rem/1.4 var(--lib-font);
     color: var(--lib-ink);
     box-shadow: none;
     outline: none;
@@ -886,8 +887,8 @@
   .search-clear {
     position: absolute;
     right: 2px;
-    width: 30px;
-    height: 30px;
+    width: 2.1429rem;
+    height: 2.1429rem;
     border: 0;
     border-radius: 6px;
     background: transparent;
@@ -912,7 +913,7 @@
   .search-kbd {
     position: absolute;
     right: 9px;
-    font: 11px/1.3 var(--lib-font);
+    font: 0.7857rem/1.3 var(--lib-font);
     color: var(--lib-dim);
     border: 1px solid var(--lib-line);
     padding: 0 4px 1px;
@@ -972,12 +973,12 @@
   }
 
   .compact-return-copy small {
-    font-size: 12px;
+    font-size: 0.8571rem;
     color: #f4f5f6;
   }
 
   .compact-return-copy b {
-    font-size: 20px;
+    font-size: 1.4286rem;
     line-height: 1.2;
     font-weight: 650;
     white-space: nowrap;
@@ -986,7 +987,7 @@
   }
 
   .compact-return-sub {
-    font-size: 13px;
+    font-size: 0.9286rem;
     color: #e4e7ea;
     white-space: nowrap;
     overflow: hidden;
@@ -1014,7 +1015,7 @@
     align-items: center;
     gap: 7px;
     margin: 18px 8px 7px;
-    font-size: 12px;
+    font-size: 0.8571rem;
     font-weight: 600;
     color: var(--lib-dim);
   }
@@ -1117,12 +1118,12 @@
 
   .rail-entry-text b {
     font-weight: 600;
-    font-size: 14px;
+    font-size: 1rem;
     line-height: 1.3;
   }
 
   .rail-entry-text small {
-    font-size: 12px;
+    font-size: 0.8571rem;
     color: var(--lib-dim);
     margin-top: 1px;
   }
@@ -1131,7 +1132,7 @@
     padding: 26px 8px;
     text-align: center;
     color: var(--lib-dim);
-    font-size: 13px;
+    font-size: 0.9286rem;
     line-height: 1.45;
   }
 
@@ -1158,7 +1159,7 @@
     border-radius: 6px;
     background: transparent;
     color: var(--lib-green);
-    font: 600 13px/1.3 var(--lib-font);
+    font: 600 0.9286rem/1.3 var(--lib-font);
     cursor: pointer;
     transition: background-color 120ms;
   }
@@ -1188,18 +1189,18 @@
     border-top: 1px solid var(--lib-line);
   }
 
-  @container (max-width: 215px) {
+  @container (max-width: 15.3572rem) {
     .switch-btn :global(.lib-icon),
     .search-kbd {
       display: none;
     }
 
     .rail-search :global(.lib-search-input) {
-      padding-right: 28px;
+      padding-right: 2rem;
     }
   }
 
-  @media (max-width: 760px) {
+  @media (max-width: 47.5rem) {
     .lib-rail {
       width: 100%;
     }

@@ -133,7 +133,7 @@
 
   .context-heading {
     margin: 0;
-    font-size: 19px;
+    font-size: 1.3571rem;
     letter-spacing: -0.45px;
     font-weight: 650;
     color: var(--lib-ink);
@@ -145,7 +145,7 @@
     align-items: center;
     gap: 8px;
     margin: 14px 0 20px;
-    font-size: 13px;
+    font-size: 0.9286rem;
     color: var(--lib-green);
     overflow-wrap: anywhere;
   }
@@ -169,11 +169,12 @@
 
   .context-list {
     margin: 0 0 21px;
-    font-size: 13px;
+    font-size: 0.9286rem;
   }
 
   .context-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
@@ -201,13 +202,13 @@
     justify-content: center;
     gap: 8px;
     width: 100%;
-    height: 36px;
-    padding: 0 12px;
+    min-height: 2.5714rem;
+    padding: 0.3571rem 0.8571rem;
     border-radius: 7px;
     border: 1px solid var(--lib-line);
     background: var(--lib-hover);
     color: var(--lib-ink);
-    font: 550 13px/1 var(--lib-font);
+    font: 550 0.9286rem/1 var(--lib-font);
     cursor: pointer;
     transition: background-color 120ms, border-color 120ms, scale 120ms;
   }
@@ -235,7 +236,7 @@
     margin-top: 14px;
   }
 
-  @container (max-width: 730px) {
+  @container (max-width: 52.143rem) {
     .lib-context {
       border-left: 0;
       padding-left: 0;
@@ -256,7 +257,7 @@
     }
   }
 
-  @container (max-width: 460px) {
+  @container (max-width: 32.8572rem) {
     .context-list {
       display: block;
     }

@@ -5115,13 +5115,13 @@ fn write_new_synced_file_at(
 
 fn create_private_dir(path: &Path) -> Result<(), MigrationError> {
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(path)
-    }
+    };
     #[cfg(not(unix))]
-    { fs::create_dir(path) }
-        .map_err(|err| io_err("Could not create staging directory", Some(path), err))
+    let created = fs::create_dir(path);
+    created.map_err(|err| io_err("Could not create staging directory", Some(path), err))
 }
 
 #[cfg(not(unix))]
@@ -5204,12 +5204,16 @@ fn atomic_publish_directory(
             });
         }
         match err.raw_os_error() {
-            Some(ERROR_FILE_EXISTS)
-            | Some(ERROR_ALREADY_EXISTS)
-            | Some(ERROR_DIR_NOT_EMPTY)
-            | Some(ERROR_ACCESS_DENIED) => Err(MigrationError::DestinationConflict {
-                reason: "Destination appeared concurrently or refused atomic rename.".into(),
-            }),
+            Some(ERROR_FILE_EXISTS) | Some(ERROR_ALREADY_EXISTS) | Some(ERROR_DIR_NOT_EMPTY) => {
+                Err(MigrationError::DestinationConflict {
+                    reason: "Destination appeared concurrently during atomic rename.".into(),
+                })
+            }
+            Some(ERROR_ACCESS_DENIED) if fs::symlink_metadata(destination).is_ok() => {
+                Err(MigrationError::DestinationConflict {
+                    reason: "Destination appeared concurrently during atomic rename.".into(),
+                })
+            }
             _ => Err(io_err(
                 "Could not atomically publish migrated library",
                 Some(destination),
@@ -6917,6 +6921,32 @@ mod tests {
             Err(MigrationError::SourceModified { .. })
         ));
         assert!(!dst.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publication_refusal_preserves_staged_bytes_until_handle_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = temp_root();
+        let name = format!("{STAGE_PREFIX}locked");
+        let stage = base.path().join(&name);
+        let dst = base.path().join("destination");
+        write_file(&stage.join("marker.txt"), b"staged");
+        // Hold a directory handle without FILE_SHARE_DELETE. An absent
+        // destination alone cannot guarantee the rename will be possible.
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(&stage)
+            .unwrap();
+        assert!(atomic_publish_directory(base.path(), &name, &stage, &dst).is_err());
+        assert!(!dst.exists());
+        assert_eq!(fs::read(stage.join("marker.txt")).unwrap(), b"staged");
+        drop(held);
+        atomic_publish_directory(base.path(), &name, &stage, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("marker.txt")).unwrap(), b"staged");
+        assert!(!stage.exists());
     }
 
     #[test]

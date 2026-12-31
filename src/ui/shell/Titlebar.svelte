@@ -276,7 +276,7 @@
     background: var(--shell-surface);
     color: var(--shell-ink);
     border-bottom: 1px solid var(--shell-line);
-    font: 14px/1.35 var(--shell-font);
+    font: 1rem/1.35 var(--shell-font);
     user-select: none;
     box-sizing: border-box;
   }
@@ -322,7 +322,7 @@
   }
 
   .brand-title {
-    font-size: 14.5px;
+    font-size: 1.036rem;
     font-weight: 650;
     letter-spacing: -0.3px;
     white-space: nowrap;
@@ -366,7 +366,7 @@
     border: 1px solid var(--shell-line);
     background: var(--shell-hover);
     color: var(--shell-ink);
-    font: 550 13px/1 var(--shell-font);
+    font: 550 0.929rem/1 var(--shell-font);
     letter-spacing: 0;
     white-space: nowrap;
     cursor: pointer;
@@ -405,7 +405,7 @@
     flex: none;
   }
 
-  @container (max-width: 780px) {
+  @container (max-width: 55.715rem) {
     .action-label,
     .action-divider {
       display: none;
@@ -421,7 +421,7 @@
     }
   }
 
-  @container (max-width: 480px) {
+  @container (max-width: 34.286rem) {
     .carbon-shell-titlebar {
       padding-inline-start: 10px;
       gap: 6px;

@@ -159,7 +159,7 @@ fn explain(error: MigrationError) -> String {
     }.into()
 }
 
-fn safe_directory(path: &Path) -> Result<bool, String> {
+pub(crate) fn safe_directory(path: &Path) -> Result<bool, String> {
     #[cfg(windows)]
     if !matches!(path.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
     {

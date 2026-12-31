@@ -330,7 +330,7 @@ h1, h2, h3, h4, p, dl, dd { margin: 0 }
 .notice { margin-block-start: 0.14rem; font-size: 0.79rem; max-inline-size: none; overflow-wrap: anywhere }
 .notice:empty { margin: 0 }
 
-@media (max-width: 46rem) {
+@media (max-width: 47.5rem) {
   .split { display: flex; flex-direction: column; overflow: auto }
   .library-pane { flex: 1; border-inline-end: 0; border-block-end: 1px solid var(--desktop-line) }
   .instances { max-block-size: 45dvh }

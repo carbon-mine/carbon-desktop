@@ -307,6 +307,26 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn only_the_local_main_window_has_bridge_permissions() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = config["app"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["label"], "main");
+        let capabilities = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let paths: Vec<_> = std::fs::read_dir(&capabilities)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(paths, [capabilities.join("review.json")]);
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/review.json")).unwrap();
+        assert_eq!(cap["windows"], serde_json::json!(["main"]));
+        assert!(cap.get("remote").is_none() && cap.get("webviews").is_none());
+        assert!(config["app"]["security"]["capabilities"].is_null());
+    }
+
+    #[test]
     fn synthetic_instances_always_refuse_execution() {
         for instance in [InstanceId::Sample, InstanceId::Repeat, InstanceId::Overlap] {
             assert!(!play_readiness(instance).available);

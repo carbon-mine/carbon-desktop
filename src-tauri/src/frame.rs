@@ -304,8 +304,29 @@ mod placement {
         }
     }
 
+    fn check_parent(path: &Path) -> std::io::Result<()> {
+        let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        if crate::first_run::safe_directory(parent) != Ok(true) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
     fn load(path: &Path) -> Option<Placement> {
-        let source = fs::File::open(path).ok()?;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        check_parent(path).ok()?;
+        // Inspect the opened entry itself, even if it changed after checking its parent.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let source = fs::File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let metadata = source.metadata().ok()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
         let mut bytes = Vec::new();
         source.take(1025).read_to_end(&mut bytes).ok()?;
         if bytes.len() > 1024 {
@@ -317,7 +338,7 @@ mod placement {
 
     fn save(path: &Path, placement: &Placement) -> std::io::Result<()> {
         let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-        fs::create_dir_all(parent)?;
+        check_parent(path)?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(staged.as_file_mut(), placement)?;
         staged.flush()?;
@@ -408,6 +429,15 @@ mod placement {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn preferences_do_not_recreate_missing_library_roots() {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("missing/frame.json");
+            assert!(check_parent(&path).is_err());
+            assert!(load(&path).is_none());
+            assert!(!path.parent().unwrap().exists());
+        }
+
         #[test]
         fn preferences_accept_negative_monitor_positions_and_ignore_broken_files() {
             let root = tempfile::tempdir().unwrap();

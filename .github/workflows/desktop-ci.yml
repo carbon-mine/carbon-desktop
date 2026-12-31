@@ -37,6 +37,7 @@ jobs:
           python scripts/check-tauri-launch-review.py
           python scripts/test-profile-renderer.py --directory dist
           python scripts/check-combined-library.py
+          python scripts/check-tauri-accessibility.py
           python scripts/check-instance-dialogs.py
           python scripts/check-folder-management.py
           python scripts/check-external-import.py
@@ -529,6 +530,11 @@ jobs:
 
       - name: Lint the community world review component
         run: cargo clippy --locked -p carbon-desktop-gpui --all-targets --features dev-community-worlds-review -- -D warnings
+
+      - name: Check Tauri Library focus through Linux AT-SPI
+        if: matrix.platform == 'Linux x64'
+        timeout-minutes: 5
+        run: python3 scripts/linux-tauri-atspi.py "target/$CARGO_BUILD_TARGET/debug/carbon-desktop"
 
       - name: Verify build inputs stayed unchanged
         run: git diff --exit-code -- Cargo.lock bun.lock design-system

@@ -851,8 +851,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 36px;
-    height: 36px;
+    width: 2.5714rem;
+    height: 2.5714rem;
     padding: 0;
     flex: none;
     border: 1px solid var(--lib-line, var(--desktop-line, #303338));
@@ -923,7 +923,7 @@
     background: var(--fm-panel);
     color: var(--fm-ink);
     box-shadow: 0 16px 48px rgb(0 0 0 / 0.32);
-    font: 13.5px/1.45 var(--fm-font);
+    font: 0.9643rem/1.45 var(--fm-font);
     outline: none;
     box-sizing: border-box;
   }
@@ -965,7 +965,7 @@
 
   :global(.fm-title) {
     margin: 0;
-    font-size: 16px;
+    font-size: 1.1429rem;
     font-weight: 650;
     line-height: 1.3;
     color: var(--fm-ink);
@@ -974,7 +974,7 @@
 
   :global(.fm-desc) {
     margin: 5px 0 0;
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     line-height: 1.45;
     color: var(--fm-dim);
     overflow-wrap: anywhere;
@@ -984,8 +984,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 30px;
-    height: 30px;
+    width: 2.1429rem;
+    height: 2.1429rem;
     padding: 0;
     flex: none;
     border: 0;
@@ -1049,7 +1049,7 @@
   }
 
   .fm-muted {
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     line-height: 1.45;
     color: var(--fm-dim);
   }
@@ -1057,7 +1057,7 @@
   .fm-field-label,
   .fm-subheading {
     margin: 0;
-    font-size: 13.5px;
+    font-size: 0.9643rem;
     font-weight: 650;
     color: var(--fm-ink);
     overflow-wrap: anywhere;
@@ -1066,13 +1066,14 @@
   .fm-input {
     width: 100%;
     min-width: 0;
-    height: 36px;
-    padding: 0 11px;
+    min-height: 2.5714rem;
+    height: auto;
+    padding: 0.4286rem 0.7857rem;
     border: 1px solid var(--fm-line);
     border-radius: 7px;
     background: var(--fm-bg);
     color: var(--fm-ink);
-    font: 13.5px/1.4 var(--fm-font);
+    font: 0.9643rem/1.4 var(--fm-font);
     box-sizing: border-box;
   }
 
@@ -1096,21 +1097,21 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    min-height: 32px;
+    min-height: 2.2857rem;
     padding: 5px 12px;
     border: 1px solid var(--fm-line);
     border-radius: 7px;
     background: var(--fm-hover);
     color: var(--fm-ink);
-    font: 550 13px/1.25 var(--fm-font);
+    font: 550 0.9286rem/1.25 var(--fm-font);
     cursor: pointer;
     transition: background-color 120ms, border-color 120ms, color 120ms;
   }
 
   .fm-btn-compact {
-    min-height: 28px;
+    min-height: 2rem;
     padding: 4px 10px;
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     flex: none;
   }
 
@@ -1169,13 +1170,13 @@
     gap: 8px;
     width: 100%;
     min-width: 0;
-    min-height: 34px;
+    min-height: 2.4286rem;
     padding: 6px 10px;
     border: 0;
     border-radius: 6px;
     background: transparent;
     color: var(--fm-ink);
-    font: 550 13.5px/1.3 var(--fm-font);
+    font: 550 0.9643rem/1.3 var(--fm-font);
     text-align: left;
     cursor: pointer;
     transition: background-color 120ms, color 120ms;
@@ -1210,7 +1211,7 @@
 
   .fm-count {
     flex: none;
-    font-size: 12px;
+    font-size: 0.8571rem;
     font-variant-numeric: tabular-nums;
     color: var(--fm-dim);
   }
@@ -1261,14 +1262,14 @@
   }
 
   .fm-pick-copy b {
-    font-size: 13.5px;
+    font-size: 0.9643rem;
     font-weight: 550;
     color: var(--fm-ink);
     overflow-wrap: anywhere;
   }
 
   .fm-pick-copy small {
-    font-size: 12px;
+    font-size: 0.8571rem;
     color: var(--fm-dim);
     overflow-wrap: anywhere;
   }
@@ -1307,14 +1308,14 @@
   }
 
   .fm-member-name {
-    font-size: 13.5px;
+    font-size: 0.9643rem;
     font-weight: 550;
     color: var(--fm-ink);
     overflow-wrap: anywhere;
   }
 
   .fm-member-note {
-    font-size: 12px;
+    font-size: 0.8571rem;
     color: var(--fm-dim);
     overflow-wrap: anywhere;
   }
@@ -1331,7 +1332,7 @@
     border-top: 1px solid var(--fm-warn-line);
     background: var(--fm-warn-bg);
     color: var(--fm-warn);
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     line-height: 1.4;
     flex: none;
   }
@@ -1350,7 +1351,7 @@
     border-top: 1px solid var(--fm-line);
     background: var(--fm-bg);
     color: var(--fm-soft);
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     line-height: 1.4;
     flex: none;
   }
@@ -1365,7 +1366,7 @@
     flex: none;
   }
 
-  @media (max-width: 480px) {
+  @media (max-width: 30rem) {
     .fm-header {
       padding: 14px 14px 12px;
     }

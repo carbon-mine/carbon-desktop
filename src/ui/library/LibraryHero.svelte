@@ -391,13 +391,13 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 13px;
+    font-size: 0.9286rem;
     font-weight: 500;
     color: #f5f5f5;
   }
 
   .hero-title {
-    font-size: clamp(34px, 4.6cqw, 58px);
+    font-size: clamp(2.4286rem, 4.6cqw, 4.1429rem);
     line-height: 1.1;
     letter-spacing: -0.045em;
     font-weight: 700;
@@ -421,7 +421,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
-    font-size: 14px;
+    font-size: 1rem;
     color: #f3f3f5;
     overflow-wrap: anywhere;
   }
@@ -448,14 +448,14 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    height: 40px;
-    min-width: 120px;
-    padding: 0 18px;
+    min-height: 2.8571rem;
+    min-width: 8.5714rem;
+    padding: 0.3571rem 1.2857rem;
     border: 0;
     border-radius: 8px;
     background: #99efbf;
     color: #102919;
-    font: 700 15px/1 var(--lib-font);
+    font: 700 1.0714rem/1 var(--lib-font);
     cursor: pointer;
     transition: background-color 120ms, scale 120ms;
   }
@@ -482,8 +482,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    height: 40px;
-    width: 40px;
+    height: 2.8571rem;
+    width: 2.8571rem;
     padding: 0;
     border-radius: 8px;
     background: #17191d99;
@@ -519,7 +519,7 @@
 
   .hero-readiness-hint {
     margin: 10px 0 0;
-    font-size: 12.5px;
+    font-size: 0.8929rem;
     color: #e2e6ea;
     line-height: 1.35;
     overflow-wrap: anywhere;
@@ -539,7 +539,7 @@
     background: #101416b8;
     color: #ffffff;
     backdrop-filter: blur(10px);
-    font: 500 12px/1 var(--lib-font);
+    font: 500 0.8571rem/1 var(--lib-font);
     cursor: pointer;
     transition: background-color 120ms, scale 120ms;
   }
@@ -562,13 +562,13 @@
     outline-offset: 2px;
   }
 
-  @container (max-width: 730px) {
+  @container (max-width: 52.143rem) {
     .hero-scene-label {
       display: none;
     }
   }
 
-  @container (max-width: 460px) {
+  @container (max-width: 32.8572rem) {
     .lib-hero :global(.hero-scene-btn) {
       top: 12px;
       bottom: auto;
@@ -581,7 +581,7 @@
     }
 
     .hero-meta {
-      font-size: 12px;
+      font-size: 0.8571rem;
       gap: 6px;
     }
 
