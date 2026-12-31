@@ -4,7 +4,7 @@
 
   type Draft = { revision: string; name: string; version: string; numbers: string[] }
   type Prompt = Draft & { title: string; accept: string; versions: string[]; lockedVersion: boolean }
-  let { prompt, mode, finish }: { prompt: Prompt; mode: ProfileMode; finish: (value: Draft | null) => void } = $props()
+  let { prompt, mode, finish, validation, saving }: { validation: string; saving: boolean; prompt: Prompt; mode: ProfileMode; finish: (value: Draft | null) => void } = $props()
   let dialog: HTMLDialogElement
   let nameField: HTMLInputElement
   const fields = [
@@ -19,6 +19,7 @@
   })
   function submit(event: SubmitEvent) {
     event.preventDefault()
+    if (saving) return
     const data = new FormData(event.currentTarget as HTMLFormElement)
     finish({
       revision: prompt.revision,
@@ -29,7 +30,7 @@
   }
 </script>
 
-<dialog bind:this={dialog} aria-labelledby="instance-form-title" oncancel={() => finish(null)}>
+<dialog bind:this={dialog} aria-labelledby="instance-form-title" oncancel={event => { event.preventDefault(); if (!saving) finish(null) }}>
   <form onsubmit={submit}>
     <h2 id="instance-form-title">{prompt.title}</h2>
     <label>Instance name
@@ -49,9 +50,10 @@
         </label>
       {/each}
     {/if}
+    {#if validation}<p role="alert">{validation}</p>{/if}
     <footer>
-      <button type="button" onclick={() => finish(null)}>Cancel</button>
-      <button type="submit">{prompt.accept}</button>
+      <button disabled={saving} type="button" onclick={() => finish(null)}>Cancel</button>
+      <button disabled={saving} type="submit">{prompt.accept}</button>
     </footer>
   </form>
 </dialog>

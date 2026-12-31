@@ -212,6 +212,10 @@ pub async fn confirm(
 pub enum EditorReply {
     Saved(Edited),
     #[cfg(target_os = "macos")]
+    Invalid {
+        validation: String,
+    },
+    #[cfg(target_os = "macos")]
     Prompt {
         prompt: Prompt,
     },
@@ -249,14 +253,15 @@ fn revision(profile: Option<&Profile>) -> Result<String, String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn submitted(
-    form: &Form,
-    original: Option<&Profile>,
-    input: Submission,
-) -> Result<ProfileAction, String> {
+fn require_current(original: Option<&Profile>, input: &Submission) -> Result<(), String> {
     if input.revision != revision(original)? {
         return Err("Settings changed while editing. Reload and try again.".into());
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn submitted(form: &Form, input: Submission) -> Result<ProfileAction, String> {
     let version = VanillaVersion::ALL
         .into_iter()
         .find(|v| v.id() == input.version)
@@ -310,7 +315,11 @@ pub async fn edit_profile_dialog(
                 },
             }));
         };
-        submitted(&form, original.as_ref(), input)?
+        require_current(original.as_ref(), &input)?;
+        match submitted(&form, input) {
+            Ok(action) => action,
+            Err(validation) => return Ok(Some(EditorReply::Invalid { validation })),
+        }
     };
     #[cfg(not(target_os = "macos"))]
     let action = {
@@ -421,10 +430,11 @@ mod editor_tests {
             version: form.initial.version.id().into(),
             numbers: form.numbers(),
         };
-        assert!(submitted(&form, None, draft()).is_ok());
-        assert!(submitted(&form, Some(&form.initial), draft()).is_err());
+        assert!(require_current(None, &draft()).is_ok());
+        assert!(submitted(&form, draft()).is_ok());
+        assert!(require_current(Some(&form.initial), &draft()).is_err());
         let mut bad = draft();
         bad.version = "not supported".into();
-        assert!(submitted(&form, None, bad).is_err());
+        assert!(submitted(&form, bad).is_err());
     }
 }

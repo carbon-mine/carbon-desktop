@@ -1152,12 +1152,25 @@
       let result = await invoke<Saved | { prompt: EditorProps['prompt'] } | null>('edit_profile_dialog', args)
       if (result && 'prompt' in result) {
         const { prompt } = result
-        const submission = await new Promise<Parameters<EditorProps['finish']>[0]>(finish => {
-          editor = { prompt, mode, finish }
-        })
-        editor = null
-        if (!submission) return
-        result = await invoke<Saved>('edit_profile_dialog', { ...args, submission })
+        try {
+          let validation = ''
+          for (;;) {
+            const submission = await new Promise<Parameters<EditorProps['finish']>[0]>(finish => {
+              editor = { prompt, mode, finish, validation, saving: false }
+            })
+            if (!submission) return
+            if (editor) editor.saving = true
+            const reply = await invoke<Saved | { validation: string }>('edit_profile_dialog', { ...args, submission })
+            if ('validation' in reply) {
+              validation = reply.validation
+              continue
+            }
+            result = reply
+            break
+          }
+        } finally {
+          editor = null
+        }
       }
       if (!result) return
       launchReview = null

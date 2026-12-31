@@ -17,11 +17,15 @@ pub struct Preview {
 }
 
 fn preview(buffer: &DiagnosticsBuffer) -> Result<Option<Preview>, String> {
-    let snapshot = buffer.snapshot();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Check the system clock.")?
         .as_millis() as u64;
+    preview_at(buffer, now_ms)
+}
+
+fn preview_at(buffer: &DiagnosticsBuffer, now_ms: u64) -> Result<Option<Preview>, String> {
+    let snapshot = buffer.snapshot();
     let context = BundleContext {
         app_version: env!("CARGO_PKG_VERSION"),
         build_profile: if cfg!(debug_assertions) {
@@ -61,12 +65,11 @@ mod tests {
     fn preview_reads_the_current_buffer_without_draining_it() {
         let buffer = DiagnosticsBuffer::default();
         assert!(preview(&buffer).unwrap().is_none());
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        // Match the diagnostics export fixtures. Wall-clock values change
+        // the serialized manifest and its redaction inputs on every run.
+        let now = 1_796_600_000_000;
         buffer.record_code(now, carbon_diagnostics::DiagnosticCode::DownloadFailed);
-        let snapshot = preview(&buffer).unwrap().unwrap();
+        let snapshot = preview_at(&buffer, now + 3000).unwrap().unwrap();
         assert_eq!(snapshot.event_count, 1);
         assert!(!snapshot.text.is_empty());
         assert_eq!(buffer.snapshot().accepted(), 1);

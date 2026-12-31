@@ -147,6 +147,7 @@ struct RestorePlan {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct PlacementTracker {
     last_normal: Option<Placement>,
+    awaiting_maximize: Option<std::time::Instant>,
     maximized: bool,
 }
 
@@ -155,6 +156,7 @@ impl PlacementTracker {
         match saved.filter(Placement::valid) {
             Some(placement) => Self {
                 last_normal: Some(placement),
+                awaiting_maximize: None,
                 maximized: placement.maximized,
             },
             None => Self::default(),
@@ -170,6 +172,15 @@ impl PlacementTracker {
         monitors: &[MonitorArea],
         wayland: bool,
     ) {
+        // A compositor may dispatch the initial move and resize before it
+        // acknowledges maximize. Bound the wait if it ignores the request.
+        if self
+            .awaiting_maximize
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return;
+        }
+        self.awaiting_maximize = None;
         let normalized_scale = normalize_scale(scale);
         let (x, y) = if wayland {
             // Keep any previously recorded X11/macOS origin untouched instead of
@@ -213,6 +224,7 @@ impl PlacementTracker {
     }
 
     fn record_maximized(&mut self, maximized: bool) {
+        self.awaiting_maximize = None;
         self.maximized = maximized;
     }
 
@@ -674,23 +686,24 @@ pub fn remember(window: &WebviewWindow, path: PathBuf) {
     }
     let wayland = is_wayland_session();
     let saved = load(&path);
+    let mut initial_tracker = PlacementTracker::seed(saved);
     if let Some(saved) = saved {
         let monitors = read_monitors(window, wayland);
         let current_scale = window.scale_factor().unwrap_or(1.0);
         let raw_inset = read_frame_inset(window);
         let plan = plan_restore(&saved, &monitors, wayland, current_scale, raw_inset);
-        if let Some((w, h)) = plan.size {
-            let _ = window.set_size(PhysicalSize::new(w, h));
-        }
         if let Some((x, y)) = plan.position {
             let _ = window.set_position(PhysicalPosition::new(x, y));
         }
-        if plan.maximize {
-            let _ = window.maximize();
+        if let Some((w, h)) = plan.size {
+            let _ = window.set_size(PhysicalSize::new(w, h));
+        }
+        if plan.maximize && window.maximize().is_ok() {
+            initial_tracker.awaiting_maximize =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         }
     }
 
-    let mut initial_tracker = PlacementTracker::seed(saved);
     if saved.is_none() {
         capture_normal(window, &mut initial_tracker, wayland);
     }
@@ -898,6 +911,28 @@ mod tests {
         let rescaled = plan_restore(&retina, &desktop, false, 1.0, Some((16, 40)));
         assert_eq!(rescaled.size, Some((1040, 760)));
         assert!(rescaled.maximize);
+    }
+
+    #[test]
+    fn pre_maximize_geometry_cannot_replace_the_saved_normal_frame() {
+        let saved = Placement {
+            x: Some(50),
+            y: Some(60),
+            width: 1040,
+            height: 760,
+            maximized: true,
+            scale: Some(1.0),
+        };
+        let mut tracker = PlacementTracker::seed(Some(saved));
+        tracker.awaiting_maximize =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        tracker.record_normal(None, (900, 600), 1.0, (0, 0), &[], true);
+        assert_eq!(tracker.snapshot_for_close(), Some(saved));
+        tracker.record_maximized(true);
+        tracker.record_normal(None, (900, 600), 1.0, (0, 0), &[], true);
+        let restored = tracker.snapshot_for_close().unwrap();
+        assert!(!restored.maximized);
+        assert_eq!(restored.width, 900);
     }
 
     #[test]

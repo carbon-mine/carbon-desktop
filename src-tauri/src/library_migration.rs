@@ -5169,6 +5169,89 @@ fn create_stage_dir_all(stage_root: &Path, target: &Path) -> Result<(), Migratio
     Ok(())
 }
 
+#[cfg(windows)]
+fn move_file_ex_no_replace(stage: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let mut src_wide: Vec<u16> = stage.as_os_str().encode_wide().collect();
+    src_wide.push(0);
+    let mut dst_wide: Vec<u16> = destination.as_os_str().encode_wide().collect();
+    dst_wide.push(0);
+    // Flags = 0: never pass MOVEFILE_REPLACE_EXISTING so Windows refuses to
+    // replace any existing file, symlink, reparse point, or directory.
+    // SAFETY: both buffers are live NUL-terminated UTF-16 slices.
+    if unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn atomic_publish_directory_windows_with(
+    stage: &Path,
+    destination: &Path,
+    retry: Option<(&MigrationReceipt, Option<&AtomicBool>)>,
+    mut publish: impl FnMut() -> io::Result<()>,
+    mut pause: impl FnMut(),
+) -> Result<(), MigrationError> {
+    let Err(mut err) = publish() else {
+        return Ok(());
+    };
+    // A transient reader may deny directory renames. Retry once, only for a
+    // fully verified migration, without weakening no-replace semantics.
+    if matches!(
+        err.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    ) {
+        if let Some((expected, cancel)) = retry {
+            ensure_destination_absent(destination)?;
+            pause();
+            check_cancelled(cancel)?;
+            if verify_migrated_destination(stage)? != *expected {
+                return Err(MigrationError::SourceModified {
+                    path: "staging receipt".into(),
+                });
+            }
+            check_cancelled(cancel)?;
+            ensure_destination_absent(destination)?;
+            let Err(second) = publish() else {
+                return Ok(());
+            };
+            err = second;
+        }
+    }
+    if matches!(fs::symlink_metadata(destination), Ok(meta) if is_reparse_or_symlink(&meta)) {
+        return Err(MigrationError::ReparseLink {
+            path: display_path(destination),
+        });
+    }
+    match err.raw_os_error() {
+        Some(ERROR_FILE_EXISTS) | Some(ERROR_ALREADY_EXISTS) | Some(ERROR_DIR_NOT_EMPTY) => {
+            Err(MigrationError::DestinationConflict {
+                reason: "Destination appeared concurrently during atomic rename.".into(),
+            })
+        }
+        Some(ERROR_ACCESS_DENIED) if fs::symlink_metadata(destination).is_ok() => {
+            Err(MigrationError::DestinationConflict {
+                reason: "Destination appeared concurrently during atomic rename.".into(),
+            })
+        }
+        _ => Err(io_err(
+            "Could not atomically publish migrated library",
+            Some(destination),
+            err,
+        )),
+    }
+}
+
 fn atomic_publish_directory(
     destination_parent: &Path,
     stage_name: &str,
@@ -5180,78 +5263,14 @@ fn atomic_publish_directory(
     let _ = retry;
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn MoveFileExW(
-                lp_existing_file_name: *const u16,
-                lp_new_file_name: *const u16,
-                dw_flags: u32,
-            ) -> i32;
-        }
         let _ = (destination_parent, stage_name);
-        let mut src_wide: Vec<u16> = stage.as_os_str().encode_wide().collect();
-        src_wide.push(0);
-        let mut dst_wide: Vec<u16> = destination.as_os_str().encode_wide().collect();
-        dst_wide.push(0);
-        // Flags = 0: never pass MOVEFILE_REPLACE_EXISTING so Windows refuses to
-        // replace any existing file, symlink, reparse point, or directory.
-        let publish = || {
-            // SAFETY: both buffers are live NUL-terminated UTF-16 slices.
-            if unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) } != 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        };
-        let Err(mut err) = publish() else {
-            return Ok(());
-        };
-        // A transient reader may deny directory renames. Retry once, only for a
-        // fully verified migration, without weakening no-replace semantics.
-        if matches!(
-            err.raw_os_error(),
-            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
-        ) {
-            if let Some((expected, cancel)) = retry {
-                ensure_destination_absent(destination)?;
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                check_cancelled(cancel)?;
-                if verify_migrated_destination(stage)? != *expected {
-                    return Err(MigrationError::SourceModified {
-                        path: "staging receipt".into(),
-                    });
-                }
-                check_cancelled(cancel)?;
-                ensure_destination_absent(destination)?;
-                let Err(second) = publish() else {
-                    return Ok(());
-                };
-                err = second;
-            }
-        }
-        if matches!(fs::symlink_metadata(destination), Ok(meta) if is_reparse_or_symlink(&meta)) {
-            return Err(MigrationError::ReparseLink {
-                path: display_path(destination),
-            });
-        }
-        match err.raw_os_error() {
-            Some(ERROR_FILE_EXISTS) | Some(ERROR_ALREADY_EXISTS) | Some(ERROR_DIR_NOT_EMPTY) => {
-                Err(MigrationError::DestinationConflict {
-                    reason: "Destination appeared concurrently during atomic rename.".into(),
-                })
-            }
-            Some(ERROR_ACCESS_DENIED) if fs::symlink_metadata(destination).is_ok() => {
-                Err(MigrationError::DestinationConflict {
-                    reason: "Destination appeared concurrently during atomic rename.".into(),
-                })
-            }
-            _ => Err(io_err(
-                "Could not atomically publish migrated library",
-                Some(destination),
-                err,
-            )),
-        }
+        atomic_publish_directory_windows_with(
+            stage,
+            destination,
+            retry,
+            || move_file_ex_no_replace(stage, destination),
+            || std::thread::sleep(std::time::Duration::from_millis(100)),
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -6979,6 +6998,211 @@ mod tests {
         atomic_publish_directory(base.path(), &name, &stage, &dst, None).unwrap();
         assert_eq!(fs::read(dst.join("marker.txt")).unwrap(), b"staged");
         assert!(!stage.exists());
+    }
+
+    #[cfg(windows)]
+    fn seed_verified_stage(stage: &Path, marker: &[u8]) -> MigrationReceipt {
+        write_file(&stage.join("marker.txt"), marker);
+        let files = vec![ReceiptFileEntry {
+            relative_path: "marker.txt".to_owned(),
+            bytes: marker.len() as u64,
+            sha256: sha256_hex(marker),
+        }];
+        let receipt = MigrationReceipt {
+            format: RECEIPT_FORMAT_VERSION,
+            migration_id: Uuid::new_v4(),
+            source_schema: SOURCE_SCHEMA_GPUI_V1.to_owned(),
+            profile_count: 1,
+            copied_files: files.len(),
+            copied_bytes: marker.len() as u64,
+            vault_migrated: false,
+            reauthentication_required: true,
+            legacy_playback_excluded: false,
+            excluded_count: 0,
+            manifest_sha256: compute_manifest_sha256(&files),
+            files,
+        };
+        write_file(
+            &stage.join(MIGRATION_RECEIPT_FILE),
+            &serde_json::to_vec(&receipt).unwrap(),
+        );
+        receipt
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_retry_succeeds_with_valid_receipt() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = temp_root();
+        let stage = base.path().join(format!("{STAGE_PREFIX}retry-denied"));
+        let dst = base.path().join("destination-denied");
+        let receipt = seed_verified_stage(&stage, b"staged");
+        let mut held = Some(
+            fs::File::options()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(&stage)
+                .unwrap(),
+        );
+        let mut pauses = 0;
+        atomic_publish_directory_windows_with(
+            &stage,
+            &dst,
+            Some((&receipt, None)),
+            || move_file_ex_no_replace(&stage, &dst),
+            || {
+                pauses += 1;
+                drop(held.take());
+            },
+        )
+        .unwrap();
+        assert_eq!(pauses, 1);
+        assert!(held.is_none());
+        assert_eq!(fs::read(dst.join("marker.txt")).unwrap(), b"staged");
+        assert_eq!(verify_migrated_destination(&dst).unwrap(), receipt);
+        assert!(!stage.exists());
+
+        // ERROR_SHARING_VIOLATION also enters the single-retry branch.
+        let stage2 = base.path().join(format!("{STAGE_PREFIX}retry-sharing"));
+        let dst2 = base.path().join("destination-sharing");
+        let receipt2 = seed_verified_stage(&stage2, b"shared");
+        let mut attempts = 0;
+        let mut sharing_pauses = 0;
+        atomic_publish_directory_windows_with(
+            &stage2,
+            &dst2,
+            Some((&receipt2, None)),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION))
+                } else {
+                    move_file_ex_no_replace(&stage2, &dst2)
+                }
+            },
+            || sharing_pauses += 1,
+        )
+        .unwrap();
+        assert_eq!((attempts, sharing_pauses), (2, 1));
+        assert_eq!(fs::read(dst2.join("marker.txt")).unwrap(), b"shared");
+        assert!(!stage2.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_retry_rejects_tampered_stage_and_receipt() {
+        let base = temp_root();
+
+        let stage_bytes = base.path().join(format!("{STAGE_PREFIX}tampered-bytes"));
+        let dst_bytes = base.path().join("destination-tampered-bytes");
+        let receipt_bytes = seed_verified_stage(&stage_bytes, b"original");
+        let mut attempts = 0;
+        let mut pauses = 0;
+        let err = atomic_publish_directory_windows_with(
+            &stage_bytes,
+            &dst_bytes,
+            Some((&receipt_bytes, None)),
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+            },
+            || {
+                pauses += 1;
+                write_file(&stage_bytes.join("marker.txt"), b"tampered");
+            },
+        )
+        .unwrap_err();
+        assert_eq!((attempts, pauses), (1, 1));
+        assert!(matches!(err, MigrationError::IntegrityMismatch { .. }));
+        assert!(!dst_bytes.exists());
+
+        // A valid receipt that does not match the expected one must also abort.
+        let stage_rcpt = base.path().join(format!("{STAGE_PREFIX}tampered-receipt"));
+        let dst_rcpt = base.path().join("destination-tampered-receipt");
+        let receipt_rcpt = seed_verified_stage(&stage_rcpt, b"original");
+        let mut replacement = receipt_rcpt.clone();
+        replacement.migration_id = Uuid::new_v4();
+        let mut attempts = 0;
+        let mut pauses = 0;
+        let err = atomic_publish_directory_windows_with(
+            &stage_rcpt,
+            &dst_rcpt,
+            Some((&receipt_rcpt, None)),
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+            },
+            || {
+                pauses += 1;
+                write_file(
+                    &stage_rcpt.join(MIGRATION_RECEIPT_FILE),
+                    &serde_json::to_vec(&replacement).unwrap(),
+                );
+            },
+        )
+        .unwrap_err();
+        assert_eq!((attempts, pauses), (1, 1));
+        assert!(matches!(
+            err,
+            MigrationError::SourceModified { ref path } if path == "staging receipt"
+        ));
+        assert!(!dst_rcpt.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_retry_honors_cancellation_and_destination_conflict() {
+        let base = temp_root();
+
+        let stage_cancel = base.path().join(format!("{STAGE_PREFIX}retry-cancel"));
+        let dst_cancel = base.path().join("destination-retry-cancel");
+        let receipt_cancel = seed_verified_stage(&stage_cancel, b"staged");
+        let cancel = AtomicBool::new(false);
+        let mut attempts = 0;
+        let mut pauses = 0;
+        let err = atomic_publish_directory_windows_with(
+            &stage_cancel,
+            &dst_cancel,
+            Some((&receipt_cancel, Some(&cancel))),
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+            },
+            || {
+                pauses += 1;
+                cancel.store(true, Ordering::Release);
+            },
+        )
+        .unwrap_err();
+        assert_eq!((attempts, pauses), (1, 1));
+        assert!(matches!(err, MigrationError::Cancelled));
+        assert!(!dst_cancel.exists());
+        assert!(stage_cancel.join("marker.txt").is_file());
+
+        let stage_conflict = base.path().join(format!("{STAGE_PREFIX}retry-conflict"));
+        let dst_conflict = base.path().join("destination-retry-conflict");
+        let receipt_conflict = seed_verified_stage(&stage_conflict, b"staged");
+        let mut attempts = 0;
+        let mut pauses = 0;
+        let err = atomic_publish_directory_windows_with(
+            &stage_conflict,
+            &dst_conflict,
+            Some((&receipt_conflict, None)),
+            || {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION))
+            },
+            || {
+                pauses += 1;
+                fs::create_dir(&dst_conflict).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!((attempts, pauses), (1, 1));
+        assert!(matches!(err, MigrationError::DestinationConflict { .. }));
+        assert!(is_dir_empty(&dst_conflict, "dst_conflict").unwrap());
+        assert!(stage_conflict.join("marker.txt").is_file());
     }
 
     #[test]
