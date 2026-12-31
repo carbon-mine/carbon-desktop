@@ -16,21 +16,21 @@
 <p align="center">
   <img src="docs/images/gpui-home.png" width="880" alt="Carbon Desktop Home showing recent instances and the selected instance in a wide window">
 </p>
-<p align="center"><em>Current Home in the GPUI edition, captured from the seeded native GPUI build.</em></p>
+<p align="center"><em>Home in the GPUI fallback, captured from the seeded native GPUI build.</em></p>
 
 ## What you can do
 
 - **Organize your instances.** Create, edit, and clone vanilla profiles. Search the local library, set memory and starting window size, and open an instance’s private game folder.
 - **Review and prepare an installation.** Review the download size first, then fetch the version’s game files directly from Mojang and install a matching Eclipse Temurin JDK in Carbon’s application storage. Follow progress, cancel, or verify prepared files offline.
 - **Import a local modpack.** Review a Modrinth `.mrpack` before creating its own instance. Carbon copies the reviewed overrides and records any loader or dependencies still required.
-- **Use a desktop workspace.** The library and selected instance sit side by side in wide windows. At narrow widths, Back to library and Escape return to the instance list. The GPUI edition has native file pickers, keyboard navigation, and System, Light, and Dark appearance settings.
+- **Use a desktop workspace.** The library and selected instance sit side by side in wide windows. At narrow widths, select an instance to open its details. The GPUI edition has native file pickers, keyboard navigation, and System, Light, and Dark appearance settings.
 
 ### Library workspace
 
 <p align="center">
   <img src="https://carbon-mine.github.io/carbon-desktop/library-wide.png" width="860" alt="Carbon Desktop library showing local instances in a wide window">
 </p>
-<p align="center"><em>A wide library view in the GPUI edition, captured automatically from the latest protected <code>main</code> build. See <a href="docs/readme-screenshots/README.md">README screenshots</a> for the pipeline, and the published <code>manifest.json</code> for the capture commit it came from.</em></p>
+<p align="center"><em>A wide library view, captured automatically from the latest protected <code>main</code> build. See <a href="docs/readme-screenshots/README.md">README screenshots</a> for the pipeline, and the published <code>manifest.json</code> for the capture commit it came from.</em></p>
 
 <p align="center">
   <img src="https://carbon-mine.github.io/carbon-desktop/library-compact.png" width="506" alt="Carbon Desktop library list in a compact window">
@@ -46,7 +46,18 @@
 
 ## Quick start
 
-### Native GPUI edition
+### Tauri and Svelte
+
+Install Bun, stable Rust and the [native prerequisites](docs/ci.md) for your platform. Windows uses WebView2 and Linux uses WebKitGTK 4.1. From the checkout root, open the temporary sample library with
+
+```sh
+bun install --frozen-lockfile --ignore-scripts
+bun run desktop:review
+```
+
+Use `bun run desktop` for your own library. Both commands build the frontend before running the default Cargo package. On first use you can start fresh or confirm a one-time copy from GPUI. Sign in again after copying. The libraries remain separate. Read the [rollback instructions](docs/implementation.md#default-launcher-and-rollback) before switching back.
+
+### GPUI fallback
 
 Use a stable Rust toolchain. On Windows, install the MSVC C++ build tools and Windows SDK. On Windows x64, a JDK with `javac` enables the optional protected Java sample. On Linux, use a graphical session with Vulkan support and install the C toolchain, `pkg-config`, and OpenSSL, fontconfig, FreeType, XCB, and XKB development libraries.
 
@@ -72,7 +83,7 @@ The project targets x64 and ARM64 on all three operating systems. The current ma
 
 On macOS, GPUI's File and View menus and native accessibility adapter are still pending. Interactive macOS qualification remains open.
 
-The [GPUI application](crates/gpui-launcher) is the sole active frontend. The former Svelte/Tauri shell is preserved as a historical design reference. Shared Rust code owns [profiles](crates/profiles), [Java runtime preparation](crates/runtime), [vanilla installation](crates/vanilla), and [pack import](crates/pack).
+Shared Rust code owns [profiles](crates/profiles), [Java runtime preparation](crates/runtime), [vanilla installation](crates/vanilla), and [pack import](crates/pack).
 
 See the [Carbon Desktop Privacy Policy](PRIVACY.md) and [Terms of Service](TERMS.md).
 

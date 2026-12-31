@@ -7,11 +7,27 @@ export interface ProfileSettings {
 }
 export interface PersonalProfile extends ProfileSettings {
   id: string
+  displayIcon?: string
+  serverAddress?: string | null
   importedPack?: {name: string; loader: string | null; pendingFiles: number} | null
 }
 export type ProfileMode = 'create' | 'edit' | 'clone'
 
+export interface SettingsValidation {
+  state: 'valid' | 'invalid' | 'blocked' | 'cannotValidate'
+  message: string
+  effective: { java: {
+    source: string; requiredMajor: number; major: number | null; version: string | null
+    architecture: string | null; managedState: string
+  } } | null
+  issues: {
+    field: string; severity: 'error' | 'warning' | 'unavailable'
+    reason: string; selected: string; effective: string; remediation: string
+  }[]
+}
+
 export interface SetupReport {
+  validation?: SettingsValidation
   profileId: string
   version: string
   releaseType: string

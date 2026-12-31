@@ -1,5 +1,7 @@
 # Packaging qualification matrix
 
+This historical inventory covers GPUI before the switch. For the current Tauri development package and its limitations see the [runbook](implementation.md).
+
 This document records what the repository can prove about the seven CDESK-64 packaging checks for the shipping GPUI artifact on Windows x64/ARM64 and Linux x64/ARM64. It is an evidence inventory, not a release approval and not a plan. No build, install, upgrade or uninstall was run to produce it, and every status below cites a repository line that was read verbatim.
 
 Status vocabulary:
@@ -35,7 +37,7 @@ These rows cannot be advanced by repository text, CI, WSL or Xvfb. They require 
 
 ## Top gap: no qualified GPUI distribution package
 
-GPUI is the only active frontend (`AGENTS.md:3`, `docs/implementation.md:3`), and CI builds, tests and lints that artifact on six platform legs (`.github/workflows/desktop-ci.yml:25-40`). The Tauri bundles and `scripts/linux-package.sh` target the retired shell. The [disposable GPUI amd64 assembler](distribution-qualification.md#disposable-linux-amd64-assembler) covers unsigned archive inspection only. Installation, upgrade, removal and notice qualification remain open for the shipping package.
+GPUI was the only active frontend (`AGENTS.md:3`, `docs/implementation.md:3`), and CI builds, tests and lints that artifact on six platform legs (`.github/workflows/desktop-ci.yml:25-40`). The Tauri bundles and `scripts/linux-package.sh` now build the current development launcher. The historical GPUI inventory below predates that switch. The [disposable GPUI amd64 assembler](distribution-qualification.md#disposable-linux-amd64-assembler) covers unsigned archive inspection only. Installation, upgrade, removal and notice qualification remain open for the shipping package.
 
 ## Must not be claimed
 

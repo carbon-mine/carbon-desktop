@@ -4,30 +4,38 @@ use serde::Serialize;
 use std::path::Path;
 use tauri::{State, WebviewWindow};
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod native;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use native::{Control, Dialog};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::sync::{atomic::AtomicBool, Arc};
 
 #[derive(Clone)]
 pub struct DesktopAccounts {
     service: Accounts,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     dialog_open: Arc<AtomicBool>,
 }
 
 impl DesktopAccounts {
+    pub fn session_only() -> Self {
+        Self {
+            service: Accounts::session_only(),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            dialog_open: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub fn new(root: &Path) -> Self {
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = root;
         Self {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             service: Accounts::new(root),
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             service: Accounts::session_only(),
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             dialog_open: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -69,7 +77,7 @@ fn toolbar_status(view: &AccountView, native_window_available: bool) -> AccountS
 pub fn minecraft_account_status(accounts: State<'_, DesktopAccounts>) -> AccountStatus {
     toolbar_status(
         &accounts.service.snapshot(),
-        cfg!(any(windows, target_os = "linux")),
+        cfg!(any(windows, target_os = "linux", target_os = "macos")),
     )
 }
 
@@ -78,7 +86,7 @@ pub async fn show_minecraft_accounts(
     window: WebviewWindow,
     accounts: State<'_, DesktopAccounts>,
 ) -> Result<(), String> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         let accounts = accounts.inner().clone();
         let owner = window.clone();
@@ -99,7 +107,7 @@ pub async fn show_minecraft_accounts(
             .await
             .ok_or("The native account window closed unexpectedly.")?
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (window, accounts);
         Err("Native account windows are unavailable on this platform.".into())

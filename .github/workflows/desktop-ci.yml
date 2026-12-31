@@ -16,7 +16,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 jobs:
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/ci-bun.py
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run build
+      - run: bun run check
+      - name: Exercise the built renderer with disposable bridge responses
+        run: |
+          python3 -m venv "$RUNNER_TEMP/renderer"
+          source "$RUNNER_TEMP/renderer/bin/activate"
+          python -m pip install playwright==1.66.1
+          python -m playwright install --with-deps chromium
+          python scripts/check-tauri-account-renderer.py
+          python scripts/check-tauri-launch-review.py
+          python scripts/test-profile-renderer.py --directory dist
+          python scripts/check-combined-library.py
+          python scripts/check-tauri-accessibility.py
+          python scripts/check-instance-dialogs.py
+          python scripts/check-folder-management.py
+          python scripts/check-external-import.py
+          python scripts/check-first-run.py
+      - run: git diff --exit-code -- bun.lock design-system
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-webview
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: frontend
     name: Build and test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -75,6 +111,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Restore the checked frontend bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: desktop-webview
+          path: dist
 
       - name: Verify landscape source and exporter contracts
         if: runner.os == 'Linux' && runner.arch == 'X64'
@@ -153,10 +195,10 @@ jobs:
           }
           for attempt in 1 2 3; do
             if apt_get update && apt_get install --yes --no-install-recommends \
-              build-essential pkg-config libssl-dev libgtk-3-dev \
+              build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
               librsvg2-dev libxdo-dev libdbus-1-dev \
               libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
-              libfontconfig1-dev libvulkan-dev; then
+              libfontconfig1-dev libvulkan-dev xvfb xauth; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -277,7 +319,59 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Build the native GPUI launcher
+      - name: Build the default Tauri launcher
+        run: cargo build --locked
+
+      - name: Exercise the disposable Tauri library on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          foreach ($journey in 'Library','Copy','Fresh') {
+            powershell -NoProfile -File scripts/windows-tauri-review.ps1 -Executable "target/$env:CARGO_BUILD_TARGET/debug/carbon-desktop.exe" -Journey $journey
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+      - name: Verify the embedded Library on Linux and macOS
+        if: runner.os != 'Windows'
+        timeout-minutes: 3
+        run: |
+          launcher="target/$CARGO_BUILD_TARGET/debug/carbon-desktop"
+          prefix=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            prefix=(xvfb-run -a)
+            export WEBKIT_DISABLE_DMABUF_RENDERER=1
+          fi
+          "${prefix[@]}" "$launcher" --comparison-review --verify-webview > "$RUNNER_TEMP/webview.log"
+          grep -F 'Disposable webview ready' "$RUNNER_TEMP/webview.log"
+
+      - name: Prepare the Windows x64 packaging CLI
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        run: python scripts/ci-bun.py
+
+      - name: Verify the Windows x64 NSIS payload without installation
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        shell: powershell
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          bun run tauri build --debug --target $env:CARGO_BUILD_TARGET --bundles nsis -- --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $packages = @(Get-ChildItem "target/$env:CARGO_BUILD_TARGET/debug/bundle/nsis/*.exe")
+          if ($packages.Count -ne 1) { throw 'Expected one NSIS package' }
+          $out = Join-Path $env:RUNNER_TEMP 'tauri-payload'
+          7z e $packages[0].FullName "-o$out" carbon-desktop.exe -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/windows-tauri-review.ps1 (Join-Path $out 'carbon-desktop.exe')
+
+      - name: Rehearse install, shortcut, synthetic upgrade and uninstall on a disposable runner
+        if: matrix.platform == 'Windows x64' && runner.environment == 'github-hosted'
+        shell: powershell
+        timeout-minutes: 10
+        env:
+          CARBON_CI_RUNNER: ${{ runner.environment }}
+        run: ./scripts/windows-tauri-installer.ps1
+
+      - name: Build the GPUI fallback
         run: cargo build --locked -p carbon-desktop-gpui
 
       - name: Open a disposable native library
@@ -445,21 +539,31 @@ jobs:
       - name: Lint the community world review component
         run: cargo clippy --locked -p carbon-desktop-gpui --all-targets --features dev-community-worlds-review -- -D warnings
 
+      - name: Check Tauri Library focus through Linux AT-SPI
+        if: matrix.platform == 'Linux x64'
+        timeout-minutes: 5
+        run: python3 scripts/linux-tauri-atspi.py "target/$CARGO_BUILD_TARGET/debug/carbon-desktop"
+
       - name: Verify build inputs stayed unchanged
-        run: git diff --exit-code -- Cargo.lock design-system
+        run: git diff --exit-code -- Cargo.lock bun.lock design-system
 
   required:
     name: Desktop CI Gate
-    needs: build
+    needs: [build, frontend]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Require all six platform jobs to pass
+      - name: Require frontend and all six platform jobs to pass
         env:
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
           BUILD_RESULT: ${{ needs.build.result }}
         run: |
+          if [[ "$FRONTEND_RESULT" != success ]]; then
+            echo "::error::Frontend result: $FRONTEND_RESULT"
+            exit 1
+          fi
           if [[ "$BUILD_RESULT" != success ]]; then
             echo "::error::Desktop CI matrix result: $BUILD_RESULT"
             exit 1

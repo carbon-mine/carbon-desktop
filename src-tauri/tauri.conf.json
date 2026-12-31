@@ -1,7 +1,7 @@
 {
   "productName": "Carbon Desktop",
   "version": "0.0.0",
-  "identifier": "dev.carbonmine.desktop.review",
+  "identifier": "dev.carbonmine.desktop",
   "build": {
     "beforeBuildCommand": "bun run build",
     "frontendDist": "../dist",

@@ -1,0 +1,15 @@
+/* Keep the desktop reset and theme in charge of native controls. */
+@layer theme, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "./";
+@source "../node_modules/flowbite-svelte/dist";
+@source "../node_modules/bits-ui/dist";
+
+/* The scenery chooser is portalled outside the Library scroll container. */
+.lib-popup.lib-scenery-menu {
+  box-sizing: border-box;
+  max-height: var(--bits-floating-available-height, calc(100dvh - 16px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}

@@ -136,18 +136,16 @@ impl Vault {
 
     fn lock(&self) -> Result<LockedVault<'_>, ()> {
         fs::create_dir_all(&self.root).map_err(|_| ())?;
+        let metadata = fs::symlink_metadata(&self.root).map_err(|_| ())?;
+        if !metadata.is_dir() || vault_linked(&metadata) {
+            return Err(());
+        }
         let identity = self.root.canonicalize().map_err(|_| ())?;
         let mut digest = Sha256::new();
         digest.update(self.client_id.as_bytes());
         digest.update(identity.as_os_str().as_encoded_bytes());
         let namespace = hex::encode(digest.finalize());
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(identity.join("account-vault.lock"))
-            .map_err(|_| ())?;
+        let lock = open_vault_file(&identity.join("account-vault.lock"), true).map_err(|_| ())?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match lock.try_lock() {
@@ -270,7 +268,7 @@ impl LockedVault<'_> {
     }
 
     fn load(&self) -> Result<SavedAccounts, ()> {
-        let file = match File::open(&self.registry) {
+        let file = match open_vault_file(&self.registry, false) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(SavedAccounts::default())
@@ -373,8 +371,33 @@ struct SimulatedCredentialFile {
     credentials: BTreeMap<String, String>,
 }
 
-#[cfg(feature = "dev-simulation")]
-fn simulated_file_linked(metadata: &fs::Metadata) -> bool {
+// Refuse linked lock and registry entries in the same open that obtains the handle.
+fn open_vault_file(path: &std::path::Path, writable: bool) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true).create(writable).write(writable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if vault_linked(&meta) || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid account metadata file",
+        ));
+    }
+    Ok(file)
+}
+
+fn vault_linked(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -412,7 +435,7 @@ impl SimulatedCredentials {
             Err(_) => return Err(()),
         };
         if !metadata.is_file()
-            || simulated_file_linked(&metadata)
+            || vault_linked(&metadata)
             || metadata.len() > SIMULATED_CREDENTIALS_LIMIT
         {
             return Err(());

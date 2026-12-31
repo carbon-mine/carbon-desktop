@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/*"]
-exclude = ["src-tauri"]
+members = ["crates/*", "src-tauri"]
+default-members = ["src-tauri"]
 resolver = "2"
 
 [profile.dev]

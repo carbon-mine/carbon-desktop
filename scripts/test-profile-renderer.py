@@ -50,7 +50,19 @@ BRIDGE = """
         listeners[args.event] = args.handler;
         return args.handler;
       }
-      if (command.endsWith('_library')) {
+      if (command === 'open_library') return {state:'ready'};
+      if (command === 'is_comparison_review') return true;
+      if (command === 'read_screenshot_summary') return {listed:0,incomplete:false,rows:[]};
+      if (command === 'read_profile_icon') return null;
+      if (command === 'read_server_binding') return {profileId:args.profileId,serverAddress:null,packSummary:null,readiness:'noServer',readinessMessage:'No saved address.'};
+      if (command === 'read_instance_content') return {profileId:args.profileId,mods:{status:'ready',inventory:{instancePresent:true,rows:[{label:'Fixture mod',status:'Enabled'}],totalCount:1,notes:[]}},packs:{status:'ready',inventory:{gameRoot:'present',folders:[]}}};
+      if (command === 'read_home_order')  return {pinned:[],recent:[]};
+      if (command === 'set_instance_pin')  return {pinned:[],recent:[]};
+      if (command === 'touch_recent_instance')  return {pinned:[],recent:[]};
+      if (command === 'read_library_folders') return {revision:null,folders:[]};
+      if (command === 'read_library_mode') return {mode:'instances', issue:null};
+      if (command === 'read_world_library') return {worlds:[],issues:[]};
+      if (command === 'personal_library' || command === 'fixture_library') {
         if (command === state.failedLoad) {
           state.failedLoad = '';
           throw 'The review test could not read this library.';
@@ -152,7 +164,7 @@ def test_independent_initial_loads(browser, address):
     page.close()
 
     page = open_case(browser, address, "fixture_library")
-    expect(page.get_by_role("heading", name="Personal world")).to_be_visible()
+    expect(page.get_by_role("heading", name="Personal world", exact=True)).to_be_visible()
     assert not page.evaluate("reviewTest.requests.some(([name]) => name === 'fixture_library')")
     page.get_by_role("button", name="Review tools").click()
     expect(page.get_by_role("alert")).to_contain_text("Fixture library needs attention")
@@ -207,7 +219,7 @@ def test_profile_dialog_return(browser, address):
 
 def test_pack_import(browser, address):
     page = open_case(browser, address)
-    expect(page.get_by_role("heading", name="Personal world")).to_be_visible()
+    expect(page.get_by_role("heading", name="Personal world", exact=True)).to_be_visible()
     imported = {
         "id": "3f1b6f6e-6f6e-4a1c-9c0e-2f7a1e2d3c4b",
         "name": "Forest pack",
@@ -220,7 +232,7 @@ def test_pack_import(browser, address):
     page.evaluate("(profile) => {reviewTest.importedPack = profile}", imported)
     page.keyboard.press("Control+o")
     expect(page.get_by_role("heading", name="Forest pack", exact=True)).to_be_focused()
-    row = page.get_by_role("button", name="Forest pack Imported pack 1.21.1")
+    row = page.get_by_role("button", name="Forest pack Imported pack \u00b7 1.21.1")
     expect(row).to_have_attribute("aria-current", "true")
     expect(page.get_by_role("heading", name="Pack preparation pending")).to_be_visible()
     page.close()
@@ -239,7 +251,7 @@ def test_install(browser, address):
     expect(progress).to_have_attribute("value", "2048")
     page.get_by_role("button", name="Legacy creative Vanilla").click()
     expect(progress).to_have_count(0)
-    page.get_by_role("list", name="Local instances").get_by_role("button", name="Personal world Vanilla").click()
+    page.get_by_role("list", name="All instances").get_by_role("button", name="Personal world Vanilla").click()
     expect(progress).to_have_attribute("value", "2048")
     page.get_by_role("button", name="Cancel Java preparation").click()
     expect(page.get_by_role("status")).to_contain_text("Java preparation was cancelled")
@@ -289,8 +301,12 @@ def test_navigation(browser, address, captures):
     overview = page.get_by_role("tab", name="Overview")
     overview.focus()
     page.keyboard.press("ArrowRight")
+    expect(page.get_by_role("tab", name="Content")).to_be_focused()
+    expect(page.get_by_text("Fixture mod", exact=True)).to_be_visible()
+    page.keyboard.press("ArrowRight")
     settings = page.get_by_role("tab", name="Settings")
     expect(settings).to_be_focused()
+    expect(page.get_by_role("region", name="Multiplayer")).to_be_visible()
     page.keyboard.press("Control+o")
     page.wait_for_function("reviewTest.requests.some(([cmd]) => cmd === 'import_pack')")
     expect(settings).to_be_focused()
@@ -299,7 +315,7 @@ def test_navigation(browser, address, captures):
         captures.mkdir(parents=True, exist_ok=True)
     for width, height in [(1040, 760), (380, 540)]:
         page.set_viewport_size({"width": width, "height": height})
-        row = page.get_by_role("button", name="Personal world Vanilla")
+        row = page.get_by_role("list", name="All instances").get_by_role("button", name="Personal world Vanilla")
         if width == 380 and row.is_visible():
             row.click()
         for theme in ["light", "dark"]:
@@ -312,10 +328,10 @@ def test_navigation(browser, address, captures):
                 page.mouse.move(1, 1)
                 page.screenshot(path=captures / f"{width}-{theme}-overview.png")
         if width == 380:
-            page.get_by_role("button", name="Back to Library").click()
+            page.get_by_role("button", name="Go back").click()
             expect(row).to_be_focused()
     page.keyboard.press("Control+f")
-    expect(page.get_by_role("searchbox", name="Find an instance")).to_be_focused()
+    expect(page.get_by_role("searchbox", name="Search instances")).to_be_focused()
     page.keyboard.press("Control+n")
     page.wait_for_function("reviewTest.requests.some(([cmd, args]) => cmd === 'edit_profile_dialog' && args.mode === 'create' && args.profileId === null)")
     expect(page.get_by_role("button", name="New instance")).to_be_focused()
@@ -332,7 +348,7 @@ def test_navigation(browser, address, captures):
 def test_appearance_keeps_search_selection(browser, address):
     page = open_case(browser, address)
     page.keyboard.press("Control+f")
-    search = page.get_by_role("searchbox", name="Find an instance")
+    search = page.get_by_role("searchbox", name="Search instances")
     expect(search).to_be_focused()
     page.keyboard.type("Personal")
     page.keyboard.press("Shift+ArrowLeft")

@@ -10,13 +10,13 @@
 [hidden] { display: none !important }
 body { margin: 0 }
 h1, h2, h3, h4, p, dl, dd { margin: 0 }
-p { color: var(--desktop-muted); max-inline-size: 70ch }
-h1, h2, h3, h4 { line-height: 1.25; font-weight: 600; overflow-wrap: anywhere }
-h1, h4 { font-size: 0.875rem }
-h2 { font-size: clamp(1.45rem, 3vw, 1.9rem) }
-h3 { font-size: 1.06rem }
-button, input, summary { font: inherit }
-button, input {
+:is(.notices, .split, .activity, .lib-detail-slot) p { color: var(--desktop-muted); max-inline-size: 70ch }
+:is(.notices, .split, .activity, .lib-detail-slot) :is(h1, h2, h3, h4) { line-height: 1.25; font-weight: 600; overflow-wrap: anywhere }
+:is(.notices, .split, .activity, .lib-detail-slot) :is(h1, h4) { font-size: 0.875rem }
+:is(.notices, .split, .activity, .lib-detail-slot) h2 { font-size: clamp(1.45rem, 3vw, 1.9rem) }
+:is(.notices, .split, .activity, .lib-detail-slot) h3 { font-size: 1.06rem }
+:is(.notices, .split, .activity, .lib-detail-slot) :is(button, input, summary) { font: inherit }
+:is(.notices, .split, .activity, .lib-detail-slot) :is(button, input) {
   min-block-size: 2rem;
   min-inline-size: 0;
   max-inline-size: 100%;
@@ -26,33 +26,31 @@ button, input {
   color: var(--foreground);
   padding: 0.35rem 0.7rem;
 }
-button, summary { cursor: pointer }
-button { line-height: 1.25; text-align: start; overflow-wrap: anywhere }
-button:hover:enabled { background: var(--desktop-hover) }
-button.primary { background: var(--desktop-action); color: var(--desktop-action-ink); border-color: var(--desktop-action); font-weight: 600 }
-button.primary:hover:enabled { background: var(--desktop-action-hover) }
-button:disabled { opacity: 0.6; cursor: default }
+:is(.notices, .split, .activity, .lib-detail-slot) :is(button, summary) { cursor: pointer }
+:is(.notices, .split, .activity, .lib-detail-slot) button { line-height: 1.25; text-align: start; overflow-wrap: anywhere }
+:is(.notices, .split, .activity, .lib-detail-slot) button:hover:enabled { background: var(--desktop-hover) }
+:is(.notices, .split, .activity, .lib-detail-slot) button.primary { background: var(--desktop-action); color: var(--desktop-action-ink); border-color: var(--desktop-action); font-weight: 600 }
+:is(.notices, .split, .activity, .lib-detail-slot) button.primary:hover:enabled { background: var(--desktop-action-hover) }
+:is(.notices, .split, .activity, .lib-detail-slot) button:disabled { opacity: 0.6; cursor: default }
 :focus-visible { outline: 2px solid var(--desktop-focus); outline-offset: 2px }
-button.primary:focus-visible { outline-color: var(--desktop-action-ink); outline-offset: -3px }
+:is(.notices, .split, .activity, .lib-detail-slot) button.primary:focus-visible { outline-color: var(--desktop-action-ink); outline-offset: -3px }
 
 .desktop { block-size: 100dvh; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto }
-.app-header, .command-bar, .app-options, .library-header, .instance-header, .actions, .section-heading, .activity-top {
+.library-header, .instance-header, .actions, .section-heading, .activity-top {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 0.5rem;
 }
-.app-header {
-  min-block-size: 2.9rem;
-  display: grid;
-  grid-template-columns: clamp(13rem, 24vw, 16.5rem) minmax(0, 1fr);
-  align-items: stretch;
-  gap: 0;
-  background: var(--desktop-frame);
-  border-block-end: 1px solid var(--desktop-line);
+.carbon-shell-titlebar-host button {
+  min-block-size: 0;
+  overflow-wrap: normal;
 }
-.command-bar { display: grid; align-items: stretch; gap: 0 }
-.toolbar-button, .quiet-button {
+.carbon-shell-titlebar-host[data-chrome-mode='native'] .menu-slot,
+.carbon-shell-titlebar-host[data-chrome-mode='native'] .brand {
+  display: none;
+}
+.quiet-button {
   display: inline-flex;
   align-items: center;
   gap: 0.46rem;
@@ -60,14 +58,6 @@ button.primary:focus-visible { outline-color: var(--desktop-action-ink); outline
   background: transparent;
   white-space: nowrap;
 }
-.toolbar-button { justify-content: start; padding-inline: 1rem; border: 0; border-inline-end: 1px solid var(--desktop-line); border-radius: 0; font-weight: 500 }
-#new-profile { background: transparent }
-#new-profile:hover:enabled { background: var(--desktop-hover) }
-#new-profile .desktop-icon { color: var(--desktop-focus) }
-.app-options { justify-content: end; padding-inline: 1rem; font-size: 0.82rem }
-.account { color: var(--foreground); white-space: normal }
-.account[aria-disabled="true"] { cursor: default }
-.account .desktop-icon { inline-size: 0.9rem; block-size: 0.9rem }
 
 .split { min-block-size: 0; display: grid; grid-template-columns: clamp(13rem, 24vw, 16.5rem) minmax(0, 1fr) }
 .library-pane {
@@ -155,6 +145,57 @@ button.primary:focus-visible { outline-color: var(--desktop-action-ink); outline
 }
 .view-switcher button + button, .instance-tabs button + button { border-inline-start: 1px solid var(--desktop-line) }
 .view-switcher button[aria-current="page"] { background: var(--desktop-selected); font-weight: 600 }
+.lib-view-switcher {
+  margin-block-start: 0;
+  border-block-start: 0;
+  gap: 4px;
+}
+.lib-view-switcher button {
+  min-block-size: 2.15rem;
+  border-radius: 7px;
+  color: var(--lib-dim);
+  font: 550 12.5px/1 var(--lib-font);
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms;
+}
+.lib-view-switcher button + button { border-inline-start: 0 }
+.lib-view-switcher button:hover:not(:disabled) {
+  background: var(--lib-hover);
+  color: var(--lib-ink);
+}
+.lib-view-switcher button[aria-current="page"] {
+  background: var(--lib-mark);
+  color: var(--lib-ink);
+  font-weight: 600;
+}
+.lib-view-switcher button:focus-visible {
+  outline: 2px solid var(--lib-green);
+  outline-offset: -2px;
+}
+.carbon-library .lib-detail-slot {
+  --foreground: var(--lib-ink);
+  --desktop-surface: var(--lib-panel);
+  --desktop-layer: var(--lib-panel);
+  --desktop-line: var(--lib-line);
+  --desktop-control-line: var(--lib-line);
+  --desktop-hover: var(--lib-hover);
+  --desktop-selected: var(--lib-mark);
+  --desktop-muted: var(--lib-soft);
+  --desktop-focus: var(--lib-green);
+  --desktop-action: var(--lib-green);
+  --desktop-action-ink: #102919;
+  --desktop-action-hover: #b7ffd6;
+}
+.carbon-library[data-library-theme="light"] .lib-detail-slot {
+  --desktop-action-ink: #ffffff;
+  --desktop-action-hover: #075339;
+}
+.carbon-library .lib-detail-slot button {
+  border-radius: 7px;
+}
+.carbon-library .lib-detail-slot .instance-task {
+  padding-block-start: 0.1rem;
+}
 
 .detail-pane { min-inline-size: 0; min-block-size: 0; overflow: auto; background: var(--desktop-surface) }
 .instance-header {
@@ -221,7 +262,7 @@ button.primary:focus-visible { outline-color: var(--desktop-action-ink); outline
 .section-heading button { inline-size: 100%; min-block-size: 2.65rem; text-align: center; border-radius: 0 }
 .separated { border-block-start: 1px solid var(--desktop-line); padding-block-start: 0.85rem; margin-block-start: 1.1rem }
 .section-heading.separated { padding-block-start: 0 }
-:is(.command-bar, .instance-tabs, .view-switcher, .instances, .actions) button:focus-visible { outline-offset: -3px }
+:is(.instance-tabs, .view-switcher, .instances, .actions) button:focus-visible { outline-offset: -3px }
 .property-list { margin-block: 0.63rem }
 .property-list > div {
   display: grid;
@@ -231,8 +272,8 @@ button.primary:focus-visible { outline-color: var(--desktop-action-ink); outline
   padding: 0.48rem 0;
   border-block-end: 1px solid var(--desktop-line);
 }
-dt { color: var(--desktop-muted); font-size: 0.82rem }
-dd { overflow-wrap: anywhere }
+:is(.notices, .split, .activity, .lib-detail-slot) dt { color: var(--desktop-muted); font-size: 0.82rem }
+:is(.notices, .split, .activity, .lib-detail-slot) dd { overflow-wrap: anywhere }
 .instance-task {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -289,7 +330,7 @@ dd { overflow-wrap: anywhere }
 .notice { margin-block-start: 0.14rem; font-size: 0.79rem; max-inline-size: none; overflow-wrap: anywhere }
 .notice:empty { margin: 0 }
 
-@media (max-width: 46rem) {
+@media (max-width: 47.5rem) {
   .split { display: flex; flex-direction: column; overflow: auto }
   .library-pane { flex: 1; border-inline-end: 0; border-block-end: 1px solid var(--desktop-line) }
   .instances { max-block-size: 45dvh }
@@ -311,8 +352,11 @@ dd { overflow-wrap: anywhere }
   .launch-control { min-inline-size: 0; max-inline-size: 6.8rem }
 
 }
+@media (prefers-reduced-motion: reduce) {
+  .lib-view-switcher button { transition: none }
+}
 @media (forced-colors: active) {
-  button.primary, .instance-entry[aria-current="true"], .instance-tabs button[aria-selected="true"] { border-color: ButtonText }
+  button.primary, .instance-entry[aria-current="true"], .instance-tabs button[aria-selected="true"], .lib-view-switcher button[aria-current="page"] { border-color: ButtonText }
   .instance-entry[aria-current="true"]::before, .instance-tabs button[aria-selected="true"]::after { background: Highlight }
-  button.primary:focus-visible, :focus-visible { outline-color: Highlight }
+  button.primary:focus-visible, :focus-visible, .lib-view-switcher button:focus-visible { outline-color: Highlight }
 }
