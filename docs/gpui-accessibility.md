@@ -1,5 +1,8 @@
 # GPUI accessibility
 
+> Historical record. The GPUI launcher, playback assets and associated review tools were retired after [585d54ae](https://github.com/carbon-mine/carbon-desktop/tree/585d54aec305c4884335397a062d98531d87892c). Paths and commands below refer to that revision. Use the [current runbook](https://github.com/carbon-mine/carbon-desktop/blob/main/docs/implementation.md) for Tauri.
+
+
 Carbon Desktop exposes the GPUI launcher through Win32 UI Automation on Windows and AT-SPI on Linux. The provider follows the rendered library, workspace, active tab and Activity section. Controls report their actual labels, enabled and selected states, focus and visible bounds. An accessibility action invokes the same app operation as the visual control. Search and profile form edits use the real input entities. Opening a popup disables accessibility actions in its owner, and closing it restores them.
 
 Platform services own their file picker controls. Windows uses the normal system menu provider for its File and View menus. Linux uses the GPUI accessibility provider for the floating command menus. A popup exposes its own semantic tree, including field values, version choices, confirmation and validation. Provider callbacks send bounded requests to the native UI thread, which resolves them against the current controls and their supported actions.

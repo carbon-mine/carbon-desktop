@@ -1,5 +1,8 @@
 # Packaging qualification matrix
 
+> Historical record. The GPUI launcher, playback assets and associated review tools were retired after [585d54ae](https://github.com/carbon-mine/carbon-desktop/tree/585d54aec305c4884335397a062d98531d87892c). Paths and commands below refer to that revision. Use the [current runbook](https://github.com/carbon-mine/carbon-desktop/blob/main/docs/implementation.md) for Tauri.
+
+
 This historical inventory covers GPUI before the switch. For the current Tauri development package and its limitations see the [runbook](implementation.md).
 
 This document records what the repository can prove about the seven CDESK-64 packaging checks for the shipping GPUI artifact on Windows x64/ARM64 and Linux x64/ARM64. It is an evidence inventory, not a release approval and not a plan. No build, install, upgrade or uninstall was run to produce it, and every status below cites a repository line that was read verbatim.

@@ -2,11 +2,11 @@
 
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 
-The ten bundled Home views are rendered footage of six community Minecraft
+The ten original Home views are rendered footage of six community Minecraft
 worlds whose map files are published by [OvercastCommunity/CommunityMaps] under
 [CC BY-SA 4.0]. The world builds are the licensed material.
 
-The image files `design-system/landscapes/*.jpg` and `*.frames` are adaptations
+The [current static Library artwork](../../src/scenery/NOTICE.md) and the historical JPEG and frame packs are adaptations
 of that world material and are distributed under [CC BY-SA 4.0]. This notice
 document, `manifest.json`, the README and the Carbon Desktop source code remain
 under MPL-2.0. The CC BY-SA grant applies only to those image files, not to the
@@ -14,7 +14,7 @@ notice text or the launcher code.
 
 Every published view was rendered, edited, downscaled and re-encoded. The change
 notice is: captured at 3840x2160 in Fabric 1.21.1, supersampled down to a
-2560x1440 H.264 60 fps 1,440-frame loop, then reduced to the bundled 960x540
+2560x1440 H.264 60 fps 1,440-frame loop, then reduced to the historical 960x540
 JPEG frame pack (240 frames at 10 fps, 24 s) with a cosine tail crossfade for a
 seamless loop and a matching JPEG poster. ShareAlike therefore applies to these
 image files: if you redistribute or adapt them, credit the creators, link the

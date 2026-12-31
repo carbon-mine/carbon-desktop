@@ -1,6 +1,6 @@
 # Desktop CI
 
-The [Desktop CI workflow](../.github/workflows/desktop-ci.yml) builds the Svelte frontend, checks the default Tauri launcher and tests the GPUI fallback and shared Rust services for pull requests targeting `main` and pushes to `main`. **Desktop CI Gate** is the single branch protection check. It requires every native platform job to succeed. [Standard GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+The [Desktop CI workflow](../.github/workflows/desktop-ci.yml) builds the Svelte frontend, checks the default Tauri launcher and tests shared Rust services for pull requests targeting `main` and pushes to `main`. **Desktop CI Gate** is the single branch protection check. It requires every native platform job to succeed. [Standard GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 
 Release promotion is separate from PR CI. See [Release promotion gates](release-gates.md) for the gate tiers, required release evidence, manual gate registry, and explicit prohibitions.
 
@@ -13,7 +13,7 @@ Release promotion is separate from PR CI. See [Release promotion gates](release-
 | macOS Intel | `macos-15-intel` | `x86_64-apple-darwin` |
 | macOS Apple Silicon | `macos-15` | `aarch64-apple-darwin` |
 
-Each job verifies the runner and Rust host architecture, the design seed and Cargo.lock. It embeds the frontend, runs a disposable Tauri smoke check, builds the GPUI fallback, runs the workspace tests and checks formatting and strict Clippy. The pinned toolchain install retries up to three times to absorb a transient `static.rust-lang.org` DNS or connect failure; a persistent failure still fails the job. Windows jobs install a matching fixture JDK. macOS uses Xcode with the Metal compiler. Linux installs the native window, font, Vulkan and desktop service libraries listed in the workflow.
+Each job verifies the runner and Rust host architecture, the design seed and Cargo.lock. It embeds the frontend, runs a disposable Tauri smoke check, runs the workspace tests and checks formatting and strict Clippy. The pinned toolchain install retries up to three times to absorb a transient `static.rust-lang.org` DNS or connect failure; a persistent failure still fails the job. Windows jobs install a matching fixture JDK. macOS uses Xcode. Linux installs GTK, WebKitGTK and the native desktop libraries listed in the workflow.
 
 Each job also runs `python scripts/check-regression-matrix.py`, which fails when a test mapped by the [CDESK-74 regression matrix](regression-matrix.md) disappears.
 
@@ -28,12 +28,11 @@ bun run build
 python design-system/verify_seed.py
 cargo build --locked
 cargo fmt --all -- --check
-cargo build --locked -p carbon-desktop-gpui
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-Use `bun run desktop:review` for an interactive Tauri smoke check. Windows x64 CI also starts GPUI with a disposable library and waits for its first usable frame. For manual visual and keyboard checks, run `cargo run --locked -p carbon-desktop-gpui -- --comparison-review`. Native play, OS credential stores and interactive accessibility require their own verification. The [GPUI guide](gpui.md) documents host setup and development runs.
+Use `bun run desktop:review` for an interactive Tauri smoke check. Native play, OS credential stores and interactive accessibility require separate verification.
 
 ## Before merging
 

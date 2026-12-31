@@ -7,33 +7,33 @@ lifecycle: shipped
 import DocLink from '../../../components/DocLink.astro';
 import SourceNote from '../../../components/SourceNote.astro';
 
-Carbon Desktop ships System, Light, and Dark appearances. System follows the platform appearance and reacts to operating-system changes while it stays selected. Each launched library keeps its own appearance preference.
+Carbon Desktop ships **Use system setting**, **Light**, and **Dark** appearances. **Use system setting** follows the platform appearance and reacts to operating-system changes while it stays selected.
 
-View offers the three choices with a selection mark on the active one. On Windows, View is a native menu-bar menu; on Linux it opens from the toolbar as a themed floating window.
+**Appearance** offers the three choices with a selection mark on the active one. It is available under **Menu** in custom window chrome on Windows, and under the native **View** menu when native chrome is active.
 
 ## Visual treatment
 
-The workspace is grayscale and uses contrast for primary actions: a current-row rail highlights the selected instance, a rule marks the selected tab, and an independent focus ring shows keyboard focus. Typography uses Segoe UI on Windows and the platform UI font on Linux.
+The workspace uses high-contrast surfaces and explicit labels: a current-row rail highlights the selected instance, a rule marks the selected tab, and an independent focus ring shows keyboard focus. The shell titlebar uses the platform UI font stack (`Segoe UI Variable`, `Segoe UI`, or `system-ui`), and native dialogs use system fonts.
 
-Motion is proportional and respects the platform reduced-motion preference. A focus ring needs visible clearance around its control inside scroll regions, so it is not clipped by a long list.
+Motion is proportional and respects the platform reduced-motion preference (`prefers-reduced-motion: reduce`), and workspace styles include `forced-colors: active` overrides. A focus ring needs visible clearance around its control inside scroll regions, so it is not clipped by a long list.
 
 ## Keyboard and assistive technology
 
-The library, dialogs, and menus are reachable without a pointer. Ctrl+F focuses search, Enter selects the first filtered instance, Ctrl+N opens a new instance, Ctrl+O opens Import pack, Ctrl+W closes the launcher, and F6 focuses Activity. Tab moves between controls, and Escape returns from an owned window.
+The library, dialogs, and menus are reachable without a pointer. Ctrl+F (⌘F on macOS) focuses search, Enter selects the first matching item, Ctrl+N (⌘N) opens a new instance, Ctrl+O (⌘O) opens **Import pack…**, Ctrl+W (⌘W) closes the launcher, F6 focuses **Activity**, and Alt+Left goes back in history. Tab moves between controls, and Escape clears search, exits compact detail, or returns from an owned dialog.
 
-Live visual controls project roles, names, focus, actions, and state through AccessKit Windows UI Automation and Linux AT-SPI. An accessibility action invokes the same application operation as the visual control. Opening a popup disables accessibility actions in its owner; closing it restores them.
+The workspace renders in the platform webview (WebView2 on Windows, WebKitGTK 4.1 on Linux, WKWebView on macOS), exposing HTML and ARIA roles, names, focus, and state to the platform accessibility tree (Windows UI Automation, Linux AT-SPI, macOS VoiceOver). Transient menus and dialogs use focus-managed overlays.
 
-Platform services own their file-picker controls. A popup exposes its own semantic tree, including field values, version choices, confirmation, and validation.
+Platform services own native file pickers and native account/profile dialogs where used.
 
 ## Still open
 
 The following are not qualified and should not be assumed:
 
-- Narrator, NVDA, and a complete speech walkthrough.
-- Windows High Contrast behaviour.
-- Native Wayland and the macOS native accessibility adapter.
-- Exact per-character geometry for the custom editor.
+- Narrator, NVDA, VoiceOver, and complete physical speech walkthroughs.
+- Physical Windows High Contrast and DPI scaling checks.
+- Native Wayland verification.
+- Interactive macOS qualification.
 
-On macOS, GPUI's File and View menus and the native accessibility adapter are still pending. See <DocLink to="instances/library/">The instance library</DocLink> for the full keyboard set and folder headings.
+See <DocLink to="instances/library/">The instance library</DocLink> for the full keyboard set and folder headings.
 
-<SourceNote paths={['docs/gpui.md', 'docs/gpui-accessibility.md', 'design-system/README.md']} />
+<SourceNote paths={['docs/implementation.md', 'design-system/README.md']} />

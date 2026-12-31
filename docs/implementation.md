@@ -4,9 +4,9 @@
 
 Install dependencies with `bun install --frozen-lockfile --ignore-scripts`. Use `bun run desktop:review` for temporary profiles or `bun run desktop` for normal use. For live frontend changes use `bun run tauri dev`. Cargo builds the Tauri launcher by default. Use `--workspace` for full tests and linting. Windows NSIS shortcuts launch `carbon-desktop.exe`. The Linux package script builds the same Rust package.
 
-The app uses `dev.carbonmine.desktop` and a new app-local `library-v1`. Confirm a copy only after closing GPUI. Reauthenticate separately. To roll back, close the game and launcher, back up both libraries and preserve any newer saves separately before opening the original library with `bun run desktop:gpui`. Changes do not sync back. Never overwrite the original with the new root. The frozen GPUI reference is `c7956b3644db2d8a30ef3295bd22fb5848c1dbe4`.
+The app uses `dev.carbonmine.desktop` and a new app-local `library-v1`. Confirm a copy only after closing GPUI. Reauthenticate separately. The old launcher is available only in Git history at `585d54aec305c4884335397a062d98531d87892c`. Before reverting, close both programs and back up both libraries. Preserve newer saves separately. Never replace the original root with the Tauri library.
 
-The owner accepted the following gaps for the development switch after green CI. Live play, physical screen reader and DPI checks, real library recovery and upgrades across releases remain open. Windows debug samples used roughly 85 to 104 MiB more private memory with Tauri. GPUI retirement and release publication require separate decisions.
+The owner accepted the following gaps for the development switch after green CI. Live play, physical screen reader and DPI checks, real library recovery and upgrades across releases remain open. Windows debug samples used roughly 85 to 104 MiB more private memory with Tauri. Release publication requires a separate decision.
 
 ## Native review matrix
 
@@ -20,16 +20,7 @@ On Linux, `python3 scripts/linux-tauri-atspi.py target/debug/carbon-desktop` che
 
 The first public comparison passed all three offline Windows journeys on both architectures. The embedded Linux and macOS checks observe a seeded list, not interactive gameplay. The Linux x64 and ARM64 jobs passed on 3a5f36cc. The Apple Silicon run exposed a lock-test synchronization error. A subsequent change waits for the child marker through the Rust test banner. Check current Actions results before claiming qualification.
 
-## Local migration baseline
-
-The migration freezes public main at c7956b3644db2d8a30ef3295bd22fb5848c1dbe4. Keep the local migration/gpui-reference branch intact. Use separate output directories from the checkout root.
-
-```powershell
-bun install --frozen-lockfile --ignore-scripts
-bun run build --outDir target/migration/dist-base
-cargo build --locked -p carbon-desktop-gpui --target-dir target/migration/gpui-base
-git diff --exit-code -- Cargo.lock bun.lock design-system
-```
+## Windows smoke test
 
 For the Windows Tauri smoke test, run these commands from a clean checkout after installing the frozen frontend dependencies.
 
@@ -43,7 +34,7 @@ The test uses --comparison-review and disposable seeded profiles. It verifies se
 
 Record native evidence separately from web builds. Keep development fixtures offline and temporary. A working Vite bundle establishes no bridge or gameplay coverage.
 
-See the [GPUI fallback runbook](gpui.md), [CI commands](ci.md) and [release gates](release-gates.md). The Windows installer below is for development only.
+See [CI commands](ci.md) and [release gates](release-gates.md). The Windows installer below is for development only.
 
 ## Windows Tauri development host
 
@@ -77,7 +68,7 @@ uv run --python 3.12 --no-project --with pywinauto==0.6.9 --with Pillow==13.0.0 
 
 The WSL command uses the default distribution and its configured user. Run the probe as an ordinary user. On another machine run `sh scripts/linux-fixture.sh` as an ordinary Linux user with bubblewrap. The probe uses a newly allocated temporary directory and removes only its own disposable input. The Windows probe creates fresh OS profiles, supplies a filtered environment, attaches the job at process creation and checks the token before resuming. It checks the fixed parent and child's private writes and cross-instance read denials. The developer script compiles a repository-owned Java helper with the installed JDK, then runs the processor class inside AppContainer. It checked scoped file reads and writes and an AWT native window peer on the review host. Source-file compilation inside this AppContainer failed to close compiler resources; execution of the precompiled fixture passed. Minecraft, real loader processors, GPU throughput, audio and input still require separate native tests.
 
-Packaging qualification for the GPUI fallback, including which checks are owner-gated, is tracked in the [packaging qualification matrix](packaging.md).
+The [packaging inventory](packaging.md) preserves historical evidence only.
 
 The UI Automation walkthrough creates a separate temporary library through the normal app entry point, drives the embedded WebView and native picker, and writes captures under `.artifacts/windows-review/`. It requires an unlocked Windows desktop. Keep the keyboard available to the walkthrough during its focus check. UI Automation exposes names, roles and focus. Narrator speech and user acceptance require a separate human walkthrough.
 

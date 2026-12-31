@@ -40,12 +40,12 @@ EVIDENCE_PLACEHOLDER_RE = re.compile(
 REASON_RE = re.compile(r"(?i)\breason\s*:")
 
 TARGETS = {
-    "x86_64-pc-windows-msvc": "carbon-desktop-gpui.exe",
-    "aarch64-pc-windows-msvc": "carbon-desktop-gpui.exe",
-    "x86_64-unknown-linux-gnu": "carbon-desktop-gpui",
-    "aarch64-unknown-linux-gnu": "carbon-desktop-gpui",
-    "x86_64-apple-darwin": "carbon-desktop-gpui",
-    "aarch64-apple-darwin": "carbon-desktop-gpui",
+    "x86_64-pc-windows-msvc": "carbon-desktop.exe",
+    "aarch64-pc-windows-msvc": "carbon-desktop.exe",
+    "x86_64-unknown-linux-gnu": "carbon-desktop",
+    "aarch64-unknown-linux-gnu": "carbon-desktop",
+    "x86_64-apple-darwin": "carbon-desktop",
+    "aarch64-apple-darwin": "carbon-desktop",
 }
 
 OWNER_ROLES = (
@@ -613,8 +613,8 @@ class ReleaseEvidenceTests(unittest.TestCase):
 
     def test_missing_target_fails(self):
         text = _sample_record().replace(
-            "| `aarch64-apple-darwin` | `carbon-desktop-gpui` | " + "a" * 64,
-            "| `x86_64-apple-darwin` | `carbon-desktop-gpui` | " + "a" * 64,
+            "| `aarch64-apple-darwin` | `carbon-desktop` | " + "a" * 64,
+            "| `x86_64-apple-darwin` | `carbon-desktop` | " + "a" * 64,
         )
         path = self.write("9.9.9.md", text)
         self.assertTrue(any("missing target aarch64-apple-darwin" in error for error in check_record(path)))

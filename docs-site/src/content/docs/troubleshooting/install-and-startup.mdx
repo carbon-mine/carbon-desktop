@@ -13,30 +13,30 @@ Most startup failures come from a missing build prerequisite or a window policy 
 
 | Platform | Required |
 | --- | --- |
-| Windows | Stable Rust with the MSVC toolchain, MSVC C++ build tools, and the Windows SDK. On Windows x64, a JDK with `javac` enables the optional protected Java sample. |
-| Linux | A graphical session with Vulkan support, the C toolchain, `pkg-config`, and the OpenSSL, fontconfig, FreeType, XCB, and XKB development libraries. |
-| macOS | Xcode with its Metal compiler and CMake. |
+| Windows | Bun, stable Rust with the MSVC toolchain, MSVC C++ build tools, the Windows SDK, and the WebView2 Runtime. On Windows x64, a JDK with `javac` enables the optional protected Java sample. |
+| Linux | Bun, stable Rust, the C toolchain, `pkg-config`, and the GTK 3, WebKitGTK 4.1 (`libwebkit2gtk-4.1-dev`), OpenSSL, rsvg2, xdo, D-Bus, Wayland, XKB, XCB, and fontconfig development libraries. |
+| macOS | Bun, stable Rust, and Xcode with its Metal compiler and CMake. |
 
-The app also uses system fontconfig and TLS libraries. A GPUI window needs a graphical session and a Vulkan-capable driver; a headless session does not provide them.
+A desktop window needs a graphical session with the platform webview runtime (WebView2 on Windows, WebKitGTK 4.1 on Linux, WKWebView on macOS); headless Linux CI runs use `xvfb-run`.
 
 ## CI targets
 
 Six native targets are built and tested: Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Intel, and macOS Apple Silicon. Managed runtime support is narrower and covers only Windows x64 and Linux x64.
 
-Windows x64 CI starts GPUI with a disposable library and waits for its first usable frame. Native play, OS credential stores, and interactive accessibility still require their own verification; a green CI run does not qualify gameplay.
+Windows CI exercises the disposable Tauri Library, Copy, and Fresh journeys. Linux and macOS CI wait for the embedded Library webview to render under `--comparison-review --verify-webview`. Native play, OS credential stores, and interactive accessibility still require their own verification; a green CI run does not qualify gameplay.
 
 ## Window behaviour
 
-The first window uses a preferred layout of 1368 × 808 logical pixels. On Windows the native menu occupies 20 pixels at 96 DPI, leaving a 1368 × 788 client area. The window shrinks to fit a smaller display.
+The main window opens at a default size of 1040 × 760 logical pixels with a minimum size of 380 × 420. The window shrinks to fit a smaller display.
 
-A valid saved position survives restart. Saved user dimensions and maximized state from older builds are ignored, so an old record cannot force an unusable size. On X11 the launcher writes fixed minimum and maximum window hints; Wayland compositors keep their own policy.
+Valid window placement is saved in `window-placement.json` under the library root. On Wayland sessions, global window positions remain owned by the compositor.
 
 ## Known open areas
 
 - The executable is unsigned, and clean-machine Windows launch remains open.
 - Wayland was unavailable for verification, and native Linux and Wayland remain unverified.
-- On macOS, GPUI's File and View menus and the native accessibility adapter are still pending.
+- Physical screen-reader and DPI checks, interactive macOS qualification, and native play remain open.
 
 If the window opens but preparation fails, continue with <DocLink to="troubleshooting/setup-and-downloads/">Setup and download problems</DocLink>. If you need to report a defect, <DocLink to="troubleshooting/report-a-problem/">Report a problem</DocLink> lists exactly what to collect.
 
-<SourceNote paths={['README.md', 'docs/ci.md', 'docs/gpui.md', 'docs/gpui-shell.md']} />
+<SourceNote paths={['README.md', 'docs/ci.md', 'docs/implementation.md']} />

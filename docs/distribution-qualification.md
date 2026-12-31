@@ -1,5 +1,8 @@
 # GPUI native Windows and Linux distribution qualification
 
+> Historical record. The GPUI launcher, playback assets and associated review tools were retired after [585d54ae](https://github.com/carbon-mine/carbon-desktop/tree/585d54aec305c4884335397a062d98531d87892c). Paths and commands below refer to that revision. Use the [current runbook](https://github.com/carbon-mine/carbon-desktop/blob/main/docs/implementation.md) for Tauri.
+
+
 This document records the CDESK-64 GPUI-only qualification plan for native Windows and Linux distribution of the Carbon Desktop GPUI launcher. It is a qualification plan and evidence matrix, not release approval. Release publication remains a separate owner decision per [Release promotion gates](release-gates.md).
 
 ## Source and base

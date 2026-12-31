@@ -1,5 +1,8 @@
 # GPUI workspace refinement
 
+> Historical record. The GPUI launcher, playback assets and associated review tools were retired after [585d54ae](https://github.com/carbon-mine/carbon-desktop/tree/585d54aec305c4884335397a062d98531d87892c). Paths and commands below refer to that revision. Use the [current runbook](https://github.com/carbon-mine/carbon-desktop/blob/main/docs/implementation.md) for Tauri.
+
+
 The selected instance shows its Minecraft version, installed files and next action in Overview. Install review, transfer progress and retry appear there as the state changes. Settings contains profile preferences and a Files section. The Activity line remains visible while an install continues and the library stays searchable.
 
 | Design choice | Implementation |

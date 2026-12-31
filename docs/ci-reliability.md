@@ -1,5 +1,10 @@
 # Desktop CI reliability ledger
 
+## Launcher retirement
+
+The Tauri default passed the [PR matrix](https://github.com/carbon-mine/carbon-desktop/actions/runs/52906196723), [merge queue](https://github.com/carbon-mine/carbon-desktop/actions/runs/52912820913) and [main](https://github.com/carbon-mine/carbon-desktop/actions/runs/52918065143). Run 52903898735 was superseded by review fixes. After owner approval we removed the fallback launcher jobs, its contrast witnesses and the legacy scenery benchmark. The six native jobs still build Tauri, run offline smoke tests, test the workspace and lint the service simulation. Windows UI Automation, Linux x64 AT-SPI and README capture now exercise Tauri. The repair criterion checks preservation of invalid Home preferences in the current launcher.
+
+
 This document is the durable operational record for [Desktop CI](ci.md): run
 reliability, cancellations, flake triage, dependency updates and the no-cache
 decision. It exists so a monthly review can be done from the repository rather
