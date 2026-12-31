@@ -347,9 +347,13 @@ def check_escape_focus_restoration(
             expect(picker).to_be_focused()
 
             # Open Artwork credits via keyboard from scenery menu and verify Escape focus return.
-            picker.click()
-            expect(p.get_by_role("menu")).to_be_visible()
+            picker.press("ArrowDown")
+            menu = p.get_by_role("menu")
+            expect(menu).to_be_visible()
+            expect(menu.get_by_role("menuitem").first).to_be_focused()
             p.keyboard.press("End")
+            credits = menu.get_by_role("menuitem", name="Artwork credits", exact=True)
+            expect(credits).to_be_focused()
             p.keyboard.press("Enter")
             credits_dialog = p.get_by_role("dialog")
             expect(credits_dialog).to_be_visible()
