@@ -40,3 +40,16 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 
 [target."cfg(target_os = \"linux\")".dependencies]
 gtk = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std", "NSArray", "NSDate", "NSGeometry", "NSNotification", "NSObjCRuntime",
+    "NSRunLoop", "NSString", "NSTimer", "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std", "NSAccessibilityProtocols", "NSApplication", "NSButton", "NSControl",
+    "NSFont", "NSGraphics", "NSLayoutAnchor", "NSLayoutConstraint", "NSMenu",
+    "NSMenuItem", "NSPasteboard", "NSPopUpButton", "NSResponder", "NSStackView",
+    "NSTextField", "NSUserInterfaceLayout", "NSView", "NSWindow", "objc2-core-foundation",
+] }

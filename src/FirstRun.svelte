@@ -57,7 +57,7 @@
       {#if result?.state === 'working'}
         <h1>Library operation in progress</h1>
         <progress aria-label="Library operation"></progress>
-        {#if result.cancellable}<button disabled={stopping} onclick={cancel}>{stopping ? 'Cancelling?' : 'Cancel'}</button>{/if}
+        {#if result.cancellable}<button disabled={stopping} onclick={cancel}>{stopping ? 'Cancelling…' : 'Cancel'}</button>{/if}
       {:else if pending}
         <h1>{pending === 'confirm_library_copy' ? 'Copying and verifying your library' : 'Checking your library'}</h1>
         <progress aria-label="Library operation"></progress>

@@ -7,6 +7,8 @@ mod dialogs;
 mod external_import;
 mod first_run;
 mod frame;
+#[cfg(unix)]
+mod frame_portable;
 mod home_order;
 mod icons;
 mod menu;

@@ -231,6 +231,8 @@ fn create_private(path: &Path) -> Result<(), String> {
 pub fn activate(window: &WebviewWindow, root: PathBuf, disposable: bool) {
     #[cfg(windows)]
     frame::remember(window, root.join("window-placement.json"));
+    #[cfg(unix)]
+    crate::frame_portable::remember(window, root.join("window-placement.json"));
     setup::guard_test_window(window, window.state::<setup::SetupJobs>().inner().clone());
     let accounts = if disposable {
         account::DesktopAccounts::session_only()
@@ -247,9 +249,14 @@ pub struct CopyReview(tempfile::TempDir);
 
 impl CopyReview {
     pub fn create() -> Result<Self, String> {
+        // macOS uses a symlinked /var prefix for its temporary directory.
+        // Resolve only the system temp parent, never a user library.
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|_| "Cannot resolve temporary storage.")?;
         let session = tempfile::Builder::new()
             .prefix("carbon-copy-review-")
-            .tempdir()
+            .tempdir_in(temp)
             .map_err(|_| "Could not create the disposable copy fixture.")?;
         carbon_profiles::change(
             &session.path().join("previous"),

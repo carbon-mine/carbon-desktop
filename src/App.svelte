@@ -2,6 +2,8 @@
   import ExternalImport from "./ui/ExternalImport.svelte"
   import Screenshots from "./ui/Screenshots.svelte"
   import TargetEditor from "./ui/TargetEditor.svelte"
+  import InstanceForm from "./ui/InstanceForm.svelte"
+  import type { ComponentProps } from "svelte"
   import ProfileIcon from "./ui/ProfileIcon.svelte"
   import StorageScan from "./ui/StorageScan.svelte"
   import SupportPreview from "./ui/SupportPreview.svelte"
@@ -1133,6 +1135,9 @@
     changeTab('Overview')
   }
 
+  type EditorProps = ComponentProps<typeof InstanceForm>
+  let editor = $state<EditorProps | null>(null)
+
   function createProfile() {
     void editProfile('create', newInstanceButton())
   }
@@ -1142,9 +1147,18 @@
     busy = true
     personalFailure = ''
     try {
-      const result = await invoke<{profiles: PersonalProfile[]; selectedId: string} | null>('edit_profile_dialog', {
-        mode, profileId: mode === 'create' ? null : targetProfileId
-      })
+      type Saved = { profiles: PersonalProfile[]; selectedId: string }
+      const args = { mode, profileId: mode === 'create' ? null : targetProfileId }
+      let result = await invoke<Saved | { prompt: EditorProps['prompt'] } | null>('edit_profile_dialog', args)
+      if (result && 'prompt' in result) {
+        const { prompt } = result
+        const submission = await new Promise<Parameters<EditorProps['finish']>[0]>(finish => {
+          editor = { prompt, mode, finish }
+        })
+        editor = null
+        if (!submission) return
+        result = await invoke<Saved>('edit_profile_dialog', { ...args, submission })
+      }
       if (!result) return
       launchReview = null
       const previousActiveId = activeProfileId
@@ -1173,6 +1187,8 @@
     }
   }
 </script>
+
+{#if editor}<InstanceForm {...editor} />{/if}
 
 <div class="desktop">
   <Titlebar

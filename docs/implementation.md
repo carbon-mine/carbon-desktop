@@ -1,5 +1,17 @@
 # Build, run and review
 
+## Native review matrix
+
+Build the webview before Rust. On a clean checkout with a built launcher, start with `--comparison-review --verify-webview` to wait for a seeded instance to render and then exit. For interactive review use `--comparison-review` alone. The separate `--migration-review` path creates an app-owned temporary source and an empty destination parent with session-only accounts. It accepts no path argument. Neither path qualifies real data or authentication.
+
+On Windows, run `scripts/windows-tauri-review.ps1` in separate PowerShell sessions with `-Executable target/debug/carbon-desktop.exe` and one of `-Journey Library`, `-Journey Copy` or `-Journey Fresh`. Only ephemeral hosted Windows x64 runners exercise the NSIS install lifecycle. The higher installer version wraps the same binary and tests installer behavior, not compatibility with a different launcher release.
+
+On Linux, `python3 scripts/linux-tauri-atspi.py target/debug/carbon-desktop` checks the accessible Library in a private virtual desktop. On Wayland the compositor chooses the window position. On macOS the instance editor presents a modal in the webview. Rust supplies the form, checks its revision and validates the change. Account controls and device codes remain in AppKit, using the existing account service and the workspace's locked objc2 versions. No account operation is added to the renderer.
+
+## Evidence limits
+
+The first public comparison passed all three offline Windows journeys on both architectures. The embedded Linux and macOS checks observe a seeded list, not interactive gameplay. The Linux x64 and ARM64 jobs passed on 3a5f36cc. The Apple Silicon run exposed a lock-test synchronization error. A subsequent change waits for the child marker through the Rust test banner. Check current Actions results before claiming qualification.
+
 ## Local migration baseline
 
 The migration freezes public main at c7956b3644db2d8a30ef3295bd22fb5848c1dbe4. Keep the local migration/gpui-reference branch intact. Use separate output directories from the checkout root.

@@ -979,6 +979,7 @@ fn execute_with_hooks(
             &stage_name,
             &stage_path,
             &inventory.destination_path,
+            Some((&receipt, options.cancel.as_deref())),
         )?;
         sync_directory_best_effort(
             &inventory.destination_parent_canonical,
@@ -5173,7 +5174,10 @@ fn atomic_publish_directory(
     stage_name: &str,
     stage: &Path,
     destination: &Path,
+    retry: Option<(&MigrationReceipt, Option<&AtomicBool>)>,
 ) -> Result<(), MigrationError> {
+    #[cfg(not(windows))]
+    let _ = retry;
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -5192,12 +5196,40 @@ fn atomic_publish_directory(
         dst_wide.push(0);
         // Flags = 0: never pass MOVEFILE_REPLACE_EXISTING so Windows refuses to
         // replace any existing file, symlink, reparse point, or directory.
-        // SAFETY: both buffers are live NUL-terminated UTF-16 slices.
-        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
-        if ok != 0 {
+        let publish = || {
+            // SAFETY: both buffers are live NUL-terminated UTF-16 slices.
+            if unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) } != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        let Err(mut err) = publish() else {
             return Ok(());
+        };
+        // A transient reader may deny directory renames. Retry once, only for a
+        // fully verified migration, without weakening no-replace semantics.
+        if matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        ) {
+            if let Some((expected, cancel)) = retry {
+                ensure_destination_absent(destination)?;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                check_cancelled(cancel)?;
+                if verify_migrated_destination(stage)? != *expected {
+                    return Err(MigrationError::SourceModified {
+                        path: "staging receipt".into(),
+                    });
+                }
+                check_cancelled(cancel)?;
+                ensure_destination_absent(destination)?;
+                let Err(second) = publish() else {
+                    return Ok(());
+                };
+                err = second;
+            }
         }
-        let err = io::Error::last_os_error();
         if matches!(fs::symlink_metadata(destination), Ok(meta) if is_reparse_or_symlink(&meta)) {
             return Err(MigrationError::ReparseLink {
                 path: display_path(destination),
@@ -6940,11 +6972,11 @@ mod tests {
             .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
             .open(&stage)
             .unwrap();
-        assert!(atomic_publish_directory(base.path(), &name, &stage, &dst).is_err());
+        assert!(atomic_publish_directory(base.path(), &name, &stage, &dst, None).is_err());
         assert!(!dst.exists());
         assert_eq!(fs::read(stage.join("marker.txt")).unwrap(), b"staged");
         drop(held);
-        atomic_publish_directory(base.path(), &name, &stage, &dst).unwrap();
+        atomic_publish_directory(base.path(), &name, &stage, &dst, None).unwrap();
         assert_eq!(fs::read(dst.join("marker.txt")).unwrap(), b"staged");
         assert!(!stage.exists());
     }
@@ -6977,7 +7009,7 @@ mod tests {
         let stage_dir = base.path().join(&stage_name);
         write_file(&stage_dir.join("marker.txt"), b"stage-data");
         let direct_err =
-            atomic_publish_directory(base.path(), &stage_name, &stage_dir, &dst).unwrap_err();
+            atomic_publish_directory(base.path(), &stage_name, &stage_dir, &dst, None).unwrap_err();
         assert!(matches!(
             direct_err,
             MigrationError::DestinationConflict { .. }
@@ -6990,8 +7022,9 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         let linked = base.path().join("linked-publish");
         if create_directory_link(&outside, &linked) {
-            let link_err = atomic_publish_directory(base.path(), &stage_name, &stage_dir, &linked)
-                .unwrap_err();
+            let link_err =
+                atomic_publish_directory(base.path(), &stage_name, &stage_dir, &linked, None)
+                    .unwrap_err();
             assert!(matches!(link_err, MigrationError::ReparseLink { .. }));
             assert!(!outside.join("marker.txt").exists());
             let _ = remove_tree_no_follow(&linked);
@@ -7354,10 +7387,19 @@ mod tests {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        // libtest prints its banner first and can prefix output with a test name.
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "LOCKED");
+        loop {
+            line.clear();
+            if stdout.read_line(&mut line).unwrap() == 0 {
+                let status = child.wait().unwrap();
+                panic!("The lock helper exited before locking the world: {status}");
+            }
+            if line.split_whitespace().any(|word| word == "LOCKED") {
+                break;
+            }
+        }
 
         let contended = execute_library_migration(&src, &dst, &confirmed_options());
         drop(child.stdin.take());

@@ -363,6 +363,14 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./scripts/windows-tauri-review.ps1 (Join-Path $out 'carbon-desktop.exe')
 
+      - name: Rehearse install, shortcut, synthetic upgrade and uninstall on a disposable runner
+        if: matrix.platform == 'Windows x64' && runner.environment == 'github-hosted'
+        shell: powershell
+        timeout-minutes: 10
+        env:
+          CARBON_CI_RUNNER: ${{ runner.environment }}
+        run: ./scripts/windows-tauri-installer.ps1
+
       - name: Build the native GPUI launcher
         run: cargo build --locked -p carbon-desktop-gpui
 

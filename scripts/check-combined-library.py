@@ -57,6 +57,41 @@ class Quiet(SimpleHTTPRequestHandler):
         pass
 
 
+def verify_instance_form(page, origin):
+    page.add_init_script(BRIDGE.replace("switch(cmd) {", """
+      switch(cmd) {
+        case 'edit_profile_dialog':
+          if (!args.submission) return {prompt: {
+            title:'New vanilla instance', accept:'Create instance', revision:'fixture',
+            name:'', version:'26.3', versions:['26.3','1.21.1'],
+            numbers:['2048','1280','720'],lockedVersion:false
+          }};
+          window.submitted = args.submission;
+          return { profiles:[profile], selectedId:id };
+    """))
+    page.goto(origin)
+    opener = page.locator('.carbon-shell-titlebar .new-btn')
+    opener.click()
+    dialog = page.get_by_role('dialog', name='New vanilla instance')
+    expect(dialog).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(dialog).to_have_count(0)
+    expect(opener).to_be_focused()
+    assert not page.evaluate('window.submitted')
+    opener.click()
+    dialog.get_by_label('Instance name').fill('Test instance')
+    dialog.get_by_label('Minecraft version').select_option(label='1.21.1')
+    dialog.get_by_label('Maximum memory').fill('128')
+    dialog.get_by_role('button', name='Create instance').click()
+    expect(dialog).to_be_visible()
+    assert not page.evaluate('window.submitted')
+    dialog.get_by_label('Maximum memory').fill('4096')
+    dialog.get_by_role('button', name='Create instance').click()
+    expect(dialog).to_have_count(0)
+    assert page.evaluate('window.submitted') == dict(
+        name='Test instance', version='1.21.1', numbers=['4096', '1280', '720'], revision='fixture')
+
+
 def verify(page, origin):
     requests = []
     errors = []
@@ -134,6 +169,10 @@ if __name__ == "__main__":
                 page.set_default_timeout(6000)
                 verify(page, f"http://127.0.0.1:{server.server_port}/")
                 print("Worlds, Instances, scenery and reflow checks passed")
+                form = browser.new_page(viewport=dict(width=390, height=640))
+                form.set_default_timeout(6000)
+                verify_instance_form(form, f"http://127.0.0.1:{server.server_port}/")
+                print("In-window instance editor cancel, validation and submit passed")
                 browser.close()
         finally:
             server.shutdown()
