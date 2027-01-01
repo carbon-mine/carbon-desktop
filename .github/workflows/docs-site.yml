@@ -32,7 +32,7 @@ concurrency:
 jobs:
   paths:
     name: Detect documentation changes
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -42,7 +42,7 @@ jobs:
     steps:
       - name: Check out source
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -101,13 +101,13 @@ jobs:
     name: Verify documentation site
     needs: paths
     if: needs.paths.outputs.verify == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -193,7 +193,7 @@ jobs:
     name: Assemble the documentation Pages artifact
     needs: paths
     if: needs.paths.outputs.publish == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     permissions:
       contents: read
@@ -291,7 +291,7 @@ jobs:
           exit 1
 
       - name: Check out the captured tip
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ steps.resolve.outputs.capture_sha }}
@@ -442,7 +442,7 @@ jobs:
   deploy:
     name: Deploy the documentation site to GitHub Pages
     needs: publish
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     permissions:
       contents: read
@@ -458,7 +458,7 @@ jobs:
       REPO: ${{ github.repository }}
     steps:
       - name: Check out the captured tip
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ needs.publish.outputs.capture }}
@@ -495,7 +495,7 @@ jobs:
     name: Documentation site gate
     needs: [paths, verify]
     if: always() && github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions: {}
     steps:
