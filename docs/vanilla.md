@@ -76,6 +76,8 @@ The setup report continues to carry the account and protected-launch blockers. A
 
 ## Review and prepare the complete game file set
 
+Preparation is manual today. The [CDESK-118 proposal](preparing-instance-states.md) describes automatic preparation after creation or eligible pack import and how offline retry would work.
+
 Open the saved profile's setup, review the game file plan and choose preparation. The plan fetches verified version and asset-index JSON as necessary. It shows the host platform, applicable library file count, asset names and unique objects, logging configuration count, and total unique files and bytes. Plan totals include the client JAR and asset index. Two asset names or library paths may reference the same content.
 
 The native planning call is `game_file_plan(root, profile_id, offline)`. The shell passes its result's `metadataSha1` to `prepare_reviewed_instance(root, profile_id, offline, metadata_sha1, on_progress)`. The core rebuilds the plan from reverified local JSON and checks that digest before starting a payload operation. A profile change during acquisition prevents the old plan from being recorded for the new selection. The UI receives progress for the requesting profile and can cancel that job. The shell supplies the library root.
