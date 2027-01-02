@@ -280,20 +280,39 @@ mod tests {
         let root = temp.path();
         crate::seed_review_library(root, false).unwrap();
         let before = crate::list(root).unwrap();
+        let id = before[0].id;
         let save = root
             .join("instances-v1")
-            .join(before[0].id.to_string())
+            .join(id.to_string())
             .join("game/saves/Keep/level.dat");
         fs::create_dir_all(save.parent().unwrap()).unwrap();
         fs::write(&save, b"preserve this save").unwrap();
+        crate::change_instance_targets(
+            root,
+            id,
+            None,
+            crate::TargetAction::SaveDestination {
+                id: None,
+                name: "canary destination".into(),
+                address: crate::ServerAddress::parse("example.org").unwrap(),
+            },
+        )
+        .unwrap();
+        let profile_path = root.join("personal/profiles.json");
+        let target_path = root.join(format!("personal/targets-{id}.json"));
+        let profile_before = fs::read(&profile_path).unwrap();
+        let target_before = fs::read(&target_path).unwrap();
+
         assert_eq!(library_mode(root).unwrap(), LibraryMode::Worlds);
         assert_eq!(
             set_library_mode(root, LibraryMode::Instances).unwrap(),
             LibraryMode::Instances
         );
         assert_eq!(library_mode(root).unwrap(), LibraryMode::Instances);
-        assert_eq!(crate::list(root).unwrap(), before);
+        assert_eq!(fs::read(&profile_path).unwrap(), profile_before);
+        assert_eq!(fs::read(&target_path).unwrap(), target_before);
         assert_eq!(fs::read(&save).unwrap(), b"preserve this save");
+        assert_eq!(crate::list(root).unwrap(), before);
         let bytes = fs::read(root.join("personal/library-mode.json")).unwrap();
         assert!(bytes.windows(9).any(|window| window == b"instances"));
     }
@@ -334,6 +353,37 @@ mod tests {
             LibraryMode::Instances
         );
         assert_eq!(library_mode(root).unwrap(), LibraryMode::Instances);
+    }
+
+    #[test]
+    fn unsupported_version_two_mode_is_reported_and_preserved() {
+        let temp = root();
+        let root = temp.path();
+        crate::seed_review_library(root, false).unwrap();
+        let path = root.join("personal/library-mode.json");
+        let bytes = br#"{"version":2,"mode":"instances"}"#;
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            library_mode(root).unwrap_err(),
+            "The library mode preference version is unsupported. Preserve it and reload the library."
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn leftover_next_does_not_change_published_mode_on_read() {
+        let temp = root();
+        let root = temp.path();
+        crate::seed_review_library(root, false).unwrap();
+        set_library_mode(root, LibraryMode::Instances).unwrap();
+        let published = root.join("personal/library-mode.json");
+        let next = root.join("personal/library-mode.next");
+        let valid = fs::read(&published).unwrap();
+        let interrupted = br#"{"version":1,"mode":"worlds""#;
+        fs::write(&next, interrupted).unwrap();
+        assert_eq!(library_mode(root).unwrap(), LibraryMode::Instances);
+        assert_eq!(fs::read(&published).unwrap(), valid);
+        assert_eq!(fs::read(&next).unwrap(), interrupted);
     }
 
     #[test]
