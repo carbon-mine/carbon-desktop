@@ -147,6 +147,7 @@ fn main() {
         .manage(home_order::HomeOrderState::default())
         .manage(first_run::FirstRun::default())
         .manage(carbon_diagnostics::DiagnosticsBuffer::default())
+        .manage(support::SupportReview::default())
         .manage(setup::SetupJobs::default())
         .manage(destinations::WorldPreviewStore::default())
         .setup(|app| {
@@ -245,6 +246,8 @@ fn main() {
             first_run::confirm_library_copy,
             first_run::cancel_library_copy,
             support::support_preview,
+            support::save_support_bundle,
+            support::discard_support_preview,
             home_order::touch_recent_instance,
             home_order::set_instance_pin,
             home_order::read_home_order,

@@ -20,6 +20,8 @@
     "allow-confirm-library-copy",
     "allow-cancel-library-copy",
     "allow-support-preview",
+    "allow-save-support-bundle",
+    "allow-discard-support-preview",
     "allow-touch-recent-instance",
     "allow-set-instance-pin",
     "allow-read-home-order",

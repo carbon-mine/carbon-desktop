@@ -2,10 +2,12 @@
 //! Destination validation and atomic publish for the support bundle.
 //!
 //! Every shape and parent check runs before any filesystem mutation. The
-//! archive is written to a same-directory scratch file with `create_new`,
-//! `sync_all` and an atomic rename. The immediate parent is checked, not every
-//! ancestor, because ordinary Windows profile directories can themselves be
-//! junctions.
+//! archive is written to a same-directory scratch file with `create_new` and
+//! `sync_all`, then published atomically: a no-clobber move that fails when
+//! the destination exists for [`Overwrite::Refuse`], and a replacing rename
+//! for [`Overwrite::ReplaceConfirmed`]. The immediate parent is checked, not
+//! every ancestor, because ordinary Windows profile directories can
+//! themselves be junctions.
 
 use super::{BundleFile, ExportError, Overwrite, SupportBundlePreview, WindowFingerprint};
 use crate::DiagnosticsSnapshot;
@@ -65,7 +67,7 @@ pub(super) fn publish_with(
     current: &DiagnosticsSnapshot,
     destination: &Path,
     overwrite: Overwrite,
-    before_publish: fn() -> Result<(), ExportError>,
+    before_publish: impl FnOnce() -> Result<(), ExportError>,
     before_parent_sync: fn() -> Result<(), ExportError>,
 ) -> Result<(), ExportError> {
     if WindowFingerprint::of(current) != preview.window() {
@@ -98,25 +100,22 @@ pub(super) fn publish_with(
 
     let scratch = parent.join(format!(".carbon-support-{}.tmp", Uuid::new_v4().simple()));
 
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Only clean up scratch files we successfully created.
+    let mut file = options
+        .open(&scratch)
+        .map_err(|_| ExportError::WriteFailed)?;
     let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        {
-            let mut file = options
-                .open(&scratch)
-                .map_err(|_| ExportError::WriteFailed)?;
-            file.write_all(&preview.archive)
-                .map_err(|_| ExportError::WriteFailed)?;
-            file.sync_all().map_err(|_| ExportError::WriteFailed)?;
-        }
-        // The handle is closed before publishing: Windows cannot rename an open file.
-
-        before_publish()?;
+        file.write_all(&preview.archive)
+            .map_err(|_| ExportError::WriteFailed)?;
+        file.sync_all().map_err(|_| ExportError::WriteFailed)?;
+        drop(file);
 
         // Re-check immediately before publish: the destination may have changed
         // while the scratch file was being written.
@@ -131,16 +130,84 @@ pub(super) fn publish_with(
             Err(_) => return Err(ExportError::UnsafeDestination),
         }
 
-        fs::rename(&scratch, destination).map_err(|_| ExportError::PublishFailed)?;
-
-        before_parent_sync().map_err(|_| ExportError::SyncFailed)?;
-        sync_parent(parent)
+        before_publish()?;
+        // Publication itself is the overwrite guard: under `Refuse` a
+        // destination created after the checks above fails the publication
+        // instead of being replaced.
+        if overwrite == Overwrite::Refuse {
+            publish_no_clobber(&scratch, destination)
+        } else {
+            fs::rename(&scratch, destination).map_err(|_| ExportError::PublishFailed)
+        }
     })();
 
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = fs::remove_file(&scratch);
+        return Err(error);
     }
-    result
+    before_parent_sync().map_err(|_| ExportError::SyncFailed)?;
+    sync_parent(parent)
+}
+
+/// Publishes the scratch file without ever replacing an existing destination.
+///
+/// The call itself is the no-clobber guard: it fails when the destination
+/// exists at publication time, so a file created after the checks above is
+/// refused as [`ExportError::DestinationExists`] instead of replaced. Only
+/// ordinary files reach this call; the re-check above refuses directories and
+/// links first.
+#[cfg(windows)]
+fn publish_no_clobber(scratch: &Path, destination: &Path) -> Result<(), ExportError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+
+    // Named constants only: `MOVEFILE_REPLACE_EXISTING` (the one flag that
+    // would let this call replace an existing destination) stays absent, so
+    // the move fails when the destination exists at publication time.
+    let to_wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let scratch_wide = to_wide(scratch);
+    let destination_wide = to_wide(destination);
+    // SAFETY: Both NUL-terminated buffers live through the call.
+    let published = unsafe {
+        MoveFileExW(
+            scratch_wide.as_ptr(),
+            destination_wide.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if published == 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.kind() {
+            std::io::ErrorKind::AlreadyExists => Err(ExportError::DestinationExists),
+            _ => Err(ExportError::PublishFailed),
+        };
+    }
+    Ok(())
+}
+
+/// POSIX has no no-clobber rename in `std`, so publication links the scratch
+/// onto the destination: a link cannot be created over an existing name and is
+/// atomic, and the now-redundant scratch name is dropped once the link exists.
+#[cfg(unix)]
+fn publish_no_clobber(scratch: &Path, destination: &Path) -> Result<(), ExportError> {
+    if let Err(error) = fs::hard_link(scratch, destination) {
+        return match error.kind() {
+            std::io::ErrorKind::AlreadyExists => Err(ExportError::DestinationExists),
+            _ => Err(ExportError::PublishFailed),
+        };
+    }
+    let _ = fs::remove_file(scratch);
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn publish_no_clobber(_scratch: &Path, _destination: &Path) -> Result<(), ExportError> {
+    Err(ExportError::PublishFailed)
 }
 
 /// Validates a destination path shape (S1-S7). Never touches the filesystem.

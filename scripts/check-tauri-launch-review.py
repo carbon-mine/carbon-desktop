@@ -51,6 +51,8 @@ BRIDGE = """
   window.sessionStatus = idleSession();
   window.supportPreviewQueue = [];
   window.pendingSupportPreviews = {};
+  window.supportSaveQueue = [];
+  window.pendingSupportSaves = {};
   window.sessionStatusQueue = [];
   window.pendingSessionStatuses = {};
   window.stopSessionQueue = [];
@@ -156,6 +158,10 @@ BRIDGE = """
       if (command === 'support_preview') {
         return handleQueued(window.supportPreviewQueue, window.pendingSupportPreviews, () => null);
       }
+      if (command === 'save_support_bundle') {
+        return handleQueued(window.supportSaveQueue, window.pendingSupportSaves, () => 'failed');
+      }
+      if (command === 'discard_support_preview') return;
       if (command === 'sandbox_session_status') {
         return handleQueued(window.sessionStatusQueue, window.pendingSessionStatuses, () => ({...window.sessionStatus}));
       }
@@ -250,20 +256,47 @@ def check_support_preview(page):
     trigger = page.get_by_role("button", name="Support bundle preview", exact=True)
     expect(trigger).to_be_visible()
 
-    # Loading state -> populated redacted preview (read-only).
+    # A populated preview is required. The renderer passes only its opaque review ID.
     page.evaluate("window.supportPreviewQueue.push({mode: 'defer', id: 'preview-1'})")
     trigger.click()
     dialog = page.get_by_role("dialog", name="Support bundle preview")
     expect(dialog).to_be_visible()
-    expect(dialog.get_by_text("Read-only diagnostic events from this session. Nothing is sent or saved.", exact=True)).to_be_visible()
+    expect(dialog.get_by_text("Nothing is sent.")).to_be_visible()
+    save = dialog.get_by_role("button", name="Save support ZIP…", exact=True)
+    expect(save).to_have_count(0)
     expect(dialog.get_by_role("status")).to_have_text("Preparing preview…")
     page.evaluate(
         "window.pendingSupportPreviews['preview-1'].resolve("
-        "{eventCount: 2, totalBytes: 128, text: 'synthetic-event-1\\nsynthetic-event-2'})"
+        "{reviewId: 'review-1', eventCount: 2, totalBytes: 128, text: 'synthetic-event-1\\nsynthetic-event-2'})"
     )
     expect(dialog.get_by_text("2 events · 128 bytes", exact=True)).to_be_visible()
     expect(dialog.locator("pre")).to_have_text("synthetic-event-1\nsynthetic-event-2")
     expect(dialog.get_by_role("status")).to_have_count(0)
+    assert not page.evaluate("window.commands.some(entry => entry.command === 'save_support_bundle')")
+    page.evaluate(
+        "window.supportSaveQueue.push({mode:'defer', id:'picker'}, {mode:'resolve', value:'exists'}, "
+        "{mode:'reject', error:'/private/destination.zip'}, {mode:'resolve', value:'saved'}, "
+        "{mode:'resolve', value:'syncFailed'}, {mode:'resolve', value:'stale'})"
+    )
+    save.click()
+    expect(save).to_be_disabled()
+    expect(dialog.get_by_role("button", name="Close", exact=True)).to_be_disabled()
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_visible()
+    page.evaluate("window.pendingSupportSaves.picker.resolve('cancelled')")
+    expect(dialog.get_by_role("status")).to_have_text("Save cancelled.")
+    save.click()
+    expect(dialog.get_by_role("alert")).to_contain_text("Choose a new filename.")
+    save.click()
+    expect(dialog.get_by_role("alert")).to_contain_text("Could not complete the save.")
+    expect(dialog).not_to_contain_text("private")
+    save.click()
+    expect(dialog.get_by_role("status")).to_have_text("Support ZIP saved.")
+    save.click()
+    expect(dialog.get_by_role("alert")).to_contain_text("The ZIP was written")
+    save.click()
+    expect(dialog.get_by_role("alert")).to_contain_text("Diagnostics changed.")
+    expect(save).to_be_disabled()
     dialog.get_by_role("button", name="Close", exact=True).click()
     expect(dialog).to_have_count(0)
 
@@ -273,6 +306,7 @@ def check_support_preview(page):
     expect(dialog).to_be_visible()
     expect(dialog.get_by_text("No diagnostic events to show.", exact=True)).to_be_visible()
     expect(dialog.locator("pre")).to_have_count(0)
+    expect(save).to_have_count(0)
     expect(dialog.get_by_role("alert")).to_have_count(0)
     dialog.get_by_role("button", name="Close", exact=True).click()
     expect(dialog).to_have_count(0)
@@ -282,6 +316,7 @@ def check_support_preview(page):
     trigger.click()
     expect(dialog).to_be_visible()
     expect(dialog.get_by_role("alert")).to_have_text("Carbon could not prepare the preview.")
+    expect(save).to_have_count(0)
     dialog.get_by_role("button", name="Close", exact=True).click()
     expect(dialog).to_have_count(0)
 
@@ -289,7 +324,7 @@ def check_support_preview(page):
     page.evaluate(
         "window.supportPreviewQueue.push("
         "{mode: 'defer', id: 'stale-preview'}, "
-        "{mode: 'resolve', value: {eventCount: 1, totalBytes: 64, text: 'fresh-synthetic-preview'}})"
+        "{mode: 'resolve', value: {reviewId: 'fresh', eventCount: 1, totalBytes: 64, text: 'fresh-synthetic-preview'}})"
     )
     trigger.click()
     expect(dialog.get_by_role("status")).to_have_text("Preparing preview…")
@@ -300,7 +335,7 @@ def check_support_preview(page):
     expect(dialog.locator("pre")).to_have_text("fresh-synthetic-preview")
     page.evaluate(
         "window.pendingSupportPreviews['stale-preview'].resolve("
-        "{eventCount: 9, totalBytes: 999, text: 'stale-synthetic-preview'})"
+        "{reviewId: 'stale', eventCount: 9, totalBytes: 999, text: 'stale-synthetic-preview'})"
     )
     expect(dialog.locator("pre")).to_have_text("fresh-synthetic-preview")
     expect(dialog.get_by_text("stale-synthetic-preview", exact=True)).to_have_count(0)
@@ -322,6 +357,11 @@ def check_support_preview(page):
                      if entry["command"] == "support_preview"]
     assert len(support_calls) == 5, support_calls
     assert all(entry.get("args") in (None, {}) for entry in support_calls), support_calls
+    commands = page.evaluate("window.commands")
+    saves = [entry["args"] for entry in commands if entry["command"] == "save_support_bundle"]
+    assert saves == [{"reviewId": "review-1"}] * 6, saves
+    discarded = [entry["args"] for entry in commands if entry["command"] == "discard_support_preview"]
+    assert discarded == [{"reviewId": key} for key in ("review-1", "stale", "fresh")], discarded
 
 
 def check_sample_activity(page):

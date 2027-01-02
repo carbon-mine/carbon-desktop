@@ -15,6 +15,8 @@ fn main() {
         "confirm_library_copy",
         "cancel_library_copy",
         "support_preview",
+        "save_support_bundle",
+        "discard_support_preview",
         "touch_recent_instance",
         "set_instance_pin",
         "read_home_order",

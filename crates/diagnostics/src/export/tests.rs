@@ -843,6 +843,8 @@ fn existing_destination_requires_confirmation() {
     );
     assert_no_scratch(directory.path());
 
+    // A confirmed replace publishes the bundle over different existing bytes.
+    fs::write(&destination, b"stale destination bytes").expect("stale destination writes");
     write(
         &preview,
         &snapshot,
@@ -852,7 +854,7 @@ fn existing_destination_requires_confirmation() {
     .expect("confirmed replace publishes");
     assert_eq!(
         fs::read(&destination).expect("bundle is readable"),
-        original
+        preview.archive
     );
 
     // A target that became a link is refused even with confirmation.
@@ -873,6 +875,34 @@ fn existing_destination_requires_confirmation() {
         Err(ExportError::UnsafeDestination)
     );
     assert_eq!(fs::read(&target).expect("target is readable"), b"keep me");
+}
+
+#[test]
+fn destination_created_during_publish_is_not_replaced() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let destination = directory.path().join("bundle.zip");
+    let snapshot = full_snapshot();
+    let preview = preview(&snapshot, context()).expect("preview");
+
+    const WINDOW_BYTES: &[u8] = b"written while the export was in flight";
+    let result = super::write::publish_with(
+        &preview,
+        &snapshot,
+        &destination,
+        Overwrite::Refuse,
+        || {
+            fs::write(&destination, WINDOW_BYTES).expect("window destination writes");
+            Ok(())
+        },
+        no_fault,
+    );
+
+    assert_eq!(result, Err(ExportError::DestinationExists));
+    assert_eq!(
+        fs::read(&destination).expect("existing destination is readable"),
+        WINDOW_BYTES
+    );
+    assert_no_scratch(directory.path());
 }
 
 #[test]
