@@ -195,3 +195,39 @@ fn imported_profile_has_distinct_reference_and_portable_exports() {
     assert_eq!(portable.loader, review.loader);
     assert_eq!(portable.loader.as_deref(), Some("fabric-loader 0.16.10"));
 }
+
+#[test]
+fn a_personal_export_cannot_become_default_content_on_the_next_export() {
+    let temp = fixture();
+    let root = temp.path().join("instance");
+    let profile = profile();
+    let shaders = root.join("game/shaderpacks");
+    fs::create_dir(&shaders).unwrap();
+    let personal = plan_export(
+        &root,
+        &profile,
+        PersonalData {
+            saves: true,
+            ..PersonalData::default()
+        },
+    )
+    .unwrap();
+    assert!(personal
+        .included()
+        .any(|entry| entry.path == "game/saves/world/level.dat"));
+    let destination = shaders.join("personal.zip");
+    let error = write_export(&personal, &profile, &root, &destination, false).unwrap_err();
+    assert!(error.contains("outside the instance"), "{error}");
+    assert_eq!(fs::read_dir(&shaders).unwrap().count(), 0);
+    let save = root.join("game/saves/world/level.dat");
+    assert!(write_export(&personal, &profile, &root, &save, true).is_err());
+    assert_eq!(fs::read(save).unwrap(), b"CANARY-SAVE");
+
+    let defaults = plan_export(&root, &profile, PersonalData::default()).unwrap();
+    let shared = temp.path().join("shared.zip");
+    write_export(&defaults, &profile, &root, &shared, false).unwrap();
+    assert_eq!(
+        review_export_file(&shared).unwrap().files,
+        ["game/mods/fabric-api.jar"]
+    );
+}

@@ -225,13 +225,22 @@ pub struct PlanProfile {
     pub loader: Option<String>,
 }
 
+// Reject both Unix and Windows path spellings regardless of the export host.
+fn path_like(value: &str) -> bool {
+    value.contains(['/', '\\'])
+        || matches!(value, "." | "..")
+        || matches!(value.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
 impl PlanProfile {
     fn validate(&self) -> Result<(), String> {
-        if carbon_profiles::normalized_name(&self.name)? != self.name
+        if path_like(&self.name)
+            || path_like(&self.minecraft)
+            || carbon_profiles::normalized_name(&self.name)? != self.name
             || carbon_compat::GameVersion::parse(&self.minecraft).is_err()
             || self.loader.as_deref().is_some_and(|value| {
                 !value.split_once(' ').is_some_and(|(key, version)| {
-                    LoaderSpec::from_pack_dependency(key, version).is_ok()
+                    !path_like(version) && LoaderSpec::from_pack_dependency(key, version).is_ok()
                 })
             })
         {
@@ -995,6 +1004,24 @@ pub fn plan_export(
     })
 }
 
+/// Resolve intermediate links and check directory identities rather than
+/// string prefixes (case aliases and alternate volume spellings can differ).
+/// A personal ZIP saved under e.g. game/shaderpacks would become default
+/// content on the next export, even with all opt-ins turned off.
+fn output_directory(parent: &Path, instance: RootIdentity) -> Result<PathBuf, String> {
+    let unavailable = "The export folder is unavailable.";
+    let resolved = fs::canonicalize(parent).map_err(|_| unavailable)?;
+    for ancestor in resolved.ancestors() {
+        let identity = SourceDir::open_root(ancestor)
+            .and_then(|dir| dir.identity())
+            .map_err(|_| unavailable)?;
+        if identity == instance {
+            return Err("Choose an export folder outside the instance.".into());
+        }
+    }
+    Ok(resolved)
+}
+
 /// Publish the plan as a bounded ZIP archive.
 ///
 /// Refuses a profile or plan that changed since the preview, a stale source
@@ -1033,7 +1060,7 @@ pub fn write_export(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or("Choose a folder for the export.")?;
-    destination
+    let name = destination
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
@@ -1042,7 +1069,9 @@ pub fn write_export(
         Ok(meta) if ordinary(&meta) && meta.is_dir() => {}
         _ => return Err("The export folder is unavailable.".into()),
     }
-    match fs::symlink_metadata(destination) {
+    let parent = output_directory(parent, plan.root)?;
+    let destination = parent.join(name);
+    match fs::symlink_metadata(&destination) {
         Ok(meta) => {
             if !ordinary(&meta) || !meta.is_file() {
                 return Err("Choose a regular file path for the export.".into());
@@ -1115,12 +1144,12 @@ pub fn write_export(
     if opened != plan.root {
         return Err("The instance folder changed after the preview. Preview again.".into());
     }
-    let (staging, file) = reserve_temp(parent, destination)?;
+    let (staging, file) = reserve_temp(&parent, &destination)?;
     if let Err(error) = write_archive(plan, &root, file) {
         staging.remove();
         return Err(error);
     }
-    let published = staging.publish(destination, replace);
+    let published = staging.publish(&destination, replace);
     // Test-only seam: let a deterministic peer recreate the staging pathname
     // after publication, before this call decides whether to clean it up.
     #[cfg(test)]
@@ -1137,7 +1166,7 @@ pub fn write_export(
         staging.remove();
     }
     published?;
-    sync_directory(parent)
+    sync_directory(&parent)
         .map_err(|_| "The export was written but its folder could not be confirmed.".to_string())?;
     Ok(ExportOutcome {
         entries: included + 1,

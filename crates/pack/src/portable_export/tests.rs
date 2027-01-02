@@ -1613,3 +1613,38 @@ fn a_renamed_parent_cannot_be_replaced_with_an_ordinary_directory() {
         Reason::LinkedEntry
     );
 }
+
+#[test]
+fn output_cannot_reenter_the_instance_through_an_alias() {
+    let temp = instance();
+    let root = temp.path().join("instance");
+    let alias = temp.path().join("alias");
+    assert!(link_dir(&root.join("game"), &alias));
+    let profile = profile();
+    let plan = plan_export(&root, &profile, PersonalData::default()).unwrap();
+    let destination = alias.join("shaderpacks/pack.zip");
+    let error = write_export(&plan, &profile, &root, &destination, true).unwrap_err();
+    assert!(error.contains("outside the instance"), "{error}");
+    assert_eq!(fs::read(destination).unwrap(), b"shader");
+}
+
+#[test]
+fn path_like_profile_metadata_is_not_portable() {
+    let temp = instance();
+    let root = temp.path().join("instance");
+    let mut profile = profile();
+    for name in [
+        "/home/private",
+        r"C:\Users\private",
+        r"\\server\share",
+        "D:private",
+        "../private",
+    ] {
+        profile.name = name.into();
+        let error = plan_export(&root, &profile, PersonalData::default()).unwrap_err();
+        assert!(!error.contains(name));
+    }
+    let mut projected = plan_profile();
+    projected.loader = Some("fabric-loader /home/private".into());
+    assert!(projected.validate().is_err());
+}
