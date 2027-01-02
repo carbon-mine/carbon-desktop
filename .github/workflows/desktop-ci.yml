@@ -17,10 +17,10 @@ concurrency:
 
 jobs:
   frontend:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: useblacksmith/checkout@v1 # v7.0.1
         with:
           persist-credentials: false
       - run: python3 scripts/ci-bun.py
@@ -61,37 +61,37 @@ jobs:
       matrix:
         include:
           - platform: Windows x64
-            runner: windows-2025
+            runner: blacksmith-4vcpu-windows-2025
             arch: x64
             target: x86_64-pc-windows-msvc
             python: python
 
           - platform: Windows ARM64
-            runner: windows-11-arm
+            runner: blacksmith-4vcpu-windows-2025
             arch: arm64
             target: aarch64-pc-windows-msvc
             python: python
 
           - platform: Linux x64
-            runner: ubuntu-24.04
+            runner: blacksmith-4vcpu-ubuntu-2404
             arch: x64
             target: x86_64-unknown-linux-gnu
             python: python3
 
           - platform: Linux ARM64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
             arch: arm64
             target: aarch64-unknown-linux-gnu
             python: python3
 
           - platform: macOS Intel
-            runner: macos-15-intel
+            runner: blacksmith-6vcpu-macos-15
             arch: x64
             target: x86_64-apple-darwin
             python: python3
 
           - platform: macOS Apple Silicon
-            runner: macos-15
+            runner: blacksmith-6vcpu-macos-15
             arch: arm64
             target: aarch64-apple-darwin
             python: python3
@@ -377,7 +377,7 @@ jobs:
     name: Desktop CI Gate
     needs: [build, frontend]
     if: ${{ always() }}
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions: {}
     steps:
